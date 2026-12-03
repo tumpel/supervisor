@@ -34,6 +34,7 @@ use crate::snapshot::Ext4Upper;
 const BOOT_ARGS: &str = "console=ttyS0 reboot=k panic=1 pci=off init=/usr/local/sbin/tumpel-init";
 const CONSOLE_TAIL: usize = 4096;
 pub const OVERLAY_DRIVE: &str = "overlay.ext4";
+const BOX_SLICE: &str = "tumpel-boxes.slice";
 const API_WAIT_STEP: Duration = Duration::from_millis(5);
 const API_ANSWER: Duration = Duration::from_secs(5);
 
@@ -325,6 +326,62 @@ fn scope_of(index: u8) -> String {
     format!("tumpel-box{index}.scope")
 }
 
+fn scope_args(scope: &str) -> [&str; 8] {
+    [
+        "--user",
+        "--scope",
+        "--quiet",
+        "--collect",
+        "--slice",
+        BOX_SLICE,
+        "--unit",
+        scope,
+    ]
+}
+
+fn memory_delegated(manager: &str, controllers: &str) -> Result<(), String> {
+    if controllers.split_whitespace().any(|controller| controller == "memory") {
+        return Ok(());
+    }
+    Err(format!(
+        "{manager} delegates no memory controller, so the supervisor cannot cap the memory its boxes use; add Delegate=memory pids cpu under [Service] in a drop-in for user@.service, run systemctl daemon-reload, restart {manager} and start the supervisor again"
+    ))
+}
+
+pub fn check_memory_delegated() -> Result<(), String> {
+    let manager = format!("user@{}.service", unsafe { libc::getuid() });
+    let shown = std::process::Command::new("systemctl")
+        .args(["show", "--property=DelegateControllers", "--value", &manager])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| format!("starting systemctl to read the controllers {manager} delegates: {error}"))?;
+    if !shown.status.success() {
+        return Err(format!(
+            "reading the controllers {manager} delegates failed with {}: {}; run the supervisor from its systemd user unit",
+            shown.status,
+            String::from_utf8_lossy(&shown.stderr).trim()
+        ));
+    }
+    memory_delegated(&manager, &String::from_utf8_lossy(&shown.stdout))
+}
+
+pub fn cap_boxes(memory_budget_mib: u64) -> Result<(), String> {
+    let capped = std::process::Command::new("systemctl")
+        .args(["--user", "set-property", "--runtime", BOX_SLICE])
+        .arg(format!("MemoryMax={memory_budget_mib}M"))
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| format!("starting systemctl to cap {BOX_SLICE}: {error}"))?;
+    if capped.status.success() {
+        return Ok(());
+    }
+    Err(format!(
+        "capping {BOX_SLICE} at {memory_budget_mib} MiB failed with {}: {}; run the supervisor from its systemd user unit",
+        capped.status,
+        String::from_utf8_lossy(&capped.stderr).trim()
+    ))
+}
+
 fn stop_scopes(scopes: &[String]) -> Result<(), String> {
     let stopped = std::process::Command::new("systemctl")
         .args(["--user", "stop"])
@@ -508,7 +565,8 @@ fn in_scope(pid: libc::pid_t, scope: &str) -> bool {
 
 fn move_into_scope(pid: libc::pid_t, scope: &str) -> Result<(), String> {
     let moved = std::process::Command::new("systemd-run")
-        .args(["--user", "--scope", "--quiet", "--collect", "--unit", scope, "--"])
+        .args(scope_args(scope))
+        .arg("--")
         .args([
             "/bin/sh",
             "-c",
@@ -1046,8 +1104,7 @@ impl FirecrackerBox {
         create_private_dir(&self.dir)?;
         self.clear_sockets()?;
         let mut child = Command::new("systemd-run")
-            .args(["--user", "--scope", "--quiet", "--collect", "--unit"])
-            .arg(scope_of(self.index))
+            .args(scope_args(&scope_of(self.index)))
             .arg("--")
             .arg(&self.binary)
             .arg("--api-sock")

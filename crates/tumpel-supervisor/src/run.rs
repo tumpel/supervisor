@@ -420,6 +420,7 @@ fn start_boxes(
     usage::prepare_data_dir(Path::new(&*runtime.data_dir)).map_err(unreadable)?;
     let total_mib = usage::memory_bytes().map_err(unreadable)?.get() / (1024 * 1024);
     let pool = TapPool::new(memory_budget_mib(total_mib), box_size);
+    crate::firecracker::cap_boxes(pool.budget_mib()).map_err(|error| fail(SupervisorFailure::NotEnrolled, error))?;
     let settings = Settings {
         budgets: Budgets::from(&runtime.budgets),
         layer_cache_mib: runtime.layer_cache_mib,
@@ -801,6 +802,7 @@ pub async fn run(
     let started = start()?;
     started.layout.clear_candidate().map_err(RunFailure::Startup)?;
     refresh_unit(&started.layout).await.map_err(RunFailure::Startup)?;
+    crate::firecracker::check_memory_delegated().map_err(|error| fail(SupervisorFailure::NotEnrolled, error))?;
     let taken = taken(&started.layout, &out, handed, received)?;
     let dir = dir::supervisor_dir();
     guest_drive::write(Path::new(&*started.runtime.image_cache_dir))
