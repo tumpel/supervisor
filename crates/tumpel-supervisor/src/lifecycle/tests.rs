@@ -53,7 +53,6 @@ enum Boot {
     OldImage,
     NewImage,
     RefusesHandover,
-    Process,
 }
 
 type Files = BTreeMap<Vec<u8>, (Found, Vec<u8>)>;
@@ -81,21 +80,7 @@ impl Upper for Tree {
 
 type Drives = Arc<Mutex<HashMap<PathBuf, Files>>>;
 type Log = Arc<Mutex<Vec<String>>>;
-type Hands = Arc<Mutex<HashMap<i32, (MemoryGuest, NonZeroU32, Option<std::process::Child>)>>>;
-type Processes = Arc<Mutex<HashMap<String, u32>>>;
-
-fn process_ended(pid: u32) -> bool {
-    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-    let waited = unsafe {
-        libc::waitid(
-            libc::P_PID,
-            pid,
-            &raw mut info,
-            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-        )
-    };
-    waited == 0 && unsafe { info.si_pid() } != 0
-}
+type Hands = Arc<Mutex<HashMap<i32, (MemoryGuest, NonZeroU32)>>>;
 
 fn note(log: &Log, event: String) {
     log.lock().expect("log").push(event);
@@ -110,7 +95,6 @@ struct MemoryGuest {
     pending: VecDeque<GuestMessage>,
     ready_at: Option<tokio::time::Instant>,
     mid_frame: Option<tokio::time::Instant>,
-    process: Option<u32>,
 }
 
 fn message(value: serde_json::Value) -> GuestMessage {
@@ -208,16 +192,10 @@ impl Guest for MemoryGuest {
             tokio::time::sleep_until(complete_at).await;
             self.mid_frame = None;
         }
-        if let Some(message) = self.pending.pop_front() {
-            return Ok(message);
+        match self.pending.pop_front() {
+            Some(message) => Ok(message),
+            None => std::future::pending().await,
         }
-        let Some(pid) = self.process else {
-            return std::future::pending().await;
-        };
-        while !process_ended(pid) {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        Err("the guest connection closed".to_string())
     }
 
     fn between_frames(&self) -> bool {
@@ -268,11 +246,6 @@ struct MemoryMachine {
     hands: Hands,
     memory_mib: NonZeroU32,
     console: String,
-    index: u8,
-    exits: super::Exits,
-    processes: Processes,
-    child: Option<std::process::Child>,
-    watcher: Option<tokio::task::AbortHandle>,
 }
 
 impl MemoryMachine {
@@ -286,28 +259,7 @@ impl MemoryMachine {
             pending: VecDeque::new(),
             ready_at: None,
             mid_frame: None,
-            process: self.process_id(),
         }
-    }
-
-    fn run(&mut self, child: std::process::Child) {
-        let pid = child.id();
-        self.processes
-            .lock()
-            .expect("processes")
-            .insert(self.session.clone(), pid);
-        self.watcher = Some(
-            crate::firecracker::watch(
-                self.index,
-                libc::pid_t::try_from(pid).expect("a pid"),
-                self.session.clone(),
-                &Arc::default(),
-                false,
-                &self.exits,
-            )
-            .expect("the process is watched"),
-        );
-        self.child = Some(child);
     }
 }
 
@@ -340,14 +292,6 @@ impl Machine for MemoryMachine {
         if self.boot == Boot::Hangs {
             std::future::pending::<()>().await;
         }
-        if self.boot == Boot::Process {
-            self.run(
-                std::process::Command::new("sleep")
-                    .arg("600")
-                    .spawn()
-                    .expect("sleep starts"),
-            );
-        }
         self.drives.lock().expect("drives").insert(self.drive.clone(), files);
         let hello = serde_json::from_value(json!({
             "type": "GuestHello", "protocolVersion": match self.boot { Boot::OldImage => 1, Boot::NewImage => tumpel_api::types::GuestProtocol::VERSION + 1, _ => tumpel_api::types::GuestProtocol::VERSION }, "harness": "Shell", "harnessVersion": "1", "lastLineSeq": 0
@@ -370,22 +314,12 @@ impl Machine for MemoryMachine {
         self.drive.clone()
     }
 
-    fn stop(mut self) -> impl Future<Output = Stopped> + Send {
+    fn stop(self) -> impl Future<Output = Stopped> + Send {
         self.drives.lock().expect("drives").remove(&self.drive);
         note(&self.log, format!("stop {}", self.session));
-        if let Some(watcher) = self.watcher.take() {
-            watcher.abort();
-        }
-        let lost = self.child.take().is_some_and(|mut child| {
-            let lost = child.try_wait().expect("the child is waited").is_some();
-            child.kill().expect("the child is killed");
-            child.wait().expect("the child is reaped");
-            lost
-        });
         std::future::ready(Stopped {
             exit: "was stopped".to_string(),
             cleared: Ok(()),
-            lost,
         })
     }
 
@@ -397,16 +331,13 @@ impl Machine for MemoryMachine {
         self.console.clear();
     }
 
-    fn hand_over(mut self, guest: MemoryGuest) -> Result<SupervisorHandoverMachine, String> {
+    fn hand_over(self, guest: MemoryGuest) -> Result<SupervisorHandoverMachine, String> {
         if self.boot == Boot::RefusesHandover {
             return Err("its Firecracker process refused the handover".to_string());
         }
-        if let Some(watcher) = self.watcher.take() {
-            watcher.abort();
-        }
         let mut hands = self.hands.lock().expect("hands");
         let guest_fd = i32::try_from(hands.len()).expect("a descriptor") + 3;
-        hands.insert(guest_fd, (guest, self.memory_mib, self.child.take()));
+        hands.insert(guest_fd, (guest, self.memory_mib));
         note(&self.log, format!("hand over {}", self.session));
         let machine = serde_json::from_value(json!({
             "processId": 100 + guest_fd, "apiSocket": "api.sock", "vsock": "v.sock", "guestFd": guest_fd,
@@ -426,15 +357,11 @@ impl Machine for MemoryMachine {
 
     fn reconnect(&mut self, guest: &mut MemoryGuest) -> impl Future<Output = Result<(), String>> + Send {
         note(&self.log, format!("reconnect {}", self.session));
-        if self.process_id().is_some_and(process_ended) {
-            return std::future::ready(Err("the box's vsock refused the connection".to_string()));
-        }
         *guest = self.guest();
         std::future::ready(Ok(()))
     }
-
-    fn process_id(&self) -> Option<u32> {
-        self.child.as_ref().map(std::process::Child::id)
+    fn exited(&self) -> impl Future<Output = ()> + Send {
+        std::future::pending()
     }
 }
 
@@ -446,7 +373,6 @@ struct MemoryVmm {
     drives: Drives,
     log: Log,
     hands: Hands,
-    processes: Processes,
     free_disk_mib: Arc<AtomicU64>,
 }
 
@@ -454,7 +380,7 @@ impl Vmm for MemoryVmm {
     type Machine = MemoryMachine;
     type Upper = Tree;
 
-    fn machine(&self, session_id: &EntityId, tap: &Tap, exits: &super::Exits) -> Result<MemoryMachine, String> {
+    fn machine(&self, session_id: &EntityId, tap: &Tap) -> Result<MemoryMachine, String> {
         Ok(MemoryMachine {
             harness: self.harness,
             boot: self.boot,
@@ -466,11 +392,6 @@ impl Vmm for MemoryVmm {
             hands: Arc::clone(&self.hands),
             memory_mib: tap.memory_mib(),
             console: String::new(),
-            index: tap.index(),
-            exits: exits.clone(),
-            processes: Arc::clone(&self.processes),
-            child: None,
-            watcher: None,
         })
     }
 
@@ -479,9 +400,8 @@ impl Vmm for MemoryVmm {
         session_id: &EntityId,
         tap: &Tap,
         handed: &SupervisorHandoverMachine,
-        exits: &super::Exits,
     ) -> Result<(MemoryMachine, MemoryGuest), String> {
-        let (guest, _, child) = self
+        let (guest, _) = self
             .hands
             .lock()
             .expect("hands")
@@ -493,11 +413,7 @@ impl Vmm for MemoryVmm {
                 )
             })?;
         note(&self.log, format!("reattach {} on {}", **session_id, tap.device()));
-        let mut machine = self.machine(session_id, tap, exits)?;
-        if let Some(child) = child {
-            machine.run(child);
-        }
-        Ok((machine, guest))
+        Ok((self.machine(session_id, tap)?, guest))
     }
 
     fn booted_memory(&self, handed: &SupervisorHandoverMachine) -> Result<NonZeroU32, String> {
@@ -505,7 +421,7 @@ impl Vmm for MemoryVmm {
             .lock()
             .expect("hands")
             .get(&handed.guest_fd)
-            .map(|(_, memory_mib, _)| *memory_mib)
+            .map(|(_, memory_mib)| *memory_mib)
             .ok_or_else(|| {
                 format!(
                     "its Firecracker process {} ended during the handover",
@@ -998,7 +914,6 @@ fn host_on(
         drives: Arc::default(),
         log: Arc::default(),
         hands: Arc::default(),
-        processes: Arc::default(),
         free_disk_mib: Arc::new(AtomicU64::new(1 << 30)),
     };
     start_host(
@@ -1145,16 +1060,8 @@ impl Host {
         let tap = TapPool::new(u64::from(self.capacity) * 4096, size)
             .claim_device(handed.tap_index, size)
             .expect("tap");
-        let guest = self
-            .vmm
-            .machine(&handed.session_id, &tap, &unbounded_channel().0)
-            .expect("machine")
-            .guest();
-        self.vmm
-            .hands
-            .lock()
-            .expect("hands")
-            .insert(fd, (guest, memory_mib, None));
+        let guest = self.vmm.machine(&handed.session_id, &tap).expect("machine").guest();
+        self.vmm.hands.lock().expect("hands").insert(fd, (guest, memory_mib));
         handed.machine.guest_fd = fd;
     }
 
@@ -3521,62 +3428,4 @@ fn protocol_digit(protocol: &GuestHarnessProtocol) -> usize {
     .iter()
     .position(|known| known == protocol)
     .expect("a known harness protocol")
-}
-
-fn end_process(host: &Host, session: &str) {
-    let pid = host.vmm.processes.lock().expect("processes")[session];
-    let pid = libc::pid_t::try_from(pid).expect("a pid");
-    assert_eq!(
-        unsafe { libc::kill(pid, libc::SIGKILL) },
-        0,
-        "the box process is killed"
-    );
-}
-
-#[tokio::test]
-async fn a_warm_box_whose_process_ends_is_released_once_and_answers_box_gone() {
-    let mut host = host("process-ends-warm", 1, Harness::Echo, Boot::Process);
-    host.turn("turn-1", "session-1", "one", Vec::new());
-    host.settle_until("complete 1").await;
-    host.log();
-    end_process(&host, "session-1");
-    assert_eq!(host.settle_until("box gone session-1").await, ["box gone session-1"]);
-    assert_eq!(host.settle(SETTLE).await, Vec::<String>::new());
-    assert_eq!(host.log(), ["stop session-1"]);
-    assert_eq!(host.holdings.borrow().memory_held_mib, 0);
-}
-
-#[tokio::test]
-async fn a_box_whose_process_ends_mid_turn_fails_the_turn_and_answers_box_gone_once() {
-    let mut host = host("process-ends-mid-turn", 1, Harness::Silent, Boot::Process);
-    host.turn("turn-1", "session-1", "one", Vec::new());
-    host.settle_until("claim turn-1").await;
-    end_process(&host, "session-1");
-    let seen = host.settle_until("box gone session-1").await;
-    assert!(
-        seen.len() == 2 && seen[0].starts_with(&format!("failed {}", TurnFailureReason::HarnessExited)),
-        "{seen:?}"
-    );
-    assert_eq!(host.settle(SETTLE).await, Vec::<String>::new());
-    assert_eq!(
-        host.log(),
-        ["boot session-1 on tumpel0", "reconnect session-1", "stop session-1"]
-    );
-    assert_eq!(host.holdings.borrow().memory_held_mib, 0);
-}
-
-#[tokio::test]
-async fn a_warm_box_handed_over_whose_process_ends_is_released_once_and_answers_box_gone() {
-    let mut old = host("process-ends-handed", 1, Harness::Echo, Boot::Process);
-    old.turn("turn-1", "session-1", "one", Vec::new());
-    old.settle_until("complete 1").await;
-    old.log();
-    let mut new = old.hand_over().await;
-    new.log();
-    end_process(&new, "session-1");
-    assert_eq!(new.settle_until("box gone session-1").await, ["box gone session-1"]);
-    assert_eq!(new.settle(SETTLE).await, Vec::<String>::new());
-    assert_eq!(new.log(), ["stop session-1"]);
-    assert_eq!(new.holdings.borrow().memory_held_mib, 0);
-    assert!(new.standing().boxes.is_empty(), "a restart finds no box to adopt");
 }
