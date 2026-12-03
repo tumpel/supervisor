@@ -31,7 +31,7 @@ use crate::boot::BootOrder;
 use crate::dir::{self, ChannelFile, CHANNEL_FILE, CONFIG_FILE, KEY_FILE, RUNTIME_FILE};
 use crate::exchange::{Answer, Answers, Cancels};
 use crate::fd_store;
-use crate::firecracker::Firecracker;
+use crate::firecracker::{self, Firecracker};
 use crate::guest_drive;
 use crate::lifecycle::{
     turn_failed, Abandoned, BoxTurn, Budgets, Command, IdleGate, Input, Lifecycle, Settings, SetupCommand, SetupOrder,
@@ -408,7 +408,7 @@ async fn boxes(
 )]
 fn start_boxes(
     runtime: &SupervisorRuntime,
-    box_size: Size,
+    pool: TapPool,
     store: HttpStore,
     received: UnboundedReceiver<BoxCommand>,
     out: UnboundedSender<ChannelHostMessage>,
@@ -418,9 +418,6 @@ fn start_boxes(
 ) -> Result<(Usage, IdleGate, BoxRunner), Failure> {
     let unreadable = |error: anyhow::Error| fail(SupervisorFailure::UsageUnreadable, format!("{error:#}"));
     usage::prepare_data_dir(Path::new(&*runtime.data_dir)).map_err(unreadable)?;
-    let total_mib = usage::memory_bytes().map_err(unreadable)?.get() / (1024 * 1024);
-    let pool = TapPool::new(memory_budget_mib(total_mib), box_size);
-    crate::firecracker::cap_boxes(pool.budget_mib()).map_err(|error| fail(SupervisorFailure::NotEnrolled, error))?;
     let settings = Settings {
         budgets: Budgets::from(&runtime.budgets),
         layer_cache_mib: runtime.layer_cache_mib,
@@ -802,7 +799,14 @@ pub async fn run(
     let started = start()?;
     started.layout.clear_candidate().map_err(RunFailure::Startup)?;
     refresh_unit(&started.layout).await.map_err(RunFailure::Startup)?;
-    crate::firecracker::check_memory_delegated().map_err(|error| fail(SupervisorFailure::NotEnrolled, error))?;
+    let unusable = |error: String| fail(SupervisorFailure::NotEnrolled, error);
+    firecracker::memory_delegated(&dir::cgroup_root(), firecracker::own_uid()).map_err(unusable)?;
+    let total_mib = usage::memory_bytes()
+        .map_err(|error| fail(SupervisorFailure::UsageUnreadable, format!("{error:#}")))?
+        .get()
+        / (1024 * 1024);
+    let pool = TapPool::new(memory_budget_mib(total_mib), started.box_size);
+    firecracker::cap_boxes(pool.budget_mib()).map_err(unusable)?;
     let taken = taken(&started.layout, &out, handed, received)?;
     let dir = dir::supervisor_dir();
     guest_drive::write(Path::new(&*started.runtime.image_cache_dir))
@@ -811,7 +815,7 @@ pub async fn run(
     let (commands, received) = unbounded_channel();
     let (usage, idle, mut runner) = start_boxes(
         &started.runtime,
-        started.box_size,
+        pool,
         started.store,
         received,
         out.clone(),

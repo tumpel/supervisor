@@ -17,8 +17,9 @@ use tokio_tungstenite::tungstenite::Message;
 use tumpel_api::types::{ChannelProtocol, GuestProtocol, SupervisorCheckReport};
 
 const BINARY: &str = env!("CARGO_BIN_EXE_tumpel-supervisor");
-const CHECKS: [&str; 6] = [
+const CHECKS: [&str; 7] = [
     "startup",
+    "memory controller",
     "boxes.json",
     "handover.json",
     "guest drive",
@@ -57,6 +58,7 @@ impl Host {
         for name in ["boxes.json", "handover.json"] {
             host.state(name, &json!({"handedAt":"2026-11-16T09:30:00Z", "boxes":[]}))?;
         }
+        host.user_manager(unsafe { libc::getuid() }, "cpu memory pids\n")?;
         let firecracker = host.root.join("firecracker");
         fs::write(&firecracker, b"#!/bin/sh\nexit 1\n")?;
         fs::set_permissions(&firecracker, fs::Permissions::from_mode(0o755))?;
@@ -71,6 +73,14 @@ impl Host {
         Ok(host)
     }
 
+    fn user_manager(&self, uid: u32, controllers: &str) -> io::Result<()> {
+        let manager = self
+            .root
+            .join(format!("cgroup/user.slice/user-{uid}.slice/user@{uid}.service"));
+        fs::create_dir_all(&manager)?;
+        fs::write(manager.join("cgroup.controllers"), controllers)
+    }
+
     fn state(&self, name: &str, value: &Value) -> io::Result<()> {
         fs::write(self.root.join("state").join(name), value.to_string())
     }
@@ -80,6 +90,7 @@ impl Host {
         command
             .env_clear()
             .env("TUMPEL_SUPERVISOR_DIR", self.root.join("state"))
+            .env("TUMPEL_CGROUP_ROOT", self.root.join("cgroup"))
             .env("XDG_CONFIG_HOME", self.root.join("config"));
         command
     }
@@ -141,11 +152,15 @@ fn a_failed_local_check_still_reports_the_other_checks() {
         ("state/handover.json", "handover.json"),
         ("images", "image cache"),
         ("firecracker", "Firecracker"),
+        ("cgroup", "memory controller"),
     ] {
         let host = Host::new("broken", "http://127.0.0.1:9").expect("test host");
         match file {
             "firecracker" => fs::remove_file(host.root.join(file)).expect("remove Firecracker"),
             "images" => fs::remove_dir(host.root.join(file)).expect("remove image cache"),
+            "cgroup" => host
+                .user_manager(unsafe { libc::getuid() }, "cpu pids\n")
+                .expect("a user manager without the memory controller"),
             _ => fs::write(host.root.join(file), b"{").expect("corrupt JSON"),
         }
         let before = contents(&host.root).expect("read initial state");
@@ -174,6 +189,8 @@ fn the_image_cache_check_fails_a_read_only_guest_drive_directory_without_writing
         if unsafe { libc::geteuid() } == 0 {
             std::os::unix::fs::chown(host.root.join("images/guest"), Some(65534), Some(65534))
                 .expect("hand the guest drive directory to an unprivileged uid");
+            host.user_manager(65534, "cpu memory pids\n")
+                .expect("the unprivileged uid's user manager");
             command.uid(65534).gid(65534);
         }
         let before = contents(&host.root).expect("read initial state");

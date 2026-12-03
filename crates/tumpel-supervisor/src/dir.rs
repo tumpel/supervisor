@@ -24,6 +24,10 @@ pub fn supervisor_dir() -> PathBuf {
         .join("tumpel-supervisor")
 }
 
+pub fn cgroup_root() -> PathBuf {
+    std::env::var_os("TUMPEL_CGROUP_ROOT").map_or_else(|| PathBuf::from("/sys/fs/cgroup"), PathBuf::from)
+}
+
 fn home() -> PathBuf {
     std::env::var_os("HOME").map_or_default(PathBuf::from)
 }

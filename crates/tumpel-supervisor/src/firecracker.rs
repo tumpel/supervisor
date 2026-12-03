@@ -339,46 +339,97 @@ fn scope_args(scope: &str) -> [&str; 8] {
     ]
 }
 
-fn memory_delegated(manager: &str, controllers: &str) -> Result<(), String> {
+fn user_manager(cgroups: &Path, uid: u32) -> PathBuf {
+    cgroups.join(format!("user.slice/user-{uid}.slice/user@{uid}.service"))
+}
+
+pub fn memory_delegated(cgroups: &Path, uid: u32) -> Result<&'static str, String> {
+    let path = user_manager(cgroups, uid).join("cgroup.controllers");
+    let controllers = std::fs::read_to_string(&path).map_err(|error| {
+        format!(
+            "reading {} failed: {error}; log in as this user so systemd starts its user manager",
+            path.display()
+        )
+    })?;
     if controllers.split_whitespace().any(|controller| controller == "memory") {
-        return Ok(());
+        return Ok("the user manager runs with the memory controller");
     }
     Err(format!(
-        "{manager} delegates no memory controller, so the supervisor cannot cap the memory its boxes use; add Delegate=memory pids cpu under [Service] in a drop-in for user@.service, run systemctl daemon-reload, restart {manager} and start the supervisor again"
+        "user@{uid}.service runs without the memory controller, so the supervisor cannot cap the memory its boxes use; drain this host's boxes, add Delegate=memory pids cpu under [Service] in a drop-in for user@.service, run sudo systemctl daemon-reload and sudo systemctl restart user@{uid}.service, then start the supervisor again"
     ))
 }
 
-pub fn check_memory_delegated() -> Result<(), String> {
-    let manager = format!("user@{}.service", unsafe { libc::getuid() });
-    let shown = std::process::Command::new("systemctl")
-        .args(["show", "--property=DelegateControllers", "--value", &manager])
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|error| format!("starting systemctl to read the controllers {manager} delegates: {error}"))?;
-    if !shown.status.success() {
-        return Err(format!(
-            "reading the controllers {manager} delegates failed with {}: {}; run the supervisor from its systemd user unit",
-            shown.status,
-            String::from_utf8_lossy(&shown.stderr).trim()
-        ));
-    }
-    memory_delegated(&manager, &String::from_utf8_lossy(&shown.stdout))
+pub fn own_uid() -> u32 {
+    unsafe { libc::getuid() }
 }
 
-pub fn cap_boxes(memory_budget_mib: u64) -> Result<(), String> {
-    let capped = std::process::Command::new("systemctl")
-        .args(["--user", "set-property", "--runtime", BOX_SLICE])
-        .arg(format!("MemoryMax={memory_budget_mib}M"))
+fn systemctl_user(args: &[&str]) -> Result<(), String> {
+    let ran = std::process::Command::new("systemctl")
+        .arg("--user")
+        .args(args)
         .stdin(Stdio::null())
         .output()
-        .map_err(|error| format!("starting systemctl to cap {BOX_SLICE}: {error}"))?;
-    if capped.status.success() {
+        .map_err(|error| format!("starting systemctl --user {}: {error}", args.join(" ")))?;
+    if ran.status.success() {
         return Ok(());
     }
     Err(format!(
-        "capping {BOX_SLICE} at {memory_budget_mib} MiB failed with {}: {}; run the supervisor from its systemd user unit",
-        capped.status,
-        String::from_utf8_lossy(&capped.stderr).trim()
+        "systemctl --user {} failed with {}: {}; run the supervisor from its systemd user unit",
+        args.join(" "),
+        ran.status,
+        String::from_utf8_lossy(&ran.stderr).trim()
+    ))
+}
+
+fn memory_max(slice: &Path) -> Result<Option<u64>, String> {
+    let path = slice.join("memory.max");
+    let text = std::fs::read_to_string(&path).map_err(|error| format!("reading {} failed: {error}", path.display()))?;
+    match text.trim() {
+        "max" => Ok(None),
+        bytes => bytes
+            .parse()
+            .map(Some)
+            .map_err(|error| format!("{} reads {bytes:?}, which is no byte count: {error}", path.display())),
+    }
+}
+
+fn populated(slice: &Path) -> Result<bool, String> {
+    let path = slice.join("cgroup.events");
+    let events =
+        std::fs::read_to_string(&path).map_err(|error| format!("reading {} failed: {error}", path.display()))?;
+    Ok(events.lines().any(|line| line == "populated 1"))
+}
+
+pub fn cap_boxes(memory_budget_mib: u64) -> Result<(), String> {
+    systemctl_user(&["start", BOX_SLICE])?;
+    let slice = user_manager(&crate::dir::cgroup_root(), own_uid()).join(BOX_SLICE);
+    let wanted = memory_budget_mib * 1024 * 1024;
+    let installed = memory_max(&slice)?;
+    if installed == Some(wanted) {
+        return Ok(());
+    }
+    if let Some(installed) = installed.filter(|installed| *installed > wanted) {
+        if populated(&slice)? {
+            eprintln!(
+                "tumpel-supervisor: {BOX_SLICE} keeps its cap of {} MiB while boxes run in it; the budget of {memory_budget_mib} MiB applies once it is empty at a start",
+                installed / (1024 * 1024)
+            );
+            return Ok(());
+        }
+    }
+    systemctl_user(&[
+        "set-property",
+        "--runtime",
+        BOX_SLICE,
+        &format!("MemoryMax={memory_budget_mib}M"),
+    ])?;
+    let applied = memory_max(&slice)?;
+    if applied == Some(wanted) {
+        return Ok(());
+    }
+    Err(format!(
+        "systemd took MemoryMax={memory_budget_mib}M for {BOX_SLICE}, and the kernel's memory.max reads {}; check the user manager's journal with journalctl --user -u {BOX_SLICE} and start the supervisor again",
+        applied.map_or_else(|| "max".to_string(), |bytes| bytes.to_string())
     ))
 }
 
