@@ -141,7 +141,9 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             Ok((machine, guest, hold)) => {
                 let (machine, ended) = self.follow_setup(machine, guest, &order, inputs, offered).await;
                 let tail = machine.console_tail();
-                let stopped = end_box(machine, tap.index(), &id, &order.box_id, BoxEnd::SetupEnded).await;
+                let stopped = end_box(machine, tap.index(), &id, &order.box_id, BoxEnd::SetupEnded)
+                    .await
+                    .cleared;
                 drop(hold);
                 let failure = match ended {
                     Ended::Stored | Ended::Discarded => None,
@@ -181,7 +183,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             .map_err(|refusal| missing(refusal.detail))?;
         let mut machine = self
             .vmm
-            .machine(&order.claude_setup_id, tap)
+            .machine(&order.claude_setup_id, tap, &self.exits)
             .map_err(|error| missing(format!("preparing setup box {}: {error}", *order.box_id)))?;
         let seconds = self.settings.budgets.boot.as_secs();
         let failed = match timeout(self.settings.budgets.boot, machine.start(&image, None)).await {
@@ -208,7 +210,8 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             &order.box_id,
             BoxEnd::SetupBootFailed,
         )
-        .await;
+        .await
+        .cleared;
         Err(missing(then(format!("{failed}. Console: {tail}"), stopped)))
     }
 
@@ -229,7 +232,8 @@ impl<V: Vmm, S: Store> Runner<V, S> {
                 &order.box_id,
                 BoxEnd::SetupNotHanded,
             )
-            .await;
+            .await
+            .cleared;
             return Err(stop(
                 ClaudeSetupFailureReason::SetupUrlMissing,
                 then(format!("the offer of Claude setup {} carried a token credential the guest protocol refuses; update the supervisor and the control plane together", *order.claude_setup_id), stopped),
@@ -251,7 +255,8 @@ impl<V: Vmm, S: Store> Runner<V, S> {
                 &order.box_id,
                 BoxEnd::SetupNotHanded,
             )
-            .await;
+            .await
+            .cleared;
             return Err(stop(
                 ClaudeSetupFailureReason::SetupUrlMissing,
                 then(

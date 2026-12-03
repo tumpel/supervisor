@@ -111,6 +111,7 @@ async fn exec_handed_supervisor() {
     unsafe { fd_store::take_notify_socket(true) }.expect("the user manager's notify socket");
     let layout = Layout::new(data.join("tumpel-supervisor"), data.clone(), unit_path());
     run::refresh_unit(&layout).await.expect("refresh the unit");
+    let (exits, _exited) = tokio::sync::mpsc::unbounded_channel();
     let vmm = Firecracker {
         binary: data.join("firecracker"),
         images: data.clone(),
@@ -125,11 +126,11 @@ async fn exec_handed_supervisor() {
     let old_tap = pool.claim_device(63, mib).expect("tap 63");
     let old_session = "restart-test-old".try_into().expect("session id");
     let _old = vmm
-        .reattach(&old_session, &old_tap, &handed)
+        .reattach(&old_session, &old_tap, &handed, &exits)
         .expect("the supervisor takes the old box over");
     let new_tap = pool.claim_device(62, mib).expect("tap 62");
     let new_session = "restart-test-new".try_into().expect("session id");
-    let mut new = vmm.machine(&new_session, &new_tap).expect("a new box");
+    let mut new = vmm.machine(&new_session, &new_tap, &exits).expect("a new box");
     let api = new.api_socket();
     let started = data.join("firecracker-started");
     let (spawned, listener) = tokio::join!(new.spawn(), async {

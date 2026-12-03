@@ -198,7 +198,13 @@ async fn reattach_adopts_a_live_child_and_its_guest_connection_where_the_old_bin
     let mut handed = handed(&vmm, pid, true);
     let session = "session-1".try_into().expect("session id");
     let (machine, mut guest) = vmm
-        .attach_box(&session, &tap, &handed.machine, &mut Taken::from(&handed.machine))
+        .attach_box(
+            &session,
+            &tap,
+            &handed.machine,
+            &mut Taken::from(&handed.machine),
+            &tokio::sync::mpsc::unbounded_channel().0,
+        )
         .expect("the box is adopted");
     handed
         .peer
@@ -221,7 +227,12 @@ async fn reattach_of_a_box_whose_process_ended_closes_every_handed_descriptor() 
     zombie(pid);
     let mut handed = handed(&vmm, pid, true);
     let session = "session-1".try_into().expect("session id");
-    let Err(error) = vmm.reattach(&session, &tap, &handed.machine) else {
+    let Err(error) = vmm.reattach(
+        &session,
+        &tap,
+        &handed.machine,
+        &tokio::sync::mpsc::unbounded_channel().0,
+    ) else {
         panic!("a box whose process ended is not adopted");
     };
     assert!(error.contains("ended during the handover"), "{error}");
@@ -236,7 +247,12 @@ async fn reattach_with_the_wrong_descriptor_kills_and_reaps_the_live_child_and_c
     let pid = sleeper();
     let mut handed = handed(&vmm, pid, false);
     let session = "session-1".try_into().expect("session id");
-    let Err(error) = vmm.reattach(&session, &tap, &handed.machine) else {
+    let Err(error) = vmm.reattach(
+        &session,
+        &tap,
+        &handed.machine,
+        &tokio::sync::mpsc::unbounded_channel().0,
+    ) else {
         panic!("a pipe handed as the guest connection is refused");
     };
     assert!(error.contains("is no socket"), "{error}");
