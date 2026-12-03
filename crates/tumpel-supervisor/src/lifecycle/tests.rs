@@ -31,7 +31,7 @@ use crate::exchange::{Answer, Answers, Cancels};
 use crate::images::ImageOrder;
 use crate::pool::{Disk, Held, Size, Tap, TapPool};
 use crate::snapshot::{decode, decode_root, Born, Entry, Found, Kind, Layout, Scan, Stored, Upper};
-use crate::store::{DownloadError, Store, UploadError, DOWNLOAD_ATTEMPTS};
+use crate::store::{backoff, Store, TransferError, TRANSFER_ATTEMPTS};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Harness {
@@ -481,6 +481,8 @@ struct Index {
     chunks: HashMap<String, ChannelChunkPlacement>,
     refuse_checks: bool,
     packs: HashMap<String, std::num::NonZeroU64>,
+    restore_asks: u32,
+    expire_first_urls: bool,
 }
 
 #[derive(Default, Clone)]
@@ -491,6 +493,7 @@ struct MemoryStore(
     Duration,
     Arc<AtomicU32>,
     Option<Arc<(Notify, Notify)>>,
+    Arc<Mutex<Vec<(tokio::time::Instant, String)>>>,
 );
 
 const FETCHED_IMAGE_URL: &str = "https://r2.example.test/fetched/image";
@@ -509,54 +512,70 @@ impl MemoryStore {
         self.0
             .lock()
             .expect("store")
-            .get(url)
+            .get(url.split('?').next().unwrap_or(url))
             .cloned()
             .ok_or_else(|| format!("GET {url} answered 404 Not Found"))
     }
 
-    fn upload_checked_now(&self, url: &str, file: &Path, sha256: &str) -> Result<(), UploadError> {
-        let bytes = std::fs::read(file).map_err(|error| UploadError::Unreadable(error.to_string()))?;
+    fn upload_checked_now(&self, url: &str, file: &Path, sha256: &str) -> Result<(), TransferError> {
+        let bytes = std::fs::read(file).map_err(|error| TransferError::Unreadable(error.to_string()))?;
+        self.failing("PUT", url)?;
         if crate::snapshot::verified(sha256, &bytes).is_err() || !url.ends_with(sha256) {
-            return Err(UploadError::Rejected(format!("PUT {url} answered 400 BadDigest")));
+            return Err(TransferError::Refused(format!("PUT {url} answered 400 BadDigest")));
         }
         self.0.lock().expect("store").insert(url.to_string(), bytes);
         note(&self.1, url.to_string());
         Ok(())
     }
 
-    fn upload_now(&self, url: &str, file: &Path) -> Result<(), UploadError> {
-        let bytes = std::fs::read(file).map_err(|error| UploadError::Unreadable(error.to_string()))?;
+    fn upload_now(&self, url: &str, file: &Path) -> Result<(), TransferError> {
+        let bytes = std::fs::read(file).map_err(|error| TransferError::Unreadable(error.to_string()))?;
         self.0.lock().expect("store").insert(url.to_string(), bytes);
         note(&self.1, url.to_string());
         Ok(())
     }
 
-    fn failing(&self, url: &str) -> Result<(), DownloadError> {
-        let failing = url.contains("/packs/")
-            && self
-                .4
-                .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1))
-                .is_ok();
-        if failing {
-            return Err(DownloadError::Transient(format!("GET {url}: error sending request")));
+    fn failing(&self, method: &str, url: &str) -> Result<(), TransferError> {
+        if !url.contains("/packs/") {
+            return Ok(());
+        }
+        self.6
+            .lock()
+            .expect("transfers")
+            .push((tokio::time::Instant::now(), format!("{method} {url}")));
+        if url.ends_with("?ask=1") && self.2.lock().expect("index").expire_first_urls {
+            return Err(TransferError::Expired(format!("{method} {url} answered 403 Forbidden")));
+        }
+        if self
+            .4
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1))
+            .is_ok()
+        {
+            return Err(TransferError::Transient(format!(
+                "{method} {url}: error sending request"
+            )));
         }
         Ok(())
     }
 
-    fn download_now(&self, url: &str, file: &Path) -> Result<(), DownloadError> {
-        self.failing(url)?;
-        let bytes = self.get(url).map_err(DownloadError::Refused)?;
-        std::fs::write(file, bytes).map_err(|error| DownloadError::Refused(error.to_string()))
+    fn transfers(&self) -> Vec<(tokio::time::Instant, String)> {
+        std::mem::take(&mut *self.6.lock().expect("transfers"))
     }
 
-    fn download_range_now(&self, url: &str, file: &Path, first: u64, last: u64) -> Result<(), DownloadError> {
-        self.failing(url)?;
-        let bytes = self.get(url).map_err(DownloadError::Refused)?;
+    fn download_now(&self, url: &str, file: &Path) -> Result<(), TransferError> {
+        self.failing("GET", url)?;
+        let bytes = self.get(url).map_err(TransferError::Refused)?;
+        std::fs::write(file, bytes).map_err(|error| TransferError::Refused(error.to_string()))
+    }
+
+    fn download_range_now(&self, url: &str, file: &Path, first: u64, last: u64) -> Result<(), TransferError> {
+        self.failing("GET", url)?;
+        let bytes = self.get(url).map_err(TransferError::Refused)?;
         let range = usize::try_from(first).expect("first")..=usize::try_from(last).expect("last");
         let part = bytes
             .get(range)
-            .ok_or_else(|| DownloadError::Refused(format!("GET {url} answered 416")))?;
-        std::fs::write(file, part).map_err(|error| DownloadError::Refused(error.to_string()))
+            .ok_or_else(|| TransferError::Refused(format!("GET {url} answered 416")))?;
+        std::fs::write(file, part).map_err(|error| TransferError::Refused(error.to_string()))
     }
 
     async fn hold_download(&self, url: &str) {
@@ -572,7 +591,7 @@ impl MemoryStore {
 }
 
 impl Store for MemoryStore {
-    fn upload(&self, url: &str, file: &Path) -> impl Future<Output = Result<(), UploadError>> + Send {
+    fn upload(&self, url: &str, file: &Path) -> impl Future<Output = Result<(), TransferError>> + Send {
         std::future::ready(self.upload_now(url, file))
     }
 
@@ -581,11 +600,11 @@ impl Store for MemoryStore {
         url: &str,
         file: &Path,
         sha256: &str,
-    ) -> impl Future<Output = Result<(), UploadError>> + Send {
+    ) -> impl Future<Output = Result<(), TransferError>> + Send {
         std::future::ready(self.upload_checked_now(url, file, sha256))
     }
 
-    async fn download(&self, url: &str, file: &Path) -> Result<(), DownloadError> {
+    async fn download(&self, url: &str, file: &Path) -> Result<(), TransferError> {
         self.hold_download(url).await;
         if url == FETCHED_IMAGE_URL {
             tokio::time::sleep(self.3).await;
@@ -593,7 +612,7 @@ impl Store for MemoryStore {
         self.download_now(url, file)
     }
 
-    async fn download_range(&self, url: &str, file: &Path, first: u64, last: u64) -> Result<(), DownloadError> {
+    async fn download_range(&self, url: &str, file: &Path, first: u64, last: u64) -> Result<(), TransferError> {
         self.hold_download(url).await;
         self.download_range_now(url, file, first, last)
     }
@@ -816,6 +835,7 @@ fn control_plane(
                     forward(&sender, ChannelHostMessage::SnapshotPacks(packs));
                 }
                 ChannelHostMessage::RestoreChunks(chunks) if chunks.turn_id.as_str() != WITHHOLD_RESTORE_ANSWER => {
+                    index.restore_asks += 1;
                     let mut packs: Vec<ChannelPackUrl> = Vec::new();
                     for chunk in &chunks.chunks {
                         let Some(size) = index.packs.get(chunk.pack_digest.as_str()).copied() else {
@@ -825,7 +845,9 @@ fn control_plane(
                             packs.push(ChannelPackUrl {
                                 pack_digest: chunk.pack_digest.clone(),
                                 size_bytes: size,
-                                url: pack_url(&chunk.pack_digest).parse().expect("a pack URL"),
+                                url: format!("{}?ask={}", pack_url(&chunk.pack_digest), index.restore_asks)
+                                    .parse()
+                                    .expect("a pack URL"),
                             });
                         }
                     }
@@ -2219,32 +2241,103 @@ async fn a_refused_warm_claim_cancels_the_files_stage_and_keeps_the_box() {
     );
 }
 
+fn backed_off(tries: &[&(tokio::time::Instant, String)]) -> bool {
+    (1..)
+        .zip(tries.windows(2))
+        .all(|(attempt, pair)| (backoff(attempt, 0)..=backoff(attempt, u16::MAX)).contains(&(pair[1].0 - pair[0].0)))
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_restore_retries_a_pack_download_that_fails_once_and_runs_the_turn() {
     let (mut host, snapshot) = restoring("pack-retry", settings()).await;
+    host.store.transfers();
     host.store.4.store(1, Ordering::SeqCst);
     host.turn("turn-2", "session-1", "two", vec![snapshot]);
     assert_eq!(
         host.settle_until("complete 1").await,
         ["claim turn-2", "line 1 two", "complete 1"]
     );
-    assert_eq!(host.store.4.load(Ordering::SeqCst), 0);
+    let tries = host.store.transfers();
+    let first: Vec<_> = tries.iter().filter(|(_, url)| *url == tries[0].1).collect();
+    assert!(first.len() == 2 && backed_off(&first), "{tries:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restore_asks_once_for_fresh_urls_when_they_expire_and_runs_the_turn() {
+    let (mut host, snapshot) = restoring("pack-expired", settings()).await;
+    host.store.transfers();
+    host.store.2.lock().expect("index").expire_first_urls = true;
+    host.turn("turn-2", "session-1", "two", vec![snapshot]);
+    assert_eq!(
+        host.settle_until("complete 1").await,
+        ["claim turn-2", "line 1 two", "complete 1"]
+    );
+    let tries = host.store.transfers();
+    let asks: Vec<_> = tries
+        .iter()
+        .map(|(_, url)| url.rsplit('?').next().expect("a query"))
+        .collect();
+    assert_eq!(asks, ["ask=1", "ask=2", "ask=3"]);
+    assert!(backed_off(&[&tries[0], &tries[1]]), "{tries:?}");
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_restore_stops_retrying_a_pack_after_ten_attempts_and_fails_snapshot_unreadable() {
     let (mut host, snapshot) = restoring("pack-retry-cap", settings()).await;
-    host.store.4.store(2 * DOWNLOAD_ATTEMPTS, Ordering::SeqCst);
+    host.store.transfers();
+    host.store.4.store(2 * TRANSFER_ATTEMPTS, Ordering::SeqCst);
     host.turn("turn-2", "session-1", "two", vec![snapshot]);
     let seen = host.settle(Duration::from_secs(55)).await;
     assert!(
         seen.len() == 2
             && seen[0] == "claim turn-2"
             && seen[1].starts_with(&format!("failed {}", TurnFailureReason::SnapshotUnreadable))
-            && seen[1].contains("error sending request"),
+            && seen[1].contains("error sending request (10 attempts)"),
         "{seen:?}"
     );
-    assert_eq!(host.store.4.load(Ordering::SeqCst), DOWNLOAD_ATTEMPTS);
+    let tries = host.store.transfers();
+    let tries: Vec<_> = tries.iter().collect();
+    assert!(tries.len() == 10 && backed_off(&tries), "{tries:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_snapshot_retries_a_pack_upload_that_fails_once_and_is_stored() {
+    let mut host = host("upload-retry", 1, Harness::Echo, Boot::Works);
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    host.settle(SETTLE).await;
+    host.store.4.store(1, Ordering::SeqCst);
+    let snapshot = host.snapshot("session-1");
+    assert_eq!(host.settle_until("snapshot done").await, ["snapshot done"]);
+    assert!(host.store.holds(snapshot.download_url.as_ref()));
+    let tries = host.store.transfers();
+    let failed: Vec<_> = tries.iter().filter(|(_, url)| *url == tries[0].1).collect();
+    assert!(failed.len() == 2 && backed_off(&failed), "{tries:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_snapshot_stops_retrying_a_pack_upload_after_ten_attempts_and_fails_upload_rejected() {
+    let mut host = host("upload-retry-cap", 1, Harness::Echo, Boot::Works);
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    host.settle(SETTLE).await;
+    host.store.4.store(4 * TRANSFER_ATTEMPTS, Ordering::SeqCst);
+    let snapshot = host.snapshot("session-1");
+    let seen = host.settle(Duration::from_secs(55)).await;
+    assert!(
+        seen.len() == 1
+            && seen[0].starts_with(&format!(
+                "snapshot failed {}",
+                ChannelSnapshotFailureReason::UploadRejected
+            ))
+            && seen[0].contains("error sending request (10 attempts)"),
+        "{seen:?}"
+    );
+    assert!(!host.store.holds(snapshot.download_url.as_ref()));
+    let tries = host.store.transfers();
+    let gave_up = tries.iter().any(|(_, pack)| {
+        let attempts: Vec<_> = tries.iter().filter(|(_, url)| url == pack).collect();
+        attempts.len() == 10 && backed_off(&attempts)
+    });
+    assert!(gave_up, "{tries:?}");
 }
 
 #[tokio::test(start_paused = true)]

@@ -48,7 +48,7 @@ use crate::snapshot::{
     stage, unpack, write_restore, write_stream, Base, Births, ChunkCache, Cut, Fetch, Kind, Layout, Manifest, PackFile,
     Place, Places, Span,
 };
-use crate::store::{wait, DownloadError, Store, UploadError, ATTEMPTS_PER_URL, DOWNLOAD_ATTEMPTS};
+use crate::store::{transfer, wait, GaveUp, Store, TransferError, TRANSFER_ATTEMPTS};
 use crate::telemetry::{self, Phase};
 use crate::update::Idle;
 
@@ -1491,36 +1491,30 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             .first()
             .map_or(fetch.pack.as_str(), |place| place.digest.as_str());
         let staged = dir.join(format!("pack-{named}.part"));
-        let (mut generation, mut url) = url_of(&*urls.urls.lock().await, &fetch.pack)?;
-        let mut attempt = 1;
-        loop {
-            let fetched = match fetch.span {
-                Span::Whole => self.store.download(&url, &staged).await,
-                Span::Range { first, last } => self.store.download_range(&url, &staged, first, last).await,
-            };
-            let stale = match fetched {
-                Ok(()) => break,
-                Err(DownloadError::Refused(error)) => {
-                    return Err(RestoreFailure::from(format!(
-                        "pack {} is unreadable: {error}",
-                        fetch.pack
-                    )))
+        let (generation, mut url) = url_of(&*urls.urls.lock().await, &fetch.pack)?;
+        let get = |url: &String| {
+            let url = url.clone();
+            let staged = &staged;
+            async move {
+                match fetch.span {
+                    Span::Whole => self.store.download(&url, staged).await,
+                    Span::Range { first, last } => self.store.download_range(&url, staged, first, last).await,
                 }
-                Err(error) if attempt >= DOWNLOAD_ATTEMPTS => {
-                    return Err(RestoreFailure::from(format!(
-                        "pack {} is unreadable: {error}",
-                        fetch.pack
-                    )))
-                }
-                Err(DownloadError::Expired(_)) => true,
-                Err(DownloadError::Transient(_)) => attempt % ATTEMPTS_PER_URL == 0,
-            };
-            wait(attempt).await;
-            if stale {
-                (generation, url) = self.refresh(&urls, generation, &fetch.pack, deadline).await?;
             }
-            attempt += 1;
+        };
+        let mut fetched = transfer(0, || get(&url)).await;
+        if let Err(GaveUp {
+            error: TransferError::Expired(_),
+            attempts,
+        }) = fetched
+        {
+            if attempts < TRANSFER_ATTEMPTS {
+                wait(attempts).await;
+                (_, url) = self.refresh(&urls, generation, &fetch.pack, deadline).await?;
+                fetched = transfer(attempts, || get(&url)).await;
+            }
         }
+        fetched.map_err(|gave| RestoreFailure::from(format!("pack {} is unreadable: {gave}", fetch.pack)))?;
         tokio::task::spawn_blocking(move || -> Result<(), String> {
             let bytes = std::fs::read(&staged).map_err(|error| format!("reading {}: {error}", staged.display()))?;
             remove_file(&staged)?;
@@ -1529,17 +1523,6 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         .await
         .map_err(|error| format!("unpacking a pack stopped: {error}"))?
         .map_err(RestoreFailure::from)
-    }
-
-    async fn download_root(&self, url: &str, file: &Path) -> Result<(), DownloadError> {
-        let mut attempt = 1;
-        loop {
-            match self.store.download(url, file).await {
-                Err(DownloadError::Transient(_)) if attempt < DOWNLOAD_ATTEMPTS => wait(attempt).await,
-                done => return done,
-            }
-            attempt += 1;
-        }
     }
 
     async fn fetch_within(
@@ -1597,7 +1580,8 @@ impl<V: Vmm, S: Store> Runner<V, S> {
 
     async fn restore_root(&self, snapshot: &ChannelSnapshotDownload, file: &Path, named: &str) -> Result<(), String> {
         let expires = snapshot.download_expires_at;
-        match timeout_at(instant_at(expires), self.download_root(&snapshot.download_url, file)).await {
+        let download = transfer(0, || self.store.download(&snapshot.download_url, file));
+        match timeout_at(instant_at(expires), download).await {
             Ok(Ok(())) => Ok(()),
             Ok(Err(error)) => {
                 Err(format!(
@@ -2230,6 +2214,10 @@ impl<V: Vmm, S: Store> Runner<V, S> {
                 ),
             )
         };
+        let not_stored = |gave: GaveUp| match gave.error {
+            TransferError::Unreadable(_) => unreadable(gave.to_string()),
+            _ => rejected(gave.to_string()),
+        };
         let deadline = instant_at(order.upload_expires_at);
         if deadline <= Instant::now() {
             return Err(expired("the request reached the box too late".to_string()));
@@ -2262,23 +2250,22 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         let sent = timeout_at(
             deadline,
             futures_util::stream::iter(uploads.iter().map(Ok)).try_for_each_concurrent(TRANSFERS, |(url, pack)| {
-                store.upload_checked(url, &pack.path, &pack.digest)
+                transfer(0, move || store.upload_checked(url, &pack.path, &pack.digest))
             }),
         )
         .await;
         match sent {
             Ok(Ok(())) => {}
-            Ok(Err(UploadError::Rejected(detail))) => return Err(rejected(detail)),
-            Ok(Err(UploadError::Unreadable(detail))) => return Err(unreadable(detail)),
+            Ok(Err(gave)) => return Err(not_stored(gave)),
             Err(_) => return Err(expired(format!("{} packs were still uploading", uploads.len()))),
         }
         let root_bytes = std::fs::metadata(&staged.root)
             .map_err(|error| unreadable(format!("sizing {}: {error}", staged.root.display())))?
             .len();
-        match timeout_at(deadline, self.store.upload(&order.upload_url, &staged.root)).await {
+        let upload = transfer(0, || self.store.upload(&order.upload_url, &staged.root));
+        match timeout_at(deadline, upload).await {
             Ok(Ok(())) => {}
-            Ok(Err(UploadError::Rejected(detail))) => return Err(rejected(detail)),
-            Ok(Err(UploadError::Unreadable(detail))) => return Err(unreadable(detail)),
+            Ok(Err(gave)) => return Err(not_stored(gave)),
             Err(_) => return Err(expired("the root was still uploading".to_string())),
         }
         let uploaded = uploads.iter().map(|(_, pack)| pack.size).sum::<u64>() + root_bytes;

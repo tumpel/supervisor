@@ -10,35 +10,66 @@ use reqwest::header::{HeaderName, HeaderValue, CONTENT_LENGTH, RANGE};
 use reqwest::StatusCode;
 use tokio::io::AsyncWriteExt;
 
-pub enum UploadError {
-    Rejected(String),
-    Unreadable(String),
-}
-
-pub enum DownloadError {
+pub enum TransferError {
     Transient(String),
     Expired(String),
     Refused(String),
+    Unreadable(String),
 }
 
-impl fmt::Display for DownloadError {
+impl fmt::Display for TransferError {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Transient(detail) | Self::Expired(detail) | Self::Refused(detail) => out.write_str(detail),
+            Self::Transient(detail) | Self::Expired(detail) | Self::Refused(detail) | Self::Unreadable(detail) => {
+                out.write_str(detail)
+            }
         }
     }
 }
 
-impl From<DownloadError> for String {
-    fn from(error: DownloadError) -> Self {
+impl From<TransferError> for String {
+    fn from(error: TransferError) -> Self {
         error.to_string()
     }
 }
 
-pub const DOWNLOAD_ATTEMPTS: u32 = 10;
-pub const ATTEMPTS_PER_URL: u32 = 4;
+pub struct GaveUp {
+    pub error: TransferError,
+    pub attempts: u32,
+}
+
+impl fmt::Display for GaveUp {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.attempts {
+            1 => write!(out, "{} (1 attempt)", self.error),
+            attempts => write!(out, "{} ({attempts} attempts)", self.error),
+        }
+    }
+}
+
+pub const TRANSFER_ATTEMPTS: u32 = 10;
 const FIRST_WAIT: Duration = Duration::from_millis(250);
 const LAST_WAIT: Duration = Duration::from_secs(8);
+
+pub async fn transfer<F>(tried: u32, send: impl Fn() -> F) -> Result<(), GaveUp>
+where
+    F: Future<Output = Result<(), TransferError>>,
+{
+    let mut attempt = tried + 1;
+    loop {
+        match send().await {
+            Ok(()) => return Ok(()),
+            Err(TransferError::Transient(_)) if attempt < TRANSFER_ATTEMPTS => wait(attempt).await,
+            Err(error) => {
+                return Err(GaveUp {
+                    error,
+                    attempts: attempt,
+                })
+            }
+        }
+        attempt += 1;
+    }
+}
 
 #[must_use]
 pub fn backoff(attempt: u32, jitter: u16) -> Duration {
@@ -60,21 +91,21 @@ pub fn jitter() -> u16 {
 }
 
 pub trait Store: Send + Sync + 'static {
-    fn upload(&self, url: &str, file: &Path) -> impl Future<Output = Result<(), UploadError>> + Send;
+    fn upload(&self, url: &str, file: &Path) -> impl Future<Output = Result<(), TransferError>> + Send;
     fn upload_checked(
         &self,
         url: &str,
         file: &Path,
         sha256: &str,
-    ) -> impl Future<Output = Result<(), UploadError>> + Send;
-    fn download(&self, url: &str, file: &Path) -> impl Future<Output = Result<(), DownloadError>> + Send;
+    ) -> impl Future<Output = Result<(), TransferError>> + Send;
+    fn download(&self, url: &str, file: &Path) -> impl Future<Output = Result<(), TransferError>> + Send;
     fn download_range(
         &self,
         url: &str,
         file: &Path,
         first: u64,
         last: u64,
-    ) -> impl Future<Output = Result<(), DownloadError>> + Send;
+    ) -> impl Future<Output = Result<(), TransferError>> + Send;
 }
 
 pub struct HttpStore(reqwest::Client);
@@ -87,14 +118,14 @@ impl HttpStore {
             .map_err(|error| format!("building the snapshot HTTP client: {error}"))
     }
 
-    async fn put(&self, url: &str, file: &Path, headers: Vec<(HeaderName, HeaderValue)>) -> Result<(), UploadError> {
+    async fn put(&self, url: &str, file: &Path, headers: Vec<(HeaderName, HeaderValue)>) -> Result<(), TransferError> {
         let opened = tokio::fs::File::open(file)
             .await
-            .map_err(|error| UploadError::Unreadable(format!("opening {}: {error}", file.display())))?;
+            .map_err(|error| TransferError::Unreadable(format!("opening {}: {error}", file.display())))?;
         let size = opened
             .metadata()
             .await
-            .map_err(|error| UploadError::Unreadable(format!("sizing {}: {error}", file.display())))?
+            .map_err(|error| TransferError::Unreadable(format!("sizing {}: {error}", file.display())))?
             .len();
         let mut request = self.0.put(url).header(CONTENT_LENGTH, size);
         for (name, value) in headers {
@@ -104,17 +135,22 @@ impl HttpStore {
             .body(reqwest::Body::from(opened))
             .send()
             .await
-            .map_err(|error| UploadError::Rejected(format!("PUT {}: {}", without_query(url), error.without_url())))?;
+            .map_err(|error| {
+                TransferError::Transient(format!("PUT {}: {}", without_query(url), error.without_url()))
+            })?;
         let status = response.status();
         if status.is_success() {
             return Ok(());
         }
         let body = response.text().await.unwrap_or_default();
-        Err(UploadError::Rejected(format!(
-            "PUT {} answered {status}: {}",
-            without_query(url),
-            body.chars().take(300).collect::<String>()
-        )))
+        Err(failed(
+            status,
+            format!(
+                "PUT {} answered {status}: {}",
+                without_query(url),
+                body.chars().take(300).collect::<String>()
+            ),
+        ))
     }
 
     async fn get(
@@ -123,38 +159,42 @@ impl HttpStore {
         file: &Path,
         headers: Vec<(HeaderName, HeaderValue)>,
         accepts: fn(StatusCode) -> bool,
-    ) -> Result<(), DownloadError> {
+    ) -> Result<(), TransferError> {
         let mut request = self.0.get(url);
         for (name, value) in headers {
             request = request.header(name, value);
         }
         let mut response = request.send().await.map_err(|error| {
-            DownloadError::Transient(format!("GET {}: {}", without_query(url), error.without_url()))
+            TransferError::Transient(format!("GET {}: {}", without_query(url), error.without_url()))
         })?;
         let status = response.status();
         if !accepts(status) {
-            let detail = format!("GET {} answered {status}", without_query(url));
-            return Err(match status {
-                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => DownloadError::Expired(detail),
-                _ if status.is_server_error() => DownloadError::Transient(detail),
-                _ => DownloadError::Refused(detail),
-            });
+            return Err(failed(status, format!("GET {} answered {status}", without_query(url))));
         }
         let mut out = tokio::fs::File::create(file)
             .await
-            .map_err(|error| DownloadError::Refused(format!("creating {}: {error}", file.display())))?;
+            .map_err(|error| TransferError::Refused(format!("creating {}: {error}", file.display())))?;
         while let Some(chunk) = response
             .chunk()
             .await
-            .map_err(|error| DownloadError::Transient(format!("GET {}: {}", without_query(url), error.without_url())))?
+            .map_err(|error| TransferError::Transient(format!("GET {}: {}", without_query(url), error.without_url())))?
         {
             out.write_all(&chunk)
                 .await
-                .map_err(|error| DownloadError::Refused(format!("writing {}: {error}", file.display())))?;
+                .map_err(|error| TransferError::Refused(format!("writing {}: {error}", file.display())))?;
         }
         out.flush()
             .await
-            .map_err(|error| DownloadError::Refused(format!("writing {}: {error}", file.display())))
+            .map_err(|error| TransferError::Refused(format!("writing {}: {error}", file.display())))
+    }
+}
+
+fn failed(status: StatusCode, detail: String) -> TransferError {
+    match status {
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => TransferError::Expired(detail),
+        StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS => TransferError::Transient(detail),
+        _ if status.is_server_error() => TransferError::Transient(detail),
+        _ => TransferError::Refused(detail),
     }
 }
 
@@ -179,14 +219,14 @@ pub fn checksum(sha256: &str) -> Result<String, String> {
 }
 
 impl Store for HttpStore {
-    async fn upload(&self, url: &str, file: &Path) -> Result<(), UploadError> {
+    async fn upload(&self, url: &str, file: &Path) -> Result<(), TransferError> {
         self.put(url, file, Vec::new()).await
     }
 
-    async fn upload_checked(&self, url: &str, file: &Path, sha256: &str) -> Result<(), UploadError> {
+    async fn upload_checked(&self, url: &str, file: &Path, sha256: &str) -> Result<(), TransferError> {
         let value = checksum(sha256)
             .and_then(|value| HeaderValue::from_str(&value).map_err(|error| error.to_string()))
-            .map_err(UploadError::Unreadable)?;
+            .map_err(TransferError::Unreadable)?;
         self.put(
             url,
             file,
@@ -195,13 +235,13 @@ impl Store for HttpStore {
         .await
     }
 
-    async fn download(&self, url: &str, file: &Path) -> Result<(), DownloadError> {
+    async fn download(&self, url: &str, file: &Path) -> Result<(), TransferError> {
         self.get(url, file, Vec::new(), |status| status.is_success()).await
     }
 
-    async fn download_range(&self, url: &str, file: &Path, first: u64, last: u64) -> Result<(), DownloadError> {
+    async fn download_range(&self, url: &str, file: &Path, first: u64, last: u64) -> Result<(), TransferError> {
         let range = HeaderValue::from_str(&format!("bytes={first}-{last}"))
-            .map_err(|error| DownloadError::Refused(error.to_string()))?;
+            .map_err(|error| TransferError::Refused(error.to_string()))?;
         self.get(url, file, vec![(RANGE, range)], |status| {
             status == StatusCode::PARTIAL_CONTENT
         })
