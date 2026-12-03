@@ -44,4 +44,6 @@ pub use store::{HttpStore, Store, TransferError};
 pub use telemetry::{install as install_telemetry, Telemetry};
 
 #[cfg(test)]
+mod test_http;
+#[cfg(test)]
 mod test_logs;
