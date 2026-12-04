@@ -226,6 +226,8 @@ pub struct TapPool {
     box_size: Size,
     held_mib: u64,
     reserved_disk: Tally,
+    slice: Option<String>,
+    outside_slice: BTreeSet<u8>,
 }
 
 impl TapPool {
@@ -237,6 +239,8 @@ impl TapPool {
             box_size,
             held_mib: 0,
             reserved_disk: Tally::default(),
+            slice: None,
+            outside_slice: BTreeSet::new(),
         }
     }
 
@@ -273,7 +277,8 @@ impl TapPool {
             return Err(PoolExhausted::Devices);
         }
         let memory_mib = size.memory_mib;
-        if self.held_mib + u64::from(memory_mib.get()) > self.budget_mib {
+        let reserves_memory = self.slice.is_none() || !self.outside_slice.is_empty();
+        if reserves_memory && self.held_mib + u64::from(memory_mib.get()) > self.budget_mib {
             return Err(PoolExhausted::Memory {
                 boxes: self.held.len(),
                 held_mib: self.held_mib,
@@ -305,6 +310,19 @@ impl TapPool {
         Ok(Tap { index, size })
     }
 
+    pub fn slice_caps_memory(&mut self, slice: String) {
+        self.slice = Some(slice);
+    }
+
+    #[must_use]
+    pub fn slice(&self) -> Option<&str> {
+        self.slice.as_deref()
+    }
+
+    pub fn outside_slice(&mut self, tap: &Tap) {
+        self.outside_slice.insert(tap.index);
+    }
+
     pub fn claim_device(&mut self, index: i32, size: Size) -> Result<Tap, String> {
         let index = u8::try_from(index)
             .ok()
@@ -328,6 +346,7 @@ impl TapPool {
             .0
             .fetch_sub(reserve_mib(size.disk_mib), Ordering::SeqCst);
         self.held.remove(&index);
+        self.outside_slice.remove(&index);
     }
 
     #[must_use]
@@ -386,6 +405,52 @@ mod tests {
         );
         assert!(pool.claim(memory(1024), ROOMY).is_ok());
         assert_eq!(taps.len(), 8);
+    }
+
+    #[test]
+    fn a_box_above_the_budget_is_admitted_while_the_slice_caps_memory_and_every_box_runs_in_it() {
+        let mut pool = TapPool::new(8192, BOX);
+        pool.slice_caps_memory("/user.slice/tumpel-boxes.slice".to_string());
+        let taps: Vec<_> = (0..3).map(|_| pool.claim(BOX, ROOMY).expect("a 4 GiB box")).collect();
+        assert_eq!(pool.held_mib(), 12_288);
+        assert_eq!(taps.len(), 3);
+    }
+
+    #[test]
+    fn the_budget_holds_while_the_slice_does_not_cap_memory() {
+        let mut pool = TapPool::new(8192, BOX);
+        let taps: Vec<_> = (0..2).map(|_| pool.claim(BOX, ROOMY).expect("a 4 GiB box")).collect();
+        assert_eq!(
+            pool.claim(BOX, ROOMY).map_err(|refused| refused.to_string()),
+            Err(
+                "this host's 2 boxes hold 8192 MiB of the 8192 MiB it gives boxes, so a box of 4096 MiB does not fit"
+                    .to_string()
+            )
+        );
+        assert_eq!(taps.len(), 2);
+    }
+
+    #[test]
+    fn the_budget_holds_while_an_adopted_box_runs_outside_the_slice_and_lifts_when_it_releases() {
+        let mut pool = TapPool::new(8192, BOX);
+        pool.slice_caps_memory("/user.slice/tumpel-boxes.slice".to_string());
+        let outside = pool.claim_device(5, BOX).expect("a handed box");
+        pool.outside_slice(&outside);
+        let inside = pool.claim(BOX, ROOMY).expect("a box within the budget");
+        assert_eq!(
+            pool.claim(BOX, ROOMY),
+            Err(PoolExhausted::Memory {
+                boxes: 2,
+                held_mib: 8192,
+                budget_mib: 8192,
+                requested_mib: DEFAULT
+            })
+        );
+        pool.release(outside);
+        assert!(pool.claim(BOX, ROOMY).is_ok());
+        assert!(pool.claim(BOX, ROOMY).is_ok());
+        assert_eq!(pool.held_mib(), 12_288);
+        assert_eq!(inside.device(), "tumpel0");
     }
 
     #[test]

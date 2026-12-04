@@ -1345,6 +1345,12 @@ impl Machine for FirecrackerBox {
         })
     }
 
+    fn in_slice(&self, slice: &str) -> bool {
+        let group = format!("{slice}/{}", scope_of(self.index));
+        box_scopes(&["show", "--property=Id,ControlGroup"])
+            .is_ok_and(|listing| scopes(&listing).contains(&(self.index, group)))
+    }
+
     fn console_tail(&self) -> String {
         console_text(&tail_bytes(&self.console))
     }
