@@ -1,6 +1,6 @@
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
-use futures_util::future::Fuse;
+use futures_util::future::{Fuse, FusedFuture};
 use futures_util::{FutureExt, SinkExt, StreamExt};
 use ring::signature::Ed25519KeyPair;
 use std::collections::BTreeMap;
@@ -20,13 +20,13 @@ use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::Message;
 use tumpel_api::types::{
     BoxDiskLimit, BoxMemoryLimit, ChannelBoxDiscard, ChannelBoxTeardown, ChannelClaudeSetupBoxOffer, ChannelCloseCode,
-    ChannelControlMessage, ChannelSnapshotIndexUpload, ChannelSnapshotRequest,
+    ChannelControlMessage, ChannelHostMessage, ChannelSnapshotIndexUpload, ChannelSnapshotRequest,
     ChannelSupervisorUpdateStepReleaseVersion, ChannelTurnOffer, ClaudeSetupHarness, EntityId, HostReportedHealth,
     Sha256Digest, SupervisorChannelState, SupervisorConfig, SupervisorFailure, SupervisorHandover,
     SupervisorHandoverBoxState, SupervisorHostKey, SupervisorRuntime, TurnFailureReason,
 };
 use tumpel_channel::{
-    Backoff, ChannelError, Event, HeldIds, HostChannel, Outgoing, Phase, Port, RateBackoff, RateLimit, Signer, Store,
+    Backoff, ChannelError, Event, HeldIds, HostChannel, Phase, Port, RateBackoff, RateLimit, Signer, Store,
     HEARTBEAT_DEADLINE,
 };
 
@@ -143,6 +143,48 @@ pub(crate) async fn refresh_unit(layout: &Layout, memory_budget_mib: u64) -> Res
     systemctl(&["daemon-reload"]).await.map_err(failed)
 }
 
+async fn slice_caps(budget_mib: u64) -> Option<String> {
+    let cap = budget_mib * 1024 * 1024;
+    match slice_memory_max().await {
+        Ok((slice, max)) if max == cap.to_string() => Some(slice),
+        Ok((_, max)) => {
+            eprintln!("tumpel-supervisor: {BOX_SLICE} caps box memory at {max}, not at the budget of {cap} bytes, so boxes are admitted only within the budget; restart the supervisor");
+            None
+        }
+        Err(error) => {
+            eprintln!("tumpel-supervisor: {error}, so boxes are admitted only within the memory budget; give user@.service the memory controller and restart the supervisor");
+            None
+        }
+    }
+}
+
+async fn slice_memory_max() -> Result<(String, String), String> {
+    systemctl(&["start", BOX_SLICE]).await?;
+    let shown = tokio::time::timeout(
+        UNIT_RELOAD,
+        tokio::process::Command::new("systemctl")
+            .args(["--user", "show", BOX_SLICE, "-p", "ControlGroup", "--value"])
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| format!("systemctl --user show {BOX_SLICE} ran past {} s", UNIT_RELOAD.as_secs()))?
+    .map_err(|error| format!("starting systemctl --user show {BOX_SLICE} failed: {error}"))?;
+    let group = String::from_utf8_lossy(&shown.stdout).trim().to_string();
+    if !shown.status.success() || group.is_empty() {
+        return Err(format!(
+            "systemctl --user show {BOX_SLICE} named no control group and exited with {}",
+            shown.status
+        ));
+    }
+    let max = Path::new("/sys/fs/cgroup")
+        .join(group.trim_start_matches('/'))
+        .join("memory.max");
+    std::fs::read_to_string(&max)
+        .map(|read| (group, read.trim().to_string()))
+        .map_err(|error| format!("reading {}: {error}", max.display()))
+}
+
 async fn systemctl(args: &[&str]) -> Result<(), String> {
     let command = args.join(" ");
     let ran = tokio::time::timeout(
@@ -199,7 +241,7 @@ fn hello(
     channel: &mut Channel,
     nonce: &str,
     usage: &Usage,
-    from_box: &mut UnboundedReceiver<Outgoing>,
+    from_box: &mut UnboundedReceiver<ChannelHostMessage>,
     outbox: &mut Outbox,
 ) -> Result<(), Failure> {
     let turns = usage.turns.borrow().clone();
@@ -214,7 +256,7 @@ fn hello(
 
 fn drain(
     channel: &mut Channel,
-    from_box: &mut UnboundedReceiver<Outgoing>,
+    from_box: &mut UnboundedReceiver<ChannelHostMessage>,
     outbox: &mut Outbox,
 ) -> Result<(), Failure> {
     while let Ok(message) = from_box.try_recv() {
@@ -226,7 +268,7 @@ fn drain(
 fn beat(
     channel: &mut Channel,
     usage: &Usage,
-    from_box: &mut UnboundedReceiver<Outgoing>,
+    from_box: &mut UnboundedReceiver<ChannelHostMessage>,
     health: HostReportedHealth,
     outbox: &mut Outbox,
 ) -> Result<(), Failure> {
@@ -261,6 +303,7 @@ enum BoxCommand {
     SnapshotAccepted(EntityId),
     SnapshotFailed(EntityId),
     SnapshotNotStored(EntityId),
+    AnswersLost,
     Welcomed(u16),
 }
 
@@ -383,6 +426,13 @@ async fn boxes(
                 }
                 continue;
             }
+            BoxCommand::AnswersLost => {
+                if lifecycle.send(Input::AnswersLost).is_err() {
+                    eprintln!("tumpel-supervisor: the box runner stopped; restart the supervisor");
+                    return;
+                }
+                continue;
+            }
             BoxCommand::Welcomed(protocol) => {
                 if lifecycle.send(Input::Welcomed(protocol)).is_err() {
                     eprintln!("tumpel-supervisor: the box runner stopped; restart the supervisor");
@@ -407,7 +457,7 @@ fn start_boxes(
     pool: TapPool,
     store: HttpStore,
     received: UnboundedReceiver<BoxCommand>,
-    out: UnboundedSender<Outgoing>,
+    out: UnboundedSender<ChannelHostMessage>,
     telemetry: Telemetry,
     taken: Option<(SupervisorHandover, Taken)>,
     standing: PathBuf,
@@ -468,7 +518,7 @@ fn boxes_stopped(ended: Result<Result<(), String>, JoinError>) -> Failure {
 async fn hand_over(
     commands: &UnboundedSender<BoxCommand>,
     layout: &Layout,
-    out: &UnboundedSender<Outgoing>,
+    out: &UnboundedSender<ChannelHostMessage>,
     updates: &Updates,
     serving: Pin<&mut Fuse<impl Future<Output = Result<Stopped, Failure>>>>,
     mut exit: Result<Stopped, Failure>,
@@ -476,16 +526,27 @@ async fn hand_over(
     updates.updater.close();
     let (reply, mut answer) = oneshot::channel();
     let _ = commands.send(BoxCommand::HandOver(reply));
+    let ended = serving.is_terminated();
+    let served = async move {
+        if ended {
+            None
+        } else {
+            Some(serving.await)
+        }
+    };
     let handover = tokio::select! {
         biased;
         handover = &mut answer => handover,
-        served = serving => {
-            if !keeps_boxes(&served) {
-                return served;
+        served = served => {
+            if let Some(served) = served {
+                if !keeps_boxes(&served) {
+                    return served;
+                }
+                if let Err(failure) = served {
+                    exit = Err(failure);
+                }
             }
-            if let Err(failure) = served {
-                exit = Err(failure);
-            }
+            let _ = commands.send(BoxCommand::AnswersLost);
             answer.await
         }
     }
@@ -573,7 +634,7 @@ fn named_turns(text: &str) -> Vec<EntityId> {
         .collect()
 }
 
-fn handover_lost(layout: &Layout, out: &UnboundedSender<Outgoing>, cause: &str, turns: &[EntityId]) {
+fn handover_lost(layout: &Layout, out: &UnboundedSender<ChannelHostMessage>, cause: &str, turns: &[EntityId]) {
     eprintln!(
         "tumpel-supervisor: HandoverLost: {cause}; this supervisor fails the {} turns it names and starts without the handed boxes",
         turns.len()
@@ -594,7 +655,11 @@ fn handover_lost(layout: &Layout, out: &UnboundedSender<Outgoing>, cause: &str, 
     }
 }
 
-fn read_handover(layout: &Layout, out: &UnboundedSender<Outgoing>, handed: bool) -> Option<SupervisorHandover> {
+fn read_handover(
+    layout: &Layout,
+    out: &UnboundedSender<ChannelHostMessage>,
+    handed: bool,
+) -> Option<SupervisorHandover> {
     let path = layout.handover();
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
@@ -786,7 +851,7 @@ fn read_standing(layout: &Layout) -> Option<SupervisorHandover> {
 
 fn taken(
     layout: &Layout,
-    out: &UnboundedSender<Outgoing>,
+    out: &UnboundedSender<ChannelHostMessage>,
     handed: bool,
     mut received: BTreeMap<String, OwnedFd>,
 ) -> Result<Option<(SupervisorHandover, Taken)>, Failure> {
@@ -801,12 +866,19 @@ fn taken(
     Ok(taken)
 }
 
-fn box_pool(box_size: Size) -> Result<TapPool, Failure> {
+pub(crate) async fn box_pool(layout: &Layout, box_size: Size) -> Result<TapPool, RunFailure> {
     let total_mib = usage::memory_bytes()
         .map_err(|error| fail(SupervisorFailure::UsageUnreadable, format!("{error:#}")))?
         .get()
         / (1024 * 1024);
-    Ok(TapPool::new(memory_budget_mib(total_mib), box_size))
+    let mut pool = TapPool::new(memory_budget_mib(total_mib), box_size);
+    refresh_unit(layout, pool.budget_mib())
+        .await
+        .map_err(RunFailure::Startup)?;
+    if let Some(slice) = slice_caps(pool.budget_mib()).await {
+        pool.slice_caps_memory(slice);
+    }
+    Ok(pool)
 }
 
 pub async fn run(
@@ -823,10 +895,7 @@ pub async fn run(
     let (out, mut from_box) = unbounded_channel();
     let started = start()?;
     started.layout.clear_candidate().map_err(RunFailure::Startup)?;
-    let pool = box_pool(started.box_size)?;
-    refresh_unit(&started.layout, pool.budget_mib())
-        .await
-        .map_err(RunFailure::Startup)?;
+    let pool = box_pool(&started.layout, started.box_size).await?;
     let taken = taken(&started.layout, &out, handed, received)?;
     let dir = dir::supervisor_dir();
     guest_drive::write(Path::new(&*started.runtime.image_cache_dir))
@@ -913,7 +982,7 @@ pub async fn run(
     exit.map_err(Into::into)
 }
 
-fn store_unsent(channel: &mut Channel, from_box: &mut UnboundedReceiver<Outgoing>) -> Result<(), Failure> {
+fn store_unsent(channel: &mut Channel, from_box: &mut UnboundedReceiver<ChannelHostMessage>) -> Result<(), Failure> {
     while let Ok(message) = from_box.try_recv() {
         channel
             .send(message, &mut Outbox::default())
@@ -929,7 +998,7 @@ async fn serve(
     heartbeat: Duration,
     usage: &Usage,
     commands: &UnboundedSender<BoxCommand>,
-    from_box: &mut UnboundedReceiver<Outgoing>,
+    from_box: &mut UnboundedReceiver<ChannelHostMessage>,
     config: &SupervisorConfig,
     dir: &Path,
     updates: &Updates,
@@ -1110,7 +1179,7 @@ async fn session(
     heartbeat: Duration,
     usage: &Usage,
     commands: &UnboundedSender<BoxCommand>,
-    from_box: &mut UnboundedReceiver<Outgoing>,
+    from_box: &mut UnboundedReceiver<ChannelHostMessage>,
     updates: &Updates,
     limit: &mut RateLimit,
 ) -> Result<Ended, Failure> {
@@ -1396,6 +1465,41 @@ mod tests {
         assert!(matches!(settled, Ok(Stopped::Updated)));
         assert_eq!(answered, ["snapshot-1", "turn-1"]);
         assert!(layout.handover().exists());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_handover_after_serving_ended_settles_a_box_whose_snapshot_answer_is_lost() {
+        use crate::lifecycle::tests::{Boot, Harness};
+        let mut lifecycle = crate::lifecycle::tests::host("run-answers-lost", 1, Harness::Echo, Boot::Works);
+        lifecycle.accepting.store(false, std::sync::atomic::Ordering::SeqCst);
+        lifecycle.turn("turn-1", "session-1", "one", Vec::new());
+        lifecycle.settle_until("complete 1").await;
+        lifecycle.snapshot("session-1");
+        lifecycle.settle_until("snapshot done").await;
+        let host = host("answers-lost");
+        let (commands, from_run) = unbounded_channel();
+        tokio::spawn(boxes(
+            host.dir.clone(),
+            lifecycle.answers.clone(),
+            lifecycle.cancels.clone(),
+            from_run,
+            lifecycle.commands.clone(),
+            unbounded_channel().0,
+        ));
+        let (out, _from_box) = unbounded_channel();
+        let mut serving = Box::pin(async { Err(fail(SupervisorFailure::ProtocolError, "the socket closed")) }.fuse());
+        let exit = (&mut serving).await;
+        let settled = hand_over(&commands, &host.layout, &out, &host.updates, serving.as_mut(), exit).await;
+        assert!(matches!(
+            settled,
+            Err(Failure {
+                kind: SupervisorFailure::ProtocolError,
+                ..
+            })
+        ));
+        let text = std::fs::read_to_string(host.layout.handover()).expect("the handover is written");
+        let handover: SupervisorHandover = serde_json::from_str(&text).expect("the handover reads back");
+        assert!(handover.boxes[0].dirty, "no accepted snapshot holds the turn");
     }
 
     #[tokio::test]

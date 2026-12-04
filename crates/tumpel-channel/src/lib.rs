@@ -21,19 +21,6 @@ const ASSUMED_FRAMES_PER_MINUTE: u32 = 600;
 pub const TURN_LINES_MAX_LINES: usize = 200;
 pub const TURN_LINES_MAX_BYTES: usize = 256_000;
 pub const TURN_LINES_WAIT: Duration = Duration::from_secs(2);
-const HOST_OUT_OF_MEMORY_SINCE: u16 = 43;
-
-#[derive(Debug)]
-pub enum Outgoing {
-    Message(ChannelHostMessage),
-    OutOfMemory(ChannelTurnFailed),
-}
-
-impl From<ChannelHostMessage> for Outgoing {
-    fn from(message: ChannelHostMessage) -> Self {
-        Self::Message(message)
-    }
-}
 
 pub const UPDATE_REQUIRED: &str =
     "the control plane sent something this supervisor doesn't recognise; update the supervisor";
@@ -387,7 +374,6 @@ pub struct HostChannel<S: Store, K: Signer> {
     batch_started: Option<Instant>,
     accepted: Vec<EntityId>,
     failed: Vec<EntityId>,
-    out_of_memory: Vec<i64>,
 }
 
 fn snapshot_done(message: &Value) -> Option<EntityId> {
@@ -424,7 +410,6 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
             withheld: None,
             accepted: Vec::new(),
             failed: Vec::new(),
-            out_of_memory: Vec::new(),
             offered: Vec::new(),
             hello_version: ChannelProtocol::VERSION,
             offering: ChannelProtocol::VERSION,
@@ -485,44 +470,13 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
 
     /// # Errors
     /// Fails when the state cannot be saved or the port refuses the frame.
-    pub fn send(&mut self, message: impl Into<Outgoing>, port: &mut impl Port) -> Result<(), ChannelError> {
-        match message.into() {
-            Outgoing::Message(ChannelHostMessage::TurnLines(lines)) => self.store_lines(lines)?,
-            Outgoing::Message(message) => self.push(to_value(&message)?),
-            Outgoing::OutOfMemory(failed) => {
-                self.push(to_value(&ChannelHostMessage::TurnFailed(failed))?);
-                self.out_of_memory.push(self.state.sent.0);
-            }
+    pub fn send(&mut self, message: ChannelHostMessage, port: &mut impl Port) -> Result<(), ChannelError> {
+        match message {
+            ChannelHostMessage::TurnLines(lines) => self.store_lines(lines)?,
+            message => self.push(to_value(&message)?),
         }
         self.store.save(&self.state)?;
         self.transmit_due(Instant::now(), port)
-    }
-
-    fn choose(&mut self, due: &[i64]) -> Result<(), ChannelError> {
-        let chosen: Vec<i64> = self
-            .out_of_memory
-            .iter()
-            .copied()
-            .filter(|seq| due.contains(seq))
-            .collect();
-        if chosen.is_empty() {
-            return Ok(());
-        }
-        self.out_of_memory.retain(|seq| !chosen.contains(seq));
-        if self.version < HOST_OUT_OF_MEMORY_SINCE {
-            return Ok(());
-        }
-        let reason = serde_json::to_value(TurnFailureReason::HostOutOfMemory)
-            .map_err(|error| protocol(format!("encoding HostOutOfMemory: {error}")))?;
-        for frame in self
-            .state
-            .unacked
-            .iter_mut()
-            .filter(|frame| chosen.contains(&frame.seq.0))
-        {
-            frame.message["reason"] = reason.clone();
-        }
-        self.store.save(&self.state)
     }
 
     fn push(&mut self, message: Value) {
@@ -598,8 +552,6 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
         if self.holding_lines(now) {
             return Ok(());
         }
-        let due: Vec<i64> = self.unsent().map(|frame| frame.seq.0).collect();
-        self.choose(&due)?;
         let due: Vec<(i64, String)> = self
             .unsent()
             .map(|frame| Ok((frame.seq.0, self.wire(frame)?)))
@@ -625,15 +577,6 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
         if self.phase != Phase::Open {
             return Ok(());
         }
-        let due: Vec<i64> = self
-            .state
-            .unacked
-            .iter()
-            .map(|own| own.seq.0)
-            .filter(|seq| *seq >= from)
-            .take(budget)
-            .collect();
-        self.choose(&due)?;
         let waiting: Vec<(i64, String)> = self
             .state
             .unacked

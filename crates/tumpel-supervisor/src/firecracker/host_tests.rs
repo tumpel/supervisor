@@ -4,17 +4,40 @@ use std::os::fd::{IntoRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use tumpel_api::types::SupervisorHandoverMachine;
+use serde_json::json;
+use tumpel_api::types::{
+    BoxRetention, ChannelHostMessage, Sequence, SupervisorHandover, SupervisorHandoverMachine, TurnFailureReason,
+};
 
+use super::tests::{answer_machine_config, firecracker, handed, overlay};
 use super::{scope_args, Firecracker, Process};
-use crate::lifecycle::Vmm;
+use crate::boot::BootOrder;
+use crate::images::ImageOrder;
+use crate::lifecycle::{BoxTurn, Budgets, Command, Input, Lifecycle, Settings, Taken as Handover, Vmm};
 use crate::pool::{Size, TapPool};
+use crate::store::HttpStore;
 use crate::update::Layout;
 use crate::{fd_store, run};
 
 const UNIT: &str = "tumpel-restart-test.service";
 const SLICE_TEST_UNIT: &str = "tumpel-slice-test.service";
 const BUDGET_MIB: u64 = 8192;
+static MANAGER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+fn manager() -> std::sync::MutexGuard<'static, ()> {
+    MANAGER.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[cfg(test)]
+struct Scope(std::process::Child);
+
+impl Drop for Scope {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
 
 #[cfg(test)]
 fn data(name: &str) -> PathBuf {
@@ -169,6 +192,7 @@ async fn exec_handed_supervisor() {
 
 #[test]
 fn a_restart_keeps_the_boxes_an_exec_handed_over_and_started_and_no_box_inherits_the_notify_socket() {
+    let _manager = manager();
     assert_no_supervisor();
     let data = data("tumpel-host-restart-test");
     if data.exists() {
@@ -254,7 +278,12 @@ fn a_restart_keeps_the_boxes_an_exec_handed_over_and_started_and_no_box_inherits
 }
 
 #[tokio::test]
+#[expect(
+    clippy::await_holding_lock,
+    reason = "the user manager lock serialises the host tests on their single-threaded runtimes"
+)]
 async fn a_box_scope_runs_under_the_box_slice_capped_at_the_budget() {
+    let _manager = manager();
     assert_no_supervisor();
     let data = data("tumpel-host-slice-test");
     std::fs::create_dir_all(&data).expect("the test directory");
@@ -296,97 +325,159 @@ async fn a_box_scope_runs_under_the_box_slice_capped_at_the_budget() {
     assert_eq!(memory_max.expect("the slice's memory.max").trim(), "8589934592");
 }
 
-#[cfg(test)]
-fn scoped(scope: &str, limits: &[&str], script: &str) -> (tokio::process::Child, libc::pid_t) {
-    let mut child = tokio::process::Command::new("systemd-run")
-        .args(scope_args(scope))
-        .args(limits)
-        .args(["--", "/bin/sh", "-c", script])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .expect("systemd-run starts");
-    let stdout = child
-        .stdout
-        .take()
-        .expect("the scope's output")
-        .into_owned_fd()
-        .expect("the output pipe");
-    let mut cgroup = String::new();
-    std::io::BufReader::new(std::fs::File::from(stdout))
-        .read_line(&mut cgroup)
-        .expect("the scope prints its cgroup");
-    assert!(
-        cgroup.contains("/tumpel-boxes.slice/"),
-        "{scope} runs under the slice: {cgroup}"
-    );
-    let pid = libc::pid_t::try_from(child.id().expect("a running scope")).expect("a pid");
-    (child, pid)
-}
-
-#[cfg(test)]
-fn collected(scope: &str) -> bool {
-    let shown = std::process::Command::new("systemctl")
-        .args(["--user", "show", "--property=LoadState", "--value", scope])
-        .output()
-        .expect("systemctl starts");
-    String::from_utf8_lossy(&shown.stdout).trim() == "not-found"
-}
-
 #[tokio::test]
-async fn an_oom_kill_in_one_box_scope_fails_that_box_alone_after_systemd_collects_its_scope() {
-    use tokio::io::AsyncWriteExt;
-
+#[expect(
+    clippy::await_holding_lock,
+    reason = "the user manager lock serialises the host tests on their single-threaded runtimes"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the turn input stays beside the refusal it asserts"
+)]
+async fn a_live_pre_slice_box_adopted_at_start_keeps_the_memory_budget() {
+    let _manager = manager();
     assert_no_supervisor();
-    let data = data("tumpel-host-oom-test");
+    let data = data("tumpel-host-slice-test");
     std::fs::create_dir_all(&data).expect("the test directory");
     let layout = Layout::new(data.join("tumpel-supervisor"), data.clone(), unit_path(SLICE_TEST_UNIT));
-    run::refresh_unit(&layout, BUDGET_MIB).await.expect("refresh the units");
-    let (mut hog, hog_pid) = scoped(
-        "tumpel-oom-test-hog.scope",
-        &["-p", "MemoryMax=64M", "-p", "MemorySwapMax=0"],
-        "cat /proc/self/cgroup; read go; x=aaaaaaaaaaaaaaaa; while :; do x=$x$x; done",
-    );
-    let (calm, calm_pid) = scoped(
-        "tumpel-oom-test-calm.scope",
-        &[],
-        "cat /proc/self/cgroup; exec sleep 120",
-    );
-    let hog_baseline = super::baseline(hog_pid).expect("the hog's baseline");
-    let calm_baseline = super::baseline(calm_pid).expect("the calm box's baseline");
-    let mut hog_input = hog.stdin.take().expect("the hog's input");
-    hog_input.write_all(b"go\n").await.expect("the hog starts");
-    let ended = tokio::time::timeout(Duration::from_secs(60), hog.wait())
-        .await
-        .expect("the OOM killer ends the hog within 60 s")
-        .expect("the hog is reaped");
-    let started = Instant::now();
-    while !collected("tumpel-oom-test-hog.scope") {
-        assert!(
-            started.elapsed() < Duration::from_secs(30),
-            "systemd collects the hog's scope"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    let mut hog = Process::Spawned(hog);
-    let mut calm = Process::Spawned(calm);
-    let size = NonZeroU32::new(2048).expect("a box size");
-
-    let hog_failed = super::out_of_memory(&mut hog, &hog_baseline, 1, size);
-    let calm_failed = super::out_of_memory(&mut calm, &calm_baseline, 2, size);
-    let Process::Spawned(mut calm) = calm else {
-        unreachable!("the calm box was spawned");
+    let size = Size {
+        memory_mib: NonZeroU32::new(4096).expect("4096"),
+        disk_mib: NonZeroU32::new(32_768).expect("32768"),
     };
-    let calm_running = calm.try_wait().expect("the calm box is waited for").is_none();
-    calm.kill().await.expect("the calm box ends");
-
-    assert_eq!(
-        std::os::unix::process::ExitStatusExt::signal(&ended),
-        Some(libc::SIGKILL)
+    let Ok(pool) = run::box_pool(&layout, size).await else {
+        panic!("the supervisor does not start");
+    };
+    assert!(pool.slice().is_some(), "the start finds the slice capped at the budget");
+    let budget = u32::try_from(pool.budget_mib()).expect("a budget in MiB");
+    let mut pre_slice = Scope(
+        std::process::Command::new("systemd-run")
+            .args([
+                "--user",
+                "--scope",
+                "--quiet",
+                "--collect",
+                "--unit",
+                "tumpel-box0.scope",
+            ])
+            .args(["--", "/bin/sh", "-c", "echo started; exec sleep 600"])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("systemd-run starts"),
     );
-    let hog_failed = hog_failed.expect("the hog's box failed HostOutOfMemory");
-    assert!(hog_failed.contains("box 1 (2048 MiB)"), "{hog_failed}");
-    assert!(hog_failed.contains("budget"), "{hog_failed}");
-    assert_eq!(calm_failed, None);
-    assert!(calm_running, "the other box keeps running");
+    let mut started = String::new();
+    std::io::BufReader::new(pre_slice.0.stdout.take().expect("the scope's output"))
+        .read_line(&mut started)
+        .expect("the pre-slice box starts");
+    let pid = libc::pid_t::try_from(pre_slice.0.id()).expect("a process id");
+    let vmm = firecracker("pre-slice-adoption");
+    let handed = handed(&vmm, pid, true);
+    let api = answer_machine_config(Path::new(&*handed.machine.api_socket), budget);
+    overlay(&vmm.data, "pre-slice-session", 32_768);
+    let digest = "a".repeat(64);
+    let handover: SupervisorHandover = serde_json::from_value(json!({
+        "handedAt": chrono::Utc::now().to_rfc3339(),
+        "boxes": [{
+            "boxId": "pre-slice-box",
+            "boxRetention": "Auto",
+            "dirty": false,
+            "idleMilliseconds": 600_000,
+            "image": { "kind": "Full", "manifest": {
+                "imageDigest": digest, "kernelUrl": "https://example.com/vmlinux", "kernelDigest": digest,
+                "baseRootfsUrl": "https://example.com/rootfs.squashfs", "baseRootfsDigest": digest,
+                "harness": { "harness": "Shell", "harnessVersion": "1", "protocol": "ShellLines",
+                    "command": ["/bin/sh", "-s"], "workingDirectory": "/root",
+                    "environment": { "PATH": "/usr/bin:/bin" }, "fixedVariables": [], "cloneSeconds": 120 },
+                "components": []
+            } },
+            "machine": handed.machine,
+            "queued": [],
+            "sessionId": "pre-slice-session",
+            "state": { "kind": "Warm" },
+            "tapIndex": 0
+        }]
+    }))
+    .expect("a handover record");
+    let settings = Settings {
+        budgets: Budgets {
+            boot: Duration::from_secs(30),
+            first_line: Duration::from_secs(10),
+            snapshot: Duration::from_secs(30),
+        },
+        layer_cache_mib: NonZeroU32::new(1024).expect("1024"),
+    };
+    let (out, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let mut lifecycle = Lifecycle::new(
+        vmm,
+        HttpStore::new().expect("a store"),
+        settings,
+        pool,
+        out,
+        data.join("boxes.json"),
+    );
+    lifecycle
+        .start(Some((handover, Handover::Handed)))
+        .expect("the start adopts the pre-slice box");
+    api.join().expect("the box answered its machine config");
+    let (commands, from_test) = tokio::sync::mpsc::unbounded_channel();
+    let running = tokio::spawn(lifecycle.run(from_test, tokio::sync::mpsc::unbounded_channel().1));
+    let expires_at = (chrono::Utc::now() + chrono::Duration::minutes(5)).to_rfc3339();
+    commands
+        .send(Input::Command(Command::Turn(Box::new(BoxTurn {
+            turn_id: "above-budget-turn".try_into().expect("turn id"),
+            session_id: "new-session".try_into().expect("session id"),
+            box_id: "new-box".try_into().expect("box id"),
+            image: BootOrder::Full(ImageOrder {
+                download: serde_json::from_value(json!({
+                    "kind": "Full",
+                    "imageDigest": digest,
+                    "kernelDigest": digest,
+                    "manifestDigest": digest,
+                    "imageUrl": "https://r2.example.test/image",
+                    "kernelUrl": "https://r2.example.test/kernel",
+                    "manifestUrl": "https://r2.example.test/manifest",
+                    "downloadExpiresAt": expires_at,
+                    "fetchSeconds": 600
+                }))
+                .expect("download"),
+                harness: "Shell".to_string(),
+                harness_version: "1".to_string(),
+            }),
+            model: "none".try_into().expect("model"),
+            prompt: "echo one".to_string().try_into().expect("prompt"),
+            credential: serde_json::from_value(json!({
+                "credentialHandoverId": "host-test-credential",
+                "expiresAt": expires_at,
+                "variables": [],
+                "connectors": []
+            }))
+            .expect("grant"),
+            last_line_seq: Sequence(0),
+            snapshots: Vec::new(),
+            persona_files: Vec::new(),
+            repository: "https://github.com/octocat/Hello-World.git"
+                .try_into()
+                .expect("repository"),
+            git_author_name: "Tumpel Agent".try_into().expect("author name"),
+            git_author_email: "agent@tumpel.invalid".try_into().expect("author email"),
+            files_dir: data.join("persona-files"),
+            prebuild_commit_sha: None,
+            box_memory_mib: Some(4096),
+            box_disk_mib: None,
+            turn_seconds: NonZeroU32::new(300).expect("five minutes"),
+            idle_seconds: NonZeroU32::new(900).expect("fifteen minutes"),
+            box_retention: BoxRetention::Auto,
+        }))))
+        .expect("the lifecycle reads its inputs");
+    let failed = loop {
+        if let ChannelHostMessage::TurnFailed(failed) = received.recv().await.expect("the turn is answered") {
+            break failed;
+        }
+    };
+    running.abort();
+    assert_eq!(failed.reason, TurnFailureReason::PoolExhausted, "{failed:?}");
+    assert_eq!(
+        failed.detail.to_string(),
+        format!("this host's 1 boxes hold {budget} MiB of the {budget} MiB it gives boxes, so a box of 4096 MiB does not fit; the control plane offers the turn again")
+    );
+    drop(pre_slice);
 }

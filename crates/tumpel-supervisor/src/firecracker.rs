@@ -33,9 +33,6 @@ use crate::snapshot::Ext4Upper;
 
 const BOOT_ARGS: &str = "console=ttyS0 reboot=k panic=1 pci=off init=/usr/local/sbin/tumpel-init";
 const CONSOLE_TAIL: usize = 4096;
-const CGROUP_MOUNT: &str = "/sys/fs/cgroup";
-const PIDFD_INFO_EXIT: u64 = 1 << 3;
-const PIDFD_GET_INFO: libc::Ioctl = 0xC040_FF0B;
 pub const OVERLAY_DRIVE: &str = "overlay.ext4";
 pub(crate) const BOX_SLICE: &str = "tumpel-boxes.slice";
 const API_WAIT_STEP: Duration = Duration::from_millis(5);
@@ -441,23 +438,6 @@ impl Process {
         std::mem::forget(self);
     }
 
-    fn killed(&mut self) -> bool {
-        match self {
-            Self::Spawned(child) => killed(child.try_wait()),
-            Self::Adopted(Adopted {
-                pidfd,
-                owner: Some(Owner::Child),
-                ..
-            }) => killed(waited(pidfd, libc::WNOHANG | libc::WNOWAIT)),
-            Self::Adopted(Adopted {
-                pidfd,
-                owner: Some(Owner::Scope(_)),
-                ..
-            }) => exit_signal(pidfd) == Some(libc::SIGKILL),
-            Self::Adopted(Adopted { owner: None, .. }) => false,
-        }
-    }
-
     async fn kill(self) -> String {
         match self {
             Self::Spawned(mut child) => kill_child(&mut child).await,
@@ -495,9 +475,6 @@ fn end_child(pid: libc::pid_t) -> String {
     pin(pid).map_or_else(|error| error, |pidfd| end_pinned(&pidfd))
 }
 
-/// SAFETY: `siginfo_t` is plain data, so all zero bytes are a valid value.
-/// SAFETY: `waitid` gets `pidfd`, open for the call, and `info`, one live, writable `siginfo_t`.
-/// SAFETY: `si_pid` and `si_status` read the child fields, which `waitid` with `WEXITED` fills or leaves zero.
 fn waited(pidfd: &OwnedFd, flags: i32) -> Result<Option<ExitStatus>, std::io::Error> {
     let id = libc::id_t::try_from(pidfd.as_raw_fd()).map_err(std::io::Error::other)?;
     let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
@@ -514,7 +491,6 @@ fn waited(pidfd: &OwnedFd, flags: i32) -> Result<Option<ExitStatus>, std::io::Er
     }))
 }
 
-/// SAFETY: `pidfd_send_signal` gets `pidfd`, open for the call, a signal number and a null siginfo pointer, which the kernel allows.
 fn end_pinned(pidfd: &OwnedFd) -> String {
     match waited(pidfd, libc::WNOHANG) {
         Ok(Some(status)) => return format!("had already ended with {}", exited(status)),
@@ -532,8 +508,6 @@ fn end_pinned(pidfd: &OwnedFd) -> String {
     }
 }
 
-/// SAFETY: `pidfd_open` takes a pid and flags and no pointer.
-/// SAFETY: `OwnedFd::from_raw_fd` takes the new descriptor `pidfd_open` returned, which nothing else owns.
 fn pin(pid: libc::pid_t) -> Result<OwnedFd, String> {
     let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
     if raw < 0 {
@@ -546,7 +520,6 @@ fn pin(pid: libc::pid_t) -> Result<OwnedFd, String> {
     Ok(unsafe { OwnedFd::from_raw_fd(raw) })
 }
 
-/// SAFETY: the `AsyncFd` owns `copy`, its own duplicate of the pidfd, so the descriptor stays open and unreused for as long as it is registered.
 fn watched(pidfd: &OwnedFd) -> Result<Arc<AsyncFd<OwnedFd>>, String> {
     let copy = pidfd
         .try_clone()
@@ -556,93 +529,6 @@ fn watched(pidfd: &OwnedFd) -> Result<Arc<AsyncFd<OwnedFd>>, String> {
         .map_err(|error| format!("watching the Firecracker process: {error}"))
 }
 
-struct Baseline {
-    slice: PathBuf,
-    oom_kills: u64,
-}
-
-fn read_slice(slice: &Path, file: &str) -> Result<String, String> {
-    std::fs::read_to_string(slice.join(file)).map_err(|error| format!("reading {file} of {}: {error}", slice.display()))
-}
-
-fn oom_kills(slice: &Path) -> Result<u64, String> {
-    let events = read_slice(slice, "memory.events")?;
-    let count = events
-        .lines()
-        .find_map(|line| line.strip_prefix("oom_kill "))
-        .ok_or_else(|| format!("memory.events of {} names no oom_kill", slice.display()))?;
-    count
-        .trim()
-        .parse()
-        .map_err(|error| format!("oom_kill {count} of {}: {error}", slice.display()))
-}
-
-fn slice_of(pid: libc::pid_t) -> Result<PathBuf, String> {
-    let cgroups = std::fs::read_to_string(format!("/proc/{pid}/cgroup"))
-        .map_err(|error| format!("reading the control group of Firecracker process {pid}: {error}"))?;
-    let group = cgroups
-        .lines()
-        .find_map(|line| line.strip_prefix("0::"))
-        .ok_or_else(|| format!("Firecracker process {pid} has no unified control group"))?;
-    Path::new(group)
-        .parent()
-        .filter(|slice| slice.file_name().is_some_and(|name| name == BOX_SLICE))
-        .and_then(|slice| slice.strip_prefix("/").ok())
-        .map(|slice| Path::new(CGROUP_MOUNT).join(slice))
-        .ok_or_else(|| format!("Firecracker process {pid} runs in {group}, outside {BOX_SLICE}"))
-}
-
-fn baseline(pid: libc::pid_t) -> Option<Baseline> {
-    let taken = slice_of(pid).and_then(|slice| {
-        Ok(Baseline {
-            oom_kills: oom_kills(&slice)?,
-            slice,
-        })
-    });
-    match taken {
-        Ok(baseline) => Some(baseline),
-        Err(error) => {
-            eprintln!(
-                "tumpel-supervisor: {error}; if this box ends by an out-of-memory kill, its turn fails with the reason it would without one"
-            );
-            None
-        }
-    }
-}
-
-fn mebibytes(text: &str) -> String {
-    let text = text.trim();
-    text.parse::<u64>()
-        .map_or_else(|_| text.to_string(), |bytes| format!("{} MiB", bytes / (1024 * 1024)))
-}
-
-#[repr(C)]
-#[derive(Default)]
-struct PidfdInfo {
-    mask: u64,
-    cgroupid: u64,
-    ids: [u32; 11],
-    exit_code: i32,
-}
-
-/// SAFETY: `pidfd` stays open for the call, and `info` is a live, writable `PidfdInfo` of the 64 bytes `PIDFD_GET_INFO` encodes, so the kernel writes only inside it.
-fn exit_signal(pidfd: &OwnedFd) -> Option<i32> {
-    let mut info = PidfdInfo {
-        mask: PIDFD_INFO_EXIT,
-        ..PidfdInfo::default()
-    };
-    if unsafe { libc::ioctl(pidfd.as_raw_fd(), PIDFD_GET_INFO, &raw mut info) } < 0 || info.mask & PIDFD_INFO_EXIT == 0
-    {
-        return None;
-    }
-    ExitStatus::from_raw(info.exit_code).signal()
-}
-
-fn killed(status: Result<Option<ExitStatus>, std::io::Error>) -> bool {
-    matches!(status, Ok(Some(status)) if status.signal() == Some(libc::SIGKILL))
-}
-
-/// SAFETY: `poll` points at one live `pollfd` for the length of the call, and its descriptor is `pidfd`, open for that time.
 fn ended(pidfd: &OwnedFd) -> bool {
     let mut poll = libc::pollfd {
         fd: pidfd.as_raw_fd(),
@@ -700,8 +586,6 @@ fn alive(pidfd: &OwnedFd, pid: libc::pid_t, scope: &str) -> Result<Owner, String
     ))
 }
 
-/// SAFETY: `fcntl` with `F_SETFD` takes a descriptor number and flags and no pointer.
-/// SAFETY: `OwnedFd::from_raw_fd` takes a descriptor the previous binary handed this process for this box alone; `fcntl` proved it open, and nothing else owns it.
 fn take(fd: i32) -> Option<OwnedFd> {
     if fd < 3 || unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
         return None;
@@ -817,7 +701,6 @@ impl Firecracker {
         machine.stdout = Some(stdout);
         machine.stderr = Some(stderr);
         machine.exit = Some(watched(pidfd)?);
-        machine.baseline = baseline(pid);
         machine.process = Some(Process::Adopted(Adopted {
             pid,
             pidfd: pidfd
@@ -1005,7 +888,6 @@ impl Vmm for Firecracker {
             overlay_bytes: u64::from(tap.disk_mib().get()) * 1024 * 1024,
             process: None,
             exit: None,
-            baseline: None,
             stdout: None,
             stderr: None,
             console: Arc::new(Mutex::new(VecDeque::with_capacity(CONSOLE_TAIL))),
@@ -1110,33 +992,6 @@ impl Vmm for Firecracker {
     }
 }
 
-fn out_of_memory(process: &mut Process, baseline: &Baseline, index: u8, memory_mib: NonZeroU32) -> Option<String> {
-    let slice = &baseline.slice;
-    if !process.killed() {
-        return None;
-    }
-    let sampled = oom_kills(slice).and_then(|kills| {
-        Ok((
-            kills,
-            read_slice(slice, "memory.current")?,
-            read_slice(slice, "memory.max")?,
-        ))
-    });
-    let (kills, held, budget) = match sampled {
-        Ok(sampled) => sampled,
-        Err(error) => {
-            eprintln!("tumpel-supervisor: {error}; the turn of box {index} keeps the reason it failed with");
-            return None;
-        }
-    };
-    let rose = kills.checked_sub(baseline.oom_kills).filter(|rose| *rose > 0)?;
-    Some(format!(
-        "the Firecracker process of box {index} ({memory_mib} MiB) was killed by a signal this supervisor did not send, and {BOX_SLICE} counted {rose} more OOM kills since the box started; the boxes held {} of a {} budget when the supervisor checked, and the count also takes kills for the host's own memory shortage. Send the turn again",
-        mebibytes(&held),
-        mebibytes(&budget)
-    ))
-}
-
 pub struct FirecrackerBox {
     binary: PathBuf,
     images: PathBuf,
@@ -1151,7 +1006,6 @@ pub struct FirecrackerBox {
     overlay_bytes: u64,
     process: Option<Process>,
     exit: Option<Arc<AsyncFd<OwnedFd>>>,
-    baseline: Option<Baseline>,
     stdout: Option<OwnedFd>,
     stderr: Option<OwnedFd>,
     console: Arc<Mutex<VecDeque<u8>>>,
@@ -1276,7 +1130,6 @@ impl FirecrackerBox {
             .and_then(|pid| libc::pid_t::try_from(pid).ok())
             .ok_or_else(|| "Firecracker ended right after opening its API socket".to_string())?;
         self.exit = Some(watched(&pin(pid)?)?);
-        self.baseline = baseline(pid);
         Ok(())
     }
 
@@ -1492,13 +1345,10 @@ impl Machine for FirecrackerBox {
         })
     }
 
-    fn out_of_memory(&mut self) -> Option<String> {
-        out_of_memory(
-            self.process.as_mut()?,
-            self.baseline.as_ref()?,
-            self.index,
-            self.memory_mib,
-        )
+    fn in_slice(&self, slice: &str) -> bool {
+        let group = format!("{slice}/{}", scope_of(self.index));
+        box_scopes(&["show", "--property=Id,ControlGroup"])
+            .is_ok_and(|listing| scopes(&listing).contains(&(self.index, group)))
     }
 
     fn console_tail(&self) -> String {
@@ -1533,7 +1383,6 @@ impl Machine for FirecrackerBox {
         })
     }
 
-    /// SAFETY: `shutdown` takes the guest socket, which `guest` keeps open for the call, and no pointer.
     async fn reconnect(&mut self, guest: &mut VsockGuest) -> Result<(), String> {
         if unsafe { libc::shutdown(guest.stream.as_raw_fd(), libc::SHUT_RDWR) } < 0 {
             return Err(format!(

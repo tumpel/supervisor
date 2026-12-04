@@ -10,8 +10,8 @@ use tumpel_api::types::{
 };
 
 use super::{
-    empty_state, hello_bytes, Ask, Backoff, ChannelError, Event, HeldIds, HostChannel, Key, Outgoing, Phase, Port,
-    RateBackoff, RateLimit, Signer, Store, Usage, TURN_LINES_WAIT,
+    empty_state, hello_bytes, Ask, Backoff, ChannelError, Event, HeldIds, HostChannel, Key, Phase, Port, RateBackoff,
+    RateLimit, Signer, Store, Usage, TURN_LINES_WAIT,
 };
 
 #[derive(Default)]
@@ -1755,101 +1755,4 @@ async fn unfamiliar_setup_values_leave_known_setup_work_available() {
         assert_eq!(channel.state().received.0, 2);
         assert_eq!(*logs.0.lock().expect("logs"), [super::UPDATE_REQUIRED]);
     }
-}
-
-fn killed(turn: &str) -> tumpel_api::types::ChannelTurnFailed {
-    serde_json::from_value(json!({
-        "type": "TurnFailed",
-        "turnId": turn,
-        "reason": "HarnessExited",
-        "detail": "the slice counted 1 OOM kill",
-        "failedAt": "2026-12-04T10:00:00Z"
-    }))
-    .expect("turn failure")
-}
-
-fn reasons(wire: &mut Wire) -> Vec<(Value, Value)> {
-    wire.sent()
-        .iter()
-        .map(|frame| (frame["seq"].clone(), frame["message"]["reason"].clone()))
-        .collect()
-}
-
-#[test]
-fn a_42_connection_sends_the_fallback_and_a_43_connection_sends_host_out_of_memory_and_resends_it_unchanged() {
-    let disk = Disk::default();
-    let mut channel = channel(&disk, &Recorder::default());
-    let mut wire = Wire::default();
-
-    open_at(&mut channel, &mut wire, 42);
-    channel
-        .send(Outgoing::OutOfMemory(killed("turn-1")), &mut wire)
-        .expect("send");
-    assert_eq!(reasons(&mut wire), [(json!(1), json!("HarnessExited"))]);
-
-    channel.disconnect();
-    open_at(&mut channel, &mut wire, 43);
-    channel
-        .send(Outgoing::OutOfMemory(killed("turn-2")), &mut wire)
-        .expect("send");
-    assert_eq!(
-        reasons(&mut wire),
-        [(json!(1), json!("HarnessExited")), (json!(2), json!("HostOutOfMemory"))]
-    );
-
-    channel.disconnect();
-    open_at(&mut channel, &mut wire, 42);
-    assert_eq!(
-        reasons(&mut wire),
-        [(json!(1), json!("HarnessExited")), (json!(2), json!("HostOutOfMemory"))]
-    );
-    let saved = disk.0.borrow().clone().expect("saved state");
-    let saved: Vec<Value> = saved
-        .unacked
-        .iter()
-        .map(|frame| frame.message["reason"].clone())
-        .collect();
-    assert_eq!(saved, [json!("HarnessExited"), json!("HostOutOfMemory")]);
-}
-
-#[test]
-fn a_frame_first_sent_after_a_reconnect_from_43_to_42_goes_out_with_the_fallback_and_keeps_it() {
-    let disk = Disk::default();
-    let mut channel = channel(&disk, &Recorder::default());
-    let mut wire = Wire::default();
-    open_at(&mut channel, &mut wire, 43);
-    channel.disconnect();
-
-    channel
-        .send(Outgoing::OutOfMemory(killed("turn-1")), &mut wire)
-        .expect("send while closed");
-    assert_eq!(reasons(&mut wire), []);
-
-    open_at(&mut channel, &mut wire, 42);
-    assert_eq!(reasons(&mut wire), [(json!(1), json!("HarnessExited"))]);
-
-    channel.disconnect();
-    open_at(&mut channel, &mut wire, 43);
-    assert_eq!(reasons(&mut wire), [(json!(1), json!("HarnessExited"))]);
-}
-
-#[test]
-fn a_restart_before_the_first_send_resends_the_fallback_on_a_43_connection() {
-    let disk = Disk::default();
-    let mut channel = channel(&disk, &Recorder::default());
-    let mut wire = Wire::default();
-    channel
-        .send(Outgoing::OutOfMemory(killed("turn-1")), &mut wire)
-        .expect("send while closed");
-
-    let saved = disk.0.borrow().clone().expect("saved state");
-    let mut channel = HostChannel::new(
-        saved,
-        disk.clone(),
-        Recorder::default(),
-        "host-1".try_into().expect("host id"),
-        "0.1.0".to_string(),
-    );
-    open_at(&mut channel, &mut wire, 43);
-    assert_eq!(reasons(&mut wire), [(json!(1), json!("HarnessExited"))]);
 }

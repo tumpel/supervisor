@@ -34,7 +34,7 @@ use tumpel_api::types::{
     SupervisorHandoverTurnError, SupervisorHandoverTurnKind, SupervisorHandoverWarm, SupervisorHandoverWarmKind,
     TurnFailureReason,
 };
-use tumpel_channel::{Ask, Key, Outgoing};
+use tumpel_channel::{Ask, Key};
 
 use crate::boot::{self, Boot, BootOrder, Caches, Hold, Holds};
 use crate::bounded::{bounded, reported};
@@ -152,7 +152,7 @@ pub trait Machine: Send + 'static {
     fn record(&self) -> Result<SupervisorHandoverMachine, String>;
     fn reconnect(&mut self, guest: &mut Self::Guest) -> impl Future<Output = Result<(), String>> + Send;
     fn exit(&self) -> Self::Exit;
-    fn out_of_memory(&mut self) -> Option<String>;
+    fn in_slice(&self, slice: &str) -> bool;
 }
 
 pub struct Stopped {
@@ -536,6 +536,7 @@ impl Standing {
 
 enum Outcome<M: Machine> {
     Kept(LiveBox<M>),
+    SnapshotFailed(LiveBox<M>),
     Parked(LiveBox<M>, Box<Parked>),
     Gone(Tap, Result<(), String>),
 }
@@ -595,8 +596,8 @@ struct Parked {
 }
 
 enum Running {
-    Turn(EntityId),
-    Snapshot,
+    Turn(EntityId, EntityId),
+    Snapshot(EntityId),
 }
 
 fn milliseconds(duration: Duration) -> i64 {
@@ -669,10 +670,21 @@ impl<M: Machine> Slot<M> {
         self.live.take()
     }
 
+    fn box_id(&self) -> Option<&EntityId> {
+        self.live.as_ref().map(|live| &live.box_id).or(match &self.task {
+            Some((Running::Turn(_, box_id) | Running::Snapshot(box_id), _)) => Some(box_id),
+            None => None,
+        })
+    }
+
+    fn settling(&self) -> bool {
+        self.busy || matches!(self.snapshot, Some(Awaited::Pending(_)))
+    }
+
     fn turns(&self) -> Vec<EntityId> {
         let running = self.task.iter().filter_map(|(running, _)| match running {
-            Running::Turn(turn_id) => Some(turn_id.clone()),
-            Running::Snapshot => None,
+            Running::Turn(turn_id, _) => Some(turn_id.clone()),
+            Running::Snapshot(_) => None,
         });
         let queued = self.queue.iter().filter_map(|command| match command {
             Command::Turn(turn) => Some(turn.turn_id.clone()),
@@ -718,7 +730,6 @@ impl<M: Machine> Default for Slot<M> {
 #[derive(Clone)]
 enum Report {
     Turn(TurnFailureReason),
-    Exited(TurnFailureReason),
     Clone(RepositoryCloneFailureCause),
 }
 
@@ -744,20 +755,20 @@ pub fn instant_at(at: DateTime<FixedOffset>) -> Instant {
     Instant::now() + (at - now()).to_std().unwrap_or(Duration::ZERO)
 }
 
-fn emit(out: &UnboundedSender<Outgoing>, message: impl Into<ChannelHostMessage>) {
+fn emit(out: &UnboundedSender<ChannelHostMessage>, message: impl Into<ChannelHostMessage>) {
     let message = message.into();
     telemetry::ended(&message);
     send_out(out, message);
 }
 
-fn send_out(out: &UnboundedSender<Outgoing>, outgoing: impl Into<Outgoing>) {
-    if out.send(outgoing.into()).is_err() {
+fn send_out(out: &UnboundedSender<ChannelHostMessage>, outgoing: ChannelHostMessage) {
+    if out.send(outgoing).is_err() {
         eprintln!("tumpel-supervisor: the channel stopped taking box messages; the supervisor is shutting down");
     }
 }
 
 pub(crate) fn turn_failed(
-    out: &UnboundedSender<Outgoing>,
+    out: &UnboundedSender<ChannelHostMessage>,
     turn_id: &EntityId,
     reason: TurnFailureReason,
     detail: impl AsRef<str>,
@@ -775,31 +786,9 @@ pub(crate) fn turn_failed(
     );
 }
 
-fn failed_by_exit(
-    out: &UnboundedSender<Outgoing>,
-    turn_id: &EntityId,
-    reason: TurnFailureReason,
-    detail: &str,
-    out_of_memory: Option<String>,
-) {
-    let Some(figures) = out_of_memory else {
-        return turn_failed(out, turn_id, reason, detail);
-    };
-    let failed = ChannelTurnFailed {
-        credential_file: None,
-        detail: reported("the turn failure detail", &format!("{figures}. {detail}")),
-        failed_at: now(),
-        reason,
-        turn_id: turn_id.clone(),
-        type_: ChannelTurnFailedType::TurnFailed,
-    };
-    telemetry::ended(&ChannelHostMessage::TurnFailed(failed.clone()));
-    send_out(out, Outgoing::OutOfMemory(failed));
-}
-
-fn report_failure(out: &UnboundedSender<Outgoing>, turn_id: &EntityId, report: Report, detail: String) {
+fn report_failure(out: &UnboundedSender<ChannelHostMessage>, turn_id: &EntityId, report: Report, detail: String) {
     match report {
-        Report::Turn(reason) | Report::Exited(reason) => turn_failed(out, turn_id, reason, detail),
+        Report::Turn(reason) => turn_failed(out, turn_id, reason, detail),
         Report::Clone(cause) => emit(
             out,
             ChannelTurnRepositoryCloneFailed {
@@ -919,7 +908,7 @@ fn gone_order<M: Machine>(live: &LiveBox<M>) -> TeardownOrder {
     }
 }
 
-fn box_gone(out: &UnboundedSender<Outgoing>, order: TeardownOrder) {
+fn box_gone(out: &UnboundedSender<ChannelHostMessage>, order: TeardownOrder) {
     emit(
         out,
         ChannelBoxGone {
@@ -1046,7 +1035,7 @@ struct Runner<V: Vmm, S: Store> {
     vmm: Arc<V>,
     store: Arc<S>,
     settings: Settings,
-    out: UnboundedSender<Outgoing>,
+    out: UnboundedSender<ChannelHostMessage>,
     answers: Answers,
     fetching: Arc<Mutex<()>>,
     layers: LayerCache,
@@ -1190,14 +1179,12 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             },
         };
         let gone = gone_order(&live);
-        let out_of_memory = live.machine.out_of_memory();
         let (tap, tail, stopped) = stop_box(&self.standing, live, BoxEnd::ResumeFailed).await;
-        failed_by_exit(
+        turn_failed(
             &self.out,
             &turn.turn_id,
             TurnFailureReason::BoxBootFailed,
-            &format!("{failed}. Console: {tail}"),
-            out_of_memory,
+            format!("{failed}. Console: {tail}"),
         );
         box_gone(&self.out, gone);
         Outcome::Gone(tap, stopped)
@@ -1311,14 +1298,12 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             ),
         };
         let tail = machine.console_tail();
-        let out_of_memory = machine.out_of_memory();
         let stopped = end_box(machine, tap.index(), &turn.session_id, &turn.box_id, BoxEnd::BootFailed).await;
-        failed_by_exit(
+        turn_failed(
             &self.out,
             &turn.turn_id,
             TurnFailureReason::BoxBootFailed,
-            &format!("{failed}. Console: {tail}"),
-            out_of_memory,
+            format!("{failed}. Console: {tail}"),
         );
         Outcome::Gone(tap, stopped)
     }
@@ -1925,15 +1910,8 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         };
         self.cancels.forget(turn_id);
         live.dirty = true;
-        let out_of_memory = match &result {
-            Err(Failure {
-                report: Report::Exited(_),
-                ..
-            }) => live.machine.out_of_memory(),
-            _ => None,
-        };
         let result = result.map_err(|failure| match failure.report {
-            Report::Turn(_) | Report::Exited(_) => Failure {
+            Report::Turn(_) => Failure {
                 detail: format!(
                     "{} {}",
                     failure.detail,
@@ -1972,13 +1950,6 @@ impl<V: Vmm, S: Store> Runner<V, S> {
                     type_: ChannelTurnFailedType::TurnFailed,
                 },
             ),
-            (
-                Err(Failure {
-                    report: Report::Exited(reason),
-                    detail,
-                }),
-                _,
-            ) => failed_by_exit(&self.out, turn_id, reason, &detail, out_of_memory),
             (Err(failure), _) => report_failure(&self.out, turn_id, failure.report, failure.detail),
         }
         self.recover(live).await
@@ -2128,10 +2099,10 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             match received {
                 Ok(GuestMessage::Unrecognised(_)) => tumpel_channel::update_required(),
                 Err(error) => {
-                    return Followed::Ended(Err(Failure {
-                        report: Report::Exited(TurnFailureReason::HarnessExited),
-                        detail: format!("the guest connection dropped mid-turn: {error}."),
-                    }))
+                    return Followed::Ended(Err(Failure::turn(
+                        TurnFailureReason::HarnessExited,
+                        format!("the guest connection dropped mid-turn: {error}."),
+                    )))
                 }
                 Ok(GuestMessage::TurnRepositoryReady(ready))
                     if ready.turn_id == *turn_id && !state.repository_ready =>
@@ -2185,7 +2156,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         let drive = live.machine.drive();
         let stored = self.store_snapshot(drive, &live.base, order).await;
         self.cancels.forget(&order.snapshot_id);
-        let outgoing = match stored {
+        let (outgoing, outcome): (ChannelHostMessage, fn(_) -> _) = match stored {
             Ok(None) => return Outcome::Kept(live),
             Ok(Some((uploaded_bytes, chunk_count, base))) => {
                 live.base = Arc::new(base);
@@ -2195,7 +2166,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
                     type_: ChannelSnapshotDoneType::SnapshotDone,
                     uploaded_bytes,
                 };
-                done.into()
+                (done.into(), Outcome::Kept)
             }
             Err((reason, detail)) => {
                 let failed = ChannelSnapshotFailed {
@@ -2205,12 +2176,12 @@ impl<V: Vmm, S: Store> Runner<V, S> {
                     snapshot_id: order.snapshot_id.clone(),
                     type_: ChannelSnapshotFailedType::SnapshotFailed,
                 };
-                failed.into()
+                (failed.into(), Outcome::SnapshotFailed)
             }
         };
         telemetry::ended(&outgoing);
         send_out(&self.out, outgoing);
-        Outcome::Kept(live)
+        outcome(live)
     }
 
     async fn store_snapshot(
@@ -2462,6 +2433,7 @@ pub enum Input {
     SnapshotAccepted(EntityId),
     SnapshotFailed(EntityId),
     SnapshotNotStored(EntityId),
+    AnswersLost,
     Welcomed(u16),
 }
 
@@ -2542,7 +2514,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         store: S,
         settings: Settings,
         pool: TapPool,
-        out: UnboundedSender<Outgoing>,
+        out: UnboundedSender<ChannelHostMessage>,
         standing: PathBuf,
     ) -> Self {
         let (events, finished) = unbounded_channel();
@@ -2698,6 +2670,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                     Some(Input::SnapshotAccepted(snapshot_id)) => self.snapshot_accepted(&snapshot_id).await?,
                     Some(Input::SnapshotFailed(snapshot_id)) => self.snapshot_failed(&snapshot_id)?,
                     Some(Input::SnapshotNotStored(snapshot_id)) => self.snapshot_not_stored(&snapshot_id)?,
+                    Some(Input::AnswersLost) => self.answers_lost()?,
                     Some(Input::Welcomed(protocol)) => self.welcomed(protocol).await?,
                     None => break,
                 },
@@ -2802,7 +2775,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
     }
 
     fn settle_handover(&mut self) -> Result<(), String> {
-        if self.handing.is_none() || !self.setups.is_empty() || self.slots.values().any(|slot| slot.busy) {
+        if self.handing.is_none() || !self.setups.is_empty() || self.slots.values().any(Slot::settling) {
             return Ok(());
         }
         self.finish_handover()
@@ -2819,12 +2792,12 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             self.setups.remove(&claude_setup_id);
             self.free_disk(&claude_setup_id)?;
         }
-        let busy = self.slots.values().filter(|slot| slot.busy).count();
+        let busy = self.slots.values().filter(|slot| slot.settling()).count();
         if busy == 0 {
             return self.finish_handover();
         }
         eprintln!(
-            "tumpel-supervisor: HandoverTimedOut: {busy} boxes are still booting or snapshotting {} s into the handover; this supervisor keeps them running and hands every box over once each reaches a point it can be handed over",
+            "tumpel-supervisor: HandoverTimedOut: {busy} boxes are still booting, snapshotting or waiting for the control plane to accept a snapshot {} s into the handover; this supervisor keeps them running and hands every box over once each reaches a point it can be handed over",
             self.handover_report_interval().as_secs()
         );
         let timer = self.handover_timer();
@@ -2845,8 +2818,8 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                     task.abort();
                     let _ = task.await;
                     match running {
-                        Running::Turn(turn_id) => Some(turn_id),
-                        Running::Snapshot => None,
+                        Running::Turn(turn_id, _) => Some(turn_id),
+                        Running::Snapshot(_) => None,
                     }
                 }
                 (None, Some(parked)) => Some(parked.turn_id),
@@ -3006,7 +2979,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         };
         slot.busy = true;
         let runner = self.runner.clone();
-        let running = Running::Turn(parked.turn_id.clone());
+        let running = Running::Turn(parked.turn_id.clone(), live.box_id.clone());
         self.spawn(session, Work::Turn, running, async move {
             runner.resume_turn(live, parked).await
         });
@@ -3052,7 +3025,13 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             }
         };
         match self.runner.vmm.reattach(&handed.session_id, &tap, &handed.machine) {
-            Ok((machine, guest)) => Ok((machine, guest, tap)),
+            Ok((machine, guest)) => {
+                let inside = self.pool.slice().is_some_and(|slice| machine.in_slice(slice));
+                if !inside {
+                    self.pool.outside_slice(&tap);
+                }
+                Ok((machine, guest, tap))
+            }
             Err(error) => {
                 self.pool.release(tap);
                 Err(error)
@@ -3128,9 +3107,12 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 let live = slot.take_live()?;
                 slot.busy = true;
                 let runner = self.runner.clone();
-                self.spawn(session, Work::Turn, Running::Turn(turn.turn_id), async move {
-                    runner.recover(live).await
-                });
+                self.spawn(
+                    session,
+                    Work::Turn,
+                    Running::Turn(turn.turn_id, live.box_id.clone()),
+                    async move { runner.recover(live).await },
+                );
             }
             (SupervisorHandoverBoxState::Turn(turn), Taken::Handed) => {
                 if turn.cancelled == Some(true) {
@@ -3159,6 +3141,15 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         }
         let session = command.session();
         let slot = self.slots.entry(session.clone()).or_default();
+        let command = match command {
+            Command::Teardown(order) | Command::Discard(order)
+                if slot.box_id().is_some_and(|box_id| box_id != &order.box_id) =>
+            {
+                box_gone(&self.runner.out, order);
+                return Ok(());
+            }
+            command => command,
+        };
         if slot.busy || slot.parked.is_some() {
             slot.queue.push_back(command);
             return self.record_queue(&session);
@@ -3311,7 +3302,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         let runner = self.runner.clone();
         telemetry::start_kind(&root, warm.is_some());
         if let Some(live) = warm {
-            let running = Running::Turn(turn.turn_id.clone());
+            let running = Running::Turn(turn.turn_id.clone(), turn.box_id.clone());
             self.spawn(
                 session,
                 Work::Turn,
@@ -3374,7 +3365,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             }
         };
         self.slots.entry(session.clone()).or_default().busy = true;
-        let running = Running::Turn(turn.turn_id.clone());
+        let running = Running::Turn(turn.turn_id.clone(), turn.box_id.clone());
         self.spawn(
             session,
             Work::Turn,
@@ -3435,7 +3426,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             return;
         };
         let runner = self.runner.clone();
-        let running = Running::Snapshot;
+        let running = Running::Snapshot(live.box_id.clone());
         self.spawn(session, Work::Snapshot, running, async move {
             runner.snapshot(live, &order).await
         });
@@ -3649,6 +3640,9 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         slot.busy = false;
         slot.task = None;
         let mut freed = None;
+        if matches!(outcome, Outcome::SnapshotFailed(_)) {
+            slot.snapshot = None;
+        }
         match outcome {
             Outcome::Parked(live, parked) => {
                 slot.live = Some(live);
@@ -3656,7 +3650,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 self.watch_exit(&session);
                 return Ok(());
             }
-            Outcome::Kept(live) => {
+            Outcome::Kept(live) | Outcome::SnapshotFailed(live) => {
                 if matches!(work, Work::Turn) {
                     slot.paused = true;
                     slot.idle_end = Some(Instant::now() + live.idle);
@@ -3717,16 +3711,14 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         };
         if let Some(parked) = slot.parked.take() {
             self.runner.cancels.forget(&parked.turn_id);
-            let out_of_memory = slot.live.as_mut().and_then(|live| live.machine.out_of_memory());
-            failed_by_exit(
+            turn_failed(
                 &self.runner.out,
                 &parked.turn_id,
                 TurnFailureReason::HarnessExited,
-                &format!(
+                format!(
                     "the Firecracker process of box {} ended during turn {}, so the turn ended; send the turn again",
                     *box_id, *parked.turn_id
                 ),
-                out_of_memory,
             );
         }
         self.box_gone(TeardownOrder {
@@ -3743,7 +3735,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 return None;
             }
             slot.snapshot = None;
-            Some(matches!(slot.task, Some((Running::Snapshot, _))))
+            Some(matches!(slot.task, Some((Running::Snapshot(_), _))))
         });
         if running == Some(true) {
             self.runner.cancels.cancel(snapshot_id.clone());
@@ -3768,7 +3760,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         }
         slot.not_stored = true;
         slot.snapshots.retain(|taken| taken != snapshot_id);
-        if let (Some(Awaited::Pending(running)), Some((Running::Snapshot, _))) = (&slot.snapshot, &slot.task) {
+        if let (Some(Awaited::Pending(running)), Some((Running::Snapshot(_), _))) = (&slot.snapshot, &slot.task) {
             self.runner.cancels.cancel(running.clone());
             let detail = format!(
                 "snapshot {} was built on snapshot {}, which the control plane did not store, so it was stopped; the next snapshot starts from an empty base",
@@ -3788,6 +3780,21 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             slot.snapshot = None;
         }
         drop_base(slot, &self.runner.standing)
+    }
+
+    fn answers_lost(&mut self) -> Result<(), String> {
+        let pending: Vec<EntityId> = self
+            .slots
+            .values()
+            .filter_map(|slot| match &slot.snapshot {
+                Some(Awaited::Pending(snapshot_id)) => Some(snapshot_id.clone()),
+                _ => None,
+            })
+            .collect();
+        for snapshot_id in pending {
+            self.snapshot_failed(&snapshot_id)?;
+        }
+        Ok(())
     }
 
     async fn snapshot_accepted(&mut self, snapshot_id: &EntityId) -> Result<(), String> {
@@ -3866,4 +3873,4 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
