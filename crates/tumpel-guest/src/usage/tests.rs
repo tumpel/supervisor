@@ -210,7 +210,10 @@ fn claude_rejects_an_unreadable_event_and_keeps_only_the_first_fixed_diagnostic(
             r#"{{"type":"rate_limit_event","rate_limit_info":{{{windows}}}}}"#
         ));
         spend.read(r#"{"type":"rate_limit_event","rate_limit_info":{}}"#);
-        assert!(spend.quota_metrics().expect("quota metrics").is_empty());
+        assert_eq!(
+            spend.quota_metrics().expect("quota metrics"),
+            [] as [tumpel_api::types::GuestMetric; 0]
+        );
         assert_eq!(
             spend.warning(),
             Some(format!("rate_limit_event field {expected} to report Claude plan quota").as_str())
