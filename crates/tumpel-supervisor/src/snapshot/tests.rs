@@ -9,9 +9,9 @@ use tar::Archive;
 
 use super::cache::sha256;
 use super::{
-    assemble, cut, decode, decode_layout, decode_root, draft_digests, encode, fetches, fresh, lacking, pack_parts,
-    stage, stage_stream, unpack, write_restore, write_stream, Base, Born, ChunkCache, Entry, Ext4Upper, Found, Kind,
-    Manifest, Places, Scan, Span, Staged, Stored, Upper,
+    assemble, cut, cut_stream, decode, decode_layout, decode_root, draft_digests, encode, fetches, fresh, lacking,
+    pack_parts, stage, stage_stream, unpack, write_restore, write_stream, Base, Born, ChunkCache, Entry, Ext4Upper,
+    Found, Kind, Manifest, Places, Scan, Span, Staged, Stored, Upper,
 };
 
 pub(super) fn sbin(tool: &str) -> PathBuf {
@@ -475,13 +475,14 @@ fn a_staged_stream_of_small_files_cuts_about_one_chunk_a_mib_and_restores_the_sa
     assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
     let first = host("stream-first");
 
-    let staged = stage_stream(&Ext4Upper::load(&drive).expect("load"), &first.cache, &first.packs).expect("stage");
+    let digests = cut_stream(&Ext4Upper::load(&drive).expect("load"), &first.cache).expect("cut");
+    let staged = stage_stream(&digests, Places::new(), Places::new(), &first.cache, &first.packs).expect("stage");
 
     let bytes: u64 = staged.chunks.iter().map(|place| u64::from(place.length)).sum();
-    let mib = bytes / (1024 * 1024);
     let chunks = staged.chunks.len() as u64;
+    let mib = 1024 * 1024;
     assert!(
-        mib > 50 && chunks * 10 >= mib * 8 && chunks * 10 <= mib * 12,
+        bytes > 50 * mib && chunks * 10 * mib >= bytes * 8 && chunks * 10 * mib <= bytes * 12,
         "{chunks} chunks for {bytes} bytes"
     );
     assert!(staged.packs.iter().all(|pack| pack.size <= 16 * 1024 * 1024));
@@ -510,6 +511,7 @@ fn a_staged_stream_of_small_files_cuts_about_one_chunk_a_mib_and_restores_the_sa
         }
     };
     let root_places = decode_root(&std::fs::read(&staged.root).expect("root")).expect("root json");
+    assert_eq!(root_places, staged.root_places);
     fetch_all(&root_places);
     let super::Layout::Stream(listed) =
         decode_layout(&assemble(&root_places, &second.cache).expect("assemble")).expect("layout")

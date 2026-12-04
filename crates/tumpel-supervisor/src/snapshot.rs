@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use ext4_view::{Ext4, FileType};
-use fastcdc::v2020::{FastCDC, Normalization, StreamCDC};
+use fastcdc::v2020::{Normalization, StreamCDC};
 use ring::digest::{Context, SHA256};
 use tar::{Builder, EntryType, Header};
 use tumpel_api::types::{
@@ -357,6 +357,18 @@ fn placed(places: &mut Places, packs: &[PackFile]) {
     }
 }
 
+fn placements(digests: &[String], places: &Places, what: &str) -> Result<Vec<Place>, String> {
+    digests
+        .iter()
+        .map(|digest| {
+            places
+                .get(digest)
+                .cloned()
+                .ok_or_else(|| format!("{what} chunk {digest} lies in no pack"))
+        })
+        .collect()
+}
+
 fn write_root(
     manifest: &[u8],
     places: &mut Places,
@@ -369,61 +381,46 @@ fn write_root(
     let written = packs.len();
     pack(&fresh(digests.iter(), places), cache, dir, packs, pack_bytes)?;
     placed(places, &packs[written..]);
-    let root = digests
-        .iter()
-        .map(|digest| {
-            places
-                .get(digest)
-                .cloned()
-                .ok_or_else(|| format!("manifest chunk {digest} lies in no pack"))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let root = placements(&digests, places, "manifest")?;
     let root_file = dir.join("root.json");
     std::fs::write(&root_file, encode_root(&root)?)
         .map_err(|error| format!("writing {}: {error}", root_file.display()))?;
     Ok((root, root_file))
 }
 
-struct StreamCutter<'a> {
-    cache: &'a ChunkCache,
-    pending: Vec<u8>,
-    digests: Vec<String>,
-}
-
-impl StreamCutter<'_> {
-    fn cut(&mut self, leave: usize) -> std::io::Result<()> {
-        let mut start = 0;
-        while self.pending.len() - start > leave {
-            let rest = &self.pending[start..];
-            let (_, end) = FastCDC::with_level(
-                rest,
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "snapshots switch to the stream once every host restores it")
+)]
+pub fn cut_stream(upper: &dyn Upper, cache: &ChunkCache) -> Result<Vec<String>, String> {
+    let scan = upper.scan()?;
+    let (reader, writer) =
+        std::io::pipe().map_err(|error| format!("opening a pipe for the snapshot stream: {error}"))?;
+    std::thread::scope(|scope| {
+        let cutter = scope.spawn(move || {
+            StreamCDC::with_level(
+                reader,
                 STREAM_MIN_CHUNK_BYTES,
                 STREAM_AVERAGE_CHUNK_BYTES,
                 STREAM_MAX_CHUNK_BYTES,
                 Normalization::Level3,
             )
-            .cut(0, rest.len());
-            self.digests
-                .push(self.cache.put(&rest[..end]).map_err(std::io::Error::other)?);
-            start += end;
-        }
-        self.pending.drain(..start);
-        Ok(())
-    }
-}
-
-impl Write for StreamCutter<'_> {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.pending.extend_from_slice(bytes);
-        if self.pending.len() >= 2 * STREAM_MAX_CHUNK_BYTES {
-            self.cut(STREAM_MAX_CHUNK_BYTES)?;
-        }
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
+            .map(|chunk| {
+                chunk
+                    .map_err(|error| format!("cutting the snapshot stream: {error}"))
+                    .and_then(|chunk| cache.put(&chunk.data))
+            })
+            .collect::<Result<Vec<_>, _>>()
+        });
+        let written = write_archive(
+            scan.iter().map(|(path, found)| (path.as_slice(), &found.entry, ())),
+            |path, _, ()| upper.open(path),
+            writer,
+            &AtomicBool::new(false),
+        );
+        let digests = cutter.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
+        written.map(|()| digests)
+    })
 }
 
 fn unhex(digest: &str) -> Result<Vec<u8>, String> {
@@ -468,6 +465,7 @@ fn encode_chunk_list(chunks: &[Place]) -> Result<Vec<u8>, String> {
 )]
 pub struct StagedStream {
     pub chunks: Vec<Place>,
+    pub root_places: Vec<Place>,
     pub packs: Vec<PackFile>,
     pub root: PathBuf,
 }
@@ -476,46 +474,20 @@ pub struct StagedStream {
     not(test),
     expect(dead_code, reason = "snapshots switch to the stream once every host restores it")
 )]
-pub fn stage_stream(upper: &dyn Upper, cache: &ChunkCache, dir: &Path) -> Result<StagedStream, String> {
-    let mut builder = Builder::new(StreamCutter {
-        cache,
-        pending: Vec::new(),
-        digests: Vec::new(),
-    });
-    for (path, found) in upper.scan()? {
-        let mut content: Box<dyn Read> = match found.entry.kind {
-            Kind::File { .. } => upper.open(&path)?,
-            _ => Box::new(std::io::empty()),
-        };
-        append(&mut builder, &path, &found.entry, &mut content)?;
-    }
-    let mut cutter = builder
-        .into_inner()
-        .map_err(|error| format!("finishing the snapshot stream: {error}"))?;
-    cutter
-        .cut(0)
-        .map_err(|error| format!("cutting the snapshot stream: {error}"))?;
+pub fn stage_stream(
+    digests: &[String],
+    known: Places,
+    held: Places,
+    cache: &ChunkCache,
+    dir: &Path,
+) -> Result<StagedStream, String> {
+    let mut places = known;
+    places.extend(held);
     let mut packs = Vec::new();
-    pack(
-        &fresh(cutter.digests.iter(), &Places::new()),
-        cache,
-        dir,
-        &mut packs,
-        STREAM_PACK_BYTES,
-    )?;
-    let mut places = Places::new();
+    pack(&fresh(digests, &places), cache, dir, &mut packs, STREAM_PACK_BYTES)?;
     placed(&mut places, &packs);
-    let chunks = cutter
-        .digests
-        .iter()
-        .map(|digest| {
-            places
-                .get(digest)
-                .cloned()
-                .ok_or_else(|| format!("stream chunk {digest} lies in no pack"))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let (_, root) = write_root(
+    let chunks = placements(digests, &places, "stream")?;
+    let (root_places, root) = write_root(
         &encode_chunk_list(&chunks)?,
         &mut places,
         cache,
@@ -523,7 +495,12 @@ pub fn stage_stream(upper: &dyn Upper, cache: &ChunkCache, dir: &Path) -> Result
         &mut packs,
         STREAM_PACK_BYTES,
     )?;
-    Ok(StagedStream { chunks, packs, root })
+    Ok(StagedStream {
+        chunks,
+        root_places,
+        packs,
+        root,
+    })
 }
 
 pub fn stage(
@@ -1151,27 +1128,43 @@ fn reassembled<'a>(
 
 pub const CANCELLED: &str = "the restore was cancelled";
 
+fn write_archive<'a, 'r, S, W: Write>(
+    entries: impl IntoIterator<Item = (&'a [u8], &'a Entry, S)>,
+    mut open: impl FnMut(&[u8], u64, S) -> Result<Box<dyn Read + 'r>, String>,
+    out: W,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    let mut builder = Builder::new(out);
+    for (path, entry, source) in entries {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(CANCELLED.to_string());
+        }
+        let mut content = match entry.kind {
+            Kind::File { size } => open(path, size, source)?,
+            _ => Box::new(std::io::empty()),
+        };
+        append(&mut builder, path, entry, &mut content)?;
+    }
+    builder
+        .into_inner()
+        .and_then(|mut out| out.flush())
+        .map_err(|error| format!("finishing the archive: {error}"))
+}
+
 pub fn write_restore<W: Write>(
     manifest: &Manifest,
     cache: &ChunkCache,
     out: W,
     cancel: &AtomicBool,
 ) -> Result<(), String> {
-    let mut builder = Builder::new(out);
-    for (path, stored) in manifest {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(CANCELLED.to_string());
-        }
-        let mut content: Box<dyn Read> = match stored.entry.kind {
-            Kind::File { size } => Box::new(reassembled(path, size, &stored.chunks, cache, cancel)?),
-            _ => Box::new(std::io::empty()),
-        };
-        append(&mut builder, path, &stored.entry, &mut content)?;
-    }
-    builder
-        .into_inner()
-        .and_then(|mut out| out.flush())
-        .map_err(|error| format!("finishing the restore archive: {error}"))
+    write_archive(
+        manifest
+            .iter()
+            .map(|(path, stored)| (path.as_slice(), &stored.entry, stored.chunks.as_slice())),
+        |path, size, chunks| Ok(Box::new(reassembled(path, size, chunks, cache, cancel)?)),
+        out,
+        cancel,
+    )
 }
 
 pub fn write_stream<W: Write>(
