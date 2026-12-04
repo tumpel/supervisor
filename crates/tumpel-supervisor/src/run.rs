@@ -1411,9 +1411,11 @@ mod tests {
             socket.send(Message::text(welcome.to_string())).await.expect("welcome");
             settle_started.await.expect("the settle starts");
             socket.send(refusal()).await.expect("refusal");
+            while let Some(Ok(_)) = socket.next().await {}
             for _ in ChannelProtocol::OLDEST..ChannelProtocol::VERSION {
                 let mut socket = greeted(&listener).await;
                 socket.send(refusal()).await.expect("refusal");
+                while let Some(Ok(_)) = socket.next().await {}
             }
             refused.send(()).expect("the box runner waits for the refusals");
         };
@@ -1427,7 +1429,6 @@ mod tests {
             };
             settling.send(()).expect("the control plane waits for the settle");
             all_refused.await.expect("the control plane refuses every protocol");
-            tokio::time::sleep(Duration::from_millis(500)).await;
             let handover = SupervisorHandover {
                 boxes: Vec::new(),
                 handed_at: chrono::Utc::now().fixed_offset(),
