@@ -653,7 +653,7 @@ pub async fn install(enrolment: Option<Enrolment>) -> Result<()> {
         );
     }
     let account = account()?;
-    firecracker::memory_delegated(&dir::cgroup_root(), account.uid).map_err(|error| anyhow!(error))?;
+    firecracker::memory_delegated(account.uid).map_err(|error| anyhow!(error))?;
     let token_on_stdin = enrolment
         .as_ref()
         .is_some_and(|enrolment| enrolment.token_file == Path::new("-"));
