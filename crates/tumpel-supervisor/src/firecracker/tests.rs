@@ -10,7 +10,7 @@ use serde_json::json;
 use tumpel_api::types::{EntityId, GuestMessage, SupervisorHandoverMachine};
 use tumpel_guest::encode;
 
-use super::{adopt, alive, booted_memory, scope_args, take, Firecracker, Owner, Taken};
+use super::{adopt, alive, booted_memory, take, Firecracker, Owner, Taken};
 use crate::lifecycle::{Guest, Machine, Vmm};
 use crate::pool::{Disk, Size, TapPool};
 
@@ -666,22 +666,5 @@ fn a_scan_reports_the_step_that_fails_for_each_box_and_scans_the_rest() {
     assert_eq!(
         failed[4].1,
         "tumpel-box4.scope runs 2 processes, and a box scope runs its Firecracker process alone"
-    );
-}
-
-#[test]
-fn a_box_scope_starts_under_the_box_slice() {
-    assert_eq!(
-        scope_args("tumpel-box3.scope"),
-        [
-            "--user",
-            "--scope",
-            "--quiet",
-            "--collect",
-            "--slice",
-            "tumpel-boxes.slice",
-            "--unit",
-            "tumpel-box3.scope"
-        ]
     );
 }

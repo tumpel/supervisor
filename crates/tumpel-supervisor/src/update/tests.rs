@@ -365,9 +365,30 @@ fn refresh_unit_replaces_an_installed_unit_with_a_rollback_line() {
     let old = current.replacen("[Service]\n", "[Service]\nExecStartPre=/bin/sh -c 'exit 0'\n", 1);
     std::fs::write(&layout.unit, old).expect("the old unit is written");
 
-    assert_eq!(refresh_unit(&layout), Ok(true));
+    assert_eq!(refresh_unit(&layout, 27_000), Ok(true));
     assert_eq!(text(&layout.unit), current);
-    assert_eq!(refresh_unit(&layout), Ok(false));
+    assert_eq!(refresh_unit(&layout, 27_000), Ok(false));
+}
+
+#[test]
+fn refresh_unit_writes_the_box_slice_cap_once_for_a_budget() {
+    let layout = layout("box-slice");
+    let slice = layout.unit.with_file_name("tumpel-boxes.slice");
+
+    assert_eq!(refresh_unit(&layout, 27_000), Ok(true));
+    assert_eq!(text(&slice), "[Slice]\nMemoryMax=27000M\n");
+    let written = std::fs::metadata(&slice)
+        .and_then(|metadata| metadata.modified())
+        .expect("the slice is written");
+
+    assert_eq!(refresh_unit(&layout, 27_000), Ok(false));
+    assert_eq!(text(&slice), "[Slice]\nMemoryMax=27000M\n");
+    assert_eq!(
+        std::fs::metadata(&slice)
+            .and_then(|metadata| metadata.modified())
+            .expect("the slice stays"),
+        written
+    );
 }
 
 #[tokio::test]

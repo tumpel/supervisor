@@ -5,11 +5,11 @@ use std::time::{Duration, Instant};
 
 use tumpel_api::types::SupervisorHandoverMachine;
 
-use super::{Firecracker, Process};
+use super::{scope_args, Firecracker, Process};
 use crate::lifecycle::Vmm;
-use crate::pool::{Size, TapPool};
+use crate::pool::{memory_budget_mib, Size, TapPool};
 use crate::update::Layout;
-use crate::{fd_store, run};
+use crate::{fd_store, run, usage};
 
 const UNIT: &str = "tumpel-restart-test.service";
 
@@ -45,6 +45,11 @@ fn systemctl(args: &[&str]) {
         "systemctl --user {} exited with {status}",
         args.join(" ")
     );
+}
+
+#[cfg(test)]
+fn budget_mib() -> u64 {
+    memory_budget_mib(usage::memory_bytes().expect("the host's memory").get() / (1024 * 1024))
 }
 
 #[cfg(test)]
@@ -110,7 +115,9 @@ async fn exec_handed_supervisor() {
     };
     unsafe { fd_store::take_notify_socket(true) }.expect("the user manager's notify socket");
     let layout = Layout::new(data.join("tumpel-supervisor"), data.clone(), unit_path());
-    run::refresh_unit(&layout).await.expect("refresh the unit");
+    run::refresh_unit(&layout, budget_mib())
+        .await
+        .expect("refresh the unit");
     let vmm = Firecracker {
         binary: data.join("firecracker"),
         images: data.clone(),
@@ -227,5 +234,60 @@ fn a_restart_keeps_the_boxes_an_exec_handed_over_and_started_and_no_box_inherits
         cgroups[1].lines().any(|line| line.ends_with("/tumpel-box62.scope")),
         "the new box outlives the restart in its own scope: {}",
         cgroups[1]
+    );
+}
+
+#[tokio::test]
+async fn a_box_scope_runs_under_the_box_slice_capped_at_the_budget() {
+    let budget = budget_mib();
+    let data = data();
+    std::fs::create_dir_all(&data).expect("the test directory");
+    let layout = Layout::new(data.join("tumpel-supervisor"), data.clone(), unit_path());
+    run::refresh_unit(&layout, budget).await.expect("refresh the units");
+    systemctl(&["daemon-reload"]);
+    let mut sleeper = std::process::Command::new("systemd-run")
+        .args(scope_args("tumpel-slice-test.scope"))
+        .args(["--", "sleep", "60"])
+        .spawn()
+        .expect("systemd-run starts");
+    let pid = sleeper.id();
+    let started = Instant::now();
+    let cgroup = loop {
+        let cgroup = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).expect("the scope's cgroup");
+        if cgroup.lines().any(|line| line.ends_with("/tumpel-slice-test.scope")) {
+            break cgroup;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "sleep entered no scope: {cgroup}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let shown = std::process::Command::new("systemctl")
+        .args([
+            "--user",
+            "show",
+            "--property=ControlGroup",
+            "--value",
+            "tumpel-boxes.slice",
+        ])
+        .output()
+        .expect("systemctl starts");
+    let slice = String::from_utf8(shown.stdout)
+        .expect("a cgroup path")
+        .trim()
+        .to_string();
+    let memory_max = std::fs::read_to_string(format!("/sys/fs/cgroup{slice}/memory.max"));
+    sleeper.kill().expect("sleep ends");
+    sleeper.wait().expect("sleep is reaped");
+
+    assert!(!slice.is_empty(), "systemd names the slice's control group");
+    assert!(
+        cgroup.lines().any(|line| line.starts_with(&format!("0::{slice}/"))),
+        "the scope runs under {slice}: {cgroup}"
+    );
+    assert_eq!(
+        memory_max.expect("the slice's memory.max").trim(),
+        (budget * 1024 * 1024).to_string()
     );
 }

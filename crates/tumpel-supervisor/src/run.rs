@@ -31,7 +31,7 @@ use crate::boot::BootOrder;
 use crate::dir::{self, ChannelFile, CHANNEL_FILE, CONFIG_FILE, KEY_FILE, RUNTIME_FILE};
 use crate::exchange::{Answer, Answers, Cancels};
 use crate::fd_store;
-use crate::firecracker::{self, Firecracker};
+use crate::firecracker::{Firecracker, BOX_SLICE};
 use crate::guest_drive;
 use crate::lifecycle::{
     turn_failed, Abandoned, BoxTurn, Budgets, Command, IdleGate, Input, Lifecycle, Settings, SetupCommand, SetupOrder,
@@ -135,13 +135,13 @@ impl Updates {
     }
 }
 
-pub(crate) async fn refresh_unit(layout: &Layout) -> Result<(), String> {
+pub(crate) async fn refresh_unit(layout: &Layout, memory_budget_mib: u64) -> Result<(), String> {
     let failed = |detail: String| format!("Refreshing {} failed. {detail}", layout.unit.display());
-    if !update::refresh_unit(layout).map_err(failed)? {
+    if !update::refresh_unit(layout, memory_budget_mib).map_err(failed)? {
         return Ok(());
     }
     eprintln!(
-        "rewrote {} to the unit this binary installs; reloading systemd",
+        "rewrote {} or {BOX_SLICE} to the units this binary installs; reloading systemd",
         layout.unit.display()
     );
     systemctl(&["daemon-reload"]).await.map_err(failed)
@@ -798,15 +798,14 @@ pub async fn run(
     let (out, mut from_box) = unbounded_channel();
     let started = start()?;
     started.layout.clear_candidate().map_err(RunFailure::Startup)?;
-    refresh_unit(&started.layout).await.map_err(RunFailure::Startup)?;
-    let unusable = |error: String| fail(SupervisorFailure::NotEnrolled, error);
-    firecracker::memory_delegated(&dir::cgroup_root(), firecracker::own_uid()).map_err(unusable)?;
     let total_mib = usage::memory_bytes()
         .map_err(|error| fail(SupervisorFailure::UsageUnreadable, format!("{error:#}")))?
         .get()
         / (1024 * 1024);
     let pool = TapPool::new(memory_budget_mib(total_mib), started.box_size);
-    firecracker::cap_boxes(pool.budget_mib()).map_err(unusable)?;
+    refresh_unit(&started.layout, pool.budget_mib())
+        .await
+        .map_err(RunFailure::Startup)?;
     let taken = taken(&started.layout, &out, handed, received)?;
     let dir = dir::supervisor_dir();
     guest_drive::write(Path::new(&*started.runtime.image_cache_dir))

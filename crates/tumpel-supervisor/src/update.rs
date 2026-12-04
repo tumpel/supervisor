@@ -27,6 +27,7 @@ use tumpel_guest::setup_output::{redacted, strip_ansi};
 
 use crate::bounded::reported;
 use crate::dir;
+use crate::firecracker::BOX_SLICE;
 use crate::install::supervisor_unit_text;
 use crate::report::CHANNEL_PROTOCOL_LINE;
 use crate::snapshot::hex;
@@ -762,24 +763,27 @@ pub fn forget_handover(layout: &Layout) -> Result<(), String> {
     remove(&layout.handover())
 }
 
-pub fn refresh_unit(layout: &Layout) -> Result<bool, String> {
-    let unit = supervisor_unit_text(&layout.binary);
-    match std::fs::read_to_string(&layout.unit) {
-        Ok(current) if current == unit => return Ok(false),
+pub fn refresh_unit(layout: &Layout, memory_budget_mib: u64) -> Result<bool, String> {
+    let unit = refresh_file(&layout.unit, &supervisor_unit_text(&layout.binary))?;
+    let slice = refresh_file(
+        &layout.unit.with_file_name(BOX_SLICE),
+        &format!("[Slice]\nMemoryMax={memory_budget_mib}M\n"),
+    )?;
+    Ok(unit || slice)
+}
+
+fn refresh_file(path: &Path, text: &str) -> Result<bool, String> {
+    match std::fs::read_to_string(path) {
+        Ok(current) if current == text => return Ok(false),
         Ok(_) => {}
         Err(error) if error.kind() == ErrorKind::NotFound => {}
-        Err(error) => return Err(format!("reading {} failed: {error}", layout.unit.display())),
+        Err(error) => return Err(format!("reading {} failed: {error}", path.display())),
     }
-    let staged = sibling(&layout.unit, ".part");
-    std::fs::write(&staged, &unit).map_err(|error| format!("writing {} failed: {error}", staged.display()))?;
+    let staged = sibling(path, ".part");
+    std::fs::write(&staged, text).map_err(|error| format!("writing {} failed: {error}", staged.display()))?;
     synced(&staged)?;
-    std::fs::rename(&staged, &layout.unit).map_err(|error| {
-        format!(
-            "moving {} to {} failed: {error}",
-            staged.display(),
-            layout.unit.display()
-        )
-    })?;
+    std::fs::rename(&staged, path)
+        .map_err(|error| format!("moving {} to {} failed: {error}", staged.display(), path.display()))?;
     Ok(true)
 }
 
