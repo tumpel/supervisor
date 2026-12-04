@@ -2367,7 +2367,9 @@ async fn a_restore_part_whose_packs_answer_403_asks_once_for_fresh_urls_and_fail
     host.turn("turn-2", "session-1", "two", vec![download]);
     let events = host.settle_until_starts("failed").await;
     assert!(
-        events.len() == 2 && events[1].starts_with(&format!("failed {}", TurnFailureReason::SnapshotUnreadable)),
+        events.len() == 2
+            && events[1].starts_with(&format!("failed {}", TurnFailureReason::SnapshotUnreadable))
+            && events[1].contains("403"),
         "{events:?}"
     );
     assert_eq!(host.store.2.lock().expect("index").restore_asks, 3);
@@ -2377,7 +2379,7 @@ async fn a_restore_part_whose_packs_answer_403_asks_once_for_fresh_urls_and_fail
         .map(|seen| seen.target.rsplit('?').next().expect("a query").to_string())
         .collect();
     assert!(
-        asks[..3] == ["ask=1", "ask=2", "ask=2"] && asks[3..].iter().all(|ask| ask == "ask=3"),
+        asks.len() > 3 && asks[..3] == ["ask=1", "ask=2", "ask=2"] && asks[3..].iter().all(|ask| ask == "ask=3"),
         "{asks:?}"
     );
 }

@@ -8,7 +8,8 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_LENGTH, RANGE};
 use reqwest::StatusCode;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+use tokio::time::Instant;
 
 pub enum TransferError {
     Transient(String),
@@ -151,13 +152,37 @@ impl HttpStore {
             .await
             .map_err(|error| TransferError::Unreadable(format!("sizing {}: {error}", file.display())))?
             .len();
+        let (progress, mut progressed) = tokio::sync::watch::channel(());
+        let chunks = futures_util::stream::try_unfold(
+            (tokio::io::BufReader::new(opened), progress),
+            |(mut reader, progress)| async move {
+                let chunk = reader.fill_buf().await?.to_vec();
+                reader.consume(chunk.len());
+                progress.send_replace(());
+                Ok::<_, std::io::Error>((!chunk.is_empty()).then_some((chunk, (reader, progress))))
+            },
+        );
         let request = self
             .uploads
             .put(url)
             .header(CONTENT_LENGTH, size)
             .headers(headers)
-            .body(reqwest::Body::from(opened));
-        let response = execute("PUT", url, request).await?;
+            .body(reqwest::Body::wrap_stream(chunks));
+        let sending = execute("PUT", url, request);
+        tokio::pin!(sending);
+        let mut idle = Instant::now() + READ_STALL;
+        let response = loop {
+            tokio::select! {
+                response = &mut sending => break response?,
+                Ok(()) = progressed.changed() => idle = Instant::now() + READ_STALL,
+                () = tokio::time::sleep_until(idle) => {
+                    return Err(TransferError::Transient(format!(
+                        "PUT {} made no progress for {READ_STALL:?}",
+                        without_query(url)
+                    )));
+                }
+            }
+        };
         let status = response.status();
         if status.is_success() {
             return Ok(());

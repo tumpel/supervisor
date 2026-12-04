@@ -48,6 +48,39 @@ async fn a_stalled_get_times_out_reading_and_the_retry_fetches_the_pack() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_put_answered_by_silence_times_out_and_the_retry_stores_the_pack() {
+    let objects = Arc::new(Mutex::new(HashMap::new()));
+    let server = ObjectServer::start(Arc::clone(&objects)).await;
+    server.fail([Fault::Stall]);
+    let file = scratch("put-stalled").join("pack");
+    std::fs::write(&file, "hello world").expect("a pack");
+    let store = HttpStore::new().expect("a client");
+    let sent = transfer::<GaveUp, _, Unrenewable>(
+        format!("{}/packs/{DIGEST}", server.base),
+        |url| {
+            let (store, file) = (&store, &file);
+            async move { store.upload_checked(&url, file, DIGEST).await }
+        },
+        None,
+    )
+    .await;
+    assert_eq!(sent.ok(), Some(2));
+    let seen = server.seen();
+    let gap = seen[1].at - seen[0].at;
+    assert!(
+        seen.len() == 2 && (Duration::from_millis(30_125)..=Duration::from_millis(30_250)).contains(&gap),
+        "{seen:?}"
+    );
+    assert_eq!(
+        objects
+            .lock()
+            .expect("objects")
+            .get(&format!("{BUCKET}/packs/{DIGEST}")),
+        Some(&b"hello world".to_vec())
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_get_that_keeps_streaming_past_half_its_deadline_finishes_on_the_first_attempt() {
     let objects = Arc::new(Mutex::new(HashMap::from([(
         format!("{BUCKET}/packs/{DIGEST}"),
