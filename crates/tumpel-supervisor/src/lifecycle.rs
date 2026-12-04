@@ -2623,6 +2623,11 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
     }
 
     #[must_use]
+    pub fn staging(&self) -> Tally {
+        self.runner.staging.clone()
+    }
+
+    #[must_use]
     pub fn answers(&self) -> Answers {
         self.runner.answers.clone()
     }
