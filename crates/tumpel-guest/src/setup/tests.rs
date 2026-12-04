@@ -147,8 +147,13 @@ fn a_rejected_code_fails_the_setup_and_stops_gemini_with_its_relaunched_child() 
     let child = std::fs::read_to_string(home.join("child")).expect("the relaunched child wrote its pid");
     let stat = format!("/proc/{}/stat", child.trim());
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while std::fs::read_to_string(&stat).is_ok_and(|stat| !stat.contains(") Z ")) {
-        assert!(std::time::Instant::now() < deadline, "the relaunched child is stopped");
+    loop {
+        match std::fs::read_to_string(&stat) {
+            Ok(stat) if stat.contains(") Z ") => break,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+            Ok(_) => assert!(std::time::Instant::now() < deadline, "the relaunched child is stopped"),
+            Err(error) => panic!("reading {stat}: {error}"),
+        }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
 }

@@ -61,6 +61,15 @@ impl Terminal {
         }
     }
 
+    fn exited_cleanly(&self) -> Result<bool, String> {
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let flags = libc::WEXITED | libc::WNOWAIT;
+        if unsafe { libc::waitid(libc::P_PID, self.child.id(), &raw mut info, flags) } != 0 {
+            return Err(last_error("waiting for the sign-in CLI to exit"));
+        }
+        Ok(info.si_code == libc::CLD_EXITED && unsafe { info.si_status() } == 0)
+    }
+
     fn tail(&self) -> String {
         redacted(tail(&self.text, DETAIL_TAIL))
     }
@@ -389,7 +398,7 @@ fn codex(
         },
     )?;
     while terminal.read(SETTLE).is_ok() {}
-    let signed_in = terminal.child.wait().is_ok_and(|status| status.success());
+    let signed_in = terminal.exited_cleanly()?;
     if !signed_in {
         let detail = format!(
             "codex login --device-auth exited without signing in: {}; start the Codex sign-in again and enter the new code",
