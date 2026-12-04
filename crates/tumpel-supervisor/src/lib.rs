@@ -40,8 +40,10 @@ pub use pool::{Disk, PoolExhausted, Size, Tap, TapPool};
 pub use report::report;
 pub use run::{run, Failure, RunFailure, Stopped};
 pub use snapshot::{Entry, Ext4Upper, Kind, Manifest, Scan, Upper};
-pub use store::{DownloadError, HttpStore, Store, UploadError};
+pub use store::{HttpStore, Store, TransferError};
 pub use telemetry::{install as install_telemetry, Telemetry};
 
+#[cfg(test)]
+mod test_http;
 #[cfg(test)]
 mod test_logs;

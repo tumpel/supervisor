@@ -131,10 +131,10 @@ fn oauth_creds_without_a_refresh_token_fail_the_setup() {
 }
 
 #[test]
-fn a_rejected_code_fails_the_setup_and_stops_gemini() {
+fn a_rejected_code_fails_the_setup_and_stops_gemini_with_its_relaunched_child() {
     let home = home(
         "rejected",
-        &format!("echo $$ > \"$HOME/pid\"\n{PROMPT}echo 'Failed to authenticate with authorization code: invalid_grant'\nexec sleep 60\n"),
+        &format!("echo $$ > \"$HOME/pid\"\ntrap '' HUP\nsleep 60 &\necho $! > \"$HOME/child\"\n{PROMPT}echo 'Failed to authenticate with authorization code: invalid_grant'\nexec sleep 60\n"),
     );
     let sent = setup(&home, "http://127.0.0.1:9/token", 30);
     assert_eq!(sent[1]["type"], "ClaudeSetupFailed");
@@ -144,4 +144,16 @@ fn a_rejected_code_fails_the_setup_and_stops_gemini() {
         !Path::new(&format!("/proc/{}", pid.trim())).exists(),
         "gemini is stopped"
     );
+    let child = std::fs::read_to_string(home.join("child")).expect("the relaunched child wrote its pid");
+    let stat = format!("/proc/{}/stat", child.trim());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match std::fs::read_to_string(&stat) {
+            Ok(stat) if stat.contains(") Z ") => break,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+            Ok(_) => assert!(std::time::Instant::now() < deadline, "the relaunched child is stopped"),
+            Err(error) => panic!("reading {stat}: {error}"),
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
 }
