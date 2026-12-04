@@ -38,7 +38,7 @@ use crate::firecracker::Firecracker;
 use crate::guest_drive;
 use crate::lifecycle::{
     turn_failed, Abandoned, BoxTurn, Budgets, Command, IdleGate, Input, Lifecycle, Settings, SetupCommand, SetupOrder,
-    Taken, TeardownOrder,
+    Taken, TeardownOrder, Vmm,
 };
 use crate::pool::{memory_budget_mib, mib, Held, Size, TapPool};
 use crate::store::{jitter, HttpStore};
@@ -95,13 +95,6 @@ pub enum Stopped {
     Revoked,
     Updated,
     Terminated,
-}
-
-enum Served {
-    Revoked,
-    Updated,
-    Terminated,
-    BoxesStopped(Failure),
 }
 
 type HostUpdater = Updater<HttpSource, IdleGate>;
@@ -474,25 +467,29 @@ fn boxes_stopped(ended: Result<Result<(), String>, JoinError>) -> Failure {
     )
 }
 
-async fn terminate(
+async fn hand_over(
     commands: &UnboundedSender<BoxCommand>,
     layout: &Layout,
     out: &UnboundedSender<ChannelHostMessage>,
-    serving: Pin<&mut Fuse<impl Future<Output = Result<Served, Failure>>>>,
-) -> Result<Option<Stopped>, Failure> {
+    updates: &Updates,
+    serving: Pin<&mut Fuse<impl Future<Output = Result<Stopped, Failure>>>>,
+    mut exit: Result<Stopped, Failure>,
+) -> Result<Stopped, Failure> {
+    updates.updater.close();
     let (reply, mut answer) = oneshot::channel();
     let _ = commands.send(BoxCommand::HandOver(reply));
-    let mut ended = None;
     let handover = tokio::select! {
+        biased;
         handover = &mut answer => handover,
-        served = serving => match served {
-            Ok(Served::Revoked) => return Ok(Some(Stopped::Revoked)),
-            Err(failure) if !restarts(&failure.kind) => return Err(failure),
-            served => {
-                ended = served.err();
-                answer.await
+        served = serving => {
+            if !keeps_boxes(&served) {
+                return served;
             }
-        },
+            if let Err(failure) = served {
+                exit = Err(failure);
+            }
+            answer.await
+        }
     }
     .map_err(|_| {
         fail(
@@ -521,7 +518,15 @@ async fn terminate(
         "tumpel-supervisor: stopped and left {} boxes running; the next start of the unit takes them over",
         handover.boxes.len()
     );
-    ended.map_or(Ok(None), Err)
+    exit
+}
+
+fn keeps_boxes(exit: &Result<Stopped, Failure>) -> bool {
+    match exit {
+        Ok(Stopped::Revoked) => false,
+        Ok(_) => true,
+        Err(failure) => restarts(&failure.kind),
+    }
 }
 
 fn restarts(kind: &SupervisorFailure) -> bool {
@@ -872,36 +877,28 @@ pub async fn run(
         )
         .fuse(),
     );
-    let served = tokio::select! {
+    let exit = tokio::select! {
         served = &mut serving => served,
-        Some(()) = restarted.recv() => Ok(Served::Updated),
-        Some(()) = terminated.recv() => Ok(Served::Terminated),
-        ended = &mut runner => Ok(Served::BoxesStopped(boxes_stopped(ended))),
+        Some(()) = restarted.recv() => Ok(Stopped::Updated),
+        Some(()) = terminated.recv() => Ok(Stopped::Terminated),
+        ended = &mut runner => Err(boxes_stopped(ended)),
     };
-    let stopped = match served {
-        Ok(Served::Revoked) => Ok(Stopped::Revoked),
-        Ok(Served::Updated) => terminate(&commands, &started.layout, &out, serving.as_mut())
-            .await
-            .map(|stopped| stopped.unwrap_or(Stopped::Updated)),
-        Ok(Served::Terminated) => terminate(&commands, &started.layout, &out, serving.as_mut())
-            .await
-            .map(|stopped| stopped.unwrap_or(Stopped::Terminated)),
-        Err(failure) if restarts(&failure.kind) => {
-            if let Err(lost) = terminate(&commands, &started.layout, &out, serving.as_mut()).await {
-                drop(serving);
-                store_unsent(&mut channel, &mut from_box)?;
-                return Err(lost.into());
-            }
-            Err(failure)
-        }
-        Ok(Served::BoxesStopped(failure)) | Err(failure) => Err(failure),
+    let exit = if keeps_boxes(&exit) && !runner.is_finished() {
+        hand_over(&commands, &started.layout, &out, &updates, serving.as_mut(), exit).await
+    } else {
+        exit
     };
     drop(serving);
-    if stopped.is_err() {
+    if exit.is_err() {
         abandon(&commands, abandoned()).await;
     }
+    if !keeps_boxes(&exit) {
+        if let Err(error) = Firecracker::new(&started.runtime).end_unclaimed(&[]) {
+            eprintln!("tumpel-supervisor: {error}; stop the tumpel-box scopes by hand");
+        }
+    }
     store_unsent(&mut channel, &mut from_box)?;
-    stopped.map_err(Into::into)
+    exit.map_err(Into::into)
 }
 
 fn store_unsent(channel: &mut Channel, from_box: &mut UnboundedReceiver<ChannelHostMessage>) -> Result<(), Failure> {
@@ -924,7 +921,7 @@ async fn serve(
     config: &SupervisorConfig,
     dir: &Path,
     updates: &Updates,
-) -> Result<Served, Failure> {
+) -> Result<Stopped, Failure> {
     let mut backoff = Backoff::default();
     let mut limit = RateLimit::default();
     loop {
@@ -946,12 +943,12 @@ async fn serve(
                     "host {} was revoked: {reason}; deleted its key and stopped",
                     *config.host_id
                 );
-                return Ok(Served::Revoked);
+                return Ok(Stopped::Revoked);
             }
             Next::Update(reason) => {
                 eprintln!("the control plane refused this supervisor's protocol ({reason}); updating now");
                 if updates.updater.now().await == Outcome::Restart {
-                    return Ok(Served::Updated);
+                    return Ok(Stopped::Updated);
                 }
                 return Err(fail(SupervisorFailure::ProtocolError, reason));
             }
@@ -1210,6 +1207,7 @@ mod tests {
     use tumpel_api::types::ChannelProtocol;
 
     struct Wired {
+        _release_lookup: std::net::TcpListener,
         channel: Channel,
         usage: Usage,
         config: SupervisorConfig,
@@ -1219,10 +1217,8 @@ mod tests {
     }
 
     fn host(name: &str) -> Wired {
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .and_then(|closed| closed.local_addr())
-            .expect("a closed port")
-            .port();
+        let release_lookup = std::net::TcpListener::bind("127.0.0.1:0").expect("a release lookup that never answers");
+        let port = release_lookup.local_addr().expect("address").port();
         let dir = std::env::temp_dir().join(format!("tumpel-run-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("the state directory is created");
         let pkcs8 = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).expect("a host key");
@@ -1263,6 +1259,7 @@ mod tests {
         );
         assert!(updater.first_online());
         Wired {
+            _release_lookup: release_lookup,
             channel,
             usage,
             config,
@@ -1312,7 +1309,8 @@ mod tests {
             socket.send(frame(1, &packs)).await.expect("pack uploads");
             let downloads = serde_json::json!({"type": "RestoreDownloads", "turnId": "turn-1", "part": 1, "downloadExpiresAt": "2026-12-04T12:00:00Z", "packs": []});
             socket.send(frame(2, &downloads)).await.expect("restore downloads");
-            while let Some(Ok(message)) = socket.next().await {
+            loop {
+                let message = socket.next().await.expect("the host stays connected").expect("a frame");
                 if message
                     .to_text()
                     .is_ok_and(|text| text.contains(r#""type":"Heartbeat""#))
@@ -1349,6 +1347,7 @@ mod tests {
             answered
         };
         let Wired {
+            _release_lookup,
             channel,
             usage,
             config,
@@ -1375,14 +1374,14 @@ mod tests {
                 _ = &mut serving => panic!("serving ended before the settle"),
                 _ = welcome => {}
             }
-            terminate(&commands, layout, &out, serving.as_mut()).await
+            hand_over(&commands, layout, &out, updates, serving.as_mut(), Ok(Stopped::Updated)).await
         };
         let (settled, answered, _socket) = tokio::time::timeout(Duration::from_secs(30), async {
             tokio::join!(settle, box_runner, control_plane)
         })
         .await
         .expect("the settle ends");
-        assert!(matches!(settled, Ok(None)));
+        assert!(matches!(settled, Ok(Stopped::Updated)));
         assert_eq!(answered, ["snapshot-1", "turn-1"]);
         assert!(layout.handover().exists());
     }
@@ -1438,6 +1437,7 @@ mod tests {
                 .expect("the settle waits for the handover after the refusal");
         };
         let Wired {
+            _release_lookup,
             channel,
             usage,
             config,
@@ -1464,7 +1464,7 @@ mod tests {
                 _ = &mut serving => panic!("serving ended before the settle"),
                 _ = welcome => {}
             }
-            terminate(&commands, layout, &out, serving.as_mut()).await
+            hand_over(&commands, layout, &out, updates, serving.as_mut(), Ok(Stopped::Updated)).await
         };
         let (settled, (), ()) = tokio::time::timeout(Duration::from_secs(30), async {
             tokio::join!(settle, box_runner, control_plane)
