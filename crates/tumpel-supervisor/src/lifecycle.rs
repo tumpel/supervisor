@@ -537,20 +537,6 @@ enum Outcome<M: Machine> {
     Kept(LiveBox<M>),
     Parked(LiveBox<M>, Box<Parked>),
     Gone(Tap, Result<(), String>),
-    Exited(LiveBox<M>, Result<(), String>),
-}
-
-enum Raced<T> {
-    Done(T),
-    Exited(Result<(), String>),
-}
-
-async fn race<T>(exit: impl Future<Output = Result<(), String>>, work: impl Future<Output = T>) -> Raced<T> {
-    tokio::select! {
-        biased;
-        exited = exit => Raced::Exited(exited),
-        done = work => Raced::Done(done),
-    }
 }
 
 struct Follow {
@@ -902,6 +888,24 @@ async fn cancel<M: Machine>(live: &mut LiveBox<M>, turn_id: &EntityId, state: &m
     })
 }
 
+fn gone_order<M: Machine>(live: &LiveBox<M>) -> TeardownOrder {
+    TeardownOrder {
+        session_id: live.session_id.clone(),
+        box_id: live.box_id.clone(),
+    }
+}
+
+fn box_gone(out: &UnboundedSender<ChannelHostMessage>, order: TeardownOrder) {
+    emit(
+        out,
+        ChannelBoxGone {
+            box_id: order.box_id,
+            session_id: order.session_id,
+            type_: ChannelBoxGoneType::BoxGone,
+        },
+    );
+}
+
 async fn stop_box<M: Machine>(standing: &Standing, live: LiveBox<M>, end: BoxEnd) -> (Tap, String, Result<(), String>) {
     let tail = live.machine.console_tail();
     let LiveBox {
@@ -1142,31 +1146,16 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             Ok(()) => match claiming
                 .during(timeout(
                     self.settings.budgets.boot,
-                    race(
-                        live.machine.exit(),
-                        telemetry::timed(Phase::Boot, live.machine.resume(), Result::is_ok),
-                    ),
+                    telemetry::timed(Phase::Boot, live.machine.resume(), Result::is_ok),
                 ))
                 .await
             {
-                Ok(Ok(Raced::Exited(exited))) => {
-                    turn_failed(
-                        &self.out,
-                        &turn.turn_id,
-                        TurnFailureReason::BoxBootFailed,
-                        format!(
-                            "the Firecracker process of the paused box of session {} ended before it resumed; send the turn again",
-                            *turn.session_id
-                        ),
-                    );
-                    return Outcome::Exited(live, exited);
-                }
                 Err(()) => {
                     self.cancels.forget(&turn.turn_id);
                     return self.pause(live).await;
                 }
-                Ok(Ok(Raced::Done(Ok(())))) => return self.run_turn(live, turn, files, claiming).await,
-                Ok(Ok(Raced::Done(Err(error)))) => format!(
+                Ok(Ok(Ok(()))) => return self.run_turn(live, turn, files, claiming).await,
+                Ok(Ok(Err(error))) => format!(
                     "resuming the paused box of session {} failed: {error}",
                     *turn.session_id
                 ),
@@ -1176,6 +1165,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
                 ),
             },
         };
+        let gone = gone_order(&live);
         let (tap, tail, stopped) = stop_box(&self.standing, live, BoxEnd::ResumeFailed).await;
         turn_failed(
             &self.out,
@@ -1183,6 +1173,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             TurnFailureReason::BoxBootFailed,
             format!("{failed}. Console: {tail}"),
         );
+        box_gone(&self.out, gone);
         Outcome::Gone(tap, stopped)
     }
 
@@ -1952,19 +1943,18 @@ impl<V: Vmm, S: Store> Runner<V, S> {
     }
 
     async fn recover(&self, mut live: LiveBox<V::Machine>) -> Outcome<V::Machine> {
-        let exit = live.machine.exit();
-        let reconnect = live.machine.reconnect(&mut live.guest);
-        let failed = match timeout(self.settings.budgets.boot, race(exit, reconnect)).await {
-            Ok(Raced::Done(Ok(()))) => return self.pause(live).await,
-            Ok(Raced::Exited(exited)) => return Outcome::Exited(live, exited),
-            Ok(Raced::Done(Err(error))) => error,
+        let failed = match timeout(self.settings.budgets.boot, live.machine.reconnect(&mut live.guest)).await {
+            Ok(Ok(())) => return self.pause(live).await,
+            Ok(Err(error)) => error,
             Err(_) => format!(
                 "the guest did not answer a new connection within {} s",
                 self.settings.budgets.boot.as_secs()
             ),
         };
         let session = live.session_id.to_string();
+        let gone = gone_order(&live);
         let (tap, tail, stopped) = stop_box(&self.standing, live, BoxEnd::RecoverFailed).await;
+        box_gone(&self.out, gone);
         eprintln!(
             "tumpel-supervisor: the box of session {session} did not take a new guest connection and was stopped: {failed}. Console: {tail}"
         );
@@ -1972,20 +1962,20 @@ impl<V: Vmm, S: Store> Runner<V, S> {
     }
 
     async fn pause(&self, mut live: LiveBox<V::Machine>) -> Outcome<V::Machine> {
-        let exit = live.machine.exit();
-        let failed = match timeout(self.settings.budgets.boot, race(exit, live.machine.pause())).await {
-            Ok(Raced::Exited(exited)) => return Outcome::Exited(live, exited),
-            Ok(Raced::Done(Ok(()))) => match self.standing.put(&live, None) {
+        let failed = match timeout(self.settings.budgets.boot, live.machine.pause()).await {
+            Ok(Ok(())) => match self.standing.put(&live, None) {
                 Ok(()) => return Outcome::Kept(live),
                 Err(error) => format!("recording it for a supervisor restart failed: {error}"),
             },
-            Ok(Raced::Done(Err(error))) => error,
+            Ok(Err(error)) => error,
             Err(_) => format!(
                 "pausing did not finish within {} s",
                 self.settings.budgets.boot.as_secs()
             ),
         };
+        let gone = gone_order(&live);
         let (tap, tail, stopped) = stop_box(&self.standing, live, BoxEnd::PauseFailed).await;
+        box_gone(&self.out, gone);
         eprintln!(
             "tumpel-supervisor: a box could not be paused after its turn and was stopped: {failed}. Console: {tail}"
         );
@@ -2064,7 +2054,6 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         let protocol = live.image.harness().protocol.clone();
         let ((mut cloning, mut first_output), mut parking) = (phases, self.parking.clone());
         let (mut cancelling, mut disk_check) = (false, disk_checks());
-        let mut exit = std::pin::pin!(live.machine.exit());
         loop {
             let waiting_for_first = !state.seen_line && state.first_line < state.end;
             let deadline = if waiting_for_first { state.first_line } else { state.end };
@@ -2082,10 +2071,6 @@ impl<V: Vmm, S: Store> Runner<V, S> {
                     None => continue,
                 },
                 received = timeout_at(deadline, live.guest.receive()) => Some(received),
-                exited = &mut exit => {
-                    let detail = exited.map_or_else(|error| format!("{error}."), |()| format!("the Firecracker process of the box ended during turn {}.", **turn_id));
-                    return Followed::Ended(Err(Failure::turn(TurnFailureReason::HarnessExited, detail)));
-                }
             };
             let Some(received) = received else {
                 cancelling = true;
@@ -2694,8 +2679,8 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             } = event
             {
                 self.setups.remove(&claude_setup_id);
-                stopped?;
                 self.pool.release(tap);
+                stopped?;
                 self.free_disk(&claude_setup_id)?;
             }
         }
@@ -3419,14 +3404,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
     }
 
     fn box_gone(&self, order: TeardownOrder) {
-        emit(
-            &self.runner.out,
-            ChannelBoxGone {
-                box_id: order.box_id,
-                session_id: order.session_id,
-                type_: ChannelBoxGoneType::BoxGone,
-            },
-        );
+        box_gone(&self.runner.out, order);
     }
 
     async fn start_discard(&mut self, session: String, order: TeardownOrder) -> Result<(), String> {
@@ -3531,8 +3509,8 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         };
         slot.snapshots.clear();
         let (tap, _, stopped) = stop_box(&self.runner.standing, live, end).await;
-        stopped?;
         self.pool.release(tap);
+        stopped?;
         self.free_disk(session)?;
         self.prune(session);
         Ok(())
@@ -3558,8 +3536,8 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             } => {
                 self.setups.remove(&claude_setup_id);
                 self.setup_tasks.remove(&claude_setup_id);
-                stopped?;
                 self.pool.release(tap);
+                stopped?;
                 self.free_disk(&claude_setup_id)
             }
             Event::HandoverExpired => self.handover_expired().await,
@@ -3636,10 +3614,6 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 self.watch_exit(&session);
                 return Ok(());
             }
-            Outcome::Exited(live, exited) => {
-                slot.live = Some(live);
-                return self.lose(session, exited).await;
-            }
             Outcome::Kept(live) => {
                 if matches!(work, Work::Turn) {
                     slot.paused = true;
@@ -3656,8 +3630,8 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             }
         }
         if let Some((tap, stopped)) = freed {
-            stopped?;
             self.pool.release(tap);
+            stopped?;
             self.free_disk(&session)?;
         }
         self.watch_exit(&session);

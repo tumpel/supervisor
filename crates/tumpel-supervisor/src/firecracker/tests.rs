@@ -684,33 +684,63 @@ fn a_scan_reports_the_step_that_fails_for_each_box_and_scans_the_rest() {
 }
 
 #[tokio::test]
-async fn an_adopted_box_signals_its_exit_only_once_its_process_ends_and_its_stop_reaps_it() {
+async fn an_adopted_box_signals_its_exit_once_its_child_ends_and_its_stop_reaps_it() {
     let vmm = firecracker("exit-after-adoption");
     let tap = TapPool::new(4096, BOX).claim(BOX, ROOMY).expect("tap");
-    let pid = sleeper();
-    let handed = handed(&vmm, pid, true);
+    let Handed { mut machine, peer, .. } = handed(&vmm, 1, true);
+    let id = std::process::Command::new("sleep")
+        .arg("60")
+        .stdin(std::process::Stdio::from(OwnedFd::from(peer)))
+        .spawn()
+        .map(|child| child.id())
+        .expect("sleep starts holding the guest peer");
+    let pid = libc::pid_t::try_from(id).expect("a pid");
+    machine.process_id = NonZeroU32::new(id).expect("a pid");
     let session = "session-1".try_into().expect("session id");
-    let (machine, _guest) = vmm
-        .attach_box(
-            &session,
-            &tap,
-            &handed.machine,
-            &pin(pid).expect("pinned"),
-            &mut Taken::from(&handed.machine),
-        )
+    let pidfd = pin(pid).expect("the child is pinned");
+    let (machine, mut guest) = vmm
+        .attach_box(&session, &tap, &machine, &pidfd, &mut Taken::from(&machine))
         .expect("the box is adopted");
     let mut exit = machine.exit();
-    assert!((&mut exit).now_or_never().is_none(), "a running process has not ended");
+    assert!((&mut exit).now_or_never().is_none(), "a running child has not ended");
     unsafe { libc::kill(pid, libc::SIGKILL) };
     tokio::time::timeout(Duration::from_secs(5), exit)
         .await
-        .expect("the ended process is signalled")
+        .expect("the ended child is signalled")
         .expect("the end is confirmed");
+    assert!(guest.receive().await.is_err(), "the guest reads end of file");
     let stopped = machine.stop().await;
     assert!(
         stopped.exit.contains("had already ended with signal 9"),
         "{}",
         stopped.exit
     );
-    assert!(reaped(pid), "the stop reaps the process it pinned");
+    assert!(reaped(pid), "the stop reaps the child through its pin");
+}
+
+#[tokio::test]
+async fn a_child_killed_after_its_pin_is_refused_reaped_and_its_descriptors_closed() {
+    let vmm = firecracker("exit-before-attach");
+    let tap = TapPool::new(4096, BOX).claim(BOX, ROOMY).expect("tap");
+    let mut handed = handed(&vmm, 1, true);
+    let id = std::process::Command::new("sleep")
+        .arg("60")
+        .stdin(std::process::Stdio::from(OwnedFd::from(
+            handed.peer.try_clone().expect("a copy of the guest peer"),
+        )))
+        .spawn()
+        .map(|child| child.id())
+        .expect("sleep starts holding the guest peer");
+    let pid = libc::pid_t::try_from(id).expect("a pid");
+    handed.machine.process_id = NonZeroU32::new(id).expect("a pid");
+    let pidfd = pin(pid).expect("the child is pinned");
+    zombie(pid);
+    let session = "session-1".try_into().expect("session id");
+    let Err(error) = vmm.reattach(&session, &tap, &handed.machine) else {
+        panic!("a child that ended after its pin is not adopted");
+    };
+    assert!(error.contains("ended during the handover with signal 9"), "{error}");
+    assert!(reaped(pid), "the refused child is reaped through its pin");
+    drop(pidfd);
+    assert!(closed(&mut handed), "every handed descriptor is closed");
 }

@@ -357,16 +357,19 @@ struct Adopted {
 }
 
 impl Adopted {
-    fn end(&mut self) -> Result<String, String> {
+    fn end(&mut self) -> String {
         match self.owner.take() {
-            None => Ok("had already been ended".to_string()),
+            None => "had already been ended".to_string(),
             Some(Owner::Child) => end_pinned(&self.pidfd),
             Some(Owner::Scope(_)) if ended(&self.pidfd) => {
-                Ok("ended; systemd holds its exit status, as this supervisor did not start it".to_string())
+                "ended; systemd holds its exit status, as this supervisor did not start it".to_string()
             }
-            Some(Owner::Scope(scope)) => stop_scopes(std::slice::from_ref(&scope)).map(|()| {
-                format!("was stopped with {scope}; systemd holds its exit status, as this supervisor did not start it")
-            }),
+            Some(Owner::Scope(scope)) => match stop_scopes(std::slice::from_ref(&scope)) {
+                Ok(()) => format!(
+                    "was stopped with {scope}; systemd holds its exit status, as this supervisor did not start it"
+                ),
+                Err(error) => error,
+            },
         }
     }
 }
@@ -374,7 +377,7 @@ impl Adopted {
 impl Drop for Adopted {
     fn drop(&mut self) {
         if self.owner.is_some() {
-            let ended = self.end().unwrap_or_else(|error| error);
+            let ended = self.end();
             eprintln!(
                 "tumpel-supervisor: ending a box: Firecracker process {} {ended}",
                 self.pid
@@ -400,26 +403,26 @@ impl Process {
         std::mem::forget(self);
     }
 
-    async fn kill(self) -> Result<String, String> {
+    async fn kill(self) -> String {
         match self {
             Self::Spawned(mut child) => kill_child(&mut child).await,
             Self::Adopted(mut adopted) => tokio::task::spawn_blocking(move || adopted.end())
                 .await
-                .map_err(|error| format!("could not be ended: {error}"))?,
+                .unwrap_or_else(|error| format!("could not be ended: {error}")),
         }
     }
 }
 
-async fn kill_child(child: &mut Child) -> Result<String, String> {
+async fn kill_child(child: &mut Child) -> String {
     if let Ok(Some(status)) = child.try_wait() {
-        return Ok(format!("had already ended with {}", exited(status)));
+        return format!("had already ended with {}", exited(status));
     }
-    child
-        .start_kill()
-        .map_err(|error| format!("could not be killed: {error}"))?;
+    if let Err(error) = child.start_kill() {
+        return format!("could not be killed: {error}");
+    }
     match child.wait().await {
-        Ok(status) => Ok(format!("was stopped and ended with {}", exited(status))),
-        Err(error) => Err(format!("was killed and could not be waited for: {error}")),
+        Ok(status) => format!("was stopped and ended with {}", exited(status)),
+        Err(error) => format!("was killed and could not be waited for: {error}"),
     }
 }
 
@@ -434,9 +437,7 @@ fn exited(status: ExitStatus) -> String {
 }
 
 fn end_child(pid: libc::pid_t) -> String {
-    pin(pid)
-        .and_then(|pidfd| end_pinned(&pidfd))
-        .unwrap_or_else(|error| error)
+    pin(pid).map_or_else(|error| error, |pidfd| end_pinned(&pidfd))
 }
 
 fn waited(pidfd: &OwnedFd, flags: i32) -> Result<Option<ExitStatus>, std::io::Error> {
@@ -455,20 +456,20 @@ fn waited(pidfd: &OwnedFd, flags: i32) -> Result<Option<ExitStatus>, std::io::Er
     }))
 }
 
-fn end_pinned(pidfd: &OwnedFd) -> Result<String, String> {
+fn end_pinned(pidfd: &OwnedFd) -> String {
     match waited(pidfd, libc::WNOHANG) {
-        Ok(Some(status)) => return Ok(format!("had already ended with {}", exited(status))),
+        Ok(Some(status)) => return format!("had already ended with {}", exited(status)),
         Ok(None) => {}
-        Err(error) => return Err(format!("could not be waited for: {error}")),
+        Err(error) => return format!("could not be waited for: {error}"),
     }
     let raw = pidfd.as_raw_fd();
     if unsafe { libc::syscall(libc::SYS_pidfd_send_signal, raw, libc::SIGKILL, 0, 0) } < 0 {
-        return Err(format!("could not be killed: {}", std::io::Error::last_os_error()));
+        return format!("could not be killed: {}", std::io::Error::last_os_error());
     }
     match waited(pidfd, 0) {
-        Ok(Some(status)) => Ok(format!("was stopped and ended with {}", exited(status))),
-        Ok(None) => Err("was killed and did not end".to_string()),
-        Err(error) => Err(format!("was killed and could not be waited for: {error}")),
+        Ok(Some(status)) => format!("was stopped and ended with {}", exited(status)),
+        Ok(None) => "was killed and did not end".to_string(),
+        Err(error) => format!("was killed and could not be waited for: {error}"),
     }
 }
 
@@ -871,7 +872,7 @@ impl Vmm for Firecracker {
             .attach_box(session_id, tap, handed, &pidfd, &mut taken)
             .and_then(|(machine, guest)| machine.home(&guest).map(|()| (machine, guest)));
         if attached.is_err() {
-            let ended = end_pinned(&pidfd).unwrap_or_else(|error| error);
+            let ended = end_pinned(&pidfd);
             eprintln!(
                 "tumpel-supervisor: ending box {} that was not taken over: Firecracker process {} {ended}",
                 tap.index(),
@@ -1283,26 +1284,14 @@ impl Machine for FirecrackerBox {
 
     async fn stop(mut self) -> Stopped {
         self.exit = None;
-        let killed = match self.process.take() {
+        let exit = match self.process.take() {
             Some(process) => process.kill().await,
-            None => Ok("was not running".to_string()),
+            None => "was not running".to_string(),
         };
-        let scope = scope_of(self.index);
-        let (exit, cleared) = match killed {
-            Ok(exit) => (
-                format!("process in {scope} {exit}"),
-                fd_store::forget_box(self.index)
-                    .and_then(|()| remove_dir(&self.dir))
-                    .map_err(|error| format!("BoxNotCleared: tearing down box {}: {error}", self.index)),
-            ),
-            Err(error) => (
-                format!("process in {scope} {error}"),
-                Err(format!(
-                    "BoxNotStopped: the Firecracker process of box {} {error}; stop {scope} with systemctl --user stop {scope}",
-                    self.index
-                )),
-            ),
-        };
+        let exit = format!("process in {} {exit}", scope_of(self.index));
+        let cleared = fd_store::forget_box(self.index)
+            .and_then(|()| remove_dir(&self.dir))
+            .map_err(|error| format!("BoxNotCleared: tearing down box {}: {error}", self.index));
         Stopped { exit, cleared }
     }
 
