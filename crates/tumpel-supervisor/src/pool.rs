@@ -8,8 +8,6 @@ pub const TAP_POOL: u8 = 64;
 
 pub const BOX_DISK_RESERVE_MIB: u32 = 8192;
 
-const DISK_FLOOR_MIB: NonZeroU64 = NonZeroU64::new(16_384).expect("a positive floor");
-
 #[must_use]
 pub fn reserve_mib(disk_mib: NonZeroU32) -> u64 {
     u64::from(disk_mib.get().min(BOX_DISK_RESERVE_MIB))
@@ -88,9 +86,14 @@ impl Disk {
     }
 
     #[must_use]
+    #[expect(
+        clippy::expect_used,
+        clippy::missing_panics_doc,
+        reason = "headroom is at least 8192 MiB, so with the 8192 MiB reserve the floor is at least 16384 MiB"
+    )]
     pub fn floor_mib(&self) -> NonZeroU64 {
         NonZeroU64::new(self.headroom_mib() + u64::from(BOX_DISK_RESERVE_MIB))
-            .map_or(DISK_FLOOR_MIB, |needed| needed.max(DISK_FLOOR_MIB))
+            .expect("headroom is at least 8192 MiB, so the floor is at least 16384 MiB")
     }
 
     #[must_use]

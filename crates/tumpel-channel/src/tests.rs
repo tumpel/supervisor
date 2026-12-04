@@ -1067,18 +1067,16 @@ fn a_socket_closed_mid_turn_keeps_the_turn_held_and_resends_its_unacked_output_a
     channel.send(claim("turn-1"), &mut wire).expect("send");
     control.read(&mut wire);
     control.ack(&mut channel).expect("ack");
-    channel.send(done("snap-1"), &mut wire).expect("send");
-    let [original] = sent_frames(&mut wire).try_into().expect("one frame on 44");
     channel.send(line("turn-1", 1), &mut wire).expect("send");
     channel
         .transmit_due(Instant::now() + TURN_LINES_WAIT, &mut wire)
         .expect("transmit");
-    wire.sent();
+    let [original] = wire.sent().try_into().expect("one frame on 44");
     channel.disconnect();
     channel.send(line("turn-1", 2), &mut wire).expect("send");
     channel.send(line("turn-1", 3), &mut wire).expect("send");
     assert!(wire.sent().is_empty(), "nothing goes out on a closed socket");
-    assert_eq!(unacked_seqs(&disk), [2, 3, 4]);
+    assert_eq!(unacked_seqs(&disk), [2, 3]);
 
     channel.connect();
     let challenge = json!({"type": "Challenge", "nonce": NONCE}).to_string();
@@ -1096,20 +1094,17 @@ fn a_socket_closed_mid_turn_keeps_the_turn_held_and_resends_its_unacked_output_a
     };
     assert_eq!(wire.sent(), Vec::<Value>::new(), "the welcome sends nothing by itself");
     channel.release(usize::MAX, &mut wire).expect("release");
-    let mut resent = sent_frames(&mut wire).into_iter();
+    let [replayed, later] = wire.sent().try_into().expect("two frames replay");
+    assert_eq!(replayed, original, "a frame first sent on 44 replays unchanged on 43");
     assert_eq!(
-        resent.next(),
-        Some(original),
-        "a frame first sent on 44 replays unchanged on 43"
+        (
+            &later["seq"],
+            &later["message"]["firstLineSeq"],
+            &later["message"]["lines"]
+        ),
+        (&json!(3), &json!(2), &json!(["line 2", "line 3"]))
     );
-    let lines: Vec<(i64, Value)> = resent
-        .map(|(seq, message)| (seq, json!([message["firstLineSeq"], message["lines"]])))
-        .collect();
-    assert_eq!(
-        lines,
-        [(3, json!([1, ["line 1"]])), (4, json!([2, ["line 2", "line 3"]]))]
-    );
-    assert_eq!(unacked_seqs(&disk), [2, 3, 4]);
+    assert_eq!(unacked_seqs(&disk), [2, 3]);
 }
 
 #[test]
