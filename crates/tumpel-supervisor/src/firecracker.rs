@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::future::Future;
 use std::num::NonZeroU32;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt};
@@ -360,6 +361,9 @@ impl Adopted {
         match self.owner.take() {
             None => Ok("had already been ended".to_string()),
             Some(Owner::Child) => end_pinned(&self.pidfd),
+            Some(Owner::Scope(_)) if ended(&self.pidfd) => {
+                Ok("ended; systemd holds its exit status, as this supervisor did not start it".to_string())
+            }
             Some(Owner::Scope(scope)) => stop_scopes(std::slice::from_ref(&scope)).map(|()| {
                 format!("was stopped with {scope}; systemd holds its exit status, as this supervisor did not start it")
             }),
@@ -480,11 +484,12 @@ fn pin(pid: libc::pid_t) -> Result<OwnedFd, String> {
     Ok(unsafe { OwnedFd::from_raw_fd(raw) })
 }
 
-fn watched(pidfd: &OwnedFd) -> Result<AsyncFd<OwnedFd>, String> {
+fn watched(pidfd: &OwnedFd) -> Result<Arc<AsyncFd<OwnedFd>>, String> {
     let copy = pidfd
         .try_clone()
         .map_err(|error| format!("watching the Firecracker process: {error}"))?;
     unsafe { AsyncFd::register_with_interest(copy, Interest::READABLE) }
+        .map(Arc::new)
         .map_err(|error| format!("watching the Firecracker process: {error}"))
 }
 
@@ -621,6 +626,7 @@ impl Firecracker {
         session_id: &EntityId,
         tap: &Tap,
         handed: &SupervisorHandoverMachine,
+        pidfd: &OwnedFd,
         taken: &mut Taken,
     ) -> Result<(FirecrackerBox, VsockGuest), String> {
         let mut machine = self.machine(session_id, tap)?;
@@ -635,8 +641,7 @@ impl Firecracker {
             ));
         }
         let pid = handed_pid(handed).ok_or_else(|| format!("process id {} is out of range", handed.process_id))?;
-        let pidfd = pin(pid)?;
-        let owner = alive(&pidfd, pid, &scope_of(tap.index()))?;
+        let owner = alive(pidfd, pid, &scope_of(tap.index()))?;
         let guest = adopt(taken.guest.take(), "the guest connection", true)?;
         let stdout = adopt(taken.stdout.take(), "the box's standard output", false)?;
         let stderr = adopt(taken.stderr.take(), "the box's standard error", false)?;
@@ -658,10 +663,12 @@ impl Firecracker {
         }
         machine.stdout = Some(stdout);
         machine.stderr = Some(stderr);
-        machine.exit = Some(watched(&pidfd)?);
+        machine.exit = Some(watched(pidfd)?);
         machine.process = Some(Process::Adopted(Adopted {
             pid,
-            pidfd,
+            pidfd: pidfd
+                .try_clone()
+                .map_err(|error| format!("keeping Firecracker process {pid}: {error}"))?,
             owner: Some(owner),
         }));
         Ok((machine, VsockGuest { stream, decoder }))
@@ -857,13 +864,19 @@ impl Vmm for Firecracker {
         handed: &SupervisorHandoverMachine,
     ) -> Result<(FirecrackerBox, VsockGuest), String> {
         let mut taken = Taken::from(handed);
+        let pidfd = handed_pid(handed)
+            .ok_or_else(|| format!("process id {} is out of range", handed.process_id))
+            .and_then(pin)?;
         let attached = self
-            .attach_box(session_id, tap, handed, &mut taken)
+            .attach_box(session_id, tap, handed, &pidfd, &mut taken)
             .and_then(|(machine, guest)| machine.home(&guest).map(|()| (machine, guest)));
         if attached.is_err() {
-            if let Some(pid) = handed_pid(handed) {
-                end_child(pid);
-            }
+            let ended = end_pinned(&pidfd).unwrap_or_else(|error| error);
+            eprintln!(
+                "tumpel-supervisor: ending box {} that was not taken over: Firecracker process {} {ended}",
+                tap.index(),
+                handed.process_id
+            );
         }
         drop(taken);
         attached
@@ -955,7 +968,7 @@ pub struct FirecrackerBox {
     memory_mib: NonZeroU32,
     overlay_bytes: u64,
     process: Option<Process>,
-    exit: Option<AsyncFd<OwnedFd>>,
+    exit: Option<Arc<AsyncFd<OwnedFd>>>,
     stdout: Option<OwnedFd>,
     stderr: Option<OwnedFd>,
     console: Arc<Mutex<VecDeque<u8>>>,
@@ -1176,8 +1189,11 @@ impl FirecrackerBox {
     }
 }
 
+type Exit = std::pin::Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
+
 impl Machine for FirecrackerBox {
     type Guest = VsockGuest;
+    type Exit = Exit;
 
     async fn start(&mut self, boot: &Boot, restore: Option<&Path>) -> Result<(VsockGuest, GuestHello), String> {
         let layout = self.layout(boot)?;
@@ -1290,18 +1306,19 @@ impl Machine for FirecrackerBox {
         Stopped { exit, cleared }
     }
 
-    async fn exited(&self) {
-        let Some(exit) = self.exit.as_ref() else {
-            return std::future::pending().await;
-        };
-        if let Err(error) = exit.readable().await {
-            eprintln!(
-                "tumpel-supervisor: box {} ({}) can no longer be watched for its Firecracker process ending: {error}",
-                self.index,
-                scope_of(self.index)
-            );
-            std::future::pending::<()>().await;
-        }
+    fn exit(&self) -> Exit {
+        let (exit, index) = (self.exit.clone(), self.index);
+        Box::pin(async move {
+            let Some(exit) = exit else {
+                return std::future::pending().await;
+            };
+            exit.readable().await.map(drop).map_err(|error| {
+                format!(
+                    "watching the Firecracker process of box {index} ({}) for its end failed: {error}",
+                    scope_of(index)
+                )
+            })
+        })
     }
 
     fn console_tail(&self) -> String {

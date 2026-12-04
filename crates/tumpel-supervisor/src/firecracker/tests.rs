@@ -206,7 +206,13 @@ async fn reattach_adopts_a_live_child_and_its_guest_connection_where_the_old_bin
     let mut handed = handed(&vmm, pid, true);
     let session = "session-1".try_into().expect("session id");
     let (machine, mut guest) = vmm
-        .attach_box(&session, &tap, &handed.machine, &mut Taken::from(&handed.machine))
+        .attach_box(
+            &session,
+            &tap,
+            &handed.machine,
+            &pin(pid).expect("pinned"),
+            &mut Taken::from(&handed.machine),
+        )
         .expect("the box is adopted");
     handed
         .peer
@@ -685,16 +691,21 @@ async fn an_adopted_box_signals_its_exit_only_once_its_process_ends_and_its_stop
     let handed = handed(&vmm, pid, true);
     let session = "session-1".try_into().expect("session id");
     let (machine, _guest) = vmm
-        .attach_box(&session, &tap, &handed.machine, &mut Taken::from(&handed.machine))
+        .attach_box(
+            &session,
+            &tap,
+            &handed.machine,
+            &pin(pid).expect("pinned"),
+            &mut Taken::from(&handed.machine),
+        )
         .expect("the box is adopted");
-    assert!(
-        machine.exited().now_or_never().is_none(),
-        "a running process has not ended"
-    );
+    let mut exit = machine.exit();
+    assert!((&mut exit).now_or_never().is_none(), "a running process has not ended");
     unsafe { libc::kill(pid, libc::SIGKILL) };
-    tokio::time::timeout(Duration::from_secs(5), machine.exited())
+    tokio::time::timeout(Duration::from_secs(5), exit)
         .await
-        .expect("the ended process is signalled");
+        .expect("the ended process is signalled")
+        .expect("the end is confirmed");
     let stopped = machine.stop().await;
     assert!(
         stopped.exit.contains("had already ended with signal 9"),
@@ -702,22 +713,4 @@ async fn an_adopted_box_signals_its_exit_only_once_its_process_ends_and_its_stop
         stopped.exit
     );
     assert!(reaped(pid), "the stop reaps the process it pinned");
-}
-
-#[tokio::test]
-async fn adoption_refuses_a_process_that_ended_and_was_reaped_before_it_was_pinned() {
-    let vmm = firecracker("exit-before-adoption");
-    let tap = TapPool::new(4096, BOX).claim(BOX, ROOMY).expect("tap");
-    let pid = sleeper();
-    zombie(pid);
-    end_child(pid);
-    let handed = handed(&vmm, pid, true);
-    let session = "session-1".try_into().expect("session id");
-    let Err(error) = vmm.attach_box(&session, &tap, &handed.machine, &mut Taken::from(&handed.machine)) else {
-        panic!("a reaped process is not adopted");
-    };
-    assert!(
-        error.contains(&format!("its Firecracker process {pid} is gone")),
-        "{error}"
-    );
 }

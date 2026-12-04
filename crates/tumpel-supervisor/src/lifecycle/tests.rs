@@ -266,6 +266,7 @@ impl MemoryMachine {
 
 impl Machine for MemoryMachine {
     type Guest = MemoryGuest;
+    type Exit = std::future::Pending<Result<(), String>>;
 
     async fn start(
         &mut self,
@@ -361,7 +362,7 @@ impl Machine for MemoryMachine {
         *guest = self.guest();
         std::future::ready(Ok(()))
     }
-    fn exited(&self) -> impl Future<Output = ()> + Send {
+    fn exit(&self) -> std::future::Pending<Result<(), String>> {
         std::future::pending()
     }
 }
