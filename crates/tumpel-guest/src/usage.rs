@@ -1,8 +1,9 @@
 use std::collections::HashMap;
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tumpel_api::types::{GuestHarnessProtocol, GuestMetric, MetricKind, TokenKind};
+use tumpel_api::types::{GuestHarnessProtocol, GuestMetric, MetricKind, QuotaWindow, TokenKind};
 
 const TOKENS: (&str, &str, &str) = (
     "turn.tokens",
@@ -14,6 +15,49 @@ const COST: (&str, &str, &str) = (
     "uUSD",
     "What the harness reported a turn cost, in micro-US-dollars",
 );
+const QUOTA: (&str, &str, &str) = (
+    "claude.quota.used",
+    "%",
+    "Percentage of the Claude plan window used at the turn's last reading",
+);
+const WINDOWS: [(&str, QuotaWindow); 2] = [
+    ("five_hour", QuotaWindow::FiveHour),
+    ("seven_day", QuotaWindow::SevenDay),
+];
+
+struct QuotaReading {
+    utilization: f64,
+    resets_at: DateTime<Utc>,
+}
+
+fn quota_readings(event: &Value) -> Result<[Option<QuotaReading>; 2], String> {
+    let windows = event
+        .pointer("/rate_limit_info/unifiedWindows")
+        .and_then(Value::as_object)
+        .ok_or("rate_limit_event field rate_limit_info.unifiedWindows must be an object to report Claude plan quota")?;
+    let read = |(name, _): (&str, QuotaWindow)| -> Result<Option<QuotaReading>, String> {
+        let Some(window) = windows.get(name) else {
+            return Ok(None);
+        };
+        let utilization = window
+            .get("utilization")
+            .and_then(Value::as_f64)
+            .filter(|value| (0.0..=1.0).contains(value))
+            .ok_or_else(|| {
+                format!("rate_limit_event field unifiedWindows.{name}.utilization must be a number from 0 to 1 to report Claude plan quota")
+            })?;
+        let resets_at = window
+            .get("resetsAt")
+            .and_then(Value::as_i64)
+            .and_then(|seconds| DateTime::from_timestamp(seconds, 0))
+            .ok_or_else(|| {
+                format!("rate_limit_event field unifiedWindows.{name}.resetsAt must be whole Unix seconds convertible to ISO 8601 to report Claude plan quota")
+            })?;
+        Ok(Some(QuotaReading { utilization, resets_at }))
+    };
+    let [five_hour, seven_day] = WINDOWS;
+    Ok([read(five_hour)?, read(seven_day)?])
+}
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -258,22 +302,11 @@ fn gemini(value: Value) -> Option<Usage> {
     })
 }
 
-fn reading(protocol: &GuestHarnessProtocol, line: &str) -> Option<Usage> {
-    let value: Value = serde_json::from_str(line).ok()?;
-    let kind = value.get("type").and_then(Value::as_str)?;
-    match (protocol, kind) {
-        (GuestHarnessProtocol::ClaudeStreamJson, "result") => claude(value),
-        (GuestHarnessProtocol::PiRpc, "message_end") => pi(value),
-        (GuestHarnessProtocol::PromptOnStdin, "step_finish") => open_code(value),
-        (GuestHarnessProtocol::CodexExecJson, "turn.completed") => codex(value),
-        (GuestHarnessProtocol::GeminiStreamJson, "result") => gemini(value),
-        _ => None,
-    }
-}
-
 pub struct Spend {
     protocol: GuestHarnessProtocol,
     usage: Option<Usage>,
+    quota: [Option<QuotaReading>; 2],
+    warning: Option<String>,
 }
 
 impl Spend {
@@ -282,11 +315,42 @@ impl Spend {
         Self {
             protocol: protocol.clone(),
             usage: None,
+            quota: [None, None],
+            warning: None,
         }
     }
 
     pub fn read(&mut self, line: &str) {
-        let Some(read) = reading(&self.protocol, line) else {
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            return;
+        };
+        let Some(kind) = value.get("type").and_then(Value::as_str) else {
+            return;
+        };
+        if self.protocol == GuestHarnessProtocol::ClaudeStreamJson && kind == "rate_limit_event" {
+            match quota_readings(&value) {
+                Ok(readings) => {
+                    for (latest, reading) in self.quota.iter_mut().zip(readings) {
+                        if reading.is_some() {
+                            *latest = reading;
+                        }
+                    }
+                }
+                Err(warning) => {
+                    self.warning.get_or_insert(warning);
+                }
+            }
+            return;
+        }
+        let usage = match (&self.protocol, kind) {
+            (GuestHarnessProtocol::ClaudeStreamJson, "result") => claude(value),
+            (GuestHarnessProtocol::PiRpc, "message_end") => pi(value),
+            (GuestHarnessProtocol::PromptOnStdin, "step_finish") => open_code(value),
+            (GuestHarnessProtocol::CodexExecJson, "turn.completed") => codex(value),
+            (GuestHarnessProtocol::GeminiStreamJson, "result") => gemini(value),
+            _ => None,
+        };
+        let Some(read) = usage else {
             return;
         };
         self.usage = Some(match self.usage {
@@ -298,6 +362,28 @@ impl Spend {
     #[must_use]
     pub fn usage(&self) -> Option<Usage> {
         self.usage
+    }
+
+    pub fn quota_metrics(&self) -> Result<Vec<GuestMetric>, String> {
+        WINDOWS
+            .into_iter()
+            .zip(&self.quota)
+            .filter_map(|((_, window), reading)| {
+                let reading = reading.as_ref()?;
+                Some(metric(
+                    QUOTA,
+                    reading.utilization * 100.0,
+                    &[
+                        ("window", window.to_string()),
+                        ("resetsAt", reading.resets_at.to_rfc3339()),
+                    ],
+                ))
+            })
+            .collect()
+    }
+
+    pub fn warning(&self) -> Option<&str> {
+        self.warning.as_deref()
     }
 }
 

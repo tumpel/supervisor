@@ -37,6 +37,7 @@ use crate::test_http::{backed_off, Fault, ObjectServer, Seen, BUCKET};
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Harness {
     Echo,
+    Quota,
     Reader,
     Silent,
     StallsAfterFirstLine,
@@ -146,7 +147,7 @@ impl MemoryGuest {
         let texts: Vec<&str> = match self.harness {
             Harness::Echo | Harness::Reader | Harness::SlowClone | Harness::SlowLine => start.prompt.lines().collect(),
             Harness::StallsAfterFirstLine => start.prompt.lines().take(1).collect(),
-            Harness::HangsCloning | Harness::RefusesClone | Harness::Silent => Vec::new(),
+            Harness::HangsCloning | Harness::Quota | Harness::RefusesClone | Harness::Silent => Vec::new(),
         };
         for text in texts {
             self.lines += 1;
@@ -176,7 +177,16 @@ impl MemoryGuest {
                 .or_default()
                 .insert(file, (found, start.prompt.as_bytes().to_vec()));
         }
-        if matches!(
+        if self.harness == Harness::Quota {
+            self.pending.push_back(message(json!({
+                "type": "TurnEnd", "turnId": *start.turn_id, "reason": "Completed", "lastLineSeq": self.lines, "detail": "",
+                "metrics": [
+                    { "metric": "claude.quota.used", "unit": "%", "kind": "Turn", "description": "Quota", "value": 94.0, "dimensions": { "window": "SevenDay", "resetsAt": "2026-12-04T19:00:00+00:00" } },
+                    { "metric": "turn.tokens", "unit": "{token}", "kind": "Turn", "description": "Tokens", "value": 12.0, "dimensions": { "tokenKind": "Input" } },
+                    { "metric": "turn.cost", "unit": "uUSD", "kind": "Turn", "description": "Cost", "value": 233.0, "dimensions": {} }
+                ]
+            })));
+        } else if matches!(
             self.harness,
             Harness::Echo | Harness::Reader | Harness::SlowClone | Harness::SlowLine
         ) {
@@ -333,7 +343,7 @@ impl Machine for MemoryMachine {
         }
         self.drives.lock().expect("drives").insert(self.drive.clone(), files);
         let hello = serde_json::from_value(json!({
-            "type": "GuestHello", "protocolVersion": match self.boot { Boot::OldImage => 1, Boot::NewImage => tumpel_api::types::GuestProtocol::VERSION + 1, _ => tumpel_api::types::GuestProtocol::VERSION }, "harness": "Shell", "harnessVersion": "1", "lastLineSeq": 0
+            "type": "GuestHello", "protocolVersion": match self.boot { Boot::OldImage => 1, Boot::NewImage => tumpel_api::types::GuestProtocol::VERSION + 1, _ => tumpel_api::types::GuestProtocol::VERSION }, "harness": if self.harness == Harness::Quota { "ClaudeCode" } else { "Shell" }, "harnessVersion": "1", "lastLineSeq": 0
         }))
         .expect("hello");
         Ok((self.guest(), hello))
@@ -991,20 +1001,8 @@ fn host_on(
     settings: Settings,
     clone_seconds: u32,
 ) -> Host {
-    let staging = staging(name);
-    std::fs::create_dir_all(&staging).expect("the staging directory is created");
-    let vmm = MemoryVmm {
-        harness,
-        boot,
-        staging,
-        drives: Arc::default(),
-        log: Arc::default(),
-        hands: Arc::default(),
-        ended: Arc::new(tokio::sync::watch::Sender::new(BTreeSet::new())),
-        free_disk: Arc::new(Mutex::new(Ok(1 << 30))),
-    };
     start_host(
-        vmm,
+        memory_vmm(staging(name), harness, boot),
         store,
         capacity,
         settings,
@@ -1013,6 +1011,20 @@ fn host_on(
         Some(ChannelProtocol::VERSION),
         None,
     )
+}
+
+fn memory_vmm(staging: PathBuf, harness: Harness, boot: Boot) -> MemoryVmm {
+    std::fs::create_dir_all(&staging).expect("the staging directory is created");
+    MemoryVmm {
+        harness,
+        boot,
+        staging,
+        drives: Arc::default(),
+        log: Arc::default(),
+        hands: Arc::default(),
+        ended: Arc::new(tokio::sync::watch::Sender::new(BTreeSet::new())),
+        free_disk: Arc::new(Mutex::new(Ok(1 << 30))),
+    }
 }
 
 #[expect(clippy::too_many_arguments, reason = "each test host names its own start state")]
@@ -1097,6 +1109,29 @@ fn image(image_digest: &str, clone_seconds: u32, protocol: &GuestHarnessProtocol
         },
         "components": []
     })
+}
+
+pub(crate) fn quota_lifecycle(
+    dir: &Path,
+    image_digest: &str,
+    out: UnboundedSender<ChannelHostMessage>,
+) -> Lifecycle<impl Vmm<Machine: Machine<Guest: Sync> + Sync>, HttpStore> {
+    let vmm = memory_vmm(dir.to_path_buf(), Harness::Quota, Boot::Works);
+    let cache = vmm.image_cache();
+    std::fs::create_dir_all(&cache).expect("the image cache is created");
+    let mut manifest = image(image_digest, 120, &GuestHarnessProtocol::ClaudeStreamJson);
+    manifest["harness"]["harness"] = json!("ClaudeCode");
+    std::fs::write(cache.join(format!("{image_digest}.json")), manifest.to_string()).expect("the manifest is cached");
+    let mut lifecycle = Lifecycle::new(
+        vmm,
+        HttpStore::new().expect("the object store client"),
+        settings(),
+        TapPool::new(4096, BOX),
+        out,
+        dir.join("boxes.json"),
+    );
+    lifecycle.start(None).expect("the lifecycle starts");
+    lifecycle
 }
 
 fn in_seconds(seconds: i64) -> chrono::DateTime<chrono::FixedOffset> {

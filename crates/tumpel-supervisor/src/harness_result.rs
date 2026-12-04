@@ -10,47 +10,50 @@ pub fn turn_end(
     end: GuestTurnEnd,
     error: Option<(TurnFailureReason, String)>,
 ) -> Result<(Sequence, Option<ChannelTurnCompleteWarning>), (TurnFailureReason, String)> {
-    match (&end.reason, error) {
+    let (reason, mut detail) = match (&end.reason, error) {
         (GuestTurnEndReason::Unrecognised(_), _) => {
             tumpel_channel::update_required();
-            Err((TurnFailureReason::HarnessExited, end.detail.into()))
+            (TurnFailureReason::HarnessExited, end.detail.into())
         }
-        (GuestTurnEndReason::HarnessOutOfMemory, _) => Err((TurnFailureReason::HarnessOutOfMemory, end.detail.into())),
-        (GuestTurnEndReason::BoxDiskFull, _) => Err((TurnFailureReason::BoxDiskFull, end.detail.into())),
-        (GuestTurnEndReason::Cancelled, _) => Err((TurnFailureReason::Cancelled, end.detail.into())),
-        (GuestTurnEndReason::CredentialRefused, _) => Err((
+        (GuestTurnEndReason::HarnessOutOfMemory, _) => (TurnFailureReason::HarnessOutOfMemory, end.detail.into()),
+        (GuestTurnEndReason::BoxDiskFull, _) => (TurnFailureReason::BoxDiskFull, end.detail.into()),
+        (GuestTurnEndReason::Cancelled, _) => (TurnFailureReason::Cancelled, end.detail.into()),
+        (GuestTurnEndReason::CredentialRefused, _) => (
             TurnFailureReason::CredentialRefused,
             format!(
                 "the harness needs its sign-in again: {}; renew the persona's credential",
                 end.detail
             ),
-        )),
-        (GuestTurnEndReason::Completed, Some((reason, detail))) => Err((
-            reason,
-            end.warning
-                .map_or(detail.clone(), |warning| format!("{detail}; {}", *warning)),
-        )),
-        (GuestTurnEndReason::HarnessExited, Some((reason, detail))) => Err((
+        ),
+        (GuestTurnEndReason::Completed, Some(failure)) => failure,
+        (GuestTurnEndReason::HarnessExited, Some((reason, detail))) => (
             reason,
             format!("{detail}; the harness stopped ({}): {}", end.reason, end.detail),
-        )),
-        (GuestTurnEndReason::Completed, None) => Ok((
-            end.last_line_seq,
-            end.warning
-                .map(|warning| ChannelTurnCompleteWarning::try_from(String::from(warning)))
-                .transpose()
-                .map_err(|error| {
-                    (
-                        TurnFailureReason::HarnessExited,
-                        format!("the guest's warning: {error}"),
-                    )
-                })?,
-        )),
-        (GuestTurnEndReason::HarnessExited | GuestTurnEndReason::HarnessStartFailed, _) => Err((
+        ),
+        (GuestTurnEndReason::Completed, None) => {
+            return Ok((
+                end.last_line_seq,
+                end.warning
+                    .map(|warning| ChannelTurnCompleteWarning::try_from(String::from(warning)))
+                    .transpose()
+                    .map_err(|error| {
+                        (
+                            TurnFailureReason::HarnessExited,
+                            format!("the guest's warning: {error}"),
+                        )
+                    })?,
+            ));
+        }
+        (GuestTurnEndReason::HarnessExited | GuestTurnEndReason::HarnessStartFailed, _) => (
             TurnFailureReason::HarnessExited,
             format!("the harness stopped ({}): {}", end.reason, end.detail),
-        )),
+        ),
+    };
+    if let Some(warning) = end.warning {
+        detail.push_str("; ");
+        detail.push_str(&warning);
     }
+    Err((reason, detail))
 }
 
 const REFUSAL_MARKERS: [&str; 7] = [
@@ -237,6 +240,31 @@ mod tests {
                 TurnFailureReason::BoxDiskFull,
                 "the box disk of 32096 MiB is full".to_string()
             ))
+        );
+    }
+
+    #[test]
+    fn a_quota_warning_survives_a_harness_exit_and_a_completion_with_a_disk_warning() {
+        let quota =
+            "rate_limit_event field rate_limit_info.unifiedWindows must be an object to report Claude plan quota";
+        let warnings = format!("the box disk of 32096 MiB is full; {quota}");
+        let end = |reason, warning| -> GuestTurnEnd {
+            serde_json::from_value(serde_json::json!({
+                "type": "TurnEnd", "turnId": "turn-1", "reason": reason, "lastLineSeq": 4,
+                "detail": "the harness exited mid-turn", "warning": warning,
+            }))
+            .expect("a TurnEnd")
+        };
+        assert_eq!(
+            turn_end(end("HarnessExited", quota), None),
+            Err((
+                TurnFailureReason::HarnessExited,
+                format!("the harness stopped (HarnessExited): the harness exited mid-turn; {quota}")
+            ))
+        );
+        assert_eq!(
+            turn_end(end("Completed", &warnings), None).map(|(seq, warning)| (seq.0, warning.map(String::from))),
+            Ok((4, Some(warnings)))
         );
     }
 

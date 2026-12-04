@@ -119,7 +119,14 @@ impl Phase {
     }
 }
 
-pub fn turn(turn_id: &str, session_id: &str, harness: &str, harness_version: &str, model: &str) -> Span {
+pub fn turn(
+    turn_id: &str,
+    session_id: &str,
+    harness: &str,
+    harness_version: &str,
+    model: &str,
+    secret_set_id: Option<&str>,
+) -> Span {
     tracing::info_span!(
         target: TARGET,
         TURN,
@@ -128,6 +135,7 @@ pub fn turn(turn_id: &str, session_id: &str, harness: &str, harness_version: &st
         harness,
         harness_version,
         model,
+        secret_set_id,
         start_kind = tracing::field::Empty
     )
 }
@@ -335,7 +343,11 @@ const DIMENSIONS: [(&str, &str); 5] = [
     (OUTCOME, "outcome"),
 ];
 
-const GUEST_DIMENSIONS: [(&str, &str); 2] = [("harness", "harness"), ("model", "model")];
+const GUEST_DIMENSIONS: [(&str, &str); 3] = [
+    ("harness", "harness"),
+    ("model", "model"),
+    ("secret_set_id", "secretSetId"),
+];
 
 impl Opened {
     fn dimensions(&self) -> HashMap<String, String> {
@@ -378,7 +390,7 @@ impl Opened {
 struct Turn(Opened);
 struct Phased(Opened);
 
-struct TelemetryLayer(Telemetry);
+pub(crate) struct TelemetryLayer(pub(crate) Telemetry);
 
 fn declared(metric: &GuestMetric) -> Option<MetricInstrument> {
     Some(MetricInstrument {
@@ -569,7 +581,7 @@ mod tests {
             { "metric": "turn.cost", "unit": "uUSD", "kind": "Turn", "description": "Cost", "value": 233.0, "dimensions": {} }
         ]))
         .expect("guest metrics");
-        super::turn("turn-1", "session-1", "ClaudeCode", "1.0.0", "claude-test").in_scope(|| {
+        super::turn("turn-1", "session-1", "ClaudeCode", "1.0.0", "claude-test", None).in_scope(|| {
             let _phase = super::phase(Phase::FirstOutput).entered();
             super::guest_metrics(&metrics);
         });
@@ -659,7 +671,7 @@ mod tests {
         let telemetry = Telemetry::new(100);
         let _guard =
             tracing::subscriber::set_default(tracing_subscriber::registry().with(TelemetryLayer(telemetry.clone())));
-        let root = super::turn("turn-1", "session-1", "ClaudeCode", "1.0.0", "claude-test");
+        let root = super::turn("turn-1", "session-1", "ClaudeCode", "1.0.0", "claude-test", None);
         super::start_kind(&root, false);
         async {
             super::timed(Phase::Boot, tokio::time::sleep(Duration::from_secs(2)), |()| true).await;

@@ -3457,7 +3457,14 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
 
     async fn start_turn(&mut self, session: String, turn: BoxTurn) -> Result<(), String> {
         let (harness, harness_version) = turn.image.harness();
-        let root = telemetry::turn(&turn.turn_id, &turn.session_id, harness, harness_version, &turn.model);
+        let root = telemetry::turn(
+            &turn.turn_id,
+            &turn.session_id,
+            harness,
+            harness_version,
+            &turn.model,
+            turn.credential.secret_set_id.as_ref().map(EntityId::as_str),
+        );
         let out = &self.runner.out;
         if let Some(detail) = expired(&turn.credential, "before the turn reached a box") {
             root.in_scope(|| turn_failed(out, &turn.turn_id, TurnFailureReason::DispatchCredentialExpired, detail));

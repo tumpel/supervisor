@@ -685,29 +685,34 @@ fn disk_full(mut ending: Ending, disk: Space) -> Ending {
     ending
 }
 
-fn with_spend(ending: Ending, spend: &Spend, protocol: &GuestHarnessProtocol, priced: bool) -> Result<Ending, String> {
-    let Some(read) = spend.usage() else {
+fn with_spend(
+    mut ending: Ending,
+    spend: &Spend,
+    protocol: &GuestHarnessProtocol,
+    priced: bool,
+) -> Result<Ending, String> {
+    let Ending::Turn { metrics, warning, .. } = &mut ending else {
         return Ok(ending);
     };
-    let used = if *protocol == GuestHarnessProtocol::CodexExecJson {
-        codex_turn_usage(read)?
-    } else {
-        read
-    };
-    Ok(match ending {
-        Ending::Turn {
-            reason,
-            detail,
-            warning,
-            ..
-        } => Ending::Turn {
-            reason,
-            detail,
-            metrics: usage::metrics(used, priced)?,
-            warning,
-        },
-        clone @ Ending::Clone(_) => clone,
-    })
+    if let Some(read) = spend.usage() {
+        let used = if *protocol == GuestHarnessProtocol::CodexExecJson {
+            codex_turn_usage(read)?
+        } else {
+            read
+        };
+        *metrics = usage::metrics(used, priced)?;
+    }
+    metrics.extend(spend.quota_metrics()?);
+    if let Some(quota_warning) = spend.warning() {
+        match warning {
+            Some(disk_warning) => {
+                disk_warning.push_str("; ");
+                disk_warning.push_str(quota_warning);
+            }
+            None => *warning = Some(quota_warning.to_string()),
+        }
+    }
+    Ok(ending)
 }
 
 impl GuestState {
@@ -930,7 +935,7 @@ impl GuestState {
                 warning: warning
                     .map(TryInto::try_into)
                     .transpose()
-                    .map_err(|error| format!("the box disk warning: {error}"))?,
+                    .map_err(|error| format!("the turn warning: {error}"))?,
             }
             .into(),
             Ending::Clone(failure) => GuestTurnRepositoryCloneFailed {
