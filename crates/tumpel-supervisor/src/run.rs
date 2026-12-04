@@ -1,6 +1,6 @@
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
-use futures_util::future::Fuse;
+use futures_util::future::{Fuse, FusedFuture};
 use futures_util::{FutureExt, SinkExt, StreamExt};
 use ring::signature::Ed25519KeyPair;
 use std::collections::BTreeMap;
@@ -303,6 +303,7 @@ enum BoxCommand {
     SnapshotAccepted(EntityId),
     SnapshotFailed(EntityId),
     SnapshotNotStored(EntityId),
+    AnswersLost,
     Welcomed(u16),
 }
 
@@ -425,6 +426,13 @@ async fn boxes(
                 }
                 continue;
             }
+            BoxCommand::AnswersLost => {
+                if lifecycle.send(Input::AnswersLost).is_err() {
+                    eprintln!("tumpel-supervisor: the box runner stopped; restart the supervisor");
+                    return;
+                }
+                continue;
+            }
             BoxCommand::Welcomed(protocol) => {
                 if lifecycle.send(Input::Welcomed(protocol)).is_err() {
                     eprintln!("tumpel-supervisor: the box runner stopped; restart the supervisor");
@@ -518,16 +526,27 @@ async fn hand_over(
     updates.updater.close();
     let (reply, mut answer) = oneshot::channel();
     let _ = commands.send(BoxCommand::HandOver(reply));
+    let ended = serving.is_terminated();
+    let served = async move {
+        if ended {
+            None
+        } else {
+            Some(serving.await)
+        }
+    };
     let handover = tokio::select! {
         biased;
         handover = &mut answer => handover,
-        served = serving => {
-            if !keeps_boxes(&served) {
-                return served;
+        served = served => {
+            if let Some(served) = served {
+                if !keeps_boxes(&served) {
+                    return served;
+                }
+                if let Err(failure) = served {
+                    exit = Err(failure);
+                }
             }
-            if let Err(failure) = served {
-                exit = Err(failure);
-            }
+            let _ = commands.send(BoxCommand::AnswersLost);
             answer.await
         }
     }
@@ -1446,6 +1465,41 @@ mod tests {
         assert!(matches!(settled, Ok(Stopped::Updated)));
         assert_eq!(answered, ["snapshot-1", "turn-1"]);
         assert!(layout.handover().exists());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_handover_after_serving_ended_settles_a_box_whose_snapshot_answer_is_lost() {
+        use crate::lifecycle::tests::{Boot, Harness};
+        let mut lifecycle = crate::lifecycle::tests::host("run-answers-lost", 1, Harness::Echo, Boot::Works);
+        lifecycle.accepting.store(false, std::sync::atomic::Ordering::SeqCst);
+        lifecycle.turn("turn-1", "session-1", "one", Vec::new());
+        lifecycle.settle_until("complete 1").await;
+        lifecycle.snapshot("session-1");
+        lifecycle.settle_until("snapshot done").await;
+        let host = host("answers-lost");
+        let (commands, from_run) = unbounded_channel();
+        tokio::spawn(boxes(
+            host.dir.clone(),
+            lifecycle.answers.clone(),
+            lifecycle.cancels.clone(),
+            from_run,
+            lifecycle.commands.clone(),
+            unbounded_channel().0,
+        ));
+        let (out, _from_box) = unbounded_channel();
+        let mut serving = Box::pin(async { Err(fail(SupervisorFailure::ProtocolError, "the socket closed")) }.fuse());
+        let exit = (&mut serving).await;
+        let settled = hand_over(&commands, &host.layout, &out, &host.updates, serving.as_mut(), exit).await;
+        assert!(matches!(
+            settled,
+            Err(Failure {
+                kind: SupervisorFailure::ProtocolError,
+                ..
+            })
+        ));
+        let text = std::fs::read_to_string(host.layout.handover()).expect("the handover is written");
+        let handover: SupervisorHandover = serde_json::from_str(&text).expect("the handover reads back");
+        assert!(handover.boxes[0].dirty, "no accepted snapshot holds the turn");
     }
 
     #[tokio::test]
