@@ -15,12 +15,13 @@ use tumpel_api::types::{
     ChannelProtocol, ChannelRestoreDownloads, ChannelRestoreDownloadsType, ChannelSnapshotChunkCheck,
     ChannelSnapshotChunkCheckHeld, ChannelSnapshotChunkCheckHeldType, ChannelSnapshotDownload,
     ChannelSnapshotFailureReason, ChannelSnapshotPackUploads, ChannelSnapshotPackUploadsType, ChannelSnapshotPacks,
-    ChannelTurnClaimed, ChannelTurnClaimedType, ChannelTurnWithdrawn, ChannelTurnWithdrawnType, EntityId,
-    GuestHarnessProtocol, GuestHello, GuestInput, GuestMessage, Sequence, SupervisorHandover, SupervisorHandoverBox,
-    SupervisorHandoverBoxState, SupervisorHandoverCommand, SupervisorHandoverMachine, SupervisorHandoverSnapshot,
-    SupervisorHandoverSnapshotKind, SupervisorHandoverTeardown, SupervisorHandoverTeardownKind, TurnFailureReason,
+    ChannelTurnClaimed, ChannelTurnClaimedType, ChannelTurnFailed, ChannelTurnWithdrawn, ChannelTurnWithdrawnType,
+    EntityId, GuestHarnessProtocol, GuestHello, GuestInput, GuestMessage, Sequence, SupervisorHandover,
+    SupervisorHandoverBox, SupervisorHandoverBoxState, SupervisorHandoverCommand, SupervisorHandoverMachine,
+    SupervisorHandoverSnapshot, SupervisorHandoverSnapshotKind, SupervisorHandoverTeardown,
+    SupervisorHandoverTeardownKind, TurnFailureReason,
 };
-use tumpel_channel::{Ask, Key};
+use tumpel_channel::{Ask, Key, Outgoing};
 
 use super::{
     restore_budget, BoxTurn, Budgets, Command, Guest, Input, Lifecycle, Machine, ScannedBoxes, Settings, SnapshotOrder,
@@ -395,6 +396,10 @@ impl Machine for MemoryMachine {
             exit.await;
             Ok(())
         })
+    }
+
+    fn out_of_memory(&mut self) -> Option<String> {
+        None
     }
 }
 
@@ -808,10 +813,17 @@ fn forward(sender: &UnboundedSender<ChannelHostMessage>, message: ChannelHostMes
         .expect("the host reads what the control plane forwards");
 }
 
-fn channel(mut from_lifecycle: UnboundedReceiver<ChannelHostMessage>) -> UnboundedReceiver<ChannelHostMessage> {
+fn channel(mut from_lifecycle: UnboundedReceiver<Outgoing>) -> UnboundedReceiver<ChannelHostMessage> {
     let (sender, sent) = unbounded_channel();
     tokio::spawn(async move {
         while let Some(message) = from_lifecycle.recv().await {
+            let message = match message {
+                Outgoing::Message(message) => message,
+                Outgoing::OutOfMemory(failed) => ChannelHostMessage::TurnFailed(ChannelTurnFailed {
+                    reason: TurnFailureReason::HostOutOfMemory,
+                    ..failed
+                }),
+            };
             let _ = sender.send(message);
         }
     });

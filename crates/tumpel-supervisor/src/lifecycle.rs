@@ -34,7 +34,7 @@ use tumpel_api::types::{
     SupervisorHandoverTurnError, SupervisorHandoverTurnKind, SupervisorHandoverWarm, SupervisorHandoverWarmKind,
     TurnFailureReason,
 };
-use tumpel_channel::{Ask, Key};
+use tumpel_channel::{Ask, Key, Outgoing};
 
 use crate::boot::{self, Boot, BootOrder, Caches, Hold, Holds};
 use crate::bounded::{bounded, reported};
@@ -152,6 +152,7 @@ pub trait Machine: Send + 'static {
     fn record(&self) -> Result<SupervisorHandoverMachine, String>;
     fn reconnect(&mut self, guest: &mut Self::Guest) -> impl Future<Output = Result<(), String>> + Send;
     fn exit(&self) -> Self::Exit;
+    fn out_of_memory(&mut self) -> Option<String>;
 }
 
 pub struct Stopped {
@@ -717,6 +718,7 @@ impl<M: Machine> Default for Slot<M> {
 #[derive(Clone)]
 enum Report {
     Turn(TurnFailureReason),
+    Exited(TurnFailureReason),
     Clone(RepositoryCloneFailureCause),
 }
 
@@ -742,20 +744,20 @@ pub fn instant_at(at: DateTime<FixedOffset>) -> Instant {
     Instant::now() + (at - now()).to_std().unwrap_or(Duration::ZERO)
 }
 
-fn emit(out: &UnboundedSender<ChannelHostMessage>, message: impl Into<ChannelHostMessage>) {
+fn emit(out: &UnboundedSender<Outgoing>, message: impl Into<ChannelHostMessage>) {
     let message = message.into();
     telemetry::ended(&message);
     send_out(out, message);
 }
 
-fn send_out(out: &UnboundedSender<ChannelHostMessage>, outgoing: ChannelHostMessage) {
-    if out.send(outgoing).is_err() {
+fn send_out(out: &UnboundedSender<Outgoing>, outgoing: impl Into<Outgoing>) {
+    if out.send(outgoing.into()).is_err() {
         eprintln!("tumpel-supervisor: the channel stopped taking box messages; the supervisor is shutting down");
     }
 }
 
 pub(crate) fn turn_failed(
-    out: &UnboundedSender<ChannelHostMessage>,
+    out: &UnboundedSender<Outgoing>,
     turn_id: &EntityId,
     reason: TurnFailureReason,
     detail: impl AsRef<str>,
@@ -773,9 +775,31 @@ pub(crate) fn turn_failed(
     );
 }
 
-fn report_failure(out: &UnboundedSender<ChannelHostMessage>, turn_id: &EntityId, report: Report, detail: String) {
+fn failed_by_exit(
+    out: &UnboundedSender<Outgoing>,
+    turn_id: &EntityId,
+    reason: TurnFailureReason,
+    detail: &str,
+    out_of_memory: Option<String>,
+) {
+    let Some(figures) = out_of_memory else {
+        return turn_failed(out, turn_id, reason, detail);
+    };
+    let failed = ChannelTurnFailed {
+        credential_file: None,
+        detail: reported("the turn failure detail", &format!("{figures}. {detail}")),
+        failed_at: now(),
+        reason,
+        turn_id: turn_id.clone(),
+        type_: ChannelTurnFailedType::TurnFailed,
+    };
+    telemetry::ended(&ChannelHostMessage::TurnFailed(failed.clone()));
+    send_out(out, Outgoing::OutOfMemory(failed));
+}
+
+fn report_failure(out: &UnboundedSender<Outgoing>, turn_id: &EntityId, report: Report, detail: String) {
     match report {
-        Report::Turn(reason) => turn_failed(out, turn_id, reason, detail),
+        Report::Turn(reason) | Report::Exited(reason) => turn_failed(out, turn_id, reason, detail),
         Report::Clone(cause) => emit(
             out,
             ChannelTurnRepositoryCloneFailed {
@@ -895,7 +919,7 @@ fn gone_order<M: Machine>(live: &LiveBox<M>) -> TeardownOrder {
     }
 }
 
-fn box_gone(out: &UnboundedSender<ChannelHostMessage>, order: TeardownOrder) {
+fn box_gone(out: &UnboundedSender<Outgoing>, order: TeardownOrder) {
     emit(
         out,
         ChannelBoxGone {
@@ -1022,7 +1046,7 @@ struct Runner<V: Vmm, S: Store> {
     vmm: Arc<V>,
     store: Arc<S>,
     settings: Settings,
-    out: UnboundedSender<ChannelHostMessage>,
+    out: UnboundedSender<Outgoing>,
     answers: Answers,
     fetching: Arc<Mutex<()>>,
     layers: LayerCache,
@@ -1166,12 +1190,14 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             },
         };
         let gone = gone_order(&live);
+        let out_of_memory = live.machine.out_of_memory();
         let (tap, tail, stopped) = stop_box(&self.standing, live, BoxEnd::ResumeFailed).await;
-        turn_failed(
+        failed_by_exit(
             &self.out,
             &turn.turn_id,
             TurnFailureReason::BoxBootFailed,
-            format!("{failed}. Console: {tail}"),
+            &format!("{failed}. Console: {tail}"),
+            out_of_memory,
         );
         box_gone(&self.out, gone);
         Outcome::Gone(tap, stopped)
@@ -1285,12 +1311,14 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             ),
         };
         let tail = machine.console_tail();
+        let out_of_memory = machine.out_of_memory();
         let stopped = end_box(machine, tap.index(), &turn.session_id, &turn.box_id, BoxEnd::BootFailed).await;
-        turn_failed(
+        failed_by_exit(
             &self.out,
             &turn.turn_id,
             TurnFailureReason::BoxBootFailed,
-            format!("{failed}. Console: {tail}"),
+            &format!("{failed}. Console: {tail}"),
+            out_of_memory,
         );
         Outcome::Gone(tap, stopped)
     }
@@ -1897,8 +1925,15 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         };
         self.cancels.forget(turn_id);
         live.dirty = true;
+        let out_of_memory = match &result {
+            Err(Failure {
+                report: Report::Exited(_),
+                ..
+            }) => live.machine.out_of_memory(),
+            _ => None,
+        };
         let result = result.map_err(|failure| match failure.report {
-            Report::Turn(_) => Failure {
+            Report::Turn(_) | Report::Exited(_) => Failure {
                 detail: format!(
                     "{} {}",
                     failure.detail,
@@ -1937,6 +1972,13 @@ impl<V: Vmm, S: Store> Runner<V, S> {
                     type_: ChannelTurnFailedType::TurnFailed,
                 },
             ),
+            (
+                Err(Failure {
+                    report: Report::Exited(reason),
+                    detail,
+                }),
+                _,
+            ) => failed_by_exit(&self.out, turn_id, reason, &detail, out_of_memory),
             (Err(failure), _) => report_failure(&self.out, turn_id, failure.report, failure.detail),
         }
         self.recover(live).await
@@ -2086,10 +2128,10 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             match received {
                 Ok(GuestMessage::Unrecognised(_)) => tumpel_channel::update_required(),
                 Err(error) => {
-                    return Followed::Ended(Err(Failure::turn(
-                        TurnFailureReason::HarnessExited,
-                        format!("the guest connection dropped mid-turn: {error}."),
-                    )))
+                    return Followed::Ended(Err(Failure {
+                        report: Report::Exited(TurnFailureReason::HarnessExited),
+                        detail: format!("the guest connection dropped mid-turn: {error}."),
+                    }))
                 }
                 Ok(GuestMessage::TurnRepositoryReady(ready))
                     if ready.turn_id == *turn_id && !state.repository_ready =>
@@ -2500,7 +2542,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         store: S,
         settings: Settings,
         pool: TapPool,
-        out: UnboundedSender<ChannelHostMessage>,
+        out: UnboundedSender<Outgoing>,
         standing: PathBuf,
     ) -> Self {
         let (events, finished) = unbounded_channel();
@@ -3675,14 +3717,16 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         };
         if let Some(parked) = slot.parked.take() {
             self.runner.cancels.forget(&parked.turn_id);
-            turn_failed(
+            let out_of_memory = slot.live.as_mut().and_then(|live| live.machine.out_of_memory());
+            failed_by_exit(
                 &self.runner.out,
                 &parked.turn_id,
                 TurnFailureReason::HarnessExited,
-                format!(
+                &format!(
                     "the Firecracker process of box {} ended during turn {}, so the turn ended; send the turn again",
                     *box_id, *parked.turn_id
                 ),
+                out_of_memory,
             );
         }
         self.box_gone(TeardownOrder {

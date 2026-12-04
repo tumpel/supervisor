@@ -23,6 +23,18 @@ pub const TURN_LINES_MAX_BYTES: usize = 256_000;
 pub const TURN_LINES_WAIT: Duration = Duration::from_secs(2);
 const HOST_OUT_OF_MEMORY_SINCE: u16 = 43;
 
+#[derive(Debug)]
+pub enum Outgoing {
+    Message(ChannelHostMessage),
+    OutOfMemory(ChannelTurnFailed),
+}
+
+impl From<ChannelHostMessage> for Outgoing {
+    fn from(message: ChannelHostMessage) -> Self {
+        Self::Message(message)
+    }
+}
+
 pub const UPDATE_REQUIRED: &str =
     "the control plane sent something this supervisor doesn't recognise; update the supervisor";
 
@@ -473,20 +485,15 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
 
     /// # Errors
     /// Fails when the state cannot be saved or the port refuses the frame.
-    pub fn send(&mut self, message: ChannelHostMessage, port: &mut impl Port) -> Result<(), ChannelError> {
-        match message {
-            ChannelHostMessage::TurnLines(lines) => self.store_lines(lines)?,
-            message => self.push(to_value(&message)?),
+    pub fn send(&mut self, message: impl Into<Outgoing>, port: &mut impl Port) -> Result<(), ChannelError> {
+        match message.into() {
+            Outgoing::Message(ChannelHostMessage::TurnLines(lines)) => self.store_lines(lines)?,
+            Outgoing::Message(message) => self.push(to_value(&message)?),
+            Outgoing::OutOfMemory(failed) => {
+                self.push(to_value(&ChannelHostMessage::TurnFailed(failed))?);
+                self.out_of_memory.push(self.state.sent.0);
+            }
         }
-        self.store.save(&self.state)?;
-        self.transmit_due(Instant::now(), port)
-    }
-
-    /// # Errors
-    /// Fails when the state cannot be saved or the port refuses the frame.
-    pub fn send_out_of_memory(&mut self, failed: ChannelTurnFailed, port: &mut impl Port) -> Result<(), ChannelError> {
-        self.push(to_value(&ChannelHostMessage::TurnFailed(failed))?);
-        self.out_of_memory.push(self.state.sent.0);
         self.store.save(&self.state)?;
         self.transmit_due(Instant::now(), port)
     }

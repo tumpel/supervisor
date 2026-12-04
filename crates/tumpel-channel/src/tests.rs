@@ -10,8 +10,8 @@ use tumpel_api::types::{
 };
 
 use super::{
-    empty_state, hello_bytes, Ask, Backoff, ChannelError, Event, HeldIds, HostChannel, Key, Phase, Port, RateBackoff,
-    RateLimit, Signer, Store, Usage, TURN_LINES_WAIT,
+    empty_state, hello_bytes, Ask, Backoff, ChannelError, Event, HeldIds, HostChannel, Key, Outgoing, Phase, Port,
+    RateBackoff, RateLimit, Signer, Store, Usage, TURN_LINES_WAIT,
 };
 
 #[derive(Default)]
@@ -1782,12 +1782,16 @@ fn a_42_connection_sends_the_fallback_and_a_43_connection_sends_host_out_of_memo
     let mut wire = Wire::default();
 
     open_at(&mut channel, &mut wire, 42);
-    channel.send_out_of_memory(killed("turn-1"), &mut wire).expect("send");
+    channel
+        .send(Outgoing::OutOfMemory(killed("turn-1")), &mut wire)
+        .expect("send");
     assert_eq!(reasons(&mut wire), [(json!(1), json!("HarnessExited"))]);
 
     channel.disconnect();
     open_at(&mut channel, &mut wire, 43);
-    channel.send_out_of_memory(killed("turn-2"), &mut wire).expect("send");
+    channel
+        .send(Outgoing::OutOfMemory(killed("turn-2")), &mut wire)
+        .expect("send");
     assert_eq!(
         reasons(&mut wire),
         [(json!(1), json!("HarnessExited")), (json!(2), json!("HostOutOfMemory"))]
@@ -1817,7 +1821,7 @@ fn a_frame_first_sent_after_a_reconnect_from_43_to_42_goes_out_with_the_fallback
     channel.disconnect();
 
     channel
-        .send_out_of_memory(killed("turn-1"), &mut wire)
+        .send(Outgoing::OutOfMemory(killed("turn-1")), &mut wire)
         .expect("send while closed");
     assert_eq!(reasons(&mut wire), []);
 
@@ -1835,7 +1839,7 @@ fn a_restart_before_the_first_send_resends_the_fallback_on_a_43_connection() {
     let mut channel = channel(&disk, &Recorder::default());
     let mut wire = Wire::default();
     channel
-        .send_out_of_memory(killed("turn-1"), &mut wire)
+        .send(Outgoing::OutOfMemory(killed("turn-1")), &mut wire)
         .expect("send while closed");
 
     let saved = disk.0.borrow().clone().expect("saved state");

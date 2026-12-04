@@ -295,3 +295,98 @@ async fn a_box_scope_runs_under_the_box_slice_capped_at_the_budget() {
     );
     assert_eq!(memory_max.expect("the slice's memory.max").trim(), "8589934592");
 }
+
+#[cfg(test)]
+fn scoped(scope: &str, limits: &[&str], script: &str) -> (tokio::process::Child, libc::pid_t) {
+    let mut child = tokio::process::Command::new("systemd-run")
+        .args(scope_args(scope))
+        .args(limits)
+        .args(["--", "/bin/sh", "-c", script])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("systemd-run starts");
+    let stdout = child
+        .stdout
+        .take()
+        .expect("the scope's output")
+        .into_owned_fd()
+        .expect("the output pipe");
+    let mut cgroup = String::new();
+    std::io::BufReader::new(std::fs::File::from(stdout))
+        .read_line(&mut cgroup)
+        .expect("the scope prints its cgroup");
+    assert!(
+        cgroup.contains("/tumpel-boxes.slice/"),
+        "{scope} runs under the slice: {cgroup}"
+    );
+    let pid = libc::pid_t::try_from(child.id().expect("a running scope")).expect("a pid");
+    (child, pid)
+}
+
+#[cfg(test)]
+fn collected(scope: &str) -> bool {
+    let shown = std::process::Command::new("systemctl")
+        .args(["--user", "show", "--property=LoadState", "--value", scope])
+        .output()
+        .expect("systemctl starts");
+    String::from_utf8_lossy(&shown.stdout).trim() == "not-found"
+}
+
+#[tokio::test]
+async fn an_oom_kill_in_one_box_scope_fails_that_box_alone_after_systemd_collects_its_scope() {
+    use tokio::io::AsyncWriteExt;
+
+    assert_no_supervisor();
+    let data = data("tumpel-host-oom-test");
+    std::fs::create_dir_all(&data).expect("the test directory");
+    let layout = Layout::new(data.join("tumpel-supervisor"), data.clone(), unit_path(SLICE_TEST_UNIT));
+    run::refresh_unit(&layout, BUDGET_MIB).await.expect("refresh the units");
+    let (mut hog, hog_pid) = scoped(
+        "tumpel-oom-test-hog.scope",
+        &["-p", "MemoryMax=64M", "-p", "MemorySwapMax=0"],
+        "cat /proc/self/cgroup; read go; x=aaaaaaaaaaaaaaaa; while :; do x=$x$x; done",
+    );
+    let (calm, calm_pid) = scoped(
+        "tumpel-oom-test-calm.scope",
+        &[],
+        "cat /proc/self/cgroup; exec sleep 120",
+    );
+    let hog_baseline = super::baseline(hog_pid).expect("the hog's baseline");
+    let calm_baseline = super::baseline(calm_pid).expect("the calm box's baseline");
+    let mut hog_input = hog.stdin.take().expect("the hog's input");
+    hog_input.write_all(b"go\n").await.expect("the hog starts");
+    let ended = tokio::time::timeout(Duration::from_secs(60), hog.wait())
+        .await
+        .expect("the OOM killer ends the hog within 60 s")
+        .expect("the hog is reaped");
+    let started = Instant::now();
+    while !collected("tumpel-oom-test-hog.scope") {
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "systemd collects the hog's scope"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let mut hog = Process::Spawned(hog);
+    let mut calm = Process::Spawned(calm);
+    let size = NonZeroU32::new(2048).expect("a box size");
+
+    let hog_failed = super::out_of_memory(&mut hog, &hog_baseline, 1, size);
+    let calm_failed = super::out_of_memory(&mut calm, &calm_baseline, 2, size);
+    let Process::Spawned(mut calm) = calm else {
+        unreachable!("the calm box was spawned");
+    };
+    let calm_running = calm.try_wait().expect("the calm box is waited for").is_none();
+    calm.kill().await.expect("the calm box ends");
+
+    assert_eq!(
+        std::os::unix::process::ExitStatusExt::signal(&ended),
+        Some(libc::SIGKILL)
+    );
+    let hog_failed = hog_failed.expect("the hog's box failed HostOutOfMemory");
+    assert!(hog_failed.contains("box 1 (2048 MiB)"), "{hog_failed}");
+    assert!(hog_failed.contains("budget"), "{hog_failed}");
+    assert_eq!(calm_failed, None);
+    assert!(calm_running, "the other box keeps running");
+}

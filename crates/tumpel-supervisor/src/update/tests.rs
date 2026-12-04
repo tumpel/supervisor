@@ -11,6 +11,8 @@ use tumpel_api::types::{
     SupervisorUpdatePhase, SupervisorUpdateRefusal,
 };
 
+use tumpel_channel::Outgoing;
+
 use super::{
     announced_release, named, refresh_unit, sha256_hex, version_refusal, Idle, Layout, Limits, Outcome, Release,
     Source, Updater, REFUSAL_FILE,
@@ -127,7 +129,7 @@ fn limits() -> Limits {
 
 struct Run<'a> {
     updater: Updater<FakeSource, &'a FakeIdle>,
-    events: UnboundedReceiver<ChannelHostMessage>,
+    events: UnboundedReceiver<Outgoing>,
 }
 
 fn updater<'a>(layout: &Layout, source: FakeSource, idle: &'a FakeIdle, limits: Limits) -> Run<'a> {
@@ -153,20 +155,20 @@ enum Seen {
     Failed(SupervisorUpdateFailureReason),
 }
 
-fn seen(events: &mut UnboundedReceiver<ChannelHostMessage>) -> Vec<Seen> {
+fn seen(events: &mut UnboundedReceiver<Outgoing>) -> Vec<Seen> {
     std::iter::from_fn(|| events.try_recv().ok())
         .filter_map(|event| match event {
-            ChannelHostMessage::SupervisorUpdateStep(step) => Some(Seen::Step(step.phase)),
-            ChannelHostMessage::SupervisorUpdateFailed(failed) => Some(Seen::Failed(failed.reason)),
+            Outgoing::Message(ChannelHostMessage::SupervisorUpdateStep(step)) => Some(Seen::Step(step.phase)),
+            Outgoing::Message(ChannelHostMessage::SupervisorUpdateFailed(failed)) => Some(Seen::Failed(failed.reason)),
             _ => None,
         })
         .collect()
 }
 
-fn failure(events: &mut UnboundedReceiver<ChannelHostMessage>) -> (String, Vec<String>) {
+fn failure(events: &mut UnboundedReceiver<Outgoing>) -> (String, Vec<String>) {
     std::iter::from_fn(|| events.try_recv().ok())
         .find_map(|event| match event {
-            ChannelHostMessage::SupervisorUpdateFailed(failed) => Some((
+            Outgoing::Message(ChannelHostMessage::SupervisorUpdateFailed(failed)) => Some((
                 failed.detail.into(),
                 failed.output_tail.into_iter().map(String::from).collect(),
             )),
@@ -451,7 +453,7 @@ async fn the_supervisor_started_after_a_swap_reports_online_once_with_its_own_ve
     assert!(!new.first_online());
     let steps: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
         .map(|event| match event {
-            ChannelHostMessage::SupervisorUpdateStep(step) => step,
+            Outgoing::Message(ChannelHostMessage::SupervisorUpdateStep(step)) => step,
             _ => panic!("only update steps are sent"),
         })
         .collect();
