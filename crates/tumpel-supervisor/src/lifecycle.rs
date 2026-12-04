@@ -78,19 +78,23 @@ fn positive_mib(value: Option<i32>) -> Result<Option<NonZeroU32>, i32> {
 }
 
 fn restore_size(named: &str, layout: &Layout, overlay: u64) -> Result<(u64, u64), String> {
-    let (bytes, entries) = match layout {
-        Layout::Files(manifest) => (
-            manifest
-                .values()
-                .map(|stored| match stored.entry.kind {
-                    Kind::File { size } => size,
-                    _ => 0,
-                })
-                .fold(0, u64::saturating_add),
-            manifest.len() as u64,
-        ),
-        Layout::Stream(chunks) => (chunks.iter().map(|place| u64::from(place.length)).sum(), 0),
+    let manifest = match layout {
+        Layout::Files(manifest) => manifest,
+        Layout::Stream(chunks) => return Ok((chunks.iter().map(|place| u64::from(place.length)).sum(), 0)),
     };
+    let bytes = manifest
+        .values()
+        .map(|stored| match stored.entry.kind {
+            Kind::File { size } => size,
+            _ => 0,
+        })
+        .fold(0, u64::saturating_add);
+    let entries = manifest.len() as u64;
+    fits(named, bytes, entries, overlay)?;
+    Ok((bytes, entries))
+}
+
+fn fits(named: &str, bytes: u64, entries: u64, overlay: u64) -> Result<(), String> {
     if bytes > overlay {
         return Err(format!(
             "{named} holds {bytes} bytes, more than the {overlay} bytes of the box's disk; raise the persona's boxDiskMib or start a new session"
@@ -102,7 +106,7 @@ fn restore_size(named: &str, layout: &Layout, overlay: u64) -> Result<(u64, u64)
             "{named} holds {entries} entries, more than the {inodes} files the box's disk of {overlay} bytes can hold; raise the persona's boxDiskMib or start a new session"
         ));
     }
-    Ok((bytes, entries))
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -942,12 +946,14 @@ impl Drop for CancelOnDrop {
     }
 }
 
+type Totals = (u64, u64);
+
 fn rebuild_archive(
     layout: Layout,
     cache: &ChunkCache,
     output: &Path,
     cancelled: &AtomicBool,
-) -> Result<(Manifest, u64), String> {
+) -> Result<(Manifest, u64, Option<Totals>), String> {
     let out = std::fs::OpenOptions::new()
         .write(true)
         .open(output)
@@ -955,21 +961,21 @@ fn rebuild_archive(
     if cancelled.load(Ordering::Relaxed) {
         return Err(crate::snapshot::CANCELLED.to_string());
     }
-    let manifest = match layout {
+    let (manifest, extracted) = match layout {
         Layout::Files(manifest) => {
             write_restore(&manifest, cache, BufWriter::new(&out), cancelled)?;
-            manifest
+            (manifest, None)
         }
-        Layout::Stream(chunks) => {
-            write_stream(&chunks, cache, BufWriter::new(&out), cancelled)?;
-            Manifest::new()
-        }
+        Layout::Stream(chunks) => (
+            Manifest::new(),
+            Some(write_stream(&chunks, cache, BufWriter::new(&out), cancelled)?),
+        ),
     };
     let archived = out
         .metadata()
         .map_err(|error| format!("reading the size of {}: {error}", output.display()))?
         .len();
-    Ok((manifest, archived))
+    Ok((manifest, archived, extracted))
 }
 
 fn console_during_turn(tail: &str) -> String {
@@ -1123,7 +1129,7 @@ impl From<String> for RestoreFailure {
     }
 }
 
-type Restored = (PathBuf, Base, u64, Charge);
+type Restored = (PathBuf, Base, u64, u64, Charge);
 
 struct Runner<V: Vmm, S: Store> {
     vmm: Arc<V>,
@@ -1382,7 +1388,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         let (image, hold) = match claiming.during(self.image(turn)).await {
             Ok(Ok(booted)) => booted,
             Ok(Err(refusal)) => {
-                let detail = match restored.as_ref().map(|(path, _, _, _)| remove_file(path)) {
+                let detail = match restored.as_ref().map(|(path, _, _, _, _)| remove_file(path)) {
                     Some(Err(error)) => format!("{}; then {error}", refusal.detail),
                     _ => refusal.detail,
                 };
@@ -1406,11 +1412,10 @@ impl<V: Vmm, S: Store> Runner<V, S> {
                 return Outcome::Gone(tap, Ok(()));
             }
         };
-        let (restore, base, archived, charge) = restored
-            .map_or((None, Base::default(), 0, None), |(path, base, archived, charge)| {
-                (Some(path), base, archived, Some(charge))
-            });
-        let entries = base.manifest.len() as u64;
+        let (restore, base, archived, entries, charge) = restored.map_or(
+            (None, Base::default(), 0, 0, None),
+            |(path, base, archived, entries, charge)| (Some(path), base, archived, entries, Some(charge)),
+        );
         let budget = restore_budget(self.settings.budgets.boot, archived, entries);
         let oom_kills = self.oom_baseline();
         let booting = boot_or_exit(&mut machine, &image, restore.as_deref());
@@ -1914,8 +1919,10 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             remove_file(&target).map_err(unreadable)?;
         }
         match outcome {
-            Ok(Ok((manifest, archived))) => {
+            Ok(Ok((manifest, archived, extracted))) => {
                 remove_dir(&chunks).map_err(unreadable)?;
+                let (bytes, entries) = extracted.unwrap_or((bytes, entries));
+                fits(&named, bytes, entries, overlay).map_err(unreadable)?;
                 Ok(Some((
                     target,
                     Base {
@@ -1924,6 +1931,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
                         births: Births::new(),
                     },
                     archived,
+                    entries,
                     charge,
                 )))
             }

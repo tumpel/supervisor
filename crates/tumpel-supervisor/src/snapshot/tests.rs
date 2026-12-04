@@ -529,3 +529,43 @@ fn a_staged_stream_of_small_files_cuts_about_one_chunk_a_mib_and_restores_the_sa
     assert!(again.packs.is_empty());
     assert_eq!(again.chunks, staged.chunks);
 }
+
+#[test]
+fn a_restore_stream_is_written_byte_for_byte_and_counts_an_entry_with_a_pax_record_once() {
+    let host = host("stream-tee");
+    let mut tar = tar::Builder::new(Vec::new());
+    tar.append_pax_extensions([("mtime", b"1.5".as_slice())])
+        .expect("a pax record");
+    let mut file = tar::Header::new_gnu();
+    file.set_mode(0o644);
+    file.set_size(3);
+    file.set_mtime(1);
+    tar.append_data(&mut file, "root/one", b"one".as_slice())
+        .expect("a file");
+    let mut dir = tar::Header::new_gnu();
+    dir.set_entry_type(tar::EntryType::Directory);
+    dir.set_mode(0o755);
+    dir.set_size(0);
+    dir.set_mtime(1);
+    tar.append_data(&mut dir, "root/dir", std::io::empty()).expect("a dir");
+    let stream = tar.into_inner().expect("the stream");
+    let places: Vec<super::Place> = super::chunks(stream.as_slice())
+        .map(|chunk| {
+            let chunk = chunk.expect("a chunk");
+            let digest = host.cache.put(&chunk).expect("cached");
+            super::Place {
+                pack: digest.clone(),
+                digest,
+                offset: 0,
+                length: u32::try_from(chunk.len()).expect("a length"),
+            }
+        })
+        .collect();
+    let mut written = Vec::new();
+
+    assert_eq!(
+        write_stream(&places, &host.cache, &mut written, &AtomicBool::new(false)),
+        Ok((3, 2))
+    );
+    assert_eq!(written, stream);
+}

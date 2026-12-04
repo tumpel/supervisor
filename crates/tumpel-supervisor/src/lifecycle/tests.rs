@@ -29,7 +29,7 @@ use super::{
 use crate::boot::BootOrder;
 use crate::exchange::{Answer, Answers, Cancels};
 use crate::images::ImageOrder;
-use crate::pool::{Disk, Held, Size, Tap, TapPool};
+use crate::pool::{Disk, Held, Size, Tally, Tap, TapPool};
 use crate::snapshot::{decode, decode_root, Born, Entry, Found, Kind, Layout, Scan, Stored, Upper};
 use crate::store::{HttpStore, Store, TransferError};
 use crate::test_http::{backed_off, Fault, ObjectServer, Seen, BUCKET};
@@ -785,6 +785,7 @@ pub(crate) struct Host {
     sessions: tokio::sync::watch::Receiver<Vec<EntityId>>,
     holdings: tokio::sync::watch::Receiver<Held>,
     runner: tokio::task::JoinHandle<Result<(), String>>,
+    staging: Tally,
     answering: Arc<AtomicBool>,
     pub(crate) accepting: Arc<AtomicBool>,
     pub(crate) answers: Answers,
@@ -1066,6 +1067,7 @@ fn start_host(
     let sessions = lifecycle.sessions();
     let holdings = lifecycle.holdings();
     let cancels = lifecycle.cancels();
+    let staging = lifecycle.runner.staging.clone();
     if let Some(protocol) = welcome {
         commands
             .send(Input::Welcomed(protocol))
@@ -1089,6 +1091,7 @@ fn start_host(
         sessions,
         holdings,
         runner,
+        staging,
         answering,
         accepting,
         answers,
@@ -1890,6 +1893,123 @@ async fn a_format_2_chunk_list_without_an_idx_restores_its_tar_stream_through_re
             "pause session-1"
         ]
     );
+}
+
+fn publish_stream(host: &Host, name: &str, stream: &[u8]) -> ChannelSnapshotDownload {
+    let sha256 = |bytes: &[u8]| crate::snapshot::hex(ring::digest::digest(&ring::digest::SHA256, bytes).as_ref());
+    let chunks: Vec<Vec<u8>> = crate::snapshot::chunks(stream)
+        .collect::<Result<_, _>>()
+        .expect("the chunks");
+    let data_pack = chunks.concat();
+    let data_digest = sha256(&data_pack);
+    let mut list = b"TPCL".to_vec();
+    for word in [1u32, 1, u32::try_from(chunks.len()).expect("a count")] {
+        list.extend(word.to_le_bytes());
+    }
+    list.extend(ring::digest::digest(&ring::digest::SHA256, &data_pack).as_ref());
+    let mut offset = 0u32;
+    for chunk in &chunks {
+        let length = u32::try_from(chunk.len()).expect("a length");
+        list.extend(ring::digest::digest(&ring::digest::SHA256, chunk).as_ref());
+        for word in [0u32, offset, length] {
+            list.extend(word.to_le_bytes());
+        }
+        offset += length;
+    }
+    let list_digest = sha256(&list);
+    let root = crate::snapshot::encode_root(&[crate::snapshot::Place {
+        digest: list_digest.clone(),
+        pack: list_digest.clone(),
+        offset: 0,
+        length: u32::try_from(list.len()).expect("a length"),
+    }])
+    .expect("the root");
+    let root_url = format!("https://store.example/session-1/{name}");
+    let mut objects = host.store.0.lock().expect("store");
+    objects.insert(root_url.clone(), root);
+    objects.insert(pack_url(&data_digest), data_pack.clone());
+    objects.insert(pack_url(&list_digest), list.clone());
+    let mut index = host.store.2.lock().expect("index");
+    for (digest, size) in [(data_digest, data_pack.len()), (list_digest, list.len())] {
+        index
+            .packs
+            .insert(digest, std::num::NonZeroU64::new(size as u64).expect("a size"));
+    }
+    serde_json::from_value(json!({
+        "snapshotId": name,
+        "snapshotSeq": 1,
+        "storageKey": format!("tenant/session-1/{name}"),
+        "downloadUrl": root_url,
+        "downloadExpiresAt": in_seconds(60).to_rfc3339(),
+    }))
+    .expect("download")
+}
+
+fn inode_dense_stream(sizes: &[usize]) -> Vec<u8> {
+    let mut tar = tar::Builder::new(Vec::new());
+    for (index, size) in sizes.iter().enumerate() {
+        tar.append_pax_extensions([("mtime", b"1.5".as_slice())])
+            .expect("a pax record");
+        let mut header = tar::Header::new_gnu();
+        header.set_mode(0o644);
+        header.set_uid(0);
+        header.set_gid(0);
+        header.set_size(*size as u64);
+        header.set_mtime(1);
+        tar.append_data(&mut header, format!("root/f{index:02}"), vec![7u8; *size].as_slice())
+            .expect("a tar entry");
+    }
+    tar.into_inner().expect("the tar stream")
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_format_2_image_that_fills_the_box_disk_with_its_files_restores_though_its_stream_is_larger() {
+    let mut host = host("format-2-full", 1, Harness::Echo, Boot::Works);
+    let sizes = [16 * 1024; 64];
+    let stream = inode_dense_stream(&sizes);
+    assert_eq!(sizes.iter().sum::<usize>(), 1024 * 1024);
+    assert!(stream.len() > 1024 * 1024 + 64 * 1024, "{}", stream.len());
+    let download = publish_stream(&host, "full", &stream);
+    let mut turn = host.box_turn("turn-2", "session-1", "two", vec![download], 300);
+    turn.box_disk_mib = Some(1);
+
+    host.send(Command::Turn(Box::new(turn)));
+
+    assert_eq!(host.settle(SETTLE).await, ["claim turn-2", "line 1 two", "complete 1"]);
+    assert!(
+        host.log().contains(&"boot session-1 on tumpel0".to_string()),
+        "{:?}",
+        host.log()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_format_2_image_with_one_byte_or_one_entry_beyond_the_box_disk_is_refused_after_reassembly() {
+    let mut fills = vec![16 * 1024; 64];
+    fills[0] += 1;
+    let mut crowds = vec![16 * 1024; 64];
+    crowds.push(0);
+    for (name, sizes, refusal) in [
+        ("over-bytes", fills, "holds 1048577 bytes, more than the 1048576 bytes of the box's disk; raise the persona's boxDiskMib"),
+        ("over-entries", crowds, "holds 65 entries, more than the 64 files the box's disk of 1048576 bytes can hold; raise the persona's boxDiskMib"),
+    ] {
+        let mut host = host(&format!("format-2-{name}"), 1, Harness::Echo, Boot::Works);
+        let download = publish_stream(&host, name, &inode_dense_stream(&sizes));
+        let mut turn = host.box_turn("turn-2", "session-1", "two", vec![download], 300);
+        turn.box_disk_mib = Some(1);
+
+        host.send(Command::Turn(Box::new(turn)));
+
+        let seen = host.settle(SETTLE).await;
+        assert!(
+            seen.len() == 2
+                && seen[1].starts_with(&format!("failed {}", TurnFailureReason::SnapshotUnreadable))
+                && seen[1].contains(refusal),
+            "{seen:?}"
+        );
+        assert!(!host.log().iter().any(|line| line.starts_with("boot")), "{:?}", host.log());
+        assert_eq!(host.staging.mib(), 0);
+    }
 }
 
 #[tokio::test(start_paused = true)]
