@@ -1,3 +1,4 @@
+use std::io::BufRead;
 use std::num::NonZeroU32;
 use std::os::fd::{IntoRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
@@ -7,22 +8,24 @@ use tumpel_api::types::SupervisorHandoverMachine;
 
 use super::{scope_args, Firecracker, Process};
 use crate::lifecycle::Vmm;
-use crate::pool::{memory_budget_mib, Size, TapPool};
+use crate::pool::{Size, TapPool};
 use crate::update::Layout;
-use crate::{fd_store, run, usage};
+use crate::{fd_store, run};
 
 const UNIT: &str = "tumpel-restart-test.service";
+const SLICE_TEST_UNIT: &str = "tumpel-slice-test.service";
+const BUDGET_MIB: u64 = 8192;
 
 #[cfg(test)]
-fn data() -> PathBuf {
+fn data(name: &str) -> PathBuf {
     PathBuf::from(std::env::var("HOME").expect("HOME"))
         .join("development")
         .join(".tmp")
-        .join("tumpel-host-restart-test")
+        .join(name)
 }
 
 #[cfg(test)]
-fn unit_path() -> PathBuf {
+fn unit_path(unit: &str) -> PathBuf {
     std::env::var_os("XDG_CONFIG_HOME")
         .map_or_else(
             || PathBuf::from(std::env::var("HOME").expect("HOME")).join(".config"),
@@ -30,7 +33,26 @@ fn unit_path() -> PathBuf {
         )
         .join("systemd")
         .join("user")
-        .join(UNIT)
+        .join(unit)
+}
+
+#[cfg(test)]
+fn assert_no_supervisor() {
+    let shown = std::process::Command::new("systemctl")
+        .args([
+            "--user",
+            "show",
+            "--property=LoadState",
+            "--value",
+            "tumpel-supervisor.service",
+        ])
+        .output()
+        .expect("systemctl starts");
+    assert_eq!(
+        String::from_utf8_lossy(&shown.stdout).trim(),
+        "not-found",
+        "this user manager runs tumpel-supervisor.service; run the host tests as a dedicated user that runs no supervisor"
+    );
 }
 
 #[cfg(test)]
@@ -45,11 +67,6 @@ fn systemctl(args: &[&str]) {
         "systemctl --user {} exited with {status}",
         args.join(" ")
     );
-}
-
-#[cfg(test)]
-fn budget_mib() -> u64 {
-    memory_budget_mib(usage::memory_bytes().expect("the host's memory").get() / (1024 * 1024))
 }
 
 #[cfg(test)]
@@ -70,7 +87,7 @@ fn written(path: &Path) -> String {
 #[tokio::test]
 #[ignore = "the supervisor that a release older than the descriptor store exec'd into, for the restart host test; that test runs it as its systemd user unit"]
 async fn exec_handed_supervisor() {
-    let data = data();
+    let data = data("tumpel-host-restart-test");
     let received = unsafe { fd_store::received() }.expect("the descriptors systemd passed");
     if !received.is_empty() {
         let names: Vec<&str> = received.keys().map(String::as_str).collect();
@@ -114,10 +131,8 @@ async fn exec_handed_supervisor() {
             .expect("a path"),
     };
     unsafe { fd_store::take_notify_socket(true) }.expect("the user manager's notify socket");
-    let layout = Layout::new(data.join("tumpel-supervisor"), data.clone(), unit_path());
-    run::refresh_unit(&layout, budget_mib())
-        .await
-        .expect("refresh the unit");
+    let layout = Layout::new(data.join("tumpel-supervisor"), data.clone(), unit_path(UNIT));
+    run::refresh_unit(&layout, BUDGET_MIB).await.expect("refresh the unit");
     let vmm = Firecracker {
         binary: data.join("firecracker"),
         images: data.clone(),
@@ -154,7 +169,8 @@ async fn exec_handed_supervisor() {
 
 #[test]
 fn a_restart_keeps_the_boxes_an_exec_handed_over_and_started_and_no_box_inherits_the_notify_socket() {
-    let data = data();
+    assert_no_supervisor();
+    let data = data("tumpel-host-restart-test");
     if data.exists() {
         std::fs::remove_dir_all(&data).expect("clearing the last run");
     }
@@ -180,7 +196,7 @@ fn a_restart_keeps_the_boxes_an_exec_handed_over_and_started_and_no_box_inherits
     )
     .expect("the stand-in Firecracker");
     std::fs::set_permissions(&firecracker, mode).expect("executable");
-    let unit = unit_path();
+    let unit = unit_path(UNIT);
     std::fs::create_dir_all(unit.parent().expect("the unit directory")).expect("the unit directory");
     std::fs::write(&unit, format!("[Service]\nExecStart={} run\n", binary.display())).expect("the old unit");
     let since = std::time::SystemTime::now()
@@ -239,30 +255,21 @@ fn a_restart_keeps_the_boxes_an_exec_handed_over_and_started_and_no_box_inherits
 
 #[tokio::test]
 async fn a_box_scope_runs_under_the_box_slice_capped_at_the_budget() {
-    let budget = budget_mib();
-    let data = data();
+    assert_no_supervisor();
+    let data = data("tumpel-host-slice-test");
     std::fs::create_dir_all(&data).expect("the test directory");
-    let layout = Layout::new(data.join("tumpel-supervisor"), data.clone(), unit_path());
-    run::refresh_unit(&layout, budget).await.expect("refresh the units");
-    systemctl(&["daemon-reload"]);
+    let layout = Layout::new(data.join("tumpel-supervisor"), data.clone(), unit_path(SLICE_TEST_UNIT));
+    run::refresh_unit(&layout, BUDGET_MIB).await.expect("refresh the units");
     let mut sleeper = std::process::Command::new("systemd-run")
         .args(scope_args("tumpel-slice-test.scope"))
-        .args(["--", "sleep", "60"])
+        .args(["--", "/bin/sh", "-c", "cat /proc/self/cgroup; exec sleep 60"])
+        .stdout(std::process::Stdio::piped())
         .spawn()
         .expect("systemd-run starts");
-    let pid = sleeper.id();
-    let started = Instant::now();
-    let cgroup = loop {
-        let cgroup = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).expect("the scope's cgroup");
-        if cgroup.lines().any(|line| line.ends_with("/tumpel-slice-test.scope")) {
-            break cgroup;
-        }
-        assert!(
-            started.elapsed() < Duration::from_secs(10),
-            "sleep entered no scope: {cgroup}"
-        );
-        std::thread::sleep(Duration::from_millis(100));
-    };
+    let mut cgroup = String::new();
+    std::io::BufReader::new(sleeper.stdout.take().expect("the scope's output"))
+        .read_line(&mut cgroup)
+        .expect("the scope prints its cgroup");
     let shown = std::process::Command::new("systemctl")
         .args([
             "--user",
@@ -283,11 +290,8 @@ async fn a_box_scope_runs_under_the_box_slice_capped_at_the_budget() {
 
     assert!(!slice.is_empty(), "systemd names the slice's control group");
     assert!(
-        cgroup.lines().any(|line| line.starts_with(&format!("0::{slice}/"))),
+        cgroup.starts_with(&format!("0::{slice}/")),
         "the scope runs under {slice}: {cgroup}"
     );
-    assert_eq!(
-        memory_max.expect("the slice's memory.max").trim(),
-        (budget * 1024 * 1024).to_string()
-    );
+    assert_eq!(memory_max.expect("the slice's memory.max").trim(), "8589934592");
 }
