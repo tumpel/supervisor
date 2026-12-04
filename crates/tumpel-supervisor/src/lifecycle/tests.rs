@@ -56,6 +56,8 @@ pub(crate) enum Boot {
     RefusesHandover,
     DiesAtPause,
     DiesAtResume,
+    FailsResume,
+    FailsBind,
 }
 
 type Files = BTreeMap<Vec<u8>, (Found, Vec<u8>)>;
@@ -321,6 +323,14 @@ impl Machine for MemoryMachine {
         if self.boot == Boot::Hangs {
             std::future::pending::<()>().await;
         }
+        if self.boot == Boot::FailsBind {
+            tokio::time::sleep(SLOW_BOOT).await;
+            let failed = Err("listening on box0/ready.sock: Address already in use (os error 98)".to_string());
+            self.ended.send_modify(|ended| {
+                ended.insert(self.session.clone());
+            });
+            return failed;
+        }
         self.drives.lock().expect("drives").insert(self.drive.clone(), files);
         let hello = serde_json::from_value(json!({
             "type": "GuestHello", "protocolVersion": match self.boot { Boot::OldImage => 1, Boot::NewImage => tumpel_api::types::GuestProtocol::VERSION + 1, _ => tumpel_api::types::GuestProtocol::VERSION }, "harness": "Shell", "harnessVersion": "1", "lastLineSeq": 0
@@ -336,7 +346,18 @@ impl Machine for MemoryMachine {
 
     fn resume(&mut self) -> impl Future<Output = Result<(), String>> + Send {
         note(&self.log, format!("resume {}", self.session));
-        std::future::ready(self.die_at(Some(Boot::DiesAtResume), "the resume"))
+        let died = self.die_at(Some(Boot::DiesAtResume), "the resume");
+        let (fails, ended, session) = (self.boot == Boot::FailsResume, self.ended.clone(), self.session.clone());
+        async move {
+            if !fails {
+                return died;
+            }
+            let failed = Err("the Firecracker API answered PATCH /vm with 400".to_string());
+            ended.send_modify(|ended| {
+                ended.insert(session);
+            });
+            failed
+        }
     }
 
     fn drive(&self) -> PathBuf {
@@ -396,10 +417,6 @@ impl Machine for MemoryMachine {
             Ok(())
         })
     }
-    fn exited(&self) -> bool {
-        self.ended.borrow().contains(&self.session)
-    }
-
     fn in_slice(&self, _slice: &str) -> bool {
         true
     }
@@ -415,7 +432,6 @@ struct MemoryVmm {
     hands: Hands,
     ended: Ended,
     free_disk_mib: Arc<AtomicU64>,
-    slice: Option<String>,
 }
 
 impl MemoryVmm {
@@ -989,7 +1005,6 @@ fn host_on(
         hands: Arc::default(),
         ended: Arc::new(tokio::sync::watch::Sender::new(BTreeSet::new())),
         free_disk_mib: Arc::new(AtomicU64::new(1 << 30)),
-        slice: None,
     };
     start_host(
         vmm,
@@ -999,9 +1014,11 @@ fn host_on(
         clone_seconds,
         None,
         Some(ChannelProtocol::VERSION),
+        None,
     )
 }
 
+#[expect(clippy::too_many_arguments, reason = "each test host names its own start state")]
 fn start_host(
     vmm: MemoryVmm,
     store: MemoryStore,
@@ -1010,19 +1027,16 @@ fn start_host(
     clone_seconds: u32,
     taken: Option<(SupervisorHandover, Taken)>,
     welcome: Option<u16>,
+    slice: Option<PathBuf>,
 ) -> Host {
     let log = Arc::clone(&vmm.log);
     let images = vmm.staging.join("images");
     let (out, from_lifecycle) = unbounded_channel();
-    let mut pool = TapPool::new(u64::from(capacity) * 4096, BOX);
-    if let Some(slice) = vmm.slice.clone() {
-        pool.slice_caps_memory(slice);
-    }
     let mut lifecycle = Lifecycle::new(
         vmm.clone(),
         store.clone(),
         settings,
-        pool,
+        TapPool::new(u64::from(capacity) * 4096, BOX),
         out,
         vmm.staging.join("boxes.json"),
     );
@@ -1038,6 +1052,7 @@ fn start_host(
         channel(from_lifecycle),
     );
     let received = acking(received, Arc::clone(&accepting), commands.clone());
+    lifecycle.runner.slice = slice;
     lifecycle.start(taken).expect("the lifecycle starts");
     let sessions = lifecycle.sessions();
     let holdings = lifecycle.holdings();
@@ -1122,6 +1137,7 @@ impl Host {
             clone_seconds,
             Some((record, Taken::Handed)),
             welcome,
+            None,
         )
     }
 
@@ -1157,6 +1173,7 @@ impl Host {
             self.clone_seconds,
             Some((standing, Taken::Crashed)),
             Some(ChannelProtocol::VERSION),
+            None,
         )
     }
 
@@ -3911,7 +3928,7 @@ async fn a_warm_box_that_dies_at_its_resume_fails_box_boot_failed_then_answers_b
     assert!(
         seen.len() == 3
             && seen[1].starts_with(&format!(
-                "failed {}: resuming the paused box of session session-1 failed",
+                "failed {}: the Firecracker process of the paused box of session session-1 ended while it resumed",
                 TurnFailureReason::BoxBootFailed
             )),
         "{seen:?}"
@@ -3979,27 +3996,20 @@ fn the_slice_sentence_names_the_kills_since_the_baseline_and_nothing_when_none_r
     );
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_warm_turn_whose_record_cannot_be_written_keeps_its_detail_after_the_slice_counted_a_kill() {
-    let staging = staging("warm-record-fails");
+fn host_in_slice(name: &str, boot: Boot, slice: &Path) -> Host {
+    let staging = staging(name);
     std::fs::create_dir_all(&staging).expect("the staging directory is created");
-    let slice = staging.join("slice");
-    std::fs::create_dir_all(&slice).expect("the slice directory");
-    std::fs::write(slice.join("memory.events"), "oom 0\noom_kill 3\n").expect("memory.events");
-    std::fs::write(slice.join("memory.current"), "1073741824\n").expect("memory.current");
-    std::fs::write(slice.join("memory.max"), "8589934592\n").expect("memory.max");
     let vmm = MemoryVmm {
         harness: Harness::Echo,
-        boot: Boot::Works,
-        staging: staging.clone(),
+        boot,
+        staging,
         drives: Arc::default(),
         log: Arc::default(),
         hands: Arc::default(),
         ended: Arc::new(tokio::sync::watch::Sender::new(BTreeSet::new())),
         free_disk_mib: Arc::new(AtomicU64::new(1 << 30)),
-        slice: Some(format!("../../..{}", slice.display())),
     };
-    let mut host = start_host(
+    start_host(
         vmm,
         MemoryStore::default(),
         1,
@@ -4007,11 +4017,38 @@ async fn a_warm_turn_whose_record_cannot_be_written_keeps_its_detail_after_the_s
         120,
         None,
         Some(ChannelProtocol::VERSION),
-    );
+        Some(slice.to_path_buf()),
+    )
+}
+
+fn slice_fixture(name: &str, oom_kills: u64) -> PathBuf {
+    let slice = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/lifecycle-slices")
+        .join(name);
+    std::fs::create_dir_all(&slice).expect("the slice directory");
+    raise_oom_kills(&slice, oom_kills);
+    std::fs::write(slice.join("memory.current"), "1073741824\n").expect("memory.current");
+    std::fs::write(slice.join("memory.max"), "8589934592\n").expect("memory.max");
+    slice
+}
+
+fn raise_oom_kills(slice: &Path, oom_kills: u64) {
+    std::fs::write(slice.join("memory.events"), format!("oom 0\noom_kill {oom_kills}\n")).expect("memory.events");
+}
+
+async fn booting(host: &mut Host) {
+    while !host.log().iter().any(|event| event.starts_with("boot ")) {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+#[tokio::test(start_paused = true)]
+async fn a_warm_turn_whose_record_cannot_be_written_keeps_its_detail_after_the_slice_counted_a_kill() {
+    let slice = slice_fixture("warm-record-fails", 3);
+    let mut host = host_in_slice("warm-record-fails", Boot::Works, &slice);
     host.turn("turn-1", "session-1", "one", Vec::new());
     host.settle_until("complete 1").await;
-    std::fs::write(slice.join("memory.events"), "oom 1\noom_kill 4\n").expect("memory.events");
-    let record = staging.join("boxes.json");
+    raise_oom_kills(&slice, 5);
+    let record = host.vmm.staging.join("boxes.json");
     std::fs::remove_file(&record).expect("the record file goes");
     std::fs::create_dir_all(&record).expect("a directory where the record belongs");
 
@@ -4020,12 +4057,102 @@ async fn a_warm_turn_whose_record_cannot_be_written_keeps_its_detail_after_the_s
 
     let failed = seen
         .iter()
-        .find(|line| line.starts_with(&format!("failed {}", TurnFailureReason::BoxBootFailed)))
+        .find(|line| line.starts_with("failed BoxBootFailed: "))
         .expect("the warm turn fails");
     assert!(
-        failed.contains("recording the box of session session-1 for a supervisor restart failed: writing ")
-            && failed.contains("Console: ")
+        failed.starts_with(
+            "failed BoxBootFailed: recording the box of session session-1 for a supervisor restart failed: writing "
+        ) && failed.contains("Console: ")
             && !failed.contains("OOM kills"),
         "{seen:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_box_that_exits_while_it_resumes_names_the_slice_kills_after_its_console() {
+    let slice = slice_fixture("exit-during-resume", 3);
+    let mut host = host_in_slice("exit-during-resume", Boot::DiesAtResume, &slice);
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    host.settle_until("complete 1").await;
+    raise_oom_kills(&slice, 5);
+
+    host.turn("turn-2", "session-1", "two", Vec::new());
+    let seen = host.settle_until("box gone session-1 box-session-1").await;
+
+    let failed = seen
+        .iter()
+        .find(|line| line.starts_with("failed BoxBootFailed: "))
+        .expect("the warm turn fails");
+    assert!(
+        failed.starts_with(
+            "failed BoxBootFailed: the Firecracker process of the paused box of session session-1 ended while it resumed; send the turn again. Console: "
+        ) && failed.ends_with(
+            " tumpel-boxes.slice counted 2 OOM kills while this box ran; its boxes held 1024 MiB of its 8192 MiB cap."
+        ),
+        "{seen:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_resume_api_error_before_the_box_exits_keeps_its_detail() {
+    let slice = slice_fixture("resume-error-then-exit", 3);
+    let mut host = host_in_slice("resume-error-then-exit", Boot::FailsResume, &slice);
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    host.settle_until("complete 1").await;
+    raise_oom_kills(&slice, 5);
+
+    host.turn("turn-2", "session-1", "two", Vec::new());
+    let seen = host.settle_until("box gone session-1 box-session-1").await;
+
+    let failed = seen
+        .iter()
+        .find(|line| line.starts_with("failed BoxBootFailed: "))
+        .expect("the warm turn fails");
+    assert!(
+        failed.starts_with(
+            "failed BoxBootFailed: resuming the paused box of session session-1 failed: the Firecracker API answered PATCH /vm with 400. Console: "
+        ) && !failed.contains("OOM kills"),
+        "{seen:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_box_that_exits_while_it_boots_names_the_slice_kills_after_its_console() {
+    let slice = slice_fixture("exit-during-boot", 3);
+    let mut host = host_in_slice("exit-during-boot", Boot::Hangs, &slice);
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    booting(&mut host).await;
+    raise_oom_kills(&slice, 5);
+    host.vmm.end("session-1");
+
+    let seen = host.settle(SETTLE).await;
+
+    let failed = seen
+        .iter()
+        .find(|line| line.starts_with("failed BoxBootFailed: "))
+        .expect("the cold turn fails");
+    assert_eq!(
+        failed,
+        "failed BoxBootFailed: the Firecracker process of box box-session-1 ended while it booted; send the turn again. Console: [ boot console ]. tumpel-boxes.slice counted 2 OOM kills while this box ran; its boxes held 1024 MiB of its 8192 MiB cap."
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_bind_failure_before_the_box_exits_keeps_its_detail() {
+    let slice = slice_fixture("bind-failure-then-exit", 3);
+    let mut host = host_in_slice("bind-failure-then-exit", Boot::FailsBind, &slice);
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    booting(&mut host).await;
+    raise_oom_kills(&slice, 5);
+
+    let seen = host.settle(SETTLE).await;
+
+    let failed = seen
+        .iter()
+        .find(|line| line.starts_with("failed BoxBootFailed: "))
+        .expect("the cold turn fails");
+    assert_eq!(
+        failed,
+        "failed BoxBootFailed: booting box box-session-1 failed: listening on box0/ready.sock: Address already in use (os error 98). Console: [ boot console ]"
     );
 }

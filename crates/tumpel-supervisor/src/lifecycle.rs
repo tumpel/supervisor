@@ -153,7 +153,6 @@ pub trait Machine: Send + 'static {
     fn record(&self) -> Result<SupervisorHandoverMachine, String>;
     fn reconnect(&mut self, guest: &mut Self::Guest) -> impl Future<Output = Result<(), String>> + Send;
     fn exit(&self) -> Self::Exit;
-    fn exited(&self) -> bool;
     fn in_slice(&self, slice: &str) -> bool;
 }
 
@@ -399,6 +398,33 @@ fn with_count(detail: String, counted: Option<String>) -> String {
         return format!("{detail} {counted}.");
     }
     format!("{detail}. {counted}.")
+}
+
+enum Resume {
+    Resumed,
+    Failed(String),
+    TimedOut,
+    Exited,
+}
+
+enum Booted<G> {
+    Started(Result<(G, GuestHello), String>),
+    Exited,
+}
+
+async fn boot_or_exit<M: Machine>(machine: &mut M, image: &Boot, restore: Option<&Path>) -> Booted<M::Guest> {
+    let exit = machine.exit();
+    let racing = async {
+        tokio::select! {
+            biased;
+            exited = exit => match exited {
+                Ok(()) => Booted::Exited,
+                Err(error) => Booted::Started(Err(error)),
+            },
+            started = machine.start(image, restore) => Booted::Started(started),
+        }
+    };
+    telemetry::timed(Phase::Boot, racing, |booted| matches!(booted, Booted::Started(Ok(_)))).await
 }
 
 struct SliceSample {
@@ -1232,6 +1258,26 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         }
     }
 
+    async fn resume(&self, live: &mut LiveBox<V::Machine>) -> Resume {
+        let exit = live.machine.exit();
+        let resume = timeout(
+            self.settings.budgets.boot,
+            telemetry::timed(Phase::Boot, live.machine.resume(), Result::is_ok),
+        );
+        tokio::select! {
+            biased;
+            exited = exit => match exited {
+                Ok(()) => Resume::Exited,
+                Err(error) => Resume::Failed(error),
+            },
+            resumed = resume => match resumed {
+                Ok(Ok(())) => Resume::Resumed,
+                Ok(Err(error)) => Resume::Failed(error),
+                Err(_) => Resume::TimedOut,
+            },
+        }
+    }
+
     async fn warm_turn(&self, mut live: LiveBox<V::Machine>, turn: &BoxTurn) -> Outcome<V::Machine> {
         live.box_retention = turn.box_retention.clone();
         live.idle = Duration::from_secs(u64::from(turn.idle_seconds.get()));
@@ -1245,48 +1291,41 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             }
         };
         let seconds = self.settings.budgets.boot.as_secs();
-        let (failed, resuming) = match self.standing.put(&live, Some(&turn.turn_id)) {
+        let (failed, counted) = match self.standing.put(&live, Some(&turn.turn_id)) {
             Err(error) => (
                 format!(
                     "recording the box of session {} for a supervisor restart failed: {error}",
                     *turn.session_id
                 ),
-                false,
+                None,
             ),
-            Ok(()) => match claiming
-                .during(timeout(
-                    self.settings.budgets.boot,
-                    telemetry::timed(Phase::Boot, live.machine.resume(), Result::is_ok),
-                ))
-                .await
-            {
+            Ok(()) => match claiming.during(self.resume(&mut live)).await {
                 Err(()) => {
                     self.cancels.forget(&turn.turn_id);
                     return self.pause(live).await;
                 }
-                Ok(Ok(Ok(()))) => return self.run_turn(live, turn, files, claiming).await,
-                Ok(Ok(Err(error))) => (
-                    format!(
-                        "resuming the paused box of session {} failed: {error}",
-                        *turn.session_id
-                    ),
-                    true,
+                Ok(Resume::Resumed) => return self.run_turn(live, turn, files, claiming).await,
+                Ok(Resume::Failed(error)) => (
+                    format!("resuming the paused box of session {} failed: {error}", *turn.session_id),
+                    None,
                 ),
-                Ok(Err(_)) => (
+                Ok(Resume::TimedOut) => (
                     format!(
                         "the paused box of session {} did not resume within {seconds} s; send the turn again",
                         *turn.session_id
                     ),
-                    true,
+                    None,
+                ),
+                Ok(Resume::Exited) => (
+                    format!(
+                        "the Firecracker process of the paused box of session {} ended while it resumed; send the turn again",
+                        *turn.session_id
+                    ),
+                    self.oom_counted(live.oom_kills),
                 ),
             },
         };
         let gone = gone_order(&live);
-        let counted = if resuming && live.machine.exited() {
-            self.oom_counted(live.oom_kills)
-        } else {
-            None
-        };
         let (tap, tail, stopped) = stop_box(&self.standing, live, BoxEnd::ResumeFailed).await;
         turn_failed(
             &self.out,
@@ -1374,8 +1413,12 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         let entries = base.manifest.len() as u64;
         let budget = restore_budget(self.settings.budgets.boot, archived, entries);
         let oom_kills = self.oom_baseline();
-        let booting = telemetry::timed(Phase::Boot, machine.start(&image, restore.as_deref()), Result::is_ok);
+        let booting = boot_or_exit(&mut machine, &image, restore.as_deref());
         let started = claiming.during(timeout(budget, booting)).await;
+        let counted = match &started {
+            Ok(Ok(Booted::Exited)) => self.oom_counted(oom_kills),
+            _ => None,
+        };
         let cleaned = restore.as_deref().map_or(Ok(()), remove_file);
         drop(charge);
         let Ok(started) = started else {
@@ -1390,25 +1433,27 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             self.cancels.forget(&turn.turn_id);
             return Outcome::Gone(tap, stopped.and(cleaned));
         };
-        let ended = matches!(started, Ok(Err(_)));
         let failed = match (started, cleaned) {
-            (Ok(Ok((guest, hello))), Ok(())) => match mismatch(&hello, &image) {
+            (Ok(Booted::Started(Ok((guest, hello)))), Ok(())) => match mismatch(&hello, &image) {
                 None => {
                     let live = LiveBox::booted(turn, (machine, guest, tap), base, image, hold, oom_kills);
                     return self.first_turn(live, turn, files, claiming).await;
                 }
                 Some(mismatch) => mismatch,
             },
-            (Ok(Ok(_)), Err(error)) => format!("box {} booted, then {error}", *turn.box_id),
-            (Ok(Err(error)), _) => format!("booting box {} failed: {error}", *turn.box_id),
+            (Ok(Booted::Started(Ok(_))), Err(error)) => format!("box {} booted, then {error}", *turn.box_id),
+            (Ok(Booted::Started(Err(error))), _) => format!("booting box {} failed: {error}", *turn.box_id),
+            (Ok(Booted::Exited), _) => format!(
+                "the Firecracker process of box {} ended while it booted; send the turn again",
+                *turn.box_id
+            ),
             (Err(_), _) => format!(
                 "box {} did not say GuestHello within {} s of booting with a restore archive of {archived} bytes in {entries} entries; send the turn again",
                 *turn.box_id,
                 budget.as_secs()
             ),
         };
-        self.boot_failed(machine, tap, turn, failed, oom_kills.filter(|_| ended))
-            .await
+        self.boot_failed(machine, tap, turn, failed, counted).await
     }
 
     async fn boot_failed(
@@ -1417,14 +1462,9 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         tap: Tap,
         turn: &BoxTurn,
         failed: String,
-        oom_kills: Option<u64>,
+        counted: Option<String>,
     ) -> Outcome<V::Machine> {
         let tail = machine.console_tail();
-        let counted = if machine.exited() {
-            self.oom_counted(oom_kills)
-        } else {
-            None
-        };
         let stopped = end_box(machine, tap.index(), &turn.session_id, &turn.box_id, BoxEnd::BootFailed).await;
         turn_failed(
             &self.out,

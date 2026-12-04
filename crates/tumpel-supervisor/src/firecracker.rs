@@ -700,7 +700,7 @@ impl Firecracker {
         }
         machine.stdout = Some(stdout);
         machine.stderr = Some(stderr);
-        machine.exit = Some(watched(pidfd)?);
+        machine.exit.send_replace(Some(watched(pidfd)?));
         machine.process = Some(Process::Adopted(Adopted {
             pid,
             pidfd: pidfd
@@ -887,7 +887,7 @@ impl Vmm for Firecracker {
             memory_mib: tap.memory_mib(),
             overlay_bytes: u64::from(tap.disk_mib().get()) * 1024 * 1024,
             process: None,
-            exit: None,
+            exit: tokio::sync::watch::Sender::new(None),
             stdout: None,
             stderr: None,
             console: Arc::new(Mutex::new(VecDeque::with_capacity(CONSOLE_TAIL))),
@@ -1005,7 +1005,7 @@ pub struct FirecrackerBox {
     memory_mib: NonZeroU32,
     overlay_bytes: u64,
     process: Option<Process>,
-    exit: Option<Arc<AsyncFd<OwnedFd>>>,
+    exit: tokio::sync::watch::Sender<Option<Arc<AsyncFd<OwnedFd>>>>,
     stdout: Option<OwnedFd>,
     stderr: Option<OwnedFd>,
     console: Arc<Mutex<VecDeque<u8>>>,
@@ -1129,7 +1129,7 @@ impl FirecrackerBox {
             .id()
             .and_then(|pid| libc::pid_t::try_from(pid).ok())
             .ok_or_else(|| "Firecracker ended right after opening its API socket".to_string())?;
-        self.exit = Some(watched(&pin(pid)?)?);
+        self.exit.send_replace(Some(watched(&pin(pid)?)?));
         Ok(())
     }
 
@@ -1318,7 +1318,7 @@ impl Machine for FirecrackerBox {
     }
 
     async fn stop(mut self) -> Stopped {
-        self.exit = None;
+        self.exit.send_replace(None);
         let exit = match self.process.take() {
             Some(process) => process.kill().await,
             None => "was not running".to_string(),
@@ -1331,8 +1331,11 @@ impl Machine for FirecrackerBox {
     }
 
     fn exit(&self) -> Exit {
-        let (exit, index) = (self.exit.clone(), self.index);
+        let (mut exit, index) = (self.exit.subscribe(), self.index);
         Box::pin(async move {
+            let Ok(exit) = exit.wait_for(Option::is_some).await.map(|exit| exit.clone()) else {
+                return std::future::pending().await;
+            };
             let Some(exit) = exit else {
                 return std::future::pending().await;
             };
@@ -1343,10 +1346,6 @@ impl Machine for FirecrackerBox {
                 )
             })
         })
-    }
-
-    fn exited(&self) -> bool {
-        self.exit.as_ref().is_some_and(|exit| ended(exit.get_ref()))
     }
 
     fn in_slice(&self, slice: &str) -> bool {
@@ -1410,7 +1409,7 @@ impl Machine for FirecrackerBox {
             )?,
             ..self.record()?
         };
-        self.exit = None;
+        self.exit.send_replace(None);
         if let Some(process) = self.process.take() {
             process.keep();
         }
