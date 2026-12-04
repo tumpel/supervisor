@@ -3,7 +3,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::Path;
 
 use anyhow::{anyhow, bail, Context, Result};
-use tumpel_api::types::{HostArchitecture, HostUsage};
+use tumpel_api::types::{HostArchitecture, HostDiskRoom, HostUsage};
 
 use crate::firecracker::OVERLAY_DRIVE;
 use crate::pool::{Disk, Held};
@@ -130,13 +130,14 @@ fn cpu_times(stat: &str) -> Result<CpuTimes> {
 
 pub struct HostStats {
     pub usage: HostUsage,
+    pub disk_room: HostDiskRoom,
     pub boxes_warm: u32,
     pub memory_total_mib: u64,
     pub loads: [f64; 3],
     pub cpu: CpuTimes,
 }
 
-fn stats(boxes_warm: u32, disk: Disk, held: &Held, procs: [&str; 3]) -> Result<HostStats> {
+fn stats(boxes_warm: u32, disk: Disk, staging_mib: u64, held: &Held, procs: [&str; 3]) -> Result<HostStats> {
     let [meminfo, loadavg, stat] = procs;
     let loads = load_averages(loadavg)?;
     Ok(HostStats {
@@ -149,19 +150,23 @@ fn stats(boxes_warm: u32, disk: Disk, held: &Held, procs: [&str; 3]) -> Result<H
             memory_budget_mib: i64::try_from(held.memory_budget_mib).unwrap_or(i64::MAX),
             memory_held_mib: i64::try_from(held.memory_held_mib).unwrap_or(i64::MAX),
         },
+        disk_room: HostDiskRoom {
+            disk_available_mib: i64::try_from(disk.free_mib.saturating_sub(staging_mib)).unwrap_or(i64::MAX),
+            disk_floor_mib: disk.floor_mib(),
+        },
         memory_total_mib: meminfo_kib(meminfo, "MemTotal")? / 1024,
         loads,
         cpu: cpu_times(stat)?,
     })
 }
 
-pub fn sample(boxes_warm: u32, data_dir: &Path, held: &Held) -> Result<HostStats> {
+pub fn sample(boxes_warm: u32, data_dir: &Path, staging_mib: u64, held: &Held) -> Result<HostStats> {
     let loadavg =
         std::fs::read_to_string(LOADAVG).with_context(|| format!("reading {LOADAVG} for the host's load failed"))?;
     let stat =
         std::fs::read_to_string(STAT).with_context(|| format!("reading {STAT} for the host's CPU time failed"))?;
     let disk = disk(data_dir, &held.drives)?;
-    stats(boxes_warm, disk, held, [&read_meminfo()?, &loadavg, &stat])
+    stats(boxes_warm, disk, staging_mib, held, [&read_meminfo()?, &loadavg, &stat])
 }
 
 #[cfg(test)]
@@ -226,6 +231,7 @@ mod tests {
         let sampled = stats(
             0,
             disk,
+            3000,
             &held,
             [include_str!("usage/meminfo"), include_str!("usage/loadavg"), STAT],
         )
@@ -237,6 +243,13 @@ mod tests {
         assert_eq!(
             (sampled.usage.memory_budget_mib, sampled.usage.memory_held_mib),
             (33_792, 6144)
+        );
+        assert_eq!(
+            (
+                sampled.disk_room.disk_available_mib,
+                sampled.disk_room.disk_floor_mib.get()
+            ),
+            (75_000, 18_192)
         );
         assert_eq!(sampled.usage.memory_available_mib, 12_973_128 / 1024);
         assert_eq!(sampled.memory_total_mib, 16_375_664 / 1024);

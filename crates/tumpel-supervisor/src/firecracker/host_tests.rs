@@ -9,7 +9,7 @@ use tumpel_api::types::{
     BoxRetention, ChannelHostMessage, Sequence, SupervisorHandover, SupervisorHandoverMachine, TurnFailureReason,
 };
 
-use super::tests::{answer_machine_config, firecracker, handed, overlay};
+use super::tests::{answer_machine_config, firecracker, handed, handed_at, overlay};
 use super::{scope_args, Firecracker, Process};
 use crate::boot::BootOrder;
 use crate::images::ImageOrder;
@@ -480,4 +480,182 @@ async fn a_live_pre_slice_box_adopted_at_start_keeps_the_memory_budget() {
         format!("this host's 1 boxes hold {budget} MiB of the {budget} MiB it gives boxes, so a box of 4096 MiB does not fit; the control plane offers the turn again")
     );
     drop(pre_slice);
+}
+
+#[cfg(test)]
+fn box_scope(index: u8, limits: &[&str], script: &str) -> Scope {
+    let mut scope = Scope(
+        std::process::Command::new("systemd-run")
+            .args(scope_args(&super::scope_of(index)))
+            .args(limits)
+            .args(["--", "/bin/sh", "-c", script])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("systemd-run starts"),
+    );
+    let mut started = String::new();
+    std::io::BufReader::new(scope.0.stdout.take().expect("the scope's output"))
+        .read_line(&mut started)
+        .expect("the box starts");
+    scope
+}
+
+#[cfg(test)]
+fn scope_collected(index: u8) -> bool {
+    let shown = std::process::Command::new("systemctl")
+        .args([
+            "--user",
+            "show",
+            "--property=LoadState",
+            "--value",
+            &super::scope_of(index),
+        ])
+        .output()
+        .expect("systemctl starts");
+    String::from_utf8_lossy(&shown.stdout).trim() == "not-found"
+}
+
+#[tokio::test]
+#[expect(
+    clippy::await_holding_lock,
+    reason = "the user manager lock serialises the host tests on their single-threaded runtimes"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the handover input stays beside the failure it asserts"
+)]
+async fn an_oom_kill_in_one_box_scope_notes_the_slice_count_in_that_turn_and_the_other_box_runs_on() {
+    use std::io::Write;
+
+    let _manager = manager();
+    assert_no_supervisor();
+    let data = data("tumpel-host-oom-test");
+    std::fs::create_dir_all(&data).expect("the test directory");
+    let layout = Layout::new(data.join("tumpel-supervisor"), data.clone(), unit_path(SLICE_TEST_UNIT));
+    let size = Size {
+        memory_mib: NonZeroU32::new(2048).expect("2048"),
+        disk_mib: NonZeroU32::new(32_768).expect("32768"),
+    };
+    let Ok(pool) = run::box_pool(&layout, size).await else {
+        panic!("the supervisor does not start");
+    };
+    assert!(pool.slice().is_some(), "the start finds the slice capped at the budget");
+    let mut victim = box_scope(
+        0,
+        &["-p", "MemoryMax=64M", "-p", "MemorySwapMax=0"],
+        "echo started; read go; x=aaaaaaaaaaaaaaaa; while :; do x=$x$x; done",
+    );
+    let mut calm = box_scope(1, &[], "echo started; exec sleep 600");
+    let vmm = firecracker("oom-two-scopes");
+    let victim_pid = libc::pid_t::try_from(victim.0.id()).expect("a process id");
+    let calm_pid = libc::pid_t::try_from(calm.0.id()).expect("a process id");
+    let victim_handed = handed_at(&vmm, victim_pid, true, 0);
+    let calm_handed = handed_at(&vmm, calm_pid, true, 1);
+    let victim_api = answer_machine_config(Path::new(&*victim_handed.machine.api_socket), 2048);
+    let calm_api = answer_machine_config(Path::new(&*calm_handed.machine.api_socket), 2048);
+    overlay(&vmm.data, "victim-session", 32_768);
+    overlay(&vmm.data, "calm-session", 32_768);
+    let digest = "a".repeat(64);
+    let image = json!({ "kind": "Full", "manifest": {
+        "imageDigest": digest, "kernelUrl": "https://example.com/vmlinux", "kernelDigest": digest,
+        "baseRootfsUrl": "https://example.com/rootfs.squashfs", "baseRootfsDigest": digest,
+        "harness": { "harness": "Shell", "harnessVersion": "1", "protocol": "ShellLines",
+            "command": ["/bin/sh", "-s"], "workingDirectory": "/root",
+            "environment": { "PATH": "/usr/bin:/bin" }, "fixedVariables": [], "cloneSeconds": 120 },
+        "components": []
+    } });
+    let turn = |turn_id: &str| {
+        json!({ "kind": "Turn", "turnId": turn_id, "turnMilliseconds": 600_000, "firstLineMilliseconds": 600_000,
+            "repositoryReady": true, "seenLine": true })
+    };
+    let handover: SupervisorHandover = serde_json::from_value(json!({
+        "handedAt": chrono::Utc::now().to_rfc3339(),
+        "boxes": [{
+            "boxId": "victim-box", "boxRetention": "Auto", "dirty": false, "idleMilliseconds": 600_000,
+            "image": image, "machine": victim_handed.machine, "queued": [], "sessionId": "victim-session",
+            "state": turn("victim-turn"), "tapIndex": 0
+        }, {
+            "boxId": "calm-box", "boxRetention": "Auto", "dirty": false, "idleMilliseconds": 600_000,
+            "image": image, "machine": calm_handed.machine, "queued": [], "sessionId": "calm-session",
+            "state": turn("calm-turn"), "tapIndex": 1
+        }]
+    }))
+    .expect("a handover record");
+    let settings = Settings {
+        budgets: Budgets {
+            boot: Duration::from_secs(30),
+            first_line: Duration::from_secs(600),
+            snapshot: Duration::from_secs(30),
+        },
+        layer_cache_mib: NonZeroU32::new(1024).expect("1024"),
+    };
+    let (out, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let mut lifecycle = Lifecycle::new(
+        vmm,
+        HttpStore::new().expect("a store"),
+        settings,
+        pool,
+        out,
+        data.join("boxes.json"),
+    );
+    lifecycle
+        .start(Some((handover, Handover::Handed)))
+        .expect("the start adopts both boxes");
+    victim_api.join().expect("the victim answered its machine config");
+    calm_api.join().expect("the calm box answered its machine config");
+    let (_commands, from_test) = tokio::sync::mpsc::unbounded_channel();
+    let running = tokio::spawn(lifecycle.run(from_test, tokio::sync::mpsc::unbounded_channel().1));
+
+    victim
+        .0
+        .stdin
+        .take()
+        .expect("the victim's input")
+        .write_all(b"go\n")
+        .expect("the victim starts filling its memory");
+    let ended = victim.0.wait().expect("the OOM killer ends the victim");
+    let started = Instant::now();
+    while !scope_collected(0) {
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "systemd collects the victim's scope"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    drop(victim_handed.peer);
+    let failed = loop {
+        let message = tokio::time::timeout(Duration::from_secs(60), received.recv())
+            .await
+            .expect("the victim's turn ends within 60 s")
+            .expect("the lifecycle keeps its channel");
+        if let ChannelHostMessage::TurnFailed(failed) = message {
+            break failed;
+        }
+    };
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let calm_running = calm.0.try_wait().expect("the calm box is waited for").is_none();
+    let later: Vec<String> = std::iter::from_fn(|| received.try_recv().ok())
+        .filter_map(|message| match message {
+            ChannelHostMessage::TurnFailed(failed) => Some(failed.turn_id.to_string()),
+            _ => None,
+        })
+        .collect();
+    running.abort();
+
+    assert_eq!(
+        std::os::unix::process::ExitStatusExt::signal(&ended),
+        Some(libc::SIGKILL)
+    );
+    assert_eq!(&*failed.turn_id, "victim-turn");
+    assert_eq!(failed.reason, TurnFailureReason::HarnessExited);
+    assert!(
+        failed
+            .detail
+            .contains("tumpel-boxes.slice counted 1 OOM kills while this box ran; its boxes held "),
+        "{}",
+        *failed.detail
+    );
+    assert!(calm_running, "the other box keeps running");
+    assert_eq!(later, Vec::<String>::new());
 }

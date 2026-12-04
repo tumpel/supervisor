@@ -40,7 +40,7 @@ use crate::lifecycle::{
     turn_failed, Abandoned, BoxTurn, Budgets, Command, IdleGate, Input, Lifecycle, Settings, SetupCommand, SetupOrder,
     Taken, TeardownOrder, Vmm,
 };
-use crate::pool::{memory_budget_mib, mib, Held, Size, TapPool};
+use crate::pool::{memory_budget_mib, mib, Held, Size, Tally, TapPool};
 use crate::store::{jitter, HttpStore};
 use crate::telemetry::Telemetry;
 use crate::update::{self, HttpSource, Layout, Limits, Outcome, Updater};
@@ -223,6 +223,7 @@ struct Usage {
     claude_setups: watch::Receiver<Vec<EntityId>>,
     turns: watch::Receiver<Vec<EntityId>>,
     holdings: watch::Receiver<Held>,
+    staging: Tally,
     data_dir: PathBuf,
     telemetry: Telemetry,
 }
@@ -230,10 +231,13 @@ struct Usage {
 impl Usage {
     fn sample(&self) -> Result<tumpel_channel::Usage, Failure> {
         let held = self.holdings.borrow().clone();
-        let stats = usage::sample(*self.warm.borrow(), &self.data_dir, &held)
+        let stats = usage::sample(*self.warm.borrow(), &self.data_dir, self.staging.mib(), &held)
             .map_err(|error| fail(SupervisorFailure::UsageUnreadable, format!("{error:#}")))?;
         self.telemetry.host(&stats, *self.running.borrow());
-        Ok(tumpel_channel::Usage { host: stats.usage })
+        Ok(tumpel_channel::Usage {
+            host: stats.usage,
+            disk: stats.disk_room,
+        })
     }
 }
 
@@ -481,6 +485,7 @@ fn start_boxes(
         claude_setups: lifecycle.claude_setups(),
         turns: lifecycle.turns(),
         holdings: lifecycle.holdings(),
+        staging: lifecycle.staging(),
         data_dir: PathBuf::from(&*runtime.data_dir),
         telemetry,
     };
@@ -1327,6 +1332,7 @@ mod tests {
             claude_setups: watch::channel(Vec::new()).1,
             turns: watch::channel(Vec::new()).1,
             holdings: watch::channel(Held::default()).1,
+            staging: Tally::default(),
             data_dir: dir.clone(),
             telemetry: Telemetry::new(16),
         };
@@ -1790,6 +1796,7 @@ mod tests {
         let usage = tumpel_channel::Usage {
             host: serde_json::from_value(serde_json::json!({"loadAverage": 0.0, "memoryAvailableMib": 1024, "diskBudgetMib": 0, "diskHeldMib": 0, "memoryBudgetMib": 0, "memoryHeldMib": 0}))
                 .expect("usage"),
+            disk: serde_json::from_value(serde_json::json!({"diskAvailableMib": 0, "diskFloorMib": 16_384})).expect("disk room"),
         };
         let mut outbox = Outbox::default();
         channel

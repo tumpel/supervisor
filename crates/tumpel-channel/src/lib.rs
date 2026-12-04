@@ -3,14 +3,16 @@ use std::num::{NonZeroU32, NonZeroU64};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, FixedOffset, Utc};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tumpel_api::frozen::v43;
 use tumpel_api::types::{
     ChannelControlEnvelope, ChannelControlFrame, ChannelControlMessage, ChannelFrameRateLimited, ChannelFrameRefused,
     ChannelHello, ChannelHelloType, ChannelHostHeartbeat, ChannelHostHeartbeatType, ChannelHostMessage,
     ChannelProtocol, ChannelSnapshotDone, ChannelSnapshotFailed, ChannelStoredHostFrame, ChannelStoredHostFrameType,
-    ChannelTurnFailed, ChannelTurnFailedType, ChannelTurnLines, ChannelWelcome, EntityId, HostReportedHealth,
-    HostUsage, MetricBatch, Sequence, SupervisorChannelState, TurnFailureReason,
+    ChannelTurnFailed, ChannelTurnFailedType, ChannelTurnLines, ChannelWelcome, EntityId, HostDiskRoom,
+    HostReportedHealth, HostUsage, MetricBatch, Sequence, SupervisorChannelState, TurnFailureReason,
 };
 
 pub const HEARTBEAT_DEADLINE: Duration = Duration::from_secs(30);
@@ -33,6 +35,8 @@ pub fn update_required() {
     eprintln!("{UPDATE_REQUIRED}");
 }
 
+const DISK_ROOM_PROTOCOL: u16 = 44;
+
 const HELLO_CONTEXT: &[u8] = b"tumpel-channel-hello-v1";
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -45,6 +49,7 @@ pub struct HeldIds {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Usage {
     pub host: HostUsage,
+    pub disk: HostDiskRoom,
 }
 
 /// # Errors
@@ -386,6 +391,20 @@ fn encode(report: &impl Serialize, kind: &str) -> Result<String, ChannelError> {
     serde_json::to_string(report).map_err(|error| protocol(format!("encoding a {kind}: {error}")))
 }
 
+fn encode_spoken<Older: Serialize + DeserializeOwned>(
+    report: &impl Serialize,
+    kind: &str,
+    version: u16,
+) -> Result<String, ChannelError> {
+    if version >= DISK_ROOM_PROTOCOL {
+        return encode(report, kind);
+    }
+    let older: Older = serde_json::to_value(report)
+        .and_then(serde_json::from_value)
+        .map_err(|error| protocol(format!("shaping a {kind} for protocol {version}: {error}")))?;
+    encode(&older, kind)
+}
+
 fn protocol(reason: impl Into<String>) -> ChannelError {
     ChannelError::Protocol(reason.into())
 }
@@ -626,6 +645,8 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
         let telemetry: MetricBatch = telemetry();
         let heartbeat = ChannelHostHeartbeat {
             ack: Sequence(self.state.received.0),
+            disk_available_mib: usage.disk.disk_available_mib,
+            disk_floor_mib: usage.disk.disk_floor_mib,
             health: Some(health),
             held_claude_setup_ids: held.claude_setup_ids,
             held_session_ids: held.session_ids,
@@ -635,7 +656,11 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
             type_: ChannelHostHeartbeatType::Heartbeat,
             usage: usage.host,
         };
-        port.send(encode(&heartbeat, "Heartbeat")?)
+        port.send(encode_spoken::<v43::types::ChannelHostHeartbeat>(
+            &heartbeat,
+            "Heartbeat",
+            self.version,
+        )?)
     }
 
     /// # Errors
@@ -658,6 +683,8 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
         let hello = ChannelHello {
             box_capacity,
             channel_protocol_oldest: NonZeroU32::new(u32::from(ChannelProtocol::OLDEST)),
+            disk_available_mib: usage.disk.disk_available_mib,
+            disk_floor_mib: usage.disk.disk_floor_mib,
             guest_protocol: None,
             held_turn_ids: self.held_turns(held_turn_ids),
             host_id: self.host_id.clone(),
@@ -677,7 +704,11 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
             type_: ChannelHelloType::Hello,
             usage: usage.host,
         };
-        port.send(encode(&hello, "Hello")?)?;
+        port.send(encode_spoken::<v43::types::ChannelHello>(
+            &hello,
+            "Hello",
+            self.offering,
+        )?)?;
         self.phase = Phase::AwaitingWelcome;
         Ok(())
     }

@@ -3,7 +3,7 @@ use std::future::Future;
 use std::io::{Cursor, Read};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -23,8 +23,8 @@ use tumpel_api::types::{
 use tumpel_channel::{Ask, Key};
 
 use super::{
-    restore_budget, BoxTurn, Budgets, Command, Guest, Input, Lifecycle, Machine, ScannedBoxes, Settings, SnapshotOrder,
-    Stopped, Taken, TeardownOrder, Vmm,
+    oom_sentence, restore_budget, BoxTurn, Budgets, Command, Guest, Input, Lifecycle, Machine, ScannedBoxes, Settings,
+    SliceSample, SnapshotOrder, Stopped, Taken, TeardownOrder, Vmm,
 };
 use crate::boot::BootOrder;
 use crate::exchange::{Answer, Answers, Cancels};
@@ -57,6 +57,8 @@ pub(crate) enum Boot {
     RefusesHandover,
     DiesAtPause,
     DiesAtResume,
+    FailsResume,
+    FailsBind,
 }
 
 type Files = BTreeMap<Vec<u8>, (Found, Vec<u8>)>;
@@ -331,6 +333,14 @@ impl Machine for MemoryMachine {
         if self.boot == Boot::Hangs {
             std::future::pending::<()>().await;
         }
+        if self.boot == Boot::FailsBind {
+            tokio::time::sleep(SLOW_BOOT).await;
+            let failed = Err("listening on box0/ready.sock: Address already in use (os error 98)".to_string());
+            self.ended.send_modify(|ended| {
+                ended.insert(self.session.clone());
+            });
+            return failed;
+        }
         self.drives.lock().expect("drives").insert(self.drive.clone(), files);
         let hello = serde_json::from_value(json!({
             "type": "GuestHello", "protocolVersion": match self.boot { Boot::OldImage => 1, Boot::NewImage => tumpel_api::types::GuestProtocol::VERSION + 1, _ => tumpel_api::types::GuestProtocol::VERSION }, "harness": if self.harness == Harness::Quota { "ClaudeCode" } else { "Shell" }, "harnessVersion": "1", "lastLineSeq": 0
@@ -346,7 +356,18 @@ impl Machine for MemoryMachine {
 
     fn resume(&mut self) -> impl Future<Output = Result<(), String>> + Send {
         note(&self.log, format!("resume {}", self.session));
-        std::future::ready(self.die_at(Some(Boot::DiesAtResume), "the resume"))
+        let died = self.die_at(Some(Boot::DiesAtResume), "the resume");
+        let (fails, ended, session) = (self.boot == Boot::FailsResume, self.ended.clone(), self.session.clone());
+        async move {
+            if !fails {
+                return died;
+            }
+            let failed = Err("the Firecracker API answered PATCH /vm with 400".to_string());
+            ended.send_modify(|ended| {
+                ended.insert(session);
+            });
+            failed
+        }
     }
 
     fn drive(&self) -> PathBuf {
@@ -420,7 +441,7 @@ struct MemoryVmm {
     log: Log,
     hands: Hands,
     ended: Ended,
-    free_disk_mib: Arc<AtomicU64>,
+    free_disk: Arc<Mutex<Result<u64, String>>>,
 }
 
 impl MemoryVmm {
@@ -493,7 +514,7 @@ impl Vmm for MemoryVmm {
     fn disk(&self, _: &[String]) -> Result<Disk, String> {
         Ok(Disk {
             total_mib: 100_000,
-            free_mib: self.free_disk_mib.load(Ordering::SeqCst),
+            free_mib: self.free_disk.lock().expect("free disk").clone()?,
             written_mib: 0,
         })
     }
@@ -552,7 +573,7 @@ struct MemoryStore(
     Arc<Mutex<Index>>,
     Duration,
     Remote,
-    Option<Arc<(Notify, Notify)>>,
+    Option<(String, Arc<(Notify, Notify)>)>,
 );
 
 const FETCHED_IMAGE_URL: &str = "https://r2.example.test/fetched/image";
@@ -630,11 +651,8 @@ impl MemoryStore {
     }
 
     async fn hold_download(&self, url: &str) {
-        if let Some((started, release)) = self
-            .5
-            .as_deref()
-            .filter(|_| url.contains("/packs/") || url == PERSONA_FILE_URL)
-        {
+        if let Some((_, hold)) = self.5.as_ref().filter(|(held, _)| held == url) {
+            let (started, release) = &**hold;
             started.notify_one();
             release.notified().await;
         }
@@ -991,6 +1009,7 @@ fn host_on(
         clone_seconds,
         None,
         Some(ChannelProtocol::VERSION),
+        None,
     )
 }
 
@@ -1004,10 +1023,11 @@ fn memory_vmm(staging: PathBuf, harness: Harness, boot: Boot) -> MemoryVmm {
         log: Arc::default(),
         hands: Arc::default(),
         ended: Arc::new(tokio::sync::watch::Sender::new(BTreeSet::new())),
-        free_disk_mib: Arc::new(AtomicU64::new(1 << 30)),
+        free_disk: Arc::new(Mutex::new(Ok(1 << 30))),
     }
 }
 
+#[expect(clippy::too_many_arguments, reason = "each test host names its own start state")]
 fn start_host(
     vmm: MemoryVmm,
     store: MemoryStore,
@@ -1016,6 +1036,7 @@ fn start_host(
     clone_seconds: u32,
     taken: Option<(SupervisorHandover, Taken)>,
     welcome: Option<u16>,
+    slice: Option<PathBuf>,
 ) -> Host {
     let log = Arc::clone(&vmm.log);
     let images = vmm.staging.join("images");
@@ -1040,6 +1061,7 @@ fn start_host(
         channel(from_lifecycle),
     );
     let received = acking(received, Arc::clone(&accepting), commands.clone());
+    lifecycle.runner.slice = slice;
     lifecycle.start(taken).expect("the lifecycle starts");
     let sessions = lifecycle.sessions();
     let holdings = lifecycle.holdings();
@@ -1147,6 +1169,7 @@ impl Host {
             clone_seconds,
             Some((record, Taken::Handed)),
             welcome,
+            None,
         )
     }
 
@@ -1182,6 +1205,7 @@ impl Host {
             self.clone_seconds,
             Some((standing, Taken::Crashed)),
             Some(ChannelProtocol::VERSION),
+            None,
         )
     }
 
@@ -2196,7 +2220,7 @@ async fn a_restore_missing_a_chunk_fails_the_turn_snapshot_unreadable() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_refused_claim_stops_a_cold_turn_while_its_restore_pack_is_held() {
+async fn a_refused_claim_stops_a_cold_turn_while_its_restore_root_is_held() {
     let mut first = host("refused-claim-source", 1, Harness::Echo, Boot::Works);
     first.turn("turn-1", "session-1", "one", Vec::new());
     first.settle_until("complete 1").await;
@@ -2205,7 +2229,7 @@ async fn a_refused_claim_stops_a_cold_turn_while_its_restore_pack_is_held() {
 
     let hold = Arc::new((Notify::new(), Notify::new()));
     let mut store = first.store.clone();
-    store.5 = Some(Arc::clone(&hold));
+    store.5 = Some((snapshot.download_url.to_string(), Arc::clone(&hold)));
     let mut second = host_on(
         "refused-claim-restore",
         store,
@@ -2218,7 +2242,9 @@ async fn a_refused_claim_stops_a_cold_turn_while_its_restore_pack_is_held() {
     second.turn("refused-claim", "session-1", "two", vec![snapshot]);
     let claim = second.received.recv().await.expect("claim");
     assert!(matches!(&claim, ChannelHostMessage::TurnClaim(claim) if claim.turn_id.as_str() == "refused-claim"));
-    hold.0.notified().await;
+    tokio::time::timeout(Duration::from_secs(5), hold.0.notified())
+        .await
+        .expect("the restore downloads its root");
 
     let refused_at = tokio::time::Instant::now();
     second.answers.deliver(Answer::Refused(
@@ -2227,7 +2253,7 @@ async fn a_refused_claim_stops_a_cold_turn_while_its_restore_pack_is_held() {
     ));
     let handover = tokio::time::timeout(SETTLE, second.ask_handover())
         .await
-        .expect("handover before the pack is released")
+        .expect("handover before the root is released")
         .expect("handover settles");
     assert_eq!(tokio::time::Instant::now(), refused_at);
     assert_eq!(handover.boxes, []);
@@ -2274,7 +2300,7 @@ async fn a_refused_warm_claim_pauses_the_box_and_keeps_it_for_another_turn() {
 async fn a_refused_warm_claim_cancels_the_files_stage_and_keeps_the_box() {
     let hold = Arc::new((Notify::new(), Notify::new()));
     let store = MemoryStore {
-        5: Some(Arc::clone(&hold)),
+        5: Some((PERSONA_FILE_URL.to_string(), Arc::clone(&hold))),
         ..MemoryStore::default()
     };
     let mut host = host_on(
@@ -3644,8 +3670,10 @@ fn a_snapshot_larger_than_the_box_disk_names_both_sizes_and_the_persona_setting(
 #[tokio::test(start_paused = true)]
 async fn a_turn_on_a_host_disk_under_its_headroom_fails_box_disk_full_naming_the_host_disk() {
     let mut host = host("disk-full", 3, Harness::Echo, Boot::Works);
-    host.vmm.free_disk_mib.store(5000, Ordering::SeqCst);
     host.turn("turn-1", "session-1", "one", Vec::new());
+    host.settle_until("complete 1").await;
+    *host.vmm.free_disk.lock().expect("free disk") = Ok(5000);
+    host.turn("turn-2", "session-1", "two", Vec::new());
     let seen = host.settle(SETTLE).await;
     assert!(
         seen.iter().any(
@@ -3657,9 +3685,46 @@ async fn a_turn_on_a_host_disk_under_its_headroom_fails_box_disk_full_naming_the
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_running_turn_whose_host_disk_read_fails_stops_with_the_read_error_not_box_disk_full() {
+    let mut host = host("disk-unread", 3, Harness::Echo, Boot::Works);
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    host.settle_until("complete 1").await;
+    *host.vmm.free_disk.lock().expect("free disk") =
+        Err("statvfs on the data directory failed: Input/output error".to_string());
+    host.turn("turn-2", "session-1", "two", Vec::new());
+    let seen = host.settle(SETTLE).await;
+    assert!(
+        seen.iter().any(|line| line.starts_with(&format!(
+            "failed {}: The turn stopped because reading the host's free disk failed: statvfs on the data directory failed: Input/output error; check the disk under the supervisor's data directory.",
+            TurnFailureReason::HostDegraded
+        ))),
+        "{seen:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_claim_whose_host_disk_read_fails_fails_with_the_read_error_not_pool_exhausted() {
+    let mut host = host("claim-unread", 3, Harness::Echo, Boot::Works);
+    *host.vmm.free_disk.lock().expect("free disk") =
+        Err("statvfs on the data directory failed: Input/output error".to_string());
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    assert_eq!(
+        host.settle(SETTLE).await,
+        [format!(
+            "failed {}: reading the disk this host has free failed: statvfs on the data directory failed: Input/output error; check the disk under the supervisor's data directory",
+            TurnFailureReason::BoxBootFailed
+        )]
+    );
+    assert!(host.log().is_empty(), "a box without a disk reading never boots");
+    *host.vmm.free_disk.lock().expect("free disk") = Ok(1 << 30);
+    host.turn("turn-2", "session-1", "two", Vec::new());
+    assert_eq!(host.settle(SETTLE).await, ["claim turn-2", "line 1 two", "complete 1"]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_box_whose_disk_does_not_fit_the_host_is_refused_until_a_teardown_frees_disk() {
     let mut host = host("disk", 3, Harness::Echo, Boot::Works);
-    host.vmm.free_disk_mib.store(30_000, Ordering::SeqCst);
+    *host.vmm.free_disk.lock().expect("free disk") = Ok(38_000);
     host.turn("turn-1", "session-1", "one", Vec::new());
     host.settle(SETTLE).await;
     host.turn("turn-2", "session-2", "two", Vec::new());
@@ -3671,7 +3736,7 @@ async fn a_box_whose_disk_does_not_fit_the_host_is_refused_until_a_teardown_free
         refused.len() == 1
             && refused[0].starts_with(&format!("failed {}", TurnFailureReason::PoolExhausted))
             && refused[0].contains(
-                "this host has 30000 MiB of free disk and keeps 10000 MiB of it free; its 2 boxes keep 16384 MiB to grow into, so the 8192 MiB a box disk of 32768 MiB keeps does not fit"
+                "this host has 38000 MiB of free disk and keeps 18192 MiB of it free; its 2 boxes keep 16384 MiB to grow into, so the 8192 MiB a box disk of 32768 MiB keeps does not fit"
             ),
         "{refused:?}"
     );
@@ -3734,23 +3799,74 @@ fn release(archive: &Path) {
 
 #[tokio::test]
 async fn a_restore_without_host_disk_for_its_staging_fails_box_disk_full_and_releases_its_charge() {
-    let (mut host, snapshot) = restoring("restore-disk", settings()).await;
-    host.vmm.free_disk_mib.store(10_001, Ordering::SeqCst);
+    let mut first = host("restore-disk-first", 1, Harness::Echo, Boot::Works);
+    first.turn("turn-1", "session-1", "one", Vec::new());
+    first.settle(SETTLE).await;
+    let snapshot = first.snapshot("session-1");
+    assert_eq!(first.settle_until("snapshot done").await, ["snapshot done"]);
+    let hold = Arc::new((Notify::new(), Notify::new()));
+    let mut store = first.store.clone();
+    store.5 = Some((snapshot.download_url.to_string(), Arc::clone(&hold)));
+    let mut host = host_on("restore-disk", store, 1, Harness::Echo, Boot::Works, settings(), 120);
+    host.seq = first.seq;
     let mut turn = host.box_turn("turn-2", "session-1", "two", vec![snapshot.clone()], 300);
     turn.box_disk_mib = Some(1);
     host.send(Command::Turn(Box::new(turn)));
+    tokio::time::timeout(Duration::from_secs(5), hold.0.notified())
+        .await
+        .expect("the restore downloads its root");
+    *host.vmm.free_disk.lock().expect("free disk") = Ok(10_001);
+    hold.1.notify_one();
     let refused = host.settle(Duration::from_secs(2)).await;
     assert!(
         refused.iter().any(|line| line.starts_with(&format!("failed {}", TurnFailureReason::BoxDiskFull))
             && line.contains("staging it needs 1 MiB of host disk beyond the box's reserve, but the host has 10001 MiB free, keeps 10000 MiB free, its boxes keep 1 MiB to grow into and other restores hold 0 MiB")),
         "{refused:?}"
     );
-    host.vmm.free_disk_mib.store(10_002, Ordering::SeqCst);
+    *host.vmm.free_disk.lock().expect("free disk") = Ok(1 << 30);
     let mut again = host.box_turn("turn-3", "session-1", "three", vec![snapshot], 300);
     again.box_disk_mib = Some(1);
     host.send(Command::Turn(Box::new(again)));
+    tokio::time::timeout(Duration::from_secs(5), hold.0.notified())
+        .await
+        .expect("the restore downloads its root");
+    *host.vmm.free_disk.lock().expect("free disk") = Ok(10_002);
+    hold.1.notify_one();
     let restored = host.settle_until("complete 1").await;
     assert!(!restored.iter().any(|line| line.starts_with("failed")), "{restored:?}");
+}
+
+#[tokio::test]
+async fn a_restore_whose_host_disk_read_fails_fails_with_the_read_error_not_box_disk_full() {
+    let mut first = host("restore-unread-first", 1, Harness::Echo, Boot::Works);
+    first.turn("turn-1", "session-1", "one", Vec::new());
+    first.settle(SETTLE).await;
+    let snapshot = first.snapshot("session-1");
+    assert_eq!(first.settle_until("snapshot done").await, ["snapshot done"]);
+    let hold = Arc::new((Notify::new(), Notify::new()));
+    let mut store = first.store.clone();
+    store.5 = Some((snapshot.download_url.to_string(), Arc::clone(&hold)));
+    let mut host = host_on("restore-unread", store, 1, Harness::Echo, Boot::Works, settings(), 120);
+    host.seq = first.seq;
+    host.send(Command::Turn(Box::new(host.box_turn(
+        "turn-2",
+        "session-1",
+        "two",
+        vec![snapshot],
+        300,
+    ))));
+    tokio::time::timeout(Duration::from_secs(5), hold.0.notified())
+        .await
+        .expect("the restore downloads its root");
+    *host.vmm.free_disk.lock().expect("free disk") =
+        Err("statvfs on the data directory failed: Input/output error".to_string());
+    hold.1.notify_one();
+    let refused = host.settle(Duration::from_secs(2)).await;
+    assert!(
+        refused.iter().any(|line| line.starts_with(&format!("failed {}", TurnFailureReason::BoxBootFailed))
+            && line.contains("reading the host's free disk failed: statvfs on the data directory failed: Input/output error; check the disk under the supervisor's data directory")),
+        "{refused:?}"
+    );
 }
 
 #[tokio::test]
@@ -3936,7 +4052,7 @@ async fn a_warm_box_that_dies_at_its_resume_fails_box_boot_failed_then_answers_b
     assert!(
         seen.len() == 3
             && seen[1].starts_with(&format!(
-                "failed {}: resuming the paused box of session session-1 failed",
+                "failed {}: the Firecracker process of the paused box of session session-1 ended while it resumed",
                 TurnFailureReason::BoxBootFailed
             )),
         "{seen:?}"
@@ -3987,4 +4103,180 @@ async fn an_exit_while_a_turn_holds_the_box_answers_box_gone_once() {
     host.turn("turn-2", "session-2", "two", Vec::new());
     host.settle_until("claim turn-2").await;
     assert_eq!(host.log()[0], "boot session-2 on tumpel0");
+}
+
+#[test]
+fn the_slice_sentence_names_the_kills_since_the_baseline_and_nothing_when_none_rose() {
+    let sample = SliceSample {
+        oom_kills: 7,
+        held_bytes: 6_442_450_944,
+        cap_bytes: 8_589_934_592,
+    };
+
+    assert_eq!(oom_sentence(7, &sample), None);
+    assert_eq!(
+        oom_sentence(5, &sample).as_deref(),
+        Some("tumpel-boxes.slice counted 2 OOM kills while this box ran; its boxes held 6144 MiB of its 8192 MiB cap")
+    );
+}
+
+fn host_in_slice(name: &str, boot: Boot, slice: &Path) -> Host {
+    let staging = staging(name);
+    std::fs::create_dir_all(&staging).expect("the staging directory is created");
+    let vmm = MemoryVmm {
+        harness: Harness::Echo,
+        boot,
+        staging,
+        drives: Arc::default(),
+        log: Arc::default(),
+        hands: Arc::default(),
+        ended: Arc::new(tokio::sync::watch::Sender::new(BTreeSet::new())),
+        free_disk: Arc::new(Mutex::new(Ok(1 << 30))),
+    };
+    start_host(
+        vmm,
+        MemoryStore::default(),
+        1,
+        settings(),
+        120,
+        None,
+        Some(ChannelProtocol::VERSION),
+        Some(slice.to_path_buf()),
+    )
+}
+
+fn slice_fixture(name: &str, oom_kills: u64) -> PathBuf {
+    let slice = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/lifecycle-slices")
+        .join(name);
+    std::fs::create_dir_all(&slice).expect("the slice directory");
+    raise_oom_kills(&slice, oom_kills);
+    std::fs::write(slice.join("memory.current"), "1073741824\n").expect("memory.current");
+    std::fs::write(slice.join("memory.max"), "8589934592\n").expect("memory.max");
+    slice
+}
+
+fn raise_oom_kills(slice: &Path, oom_kills: u64) {
+    std::fs::write(slice.join("memory.events"), format!("oom 0\noom_kill {oom_kills}\n")).expect("memory.events");
+}
+
+async fn booting(host: &mut Host) {
+    while !host.log().iter().any(|event| event.starts_with("boot ")) {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+#[tokio::test(start_paused = true)]
+async fn a_warm_turn_whose_record_cannot_be_written_keeps_its_detail_after_the_slice_counted_a_kill() {
+    let slice = slice_fixture("warm-record-fails", 3);
+    let mut host = host_in_slice("warm-record-fails", Boot::Works, &slice);
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    host.settle_until("complete 1").await;
+    raise_oom_kills(&slice, 5);
+    let record = host.vmm.staging.join("boxes.json");
+    std::fs::remove_file(&record).expect("the record file goes");
+    std::fs::create_dir_all(&record).expect("a directory where the record belongs");
+
+    host.turn("turn-2", "session-1", "two", Vec::new());
+    let seen = host.settle(SETTLE).await;
+
+    let failed = seen
+        .iter()
+        .find(|line| line.starts_with("failed BoxBootFailed: "))
+        .expect("the warm turn fails");
+    assert!(
+        failed.starts_with(
+            "failed BoxBootFailed: recording the box of session session-1 for a supervisor restart failed: writing "
+        ) && failed.contains("Console: ")
+            && !failed.contains("OOM kills"),
+        "{seen:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_box_that_exits_while_it_resumes_names_the_slice_kills_after_its_console() {
+    let slice = slice_fixture("exit-during-resume", 3);
+    let mut host = host_in_slice("exit-during-resume", Boot::DiesAtResume, &slice);
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    host.settle_until("complete 1").await;
+    raise_oom_kills(&slice, 5);
+
+    host.turn("turn-2", "session-1", "two", Vec::new());
+    let seen = host.settle_until("box gone session-1 box-session-1").await;
+
+    let failed = seen
+        .iter()
+        .find(|line| line.starts_with("failed BoxBootFailed: "))
+        .expect("the warm turn fails");
+    assert!(
+        failed.starts_with(
+            "failed BoxBootFailed: the Firecracker process of the paused box of session session-1 ended while it resumed; send the turn again. Console: "
+        ) && failed.ends_with(
+            " tumpel-boxes.slice counted 2 OOM kills while this box ran; its boxes held 1024 MiB of its 8192 MiB cap."
+        ),
+        "{seen:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_resume_api_error_before_the_box_exits_keeps_its_detail() {
+    let slice = slice_fixture("resume-error-then-exit", 3);
+    let mut host = host_in_slice("resume-error-then-exit", Boot::FailsResume, &slice);
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    host.settle_until("complete 1").await;
+    raise_oom_kills(&slice, 5);
+
+    host.turn("turn-2", "session-1", "two", Vec::new());
+    let seen = host.settle_until("box gone session-1 box-session-1").await;
+
+    let failed = seen
+        .iter()
+        .find(|line| line.starts_with("failed BoxBootFailed: "))
+        .expect("the warm turn fails");
+    assert!(
+        failed.starts_with(
+            "failed BoxBootFailed: resuming the paused box of session session-1 failed: the Firecracker API answered PATCH /vm with 400. Console: "
+        ) && !failed.contains("OOM kills"),
+        "{seen:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_box_that_exits_while_it_boots_names_the_slice_kills_after_its_console() {
+    let slice = slice_fixture("exit-during-boot", 3);
+    let mut host = host_in_slice("exit-during-boot", Boot::Hangs, &slice);
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    booting(&mut host).await;
+    raise_oom_kills(&slice, 5);
+    host.vmm.end("session-1");
+
+    let seen = host.settle(SETTLE).await;
+
+    let failed = seen
+        .iter()
+        .find(|line| line.starts_with("failed BoxBootFailed: "))
+        .expect("the cold turn fails");
+    assert_eq!(
+        failed,
+        "failed BoxBootFailed: the Firecracker process of box box-session-1 ended while it booted; send the turn again. Console: [ boot console ]. tumpel-boxes.slice counted 2 OOM kills while this box ran; its boxes held 1024 MiB of its 8192 MiB cap."
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_bind_failure_before_the_box_exits_keeps_its_detail() {
+    let slice = slice_fixture("bind-failure-then-exit", 3);
+    let mut host = host_in_slice("bind-failure-then-exit", Boot::FailsBind, &slice);
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    booting(&mut host).await;
+    raise_oom_kills(&slice, 5);
+
+    let seen = host.settle(SETTLE).await;
+
+    let failed = seen
+        .iter()
+        .find(|line| line.starts_with("failed BoxBootFailed: "))
+        .expect("the cold turn fails");
+    assert_eq!(
+        failed,
+        "failed BoxBootFailed: booting box box-session-1 failed: listening on box0/ready.sock: Address already in use (os error 98). Console: [ boot console ]"
+    );
 }
