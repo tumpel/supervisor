@@ -10,7 +10,7 @@ use std::time::Duration;
 use chrono::{DateTime, FixedOffset};
 use futures_util::{StreamExt, TryStreamExt};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
-use tokio::sync::{oneshot, watch, Mutex};
+use tokio::sync::{oneshot, watch, Mutex, OnceCell};
 use tokio::task::{AbortHandle, JoinHandle};
 use tokio::time::{timeout, timeout_at, Instant};
 use tracing::Instrument;
@@ -48,7 +48,7 @@ use crate::snapshot::{
     stage, unpack, write_restore, write_stream, Base, Births, ChunkCache, Cut, Fetch, Kind, Layout, Manifest, PackFile,
     Place, Places, Span,
 };
-use crate::store::{wait, DownloadError, Store, UploadError, ATTEMPTS_PER_URL, DOWNLOAD_ATTEMPTS};
+use crate::store::{counted, transfer, GaveUp, Store, TransferError, Unrenewable};
 use crate::telemetry::{self, Phase};
 use crate::update::Idle;
 
@@ -960,9 +960,16 @@ impl Drop for Asking {
     }
 }
 
+#[derive(Clone)]
 struct RestoreFailure {
     report: Option<TurnFailureReason>,
     detail: String,
+}
+
+impl From<GaveUp> for RestoreFailure {
+    fn from(gave: GaveUp) -> Self {
+        Self::from(gave.to_string())
+    }
 }
 
 impl From<String> for RestoreFailure {
@@ -1428,7 +1435,8 @@ impl<V: Vmm, S: Store> Runner<V, S> {
                 let urls = Arc::new(PartUrls {
                     key,
                     message,
-                    urls: Mutex::new((0, pack_urls(answer))),
+                    initial: pack_urls(answer),
+                    fresh: OnceCell::new(),
                 });
                 for fetch in fetches(&part, &sizes)? {
                     jobs.send((Arc::clone(&urls), fetch))
@@ -1463,19 +1471,16 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         }
     }
 
-    async fn refresh(
-        &self,
-        urls: &PartUrls,
-        seen: u32,
-        pack: &str,
-        deadline: Instant,
-    ) -> Result<(u32, String), RestoreFailure> {
-        let mut held = urls.urls.lock().await;
-        if held.0 == seen {
-            let answer = self.restore_urls(&urls.key, urls.message.clone(), deadline).await?;
-            *held = (seen + 1, pack_urls(answer));
-        }
-        url_of(&held, pack).map_err(RestoreFailure::from)
+    async fn renewed(&self, urls: &PartUrls, pack: &str, deadline: Instant) -> Result<String, RestoreFailure> {
+        let fresh = urls
+            .fresh
+            .get_or_init(|| async {
+                self.restore_urls(&urls.key, urls.message.clone(), deadline)
+                    .await
+                    .map(pack_urls)
+            })
+            .await;
+        Ok(url_of(fresh.as_ref().map_err(Clone::clone)?, pack)?)
     }
 
     async fn download_pack(
@@ -1491,36 +1496,27 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             .first()
             .map_or(fetch.pack.as_str(), |place| place.digest.as_str());
         let staged = dir.join(format!("pack-{named}.part"));
-        let (mut generation, mut url) = url_of(&*urls.urls.lock().await, &fetch.pack)?;
-        let mut attempt = 1;
-        loop {
-            let fetched = match fetch.span {
-                Span::Whole => self.store.download(&url, &staged).await,
-                Span::Range { first, last } => self.store.download_range(&url, &staged, first, last).await,
+        let attempts = {
+            let renewal = self.renewed(&urls, &fetch.pack, deadline);
+            let (url, renewal) = match urls.fresh.get() {
+                None => (url_of(&urls.initial, &fetch.pack)?, Some(renewal)),
+                Some(fresh) => (url_of(fresh.as_ref().map_err(Clone::clone)?, &fetch.pack)?, None),
             };
-            let stale = match fetched {
-                Ok(()) => break,
-                Err(DownloadError::Refused(error)) => {
-                    return Err(RestoreFailure::from(format!(
-                        "pack {} is unreadable: {error}",
-                        fetch.pack
-                    )))
-                }
-                Err(error) if attempt >= DOWNLOAD_ATTEMPTS => {
-                    return Err(RestoreFailure::from(format!(
-                        "pack {} is unreadable: {error}",
-                        fetch.pack
-                    )))
-                }
-                Err(DownloadError::Expired(_)) => true,
-                Err(DownloadError::Transient(_)) => attempt % ATTEMPTS_PER_URL == 0,
-            };
-            wait(attempt).await;
-            if stale {
-                (generation, url) = self.refresh(&urls, generation, &fetch.pack, deadline).await?;
-            }
-            attempt += 1;
-        }
+            transfer(
+                url,
+                |url| {
+                    let (fetch, staged) = (&fetch, &staged);
+                    async move {
+                        match fetch.span {
+                            Span::Whole => self.store.download(&url, staged).await,
+                            Span::Range { first, last } => self.store.download_range(&url, staged, first, last).await,
+                        }
+                    }
+                },
+                renewal,
+            )
+            .await?
+        };
         tokio::task::spawn_blocking(move || -> Result<(), String> {
             let bytes = std::fs::read(&staged).map_err(|error| format!("reading {}: {error}", staged.display()))?;
             remove_file(&staged)?;
@@ -1528,18 +1524,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         })
         .await
         .map_err(|error| format!("unpacking a pack stopped: {error}"))?
-        .map_err(RestoreFailure::from)
-    }
-
-    async fn download_root(&self, url: &str, file: &Path) -> Result<(), DownloadError> {
-        let mut attempt = 1;
-        loop {
-            match self.store.download(url, file).await {
-                Err(DownloadError::Transient(_)) if attempt < DOWNLOAD_ATTEMPTS => wait(attempt).await,
-                done => return done,
-            }
-            attempt += 1;
-        }
+        .map_err(|error| RestoreFailure::from(counted(error, attempts)))
     }
 
     async fn fetch_within(
@@ -1597,8 +1582,13 @@ impl<V: Vmm, S: Store> Runner<V, S> {
 
     async fn restore_root(&self, snapshot: &ChannelSnapshotDownload, file: &Path, named: &str) -> Result<(), String> {
         let expires = snapshot.download_expires_at;
-        match timeout_at(instant_at(expires), self.download_root(&snapshot.download_url, file)).await {
-            Ok(Ok(())) => Ok(()),
+        let download = transfer::<GaveUp, _, Unrenewable>(
+            snapshot.download_url.to_string(),
+            |url| async move { self.store.download(&url, file).await },
+            None,
+        );
+        match timeout_at(instant_at(expires), download).await {
+            Ok(Ok(_)) => Ok(()),
             Ok(Err(error)) => {
                 Err(format!(
                     "{named} is unreadable: {error}; offer the turn again for fresh download URLs"
@@ -2230,6 +2220,10 @@ impl<V: Vmm, S: Store> Runner<V, S> {
                 ),
             )
         };
+        let not_stored = |gave: GaveUp| match gave.error {
+            TransferError::Unreadable(_) => unreadable(gave.to_string()),
+            _ => rejected(gave.to_string()),
+        };
         let deadline = instant_at(order.upload_expires_at);
         if deadline <= Instant::now() {
             return Err(expired("the request reached the box too late".to_string()));
@@ -2262,23 +2256,34 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         let sent = timeout_at(
             deadline,
             futures_util::stream::iter(uploads.iter().map(Ok)).try_for_each_concurrent(TRANSFERS, |(url, pack)| {
-                store.upload_checked(url, &pack.path, &pack.digest)
+                let upload = transfer::<GaveUp, _, Unrenewable>(
+                    String::clone(url),
+                    move |url| async move { store.upload_checked(&url, &pack.path, &pack.digest).await },
+                    None,
+                );
+                async move { upload.await.map(|_| ()) }
             }),
         )
         .await;
         match sent {
             Ok(Ok(())) => {}
-            Ok(Err(UploadError::Rejected(detail))) => return Err(rejected(detail)),
-            Ok(Err(UploadError::Unreadable(detail))) => return Err(unreadable(detail)),
+            Ok(Err(gave)) => return Err(not_stored(gave)),
             Err(_) => return Err(expired(format!("{} packs were still uploading", uploads.len()))),
         }
         let root_bytes = std::fs::metadata(&staged.root)
             .map_err(|error| unreadable(format!("sizing {}: {error}", staged.root.display())))?
             .len();
-        match timeout_at(deadline, self.store.upload(&order.upload_url, &staged.root)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(UploadError::Rejected(detail))) => return Err(rejected(detail)),
-            Ok(Err(UploadError::Unreadable(detail))) => return Err(unreadable(detail)),
+        let upload = transfer::<GaveUp, _, Unrenewable>(
+            order.upload_url.clone(),
+            |url| {
+                let root = &staged.root;
+                async move { self.store.upload(&url, root).await }
+            },
+            None,
+        );
+        match timeout_at(deadline, upload).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(gave)) => return Err(not_stored(gave)),
             Err(_) => return Err(expired("the root was still uploading".to_string())),
         }
         let uploaded = uploads.iter().map(|(_, pack)| pack.size).sum::<u64>() + root_bytes;
@@ -2295,7 +2300,8 @@ impl<V: Vmm, S: Store> Runner<V, S> {
 struct PartUrls {
     key: Key,
     message: ChannelRestoreChunks,
-    urls: Mutex<(u32, BTreeMap<String, String>)>,
+    initial: BTreeMap<String, String>,
+    fresh: OnceCell<Result<BTreeMap<String, String>, RestoreFailure>>,
 }
 
 fn pack_urls(answer: ChannelRestoreDownloads) -> BTreeMap<String, String> {
@@ -2306,11 +2312,8 @@ fn pack_urls(answer: ChannelRestoreDownloads) -> BTreeMap<String, String> {
         .collect()
 }
 
-fn url_of(held: &(u32, BTreeMap<String, String>), pack: &str) -> Result<(u32, String), String> {
-    held.1
-        .get(pack)
-        .map(|url| (held.0, url.clone()))
-        .ok_or_else(|| format!("pack {pack} has no URL"))
+fn url_of(urls: &BTreeMap<String, String>, pack: &str) -> Result<String, String> {
+    urls.get(pack).cloned().ok_or_else(|| format!("pack {pack} has no URL"))
 }
 
 fn sha256_digest(digest: &str) -> Result<Sha256Digest, String> {

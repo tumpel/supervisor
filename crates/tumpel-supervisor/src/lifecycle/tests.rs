@@ -3,7 +3,7 @@ use std::future::Future;
 use std::io::{Cursor, Read};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -31,7 +31,8 @@ use crate::exchange::{Answer, Answers, Cancels};
 use crate::images::ImageOrder;
 use crate::pool::{Disk, Held, Size, Tap, TapPool};
 use crate::snapshot::{decode, decode_root, Born, Entry, Found, Kind, Layout, Scan, Stored, Upper};
-use crate::store::{DownloadError, Store, UploadError, DOWNLOAD_ATTEMPTS};
+use crate::store::{HttpStore, Store, TransferError};
+use crate::test_http::{backed_off, Fault, ObjectServer, Seen, BUCKET};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Harness {
@@ -481,7 +482,10 @@ struct Index {
     chunks: HashMap<String, ChannelChunkPlacement>,
     refuse_checks: bool,
     packs: HashMap<String, std::num::NonZeroU64>,
+    restore_asks: u32,
 }
+
+type Remote = Arc<Mutex<Option<(Arc<HttpStore>, String)>>>;
 
 #[derive(Default, Clone)]
 struct MemoryStore(
@@ -489,7 +493,7 @@ struct MemoryStore(
     Log,
     Arc<Mutex<Index>>,
     Duration,
-    Arc<AtomicU32>,
+    Remote,
     Option<Arc<(Notify, Notify)>>,
 );
 
@@ -509,54 +513,62 @@ impl MemoryStore {
         self.0
             .lock()
             .expect("store")
-            .get(url)
+            .get(url.split('?').next().unwrap_or(url))
             .cloned()
             .ok_or_else(|| format!("GET {url} answered 404 Not Found"))
     }
 
-    fn upload_checked_now(&self, url: &str, file: &Path, sha256: &str) -> Result<(), UploadError> {
-        let bytes = std::fs::read(file).map_err(|error| UploadError::Unreadable(error.to_string()))?;
+    fn upload_checked_now(&self, url: &str, file: &Path, sha256: &str) -> Result<(), TransferError> {
+        let bytes = std::fs::read(file).map_err(|error| TransferError::Unreadable(error.to_string()))?;
         if crate::snapshot::verified(sha256, &bytes).is_err() || !url.ends_with(sha256) {
-            return Err(UploadError::Rejected(format!("PUT {url} answered 400 BadDigest")));
+            return Err(TransferError::Refused(format!("PUT {url} answered 400 BadDigest")));
         }
         self.0.lock().expect("store").insert(url.to_string(), bytes);
         note(&self.1, url.to_string());
         Ok(())
     }
 
-    fn upload_now(&self, url: &str, file: &Path) -> Result<(), UploadError> {
-        let bytes = std::fs::read(file).map_err(|error| UploadError::Unreadable(error.to_string()))?;
+    fn upload_now(&self, url: &str, file: &Path) -> Result<(), TransferError> {
+        let bytes = std::fs::read(file).map_err(|error| TransferError::Unreadable(error.to_string()))?;
         self.0.lock().expect("store").insert(url.to_string(), bytes);
         note(&self.1, url.to_string());
         Ok(())
     }
 
-    fn failing(&self, url: &str) -> Result<(), DownloadError> {
-        let failing = url.contains("/packs/")
-            && self
-                .4
-                .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1))
-                .is_ok();
-        if failing {
-            return Err(DownloadError::Transient(format!("GET {url}: error sending request")));
+    async fn serve(&self) -> ObjectServer {
+        let server = ObjectServer::start(Arc::clone(&self.0)).await;
+        *self.4.lock().expect("remote") = Some((Arc::new(HttpStore::new().expect("a client")), server.base.clone()));
+        server
+    }
+
+    fn signed(&self, url: String) -> String {
+        match &*self.4.lock().expect("remote") {
+            Some((_, base)) => url.replacen(BUCKET, base, 1),
+            None => url,
         }
-        Ok(())
     }
 
-    fn download_now(&self, url: &str, file: &Path) -> Result<(), DownloadError> {
-        self.failing(url)?;
-        let bytes = self.get(url).map_err(DownloadError::Refused)?;
-        std::fs::write(file, bytes).map_err(|error| DownloadError::Refused(error.to_string()))
+    fn remote(&self, url: &str) -> Option<Arc<HttpStore>> {
+        self.4
+            .lock()
+            .expect("remote")
+            .as_ref()
+            .filter(|(_, base)| url.starts_with(base.as_str()))
+            .map(|(http, _)| Arc::clone(http))
     }
 
-    fn download_range_now(&self, url: &str, file: &Path, first: u64, last: u64) -> Result<(), DownloadError> {
-        self.failing(url)?;
-        let bytes = self.get(url).map_err(DownloadError::Refused)?;
+    fn download_now(&self, url: &str, file: &Path) -> Result<(), TransferError> {
+        let bytes = self.get(url).map_err(TransferError::Refused)?;
+        std::fs::write(file, bytes).map_err(|error| TransferError::Refused(error.to_string()))
+    }
+
+    fn download_range_now(&self, url: &str, file: &Path, first: u64, last: u64) -> Result<(), TransferError> {
+        let bytes = self.get(url).map_err(TransferError::Refused)?;
         let range = usize::try_from(first).expect("first")..=usize::try_from(last).expect("last");
         let part = bytes
             .get(range)
-            .ok_or_else(|| DownloadError::Refused(format!("GET {url} answered 416")))?;
-        std::fs::write(file, part).map_err(|error| DownloadError::Refused(error.to_string()))
+            .ok_or_else(|| TransferError::Refused(format!("GET {url} answered 416")))?;
+        std::fs::write(file, part).map_err(|error| TransferError::Refused(error.to_string()))
     }
 
     async fn hold_download(&self, url: &str) {
@@ -572,30 +584,37 @@ impl MemoryStore {
 }
 
 impl Store for MemoryStore {
-    fn upload(&self, url: &str, file: &Path) -> impl Future<Output = Result<(), UploadError>> + Send {
-        std::future::ready(self.upload_now(url, file))
+    async fn upload(&self, url: &str, file: &Path) -> Result<(), TransferError> {
+        match self.remote(url) {
+            Some(http) => http.upload(url, file).await,
+            None => self.upload_now(url, file),
+        }
     }
 
-    fn upload_checked(
-        &self,
-        url: &str,
-        file: &Path,
-        sha256: &str,
-    ) -> impl Future<Output = Result<(), UploadError>> + Send {
-        std::future::ready(self.upload_checked_now(url, file, sha256))
+    async fn upload_checked(&self, url: &str, file: &Path, sha256: &str) -> Result<(), TransferError> {
+        match self.remote(url) {
+            Some(http) => http.upload_checked(url, file, sha256).await,
+            None => self.upload_checked_now(url, file, sha256),
+        }
     }
 
-    async fn download(&self, url: &str, file: &Path) -> Result<(), DownloadError> {
+    async fn download(&self, url: &str, file: &Path) -> Result<(), TransferError> {
         self.hold_download(url).await;
+        if let Some(http) = self.remote(url) {
+            return http.download(url, file).await;
+        }
         if url == FETCHED_IMAGE_URL {
             tokio::time::sleep(self.3).await;
         }
         self.download_now(url, file)
     }
 
-    async fn download_range(&self, url: &str, file: &Path, first: u64, last: u64) -> Result<(), DownloadError> {
+    async fn download_range(&self, url: &str, file: &Path, first: u64, last: u64) -> Result<(), TransferError> {
         self.hold_download(url).await;
-        self.download_range_now(url, file, first, last)
+        match self.remote(url) {
+            Some(http) => http.download_range(url, file, first, last).await,
+            None => self.download_range_now(url, file, first, last),
+        }
     }
 }
 
@@ -722,7 +741,7 @@ fn host_with(name: &str, capacity: u32, harness: Harness, boot: Boot, settings: 
 }
 
 fn pack_url(digest: &str) -> String {
-    format!("https://store.example/packs/{digest}")
+    format!("{BUCKET}/packs/{digest}")
 }
 
 fn claim_answer(turn_id: EntityId) -> Answer {
@@ -809,13 +828,14 @@ fn control_plane(
                             .map(|pack| ChannelPackUrl {
                                 pack_digest: pack.pack_digest.clone(),
                                 size_bytes: pack.size_bytes,
-                                url: pack_url(&pack.pack_digest).parse().expect("a pack URL"),
+                                url: store.signed(pack_url(&pack.pack_digest)).parse().expect("a pack URL"),
                             })
                             .collect(),
                     }));
                     forward(&sender, ChannelHostMessage::SnapshotPacks(packs));
                 }
                 ChannelHostMessage::RestoreChunks(chunks) if chunks.turn_id.as_str() != WITHHOLD_RESTORE_ANSWER => {
+                    index.restore_asks += 1;
                     let mut packs: Vec<ChannelPackUrl> = Vec::new();
                     for chunk in &chunks.chunks {
                         let Some(size) = index.packs.get(chunk.pack_digest.as_str()).copied() else {
@@ -825,7 +845,10 @@ fn control_plane(
                             packs.push(ChannelPackUrl {
                                 pack_digest: chunk.pack_digest.clone(),
                                 size_bytes: size,
-                                url: pack_url(&chunk.pack_digest).parse().expect("a pack URL"),
+                                url: store
+                                    .signed(format!("{}?ask={}", pack_url(&chunk.pack_digest), index.restore_asks))
+                                    .parse()
+                                    .expect("a pack URL"),
                             });
                         }
                     }
@@ -2219,32 +2242,233 @@ async fn a_refused_warm_claim_cancels_the_files_stage_and_keeps_the_box() {
     );
 }
 
+fn attempts_at(seen: &[Seen], target: &str) -> Vec<tokio::time::Instant> {
+    seen.iter()
+        .filter(|seen| seen.target == target)
+        .map(|seen| seen.at)
+        .collect()
+}
+
 #[tokio::test(start_paused = true)]
-async fn a_restore_retries_a_pack_download_that_fails_once_and_runs_the_turn() {
+async fn a_restore_retries_a_pack_download_answered_500_and_runs_the_turn() {
     let (mut host, snapshot) = restoring("pack-retry", settings()).await;
-    host.store.4.store(1, Ordering::SeqCst);
+    let server = host.store.serve().await;
+    server.fail([Fault::Status(500)]);
     host.turn("turn-2", "session-1", "two", vec![snapshot]);
     assert_eq!(
         host.settle_until("complete 1").await,
         ["claim turn-2", "line 1 two", "complete 1"]
     );
-    assert_eq!(host.store.4.load(Ordering::SeqCst), 0);
+    let seen = server.seen();
+    let first = attempts_at(&seen, &seen[0].target);
+    assert!(first.len() == 2 && backed_off(&first), "{seen:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restore_asks_once_for_fresh_urls_when_a_pack_answers_403_and_runs_the_turn() {
+    let (mut host, snapshot) = restoring("pack-expired", settings()).await;
+    let server = host.store.serve().await;
+    server.fail([Fault::Status(403)]);
+    host.turn("turn-2", "session-1", "two", vec![snapshot]);
+    assert_eq!(
+        host.settle_until("complete 1").await,
+        ["claim turn-2", "line 1 two", "complete 1"]
+    );
+    let seen = server.seen();
+    let asks: Vec<_> = seen
+        .iter()
+        .map(|seen| seen.target.rsplit('?').next().expect("a query"))
+        .collect();
+    assert_eq!(asks, ["ask=1", "ask=2", "ask=3"]);
+    assert_eq!(seen[0].at, seen[1].at);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restore_part_whose_packs_answer_403_asks_once_for_fresh_urls_and_fails_when_they_answer_403() {
+    let mut host = host("part-renewal", 1, Harness::Echo, Boot::Works);
+    let sha256 = |bytes: &[u8]| crate::snapshot::hex(ring::digest::digest(&ring::digest::SHA256, bytes).as_ref());
+    let mut seed = 7u32;
+    let notes: Vec<u8> = (0..600 * 1024)
+        .map(|_| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            seed.to_le_bytes()[2]
+        })
+        .collect();
+    let mut tar = tar::Builder::new(Vec::new());
+    let mut header = tar::Header::new_gnu();
+    header.set_mode(0o644);
+    header.set_size(notes.len() as u64);
+    header.set_mtime(1);
+    tar.append_data(&mut header, "root/notes", notes.as_slice())
+        .expect("a tar entry");
+    let stream = tar.into_inner().expect("the tar stream");
+    let chunks: Vec<Vec<u8>> = crate::snapshot::chunks(stream.as_slice())
+        .collect::<Result<_, _>>()
+        .expect("the chunks");
+    assert!(chunks.len() > 2, "{}", chunks.len());
+    let (first, second) = chunks.split_at(chunks.len() / 2);
+    let packs = [first.concat(), second.concat()];
+    let mut list = b"TPCL".to_vec();
+    for word in [1u32, 2, u32::try_from(chunks.len()).expect("a count")] {
+        list.extend(word.to_le_bytes());
+    }
+    for pack in &packs {
+        list.extend(ring::digest::digest(&ring::digest::SHA256, pack).as_ref());
+    }
+    for (index, half) in [first, second].into_iter().enumerate() {
+        let mut offset = 0u32;
+        for chunk in half {
+            let length = u32::try_from(chunk.len()).expect("a length");
+            list.extend(ring::digest::digest(&ring::digest::SHA256, chunk).as_ref());
+            for word in [u32::try_from(index).expect("an index"), offset, length] {
+                list.extend(word.to_le_bytes());
+            }
+            offset += length;
+        }
+    }
+    let list_digest = sha256(&list);
+    let root = crate::snapshot::encode_root(&[crate::snapshot::Place {
+        digest: list_digest.clone(),
+        pack: list_digest.clone(),
+        offset: 0,
+        length: u32::try_from(list.len()).expect("a length"),
+    }])
+    .expect("the root");
+    let root_url = "https://store.example/session-1/part-renewal";
+    {
+        let mut objects = host.store.0.lock().expect("store");
+        let mut index = host.store.2.lock().expect("index");
+        objects.insert(root_url.to_string(), root);
+        for pack in packs.iter().chain([&list]) {
+            objects.insert(pack_url(&sha256(pack)), pack.clone());
+            index.packs.insert(
+                sha256(pack),
+                std::num::NonZeroU64::new(pack.len() as u64).expect("a size"),
+            );
+        }
+    }
+    let download: ChannelSnapshotDownload = serde_json::from_value(json!({
+        "snapshotId": "snapshot-1",
+        "snapshotSeq": 1,
+        "storageKey": "tenant/session-1/1",
+        "downloadUrl": root_url,
+        "downloadExpiresAt": in_seconds(60).to_rfc3339(),
+    }))
+    .expect("download");
+    let server = host.store.serve().await;
+    server.fail([
+        Fault::Pass,
+        Fault::Status(403),
+        Fault::Status(403),
+        Fault::Status(403),
+        Fault::Status(403),
+    ]);
+
+    host.turn("turn-2", "session-1", "two", vec![download]);
+    let events = host.settle_until_starts("failed").await;
+    assert!(
+        events.len() == 2
+            && events[1].starts_with(&format!("failed {}", TurnFailureReason::SnapshotUnreadable))
+            && events[1].contains("403"),
+        "{events:?}"
+    );
+    assert_eq!(host.store.2.lock().expect("index").restore_asks, 3);
+    let asks: Vec<String> = server
+        .seen()
+        .iter()
+        .map(|seen| seen.target.rsplit('?').next().expect("a query").to_string())
+        .collect();
+    assert!(
+        asks.len() > 3 && asks[..3] == ["ask=1", "ask=2", "ask=2"] && asks[3..].iter().all(|ask| ask == "ask=3"),
+        "{asks:?}"
+    );
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_restore_stops_retrying_a_pack_after_ten_attempts_and_fails_snapshot_unreadable() {
     let (mut host, snapshot) = restoring("pack-retry-cap", settings()).await;
-    host.store.4.store(2 * DOWNLOAD_ATTEMPTS, Ordering::SeqCst);
+    let server = host.store.serve().await;
+    server.fail((0..10).map(|_| Fault::Status(503)));
     host.turn("turn-2", "session-1", "two", vec![snapshot]);
     let seen = host.settle(Duration::from_secs(55)).await;
     assert!(
         seen.len() == 2
             && seen[0] == "claim turn-2"
             && seen[1].starts_with(&format!("failed {}", TurnFailureReason::SnapshotUnreadable))
-            && seen[1].contains("error sending request"),
+            && seen[1].contains("answered 503 Service Unavailable (10 attempts)"),
         "{seen:?}"
     );
-    assert_eq!(host.store.4.load(Ordering::SeqCst), DOWNLOAD_ATTEMPTS);
+    let times: Vec<_> = server.seen().iter().map(|seen| seen.at).collect();
+    assert!(times.len() == 10 && backed_off(&times), "{times:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restore_names_the_attempts_when_a_retried_pack_is_damaged() {
+    let (mut host, snapshot) = restoring("pack-retry-damaged", settings()).await;
+    for (url, object) in host.store.0.lock().expect("store").iter_mut() {
+        if url.contains("/packs/") {
+            *object.last_mut().expect("a byte") ^= 1;
+        }
+    }
+    let server = host.store.serve().await;
+    server.fail([Fault::Status(500)]);
+    host.turn("turn-2", "session-1", "two", vec![snapshot]);
+    let seen = host.settle_until_starts("failed").await;
+    assert!(
+        seen[1].starts_with(&format!("failed {}", TurnFailureReason::SnapshotUnreadable))
+            && seen[1].contains("(2 attempts)"),
+        "{seen:?}"
+    );
+    assert_eq!(server.seen().len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_snapshot_sends_a_pack_answered_500_with_a_stalled_body_again_with_its_checksum_and_is_stored() {
+    let mut host = host("upload-retry", 1, Harness::Echo, Boot::Works);
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    host.settle(SETTLE).await;
+    let server = host.store.serve().await;
+    server.fail([Fault::StatusThenStall(500)]);
+    let snapshot = host.snapshot("session-1");
+    assert_eq!(host.settle_until("snapshot done").await, ["snapshot done"]);
+    assert!(host.store.holds(snapshot.download_url.as_ref()));
+    let seen = server.seen();
+    let failed: Vec<&Seen> = seen.iter().filter(|put| put.target == seen[0].target).collect();
+    assert!(
+        failed.len() == 2
+            && failed
+                .iter()
+                .all(|put| put.checksum.is_some() && put.checksum == failed[0].checksum)
+            && backed_off(&[failed[0].at, failed[1].at]),
+        "{seen:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_snapshot_stops_retrying_a_pack_upload_after_ten_attempts_and_fails_upload_rejected() {
+    let mut host = host("upload-retry-cap", 1, Harness::Echo, Boot::Works);
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    host.settle(SETTLE).await;
+    let server = host.store.serve().await;
+    server.fail((0..20).map(|_| Fault::Status(500)));
+    let snapshot = host.snapshot("session-1");
+    let seen = host.settle(Duration::from_secs(55)).await;
+    assert!(
+        seen.len() == 1
+            && seen[0].starts_with(&format!(
+                "snapshot failed {}",
+                ChannelSnapshotFailureReason::UploadRejected
+            ))
+            && seen[0].contains("answered 500 Internal Server Error (10 attempts)"),
+        "{seen:?}"
+    );
+    assert!(!host.store.holds(snapshot.download_url.as_ref()));
+    let puts = server.seen();
+    let gave_up = puts.iter().any(|put| {
+        let attempts = attempts_at(&puts, &put.target);
+        attempts.len() == 10 && backed_off(&attempts)
+    });
+    assert!(gave_up, "{puts:?}");
 }
 
 #[tokio::test(start_paused = true)]
