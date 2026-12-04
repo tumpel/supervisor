@@ -563,7 +563,7 @@ struct MemoryStore(
     Arc<Mutex<Index>>,
     Duration,
     Remote,
-    Option<Arc<(Notify, Notify)>>,
+    Option<(String, Arc<(Notify, Notify)>)>,
 );
 
 const FETCHED_IMAGE_URL: &str = "https://r2.example.test/fetched/image";
@@ -641,11 +641,8 @@ impl MemoryStore {
     }
 
     async fn hold_download(&self, url: &str) {
-        if let Some((started, release)) = self
-            .5
-            .as_deref()
-            .filter(|_| url.contains("/packs/") || url == PERSONA_FILE_URL)
-        {
+        if let Some((_, hold)) = self.5.as_ref().filter(|(held, _)| held == url) {
+            let (started, release) = &**hold;
             started.notify_one();
             release.notified().await;
         }
@@ -2188,7 +2185,7 @@ async fn a_restore_missing_a_chunk_fails_the_turn_snapshot_unreadable() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_refused_claim_stops_a_cold_turn_while_its_restore_pack_is_held() {
+async fn a_refused_claim_stops_a_cold_turn_while_its_restore_root_is_held() {
     let mut first = host("refused-claim-source", 1, Harness::Echo, Boot::Works);
     first.turn("turn-1", "session-1", "one", Vec::new());
     first.settle_until("complete 1").await;
@@ -2197,7 +2194,7 @@ async fn a_refused_claim_stops_a_cold_turn_while_its_restore_pack_is_held() {
 
     let hold = Arc::new((Notify::new(), Notify::new()));
     let mut store = first.store.clone();
-    store.5 = Some(Arc::clone(&hold));
+    store.5 = Some((snapshot.download_url.to_string(), Arc::clone(&hold)));
     let mut second = host_on(
         "refused-claim-restore",
         store,
@@ -2210,7 +2207,9 @@ async fn a_refused_claim_stops_a_cold_turn_while_its_restore_pack_is_held() {
     second.turn("refused-claim", "session-1", "two", vec![snapshot]);
     let claim = second.received.recv().await.expect("claim");
     assert!(matches!(&claim, ChannelHostMessage::TurnClaim(claim) if claim.turn_id.as_str() == "refused-claim"));
-    hold.0.notified().await;
+    tokio::time::timeout(Duration::from_secs(5), hold.0.notified())
+        .await
+        .expect("the restore downloads its root");
 
     let refused_at = tokio::time::Instant::now();
     second.answers.deliver(Answer::Refused(
@@ -2219,7 +2218,7 @@ async fn a_refused_claim_stops_a_cold_turn_while_its_restore_pack_is_held() {
     ));
     let handover = tokio::time::timeout(SETTLE, second.ask_handover())
         .await
-        .expect("handover before the pack is released")
+        .expect("handover before the root is released")
         .expect("handover settles");
     assert_eq!(tokio::time::Instant::now(), refused_at);
     assert_eq!(handover.boxes, []);
@@ -2266,7 +2265,7 @@ async fn a_refused_warm_claim_pauses_the_box_and_keeps_it_for_another_turn() {
 async fn a_refused_warm_claim_cancels_the_files_stage_and_keeps_the_box() {
     let hold = Arc::new((Notify::new(), Notify::new()));
     let store = MemoryStore {
-        5: Some(Arc::clone(&hold)),
+        5: Some((PERSONA_FILE_URL.to_string(), Arc::clone(&hold))),
         ..MemoryStore::default()
     };
     let mut host = host_on(
@@ -3772,13 +3771,15 @@ async fn a_restore_without_host_disk_for_its_staging_fails_box_disk_full_and_rel
     assert_eq!(first.settle_until("snapshot done").await, ["snapshot done"]);
     let hold = Arc::new((Notify::new(), Notify::new()));
     let mut store = first.store.clone();
-    store.5 = Some(Arc::clone(&hold));
+    store.5 = Some((snapshot.download_url.to_string(), Arc::clone(&hold)));
     let mut host = host_on("restore-disk", store, 1, Harness::Echo, Boot::Works, settings(), 120);
     host.seq = first.seq;
     let mut turn = host.box_turn("turn-2", "session-1", "two", vec![snapshot.clone()], 300);
     turn.box_disk_mib = Some(1);
     host.send(Command::Turn(Box::new(turn)));
-    hold.0.notified().await;
+    tokio::time::timeout(Duration::from_secs(5), hold.0.notified())
+        .await
+        .expect("the restore downloads its root");
     *host.vmm.free_disk.lock().expect("free disk") = Ok(10_001);
     hold.1.notify_one();
     let refused = host.settle(Duration::from_secs(2)).await;
@@ -3791,10 +3792,10 @@ async fn a_restore_without_host_disk_for_its_staging_fails_box_disk_full_and_rel
     let mut again = host.box_turn("turn-3", "session-1", "three", vec![snapshot], 300);
     again.box_disk_mib = Some(1);
     host.send(Command::Turn(Box::new(again)));
-    hold.0.notified().await;
+    tokio::time::timeout(Duration::from_secs(5), hold.0.notified())
+        .await
+        .expect("the restore downloads its root");
     *host.vmm.free_disk.lock().expect("free disk") = Ok(10_002);
-    hold.1.notify_one();
-    hold.0.notified().await;
     hold.1.notify_one();
     let restored = host.settle_until("complete 1").await;
     assert!(!restored.iter().any(|line| line.starts_with("failed")), "{restored:?}");
@@ -3809,7 +3810,7 @@ async fn a_restore_whose_host_disk_read_fails_fails_with_the_read_error_not_box_
     assert_eq!(first.settle_until("snapshot done").await, ["snapshot done"]);
     let hold = Arc::new((Notify::new(), Notify::new()));
     let mut store = first.store.clone();
-    store.5 = Some(Arc::clone(&hold));
+    store.5 = Some((snapshot.download_url.to_string(), Arc::clone(&hold)));
     let mut host = host_on("restore-unread", store, 1, Harness::Echo, Boot::Works, settings(), 120);
     host.seq = first.seq;
     host.send(Command::Turn(Box::new(host.box_turn(
@@ -3819,7 +3820,9 @@ async fn a_restore_whose_host_disk_read_fails_fails_with_the_read_error_not_box_
         vec![snapshot],
         300,
     ))));
-    hold.0.notified().await;
+    tokio::time::timeout(Duration::from_secs(5), hold.0.notified())
+        .await
+        .expect("the restore downloads its root");
     *host.vmm.free_disk.lock().expect("free disk") =
         Err("statvfs on the data directory failed: Input/output error".to_string());
     hold.1.notify_one();

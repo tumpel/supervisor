@@ -1,14 +1,12 @@
 use std::collections::BTreeSet;
 use std::fmt;
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroU64};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 pub const TAP_POOL: u8 = 64;
 
 pub const BOX_DISK_RESERVE_MIB: u32 = 8192;
-
-const DISK_FLOOR_MIB: u64 = 16_384;
 
 #[must_use]
 pub fn reserve_mib(disk_mib: NonZeroU32) -> u64 {
@@ -88,8 +86,14 @@ impl Disk {
     }
 
     #[must_use]
-    pub fn floor_mib(&self) -> u64 {
-        (self.headroom_mib() + u64::from(BOX_DISK_RESERVE_MIB)).max(DISK_FLOOR_MIB)
+    #[expect(
+        clippy::expect_used,
+        clippy::missing_panics_doc,
+        reason = "headroom is at least 8192 MiB, so with the 8192 MiB reserve the floor is at least 16384 MiB"
+    )]
+    pub fn floor_mib(&self) -> NonZeroU64 {
+        NonZeroU64::new(self.headroom_mib() + u64::from(BOX_DISK_RESERVE_MIB))
+            .expect("headroom is at least 8192 MiB, so the floor is at least 16384 MiB")
     }
 
     #[must_use]
@@ -293,7 +297,7 @@ impl TapPool {
                 requested_mib: memory_mib,
             });
         }
-        if self.disk_reserved_mib() + reserve_mib(size.disk_mib) + disk.floor_mib() > disk.free_mib {
+        if self.disk_reserved_mib() + reserve_mib(size.disk_mib) + disk.floor_mib().get() > disk.free_mib {
             return Err(PoolExhausted::Disk {
                 boxes: self.held.len(),
                 held_mib: self.disk_reserved_mib(),
@@ -615,7 +619,7 @@ mod tests {
             free_mib: 24_575,
             written_mib: 0,
         };
-        assert_eq!((small.headroom_mib(), small.floor_mib()), (8192, 16_384));
+        assert_eq!((small.headroom_mib(), small.floor_mib().get()), (8192, 16_384));
         let mut pool = TapPool::new(1_048_576, BOX);
         assert_eq!(
             pool.claim(BOX, small),
@@ -641,7 +645,7 @@ mod tests {
             free_mib: 0,
             written_mib: 0,
         };
-        assert_eq!((large.headroom_mib(), large.floor_mib()), (39_570, 47_762));
+        assert_eq!((large.headroom_mib(), large.floor_mib().get()), (39_570, 47_762));
     }
 
     #[test]

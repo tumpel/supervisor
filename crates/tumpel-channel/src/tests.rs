@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 use tumpel_api::types::{
     ChannelControlMessage, ChannelHostMessage, ChannelProtocol, ChannelSnapshotDone, ChannelSnapshotDoneType, EntityId,
-    HostReportedHealth, HostUsage, MetricBatch, SupervisorChannelState,
+    HostDiskRoom, HostReportedHealth, HostUsage, MetricBatch, SupervisorChannelState,
 };
 
 use super::{
@@ -65,6 +65,10 @@ fn usage() -> Usage {
             disk_held_mib: 2000,
             memory_budget_mib: 30_000,
             memory_held_mib: 6144,
+        },
+        disk: HostDiskRoom {
+            disk_available_mib: 52_000,
+            disk_floor_mib: std::num::NonZeroU64::new(16_384).expect("a floor"),
         },
     }
 }
@@ -276,7 +280,7 @@ fn hello_signs_the_documented_bytes() {
     assert_eq!(
         wire.sent(),
         [
-            json!({"type": "Hello", "hostId": "host-1", "protocolVersion": ChannelProtocol::VERSION, "channelProtocolOldest": ChannelProtocol::OLDEST, "supervisorVersion": "0.1.0", "signature": "c2lnbmF0dXJl", "boxCapacity": 8, "usage": {"loadAverage": 0.5, "memoryAvailableMib": 4096, "diskBudgetMib": 70_000, "diskHeldMib": 2000, "memoryBudgetMib": 30_000, "memoryHeldMib": 6144}, "heldTurnIds": [], "resendFrom": 1})
+            json!({"type": "Hello", "hostId": "host-1", "protocolVersion": ChannelProtocol::VERSION, "channelProtocolOldest": ChannelProtocol::OLDEST, "supervisorVersion": "0.1.0", "signature": "c2lnbmF0dXJl", "boxCapacity": 8, "diskAvailableMib": 52_000, "diskFloorMib": 16_384, "usage": {"loadAverage": 0.5, "memoryAvailableMib": 4096, "diskBudgetMib": 70_000, "diskHeldMib": 2000, "memoryBudgetMib": 30_000, "memoryHeldMib": 6144}, "heldTurnIds": [], "resendFrom": 1})
         ]
     );
     assert_eq!(channel.phase(), Phase::AwaitingWelcome);
@@ -651,8 +655,52 @@ fn a_heartbeat_names_every_held_session_and_setup_and_an_empty_list_when_none() 
     assert_eq!(
         wire.sent(),
         [
-            json!({"type": "Heartbeat", "sentAt": "2026-11-18T10:00:00+01:00", "usage": usage, "heldSessionIds": ["session-1"], "heldClaudeSetupIds": ["setup-1"], "heldTurnIds": ["turn-1"], "health": "Healthy", "ack": 0, "telemetry": telemetry}),
-            json!({"type": "Heartbeat", "sentAt": "2026-11-18T10:00:00+01:00", "usage": usage, "heldSessionIds": [], "heldClaudeSetupIds": [], "heldTurnIds": [], "health": "RateLimited", "ack": 0, "telemetry": telemetry}),
+            json!({"type": "Heartbeat", "sentAt": "2026-11-18T10:00:00+01:00", "usage": usage, "heldSessionIds": ["session-1"], "heldClaudeSetupIds": ["setup-1"], "heldTurnIds": ["turn-1"], "health": "Healthy", "ack": 0, "diskAvailableMib": 52_000, "diskFloorMib": 16_384, "telemetry": telemetry}),
+            json!({"type": "Heartbeat", "sentAt": "2026-11-18T10:00:00+01:00", "usage": usage, "heldSessionIds": [], "heldClaudeSetupIds": [], "heldTurnIds": [], "health": "RateLimited", "ack": 0, "diskAvailableMib": 52_000, "diskFloorMib": 16_384, "telemetry": telemetry}),
+        ]
+    );
+}
+
+#[test]
+fn a_channel_that_negotiates_down_to_43_sends_its_hello_and_heartbeat_without_the_free_disk() {
+    let disk = Disk::default();
+    let mut channel = channel(&disk, &Recorder::default());
+    let mut wire = Wire::default();
+    let sent_at = chrono::DateTime::parse_from_rfc3339("2026-11-18T10:00:00+01:00").expect("time");
+    let usage_json = json!({"loadAverage": 0.5, "memoryAvailableMib": 4096, "diskBudgetMib": 70_000, "diskHeldMib": 2000, "memoryBudgetMib": 30_000, "memoryHeldMib": 6144});
+    let telemetry = json!({"instruments": [], "samples": [], "turns": []});
+    open_at(&mut channel, &mut wire, 43);
+    channel
+        .heartbeat(
+            sent_at,
+            usage(),
+            HeldIds::default(),
+            HostReportedHealth::Healthy,
+            no_points,
+            &mut wire,
+        )
+        .expect("heartbeat");
+    assert_eq!(
+        wire.sent(),
+        [
+            json!({"type": "Heartbeat", "sentAt": "2026-11-18T10:00:00+01:00", "usage": usage_json, "heldSessionIds": [], "heldClaudeSetupIds": [], "heldTurnIds": [], "health": "Healthy", "ack": 0, "telemetry": telemetry}),
+        ]
+    );
+
+    channel.disconnect();
+    assert_eq!(channel.step_down(), Some(43));
+    channel.connect();
+    let challenge = json!({"type": "Challenge", "nonce": NONCE}).to_string();
+    let Ok(Event::Challenged(nonce)) = channel.receive(&challenge) else {
+        panic!("the challenge asks for a Hello");
+    };
+    channel
+        .hello(&nonce, capacity(), usage(), Vec::new(), &mut wire)
+        .expect("hello");
+    assert_eq!(
+        wire.sent(),
+        [
+            json!({"type": "Hello", "hostId": "host-1", "protocolVersion": 43, "channelProtocolOldest": ChannelProtocol::OLDEST, "supervisorVersion": "0.1.0", "signature": "c2lnbmF0dXJl", "boxCapacity": 8, "usage": usage_json, "heldTurnIds": [], "resendFrom": 1})
         ]
     );
 }
@@ -1023,7 +1071,7 @@ fn a_socket_closed_mid_turn_keeps_the_turn_held_and_resends_its_unacked_output_a
     channel
         .transmit_due(Instant::now() + TURN_LINES_WAIT, &mut wire)
         .expect("transmit");
-    wire.sent();
+    let [original] = wire.sent().try_into().expect("one frame on 44");
     channel.disconnect();
     channel.send(line("turn-1", 2), &mut wire).expect("send");
     channel.send(line("turn-1", 3), &mut wire).expect("send");
@@ -1040,18 +1088,21 @@ fn a_socket_closed_mid_turn_keeps_the_turn_held_and_resends_its_unacked_output_a
         .expect("hello");
     let [hello] = wire.sent().try_into().expect("one hello");
     assert_eq!(hello["heldTurnIds"], json!(["turn-1"]));
-    let Ok(Event::Welcomed) = channel.receive(&ControlPlane::welcome().to_string()) else {
+    let welcome_43 = json!({"type": "Welcome", "hostId": "host-1", "protocolVersion": 43});
+    let Ok(Event::Welcomed) = channel.receive(&welcome_43.to_string()) else {
         panic!("the welcome opens the channel");
     };
     assert_eq!(wire.sent(), Vec::<Value>::new(), "the welcome sends nothing by itself");
     channel.release(usize::MAX, &mut wire).expect("release");
-    let resent: Vec<(i64, Value)> = sent_frames(&mut wire)
-        .into_iter()
-        .map(|(seq, message)| (seq, json!([message["firstLineSeq"], message["lines"]])))
-        .collect();
+    let [replayed, later] = wire.sent().try_into().expect("two frames replay");
+    assert_eq!(replayed, original, "a frame first sent on 44 replays unchanged on 43");
     assert_eq!(
-        resent,
-        [(2, json!([1, ["line 1"]])), (3, json!([2, ["line 2", "line 3"]]))]
+        (
+            &later["seq"],
+            &later["message"]["firstLineSeq"],
+            &later["message"]["lines"]
+        ),
+        (&json!(3), &json!(2), &json!(["line 2", "line 3"]))
     );
     assert_eq!(unacked_seqs(&disk), [2, 3]);
 }
@@ -1578,6 +1629,10 @@ async fn unfamiliar_envelopes_leave_the_handshake_and_known_notifications_workin
                     disk_held_mib: 0,
                     memory_budget_mib: 1,
                     memory_held_mib: 0,
+                },
+                disk: HostDiskRoom {
+                    disk_available_mib: 1,
+                    disk_floor_mib: std::num::NonZeroU64::new(16_384).expect("a floor"),
                 },
             },
             Vec::new(),
