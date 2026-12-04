@@ -9,9 +9,9 @@ use tar::Archive;
 
 use super::cache::sha256;
 use super::{
-    assemble, cut, decode, decode_root, draft_digests, encode, fetches, fresh, lacking, pack_parts, stage, unpack,
-    write_restore, Base, Born, ChunkCache, Entry, Ext4Upper, Found, Kind, Manifest, Places, Scan, Span, Staged, Stored,
-    Upper,
+    assemble, cut, decode, decode_layout, decode_root, draft_digests, encode, fetches, fresh, lacking, pack_parts,
+    stage, stage_stream, unpack, write_restore, write_stream, Base, Born, ChunkCache, Entry, Ext4Upper, Found, Kind,
+    Manifest, Places, Scan, Span, Staged, Stored, Upper,
 };
 
 pub(super) fn sbin(tool: &str) -> PathBuf {
@@ -447,4 +447,79 @@ fn pack_parts_send_each_reused_pack_in_exactly_one_part_and_always_send_part_one
     let none: [u32; 0] = [];
     let unused: [String; 0] = [];
     assert_eq!(pack_parts(&none, &unused, 500).len(), 1);
+}
+
+#[test]
+fn a_staged_stream_of_small_files_cuts_about_one_chunk_a_mib_and_restores_the_same_files() {
+    let root = scratch("stream-small-files");
+    let upper = root.join("tree/upper");
+    let mut expected = BTreeMap::new();
+    for dir in 0..100 {
+        std::fs::create_dir_all(upper.join(format!("d{dir:02}"))).expect("fixture dir");
+        expected.insert(format!("d{dir:02}"), "dir".to_string());
+    }
+    for file in 0..10_000u64 {
+        let bytes = noise(2_000 + usize::try_from(file % 7_000).expect("size"), file + 1);
+        let name = format!("d{:02}/f{file:05}", file % 100);
+        std::fs::write(upper.join(&name), &bytes).expect("fixture file");
+        expected.insert(name, format!("file {} {}", bytes.len(), sha256(&bytes)));
+    }
+    let drive = root.join("drive.ext4");
+    let made = Command::new(sbin("mkfs.ext4"))
+        .args(["-q", "-F", "-I", "256", "-N", "20000", "-d"])
+        .arg(root.join("tree"))
+        .arg(&drive)
+        .arg("256M")
+        .output()
+        .expect("mkfs.ext4 runs");
+    assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+    let first = host("stream-first");
+
+    let staged = stage_stream(&Ext4Upper::load(&drive).expect("load"), &first.cache, &first.packs).expect("stage");
+
+    let bytes: u64 = staged.chunks.iter().map(|place| u64::from(place.length)).sum();
+    let mib = bytes / (1024 * 1024);
+    let chunks = staged.chunks.len() as u64;
+    assert!(
+        mib > 50 && chunks * 10 >= mib * 8 && chunks * 10 <= mib * 12,
+        "{chunks} chunks for {bytes} bytes"
+    );
+    assert!(staged.packs.iter().all(|pack| pack.size <= 16 * 1024 * 1024));
+
+    let second = host("stream-second");
+    let sizes: BTreeMap<String, u64> = staged
+        .packs
+        .iter()
+        .map(|pack| (pack.digest.clone(), pack.size))
+        .collect();
+    let fetch_all = |wanted: &[super::Place]| {
+        for fetch in fetches(wanted, &sizes).expect("fetches") {
+            let pack = staged
+                .packs
+                .iter()
+                .find(|pack| pack.digest == fetch.pack)
+                .expect("pack");
+            let read = std::fs::read(&pack.path).expect("pack bytes");
+            let read = match fetch.span {
+                Span::Whole => read.as_slice(),
+                Span::Range { first, last } => {
+                    &read[usize::try_from(first).expect("first")..=usize::try_from(last).expect("last")]
+                }
+            };
+            unpack(&fetch, read, &second.cache).expect("unpack");
+        }
+    };
+    let root_places = decode_root(&std::fs::read(&staged.root).expect("root")).expect("root json");
+    fetch_all(&root_places);
+    let super::Layout::Stream(listed) =
+        decode_layout(&assemble(&root_places, &second.cache).expect("assemble")).expect("layout")
+    else {
+        panic!("the manifest is not a chunk list");
+    };
+    assert_eq!(listed, staged.chunks);
+    fetch_all(&lacking(&listed, &second.cache).expect("lacking"));
+    let mut archive = Vec::new();
+    write_stream(&listed, &second.cache, &mut archive, &AtomicBool::new(false)).expect("restore");
+
+    assert_eq!(listing(archive), expected);
 }
