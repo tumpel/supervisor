@@ -149,3 +149,71 @@ fn a_turn_without_a_reported_or_trusted_cost_records_tokens_and_no_cost() {
         assert!(recorded.iter().all(|(metric, ..)| metric == "turn.tokens"));
     }
 }
+
+#[test]
+fn claude_reports_only_observed_windows_with_the_percentage_and_reset_on_one_point() {
+    let mut spend = Spend::new(&GuestHarnessProtocol::ClaudeStreamJson);
+    spend.read(include_str!("fixtures/claude-rate-limit.jsonl").trim_end());
+    assert_eq!(spend.usage(), None);
+    assert_eq!(spend.warning(), None);
+    let [point]: [tumpel_api::types::GuestMetric; 1] = spend
+        .quota_metrics()
+        .expect("quota metrics")
+        .try_into()
+        .expect("one window");
+    assert_eq!(point.metric.as_str(), "claude.quota.used");
+    assert_eq!(point.unit.as_str(), "%");
+    assert!((point.value - 94.0).abs() < f64::EPSILON);
+    assert_eq!(point.dimensions["window"].as_str(), "SevenDay");
+    assert_eq!(point.dimensions["resetsAt"].as_str(), "2026-12-04T19:00:00+00:00");
+}
+
+#[test]
+fn claude_keeps_the_latest_reading_for_each_window_even_if_the_next_event_omits_it() {
+    let mut spend = Spend::new(&GuestHarnessProtocol::ClaudeStreamJson);
+    spend.read(r#"{"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":{"five_hour":{"utilization":0.5,"resetsAt":1796410800},"seven_day":{"utilization":0.25,"resetsAt":1796410800}}}}"#);
+    spend.read(include_str!("fixtures/claude-rate-limit.jsonl").trim_end());
+    let points = spend.quota_metrics().expect("quota metrics");
+    assert_eq!(points.len(), 2);
+    assert_eq!(points[0].dimensions["window"].as_str(), "FiveHour");
+    assert!((points[0].value - 50.0).abs() < f64::EPSILON);
+    assert_eq!(points[1].dimensions["window"].as_str(), "SevenDay");
+    assert!((points[1].value - 94.0).abs() < f64::EPSILON);
+}
+
+#[test]
+fn claude_rejects_an_unreadable_event_and_keeps_only_the_first_fixed_diagnostic() {
+    for (windows, expected) in [
+        (
+            r#""unifiedWindows":{"five_hour":{"utilization":94,"resetsAt":1796410800},"seven_day":{"utilization":0.94,"resetsAt":1796410800}}"#,
+            "unifiedWindows.five_hour.utilization must be a number from 0 to 1",
+        ),
+        (
+            r#""unifiedWindows":{"seven_day":{"resetsAt":1796410800}}"#,
+            "unifiedWindows.seven_day.utilization must be a number from 0 to 1",
+        ),
+        (
+            r#""unifiedWindows":{"seven_day":{"utilization":0.94,"resetsAt":9223372036854775807}}"#,
+            "unifiedWindows.seven_day.resetsAt must be whole Unix seconds convertible to ISO 8601",
+        ),
+        (
+            r#""unifiedWindows":{"five_hour":{"utilization":0.5,"resetsAt":1796410800.5}}"#,
+            "unifiedWindows.five_hour.resetsAt must be whole Unix seconds convertible to ISO 8601",
+        ),
+        (
+            r#""unifiedWindows":null"#,
+            "rate_limit_info.unifiedWindows must be an object",
+        ),
+    ] {
+        let mut spend = Spend::new(&GuestHarnessProtocol::ClaudeStreamJson);
+        spend.read(&format!(
+            r#"{{"type":"rate_limit_event","rate_limit_info":{{{windows}}}}}"#
+        ));
+        spend.read(r#"{"type":"rate_limit_event","rate_limit_info":{}}"#);
+        assert!(spend.quota_metrics().expect("quota metrics").is_empty());
+        assert_eq!(
+            spend.warning(),
+            Some(format!("rate_limit_event field {expected} to report Claude plan quota").as_str())
+        );
+    }
+}

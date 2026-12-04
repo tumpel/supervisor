@@ -1220,6 +1220,8 @@ async fn session(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+    use tracing_subscriber::layer::SubscriberExt;
     use tumpel_api::types::ChannelProtocol;
 
     struct Wired {
@@ -1303,6 +1305,133 @@ mod tests {
 
     fn frame(seq: i64, message: &serde_json::Value) -> Message {
         Message::text(serde_json::json!({"type": "Frame", "seq": seq, "ack": 0, "message": message}).to_string())
+    }
+
+    fn quota_offer(image_digest: &str) -> serde_json::Value {
+        let expires_at = (chrono::Utc::now() + chrono::Duration::minutes(5)).to_rfc3339();
+        json!({
+            "type": "TurnOffer", "turnId": "turn-1", "sessionId": "session-1", "boxId": "box-1",
+            "harness": "ClaudeCode", "harnessVersion": "1", "model": "claude-test", "prompt": "hello",
+            "repository": "https://git.example.test/repo.git",
+            "credential": {
+                "credentialHandoverId": "handover-a", "secretSetId": "set-a",
+                "expiresAt": expires_at, "variables": [], "connectors": []
+            },
+            "image": {
+                "kind": "Full", "imageDigest": image_digest, "kernelDigest": "b".repeat(64),
+                "manifestDigest": "d".repeat(64), "imageUrl": "https://r2.example.test/image",
+                "kernelUrl": "https://r2.example.test/kernel", "manifestUrl": "https://r2.example.test/manifest",
+                "downloadExpiresAt": expires_at, "fetchSeconds": 5
+            },
+            "gitAuthorName": "Tumpel Agent", "gitAuthorEmail": "agent@tumpel.invalid",
+            "boxRetention": "Auto", "lastLineSeq": 0, "turnSeconds": 30, "idleSeconds": 900,
+            "snapshots": [], "personaFiles": []
+        })
+    }
+
+    #[tokio::test]
+    async fn a_replayed_offer_cannot_change_the_secret_set_on_the_running_turns_guest_metrics() {
+        let mut host = host("quota-offer");
+        let telemetry = host.usage.telemetry.clone();
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::registry().with(crate::telemetry::TelemetryLayer(telemetry.clone())),
+        );
+        let image_digest = "a".repeat(64);
+        let (out, mut from_box) = unbounded_channel();
+        let lifecycle = crate::lifecycle::tests::quota_lifecycle(&host.dir, &image_digest, out);
+        let (commands, from_channel) = unbounded_channel();
+        let (inputs, from_commands) = unbounded_channel();
+        let (setups, from_setups) = unbounded_channel();
+        let router = tokio::spawn(boxes(
+            host.dir.join("persona-files"),
+            lifecycle.answers(),
+            lifecycle.cancels(),
+            from_channel,
+            inputs,
+            setups,
+        ));
+        let boxes = tokio::spawn(lifecycle.run(from_commands, from_setups));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("listener");
+        let url = format!("ws://{}", listener.local_addr().expect("address"));
+        let control_plane = async {
+            let mut socket = greeted(&listener).await;
+            socket
+                .send(Message::text(
+                    json!({
+                        "type": "Welcome", "hostId": "host-1", "protocolVersion": ChannelProtocol::VERSION
+                    })
+                    .to_string(),
+                ))
+                .await
+                .expect("welcome");
+            let mut offer = quota_offer(&image_digest);
+            socket.send(frame(1, &offer)).await.expect("the first offer");
+            offer["credential"]["credentialHandoverId"] = json!("handover-b");
+            offer["credential"]["secretSetId"] = json!("set-b");
+            socket.send(frame(1, &offer)).await.expect("the replayed offer");
+            let mut claimed = false;
+            loop {
+                let message = socket.next().await.expect("the host stays connected").expect("a frame");
+                let wire: serde_json::Value =
+                    serde_json::from_str(message.to_text().expect("a text frame")).expect("a JSON frame");
+                match wire["message"]["type"].as_str() {
+                    Some("TurnClaim") => {
+                        assert!(!claimed);
+                        assert_eq!(wire["message"]["turnId"], "turn-1");
+                        socket
+                            .send(frame(2, &json!({"type": "TurnClaimed", "turnId": "turn-1"})))
+                            .await
+                            .expect("the claim is accepted");
+                        claimed = true;
+                    }
+                    Some("TurnComplete") => {
+                        assert_eq!(wire["message"]["turnId"], "turn-1");
+                        break;
+                    }
+                    Some("TurnFailed") => panic!("the offered turn failed"),
+                    _ => {}
+                }
+            }
+            assert!(claimed);
+            socket.close(None).await.expect("close");
+        };
+        let serving = serve(
+            &mut host.channel,
+            &url,
+            Duration::from_secs(30),
+            &host.usage,
+            &commands,
+            &mut from_box,
+            &host.config,
+            &host.dir,
+            &host.updates,
+        );
+        let (connection, ()) =
+            tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(serving, control_plane) })
+                .await
+                .expect("the turn completes");
+        assert!(connection.is_ok());
+        drop(commands);
+        router.await.expect("the router stops");
+        boxes.await.expect("the lifecycle stops").expect("the lifecycle runs");
+
+        let batch = telemetry.heartbeat_batch();
+        for metric in ["claude.quota.used", "turn.tokens", "turn.cost"] {
+            let point = batch
+                .turns
+                .iter()
+                .find(|point| point.metric.as_str() == metric)
+                .expect(metric);
+            assert_eq!(point.turn_id.as_str(), "turn-1");
+            assert_eq!(point.dimensions["secretSetId"].as_str(), "set-a");
+        }
+        let end = batch
+            .turns
+            .iter()
+            .find(|point| point.metric.as_str() == "turn.end")
+            .expect("supervisor turn metric");
+        assert!(!end.dimensions.contains_key("secretSetId"));
     }
 
     #[tokio::test]

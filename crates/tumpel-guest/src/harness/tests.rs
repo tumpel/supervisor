@@ -526,6 +526,44 @@ fn a_harness_that_fails_on_a_full_box_disk_fails_box_disk_full_and_a_completed_t
 }
 
 #[test]
+fn a_turn_without_token_usage_keeps_quota_readings_and_both_warnings() {
+    let protocol = GuestHarnessProtocol::ClaudeStreamJson;
+    let mut spend = super::Spend::new(&protocol);
+    spend.read(include_str!("../usage/fixtures/claude-rate-limit.jsonl").trim_end());
+    spend.read(r#"{"type":"rate_limit_event","rate_limit_info":{}}"#);
+    let full = tumpel_guest::disk::Space {
+        total_mib: 32_096,
+        available_mib: 0,
+        free_mib: 12,
+    };
+    for reason in [GuestTurnEndReason::Completed, GuestTurnEndReason::HarnessExited] {
+        let ending = super::disk_full(super::ended(reason.clone(), "ended"), full);
+        let super::Ending::Turn {
+            reason: outcome,
+            metrics,
+            warning,
+            ..
+        } = super::with_spend(ending, &spend, &protocol, true).expect("turn with quota")
+        else {
+            panic!("a turn ending");
+        };
+        assert_eq!(metrics.len(), 1);
+        assert_eq!(metrics[0].metric.as_str(), "claude.quota.used");
+        let quota =
+            "rate_limit_event field rate_limit_info.unifiedWindows must be an object to report Claude plan quota";
+        if reason == GuestTurnEndReason::Completed {
+            assert_eq!(outcome, reason);
+            assert_eq!(warning.expect("both warnings"), format!(
+                "the box disk of 32096 MiB is full, 12 MiB free; give the persona a larger boxDiskMib, up to 262144 MiB, or have it delete build output it no longer needs; {quota}"
+            ));
+        } else {
+            assert_eq!(outcome, GuestTurnEndReason::BoxDiskFull);
+            assert_eq!(warning.as_deref(), Some(quota));
+        }
+    }
+}
+
+#[test]
 fn the_box_limits_note_names_the_memory_disk_cpus_and_turn_limit_the_box_got() {
     assert_eq!(
         super::constraints(4096, 32_096, 2, std::num::NonZeroU32::new(3600)),
