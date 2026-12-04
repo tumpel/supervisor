@@ -23,11 +23,13 @@ use tumpel_guest::{encode, Decoder, GUEST_CID, GUEST_PORT, READY_PORT};
 
 use crate::boot::{Boot, Layered};
 use crate::bounded::bounded;
+use crate::dir;
 use crate::fd_store;
 use crate::guest_drive;
 use crate::images;
 use crate::layers::{self, LayerCache};
 use crate::lifecycle::{remove_dir, Guest, Machine, Scanned, ScannedBoxes, Stopped, Vmm};
+use crate::oom::{self, OomWatch};
 use crate::pool::{Disk, Size, Tap};
 use crate::snapshot::Ext4Upper;
 
@@ -892,6 +894,7 @@ impl Vmm for Firecracker {
             process: None,
             exit: None,
             stdout: None,
+            oom: None,
             stderr: None,
             console: Arc::new(Mutex::new(VecDeque::with_capacity(CONSOLE_TAIL))),
         })
@@ -904,12 +907,15 @@ impl Vmm for Firecracker {
         handed: &SupervisorHandoverMachine,
     ) -> Result<(FirecrackerBox, VsockGuest), String> {
         let mut taken = Taken::from(handed);
-        let pidfd = handed_pid(handed)
-            .ok_or_else(|| format!("process id {} is out of range", handed.process_id))
-            .and_then(pin)?;
+        let pid = handed_pid(handed).ok_or_else(|| format!("process id {} is out of range", handed.process_id))?;
+        let pidfd = pin(pid)?;
         let attached = self
             .attach_box(session_id, tap, handed, &pidfd, &mut taken)
-            .and_then(|(machine, guest)| machine.home(&guest).map(|()| (machine, guest)));
+            .and_then(|(mut machine, guest)| {
+                machine.home(&guest)?;
+                machine.watch_oom(pid);
+                Ok((machine, guest))
+            });
         if attached.is_err() {
             let ended = end_pinned(&pidfd);
             eprintln!(
@@ -1008,6 +1014,7 @@ pub struct FirecrackerBox {
     memory_mib: NonZeroU32,
     overlay_bytes: u64,
     process: Option<Process>,
+    oom: Option<OomWatch>,
     exit: Option<Arc<AsyncFd<OwnedFd>>>,
     stdout: Option<OwnedFd>,
     stderr: Option<OwnedFd>,
@@ -1033,6 +1040,17 @@ impl FirecrackerBox {
         self.session
             .file_name()
             .map_or_default(|name| name.to_string_lossy().into_owned())
+    }
+
+    fn watch_oom(&mut self, pid: libc::pid_t) {
+        match oom::events_of(pid, &dir::cgroup_root()).and_then(OomWatch::start) {
+            Ok(watch) => self.oom = Some(watch),
+            Err(error) => eprintln!(
+                "tumpel-supervisor: box {} ({}) cannot tell when the kernel ends it for memory, so a turn it loses that way fails with the reason its end gives: {error}; give user@.service the memory controller",
+                self.index,
+                scope_of(self.index)
+            ),
+        }
     }
 
     fn home(&self, guest: &VsockGuest) -> Result<(), String> {
@@ -1133,6 +1151,7 @@ impl FirecrackerBox {
             .and_then(|pid| libc::pid_t::try_from(pid).ok())
             .ok_or_else(|| "Firecracker ended right after opening its API socket".to_string())?;
         self.exit = Some(watched(&pin(pid)?)?);
+        self.watch_oom(pid);
         Ok(())
     }
 
@@ -1346,6 +1365,10 @@ impl Machine for FirecrackerBox {
                 )
             })
         })
+    }
+
+    fn oom_killed(&self) -> bool {
+        self.oom.as_ref().is_some_and(OomWatch::killed)
     }
 
     fn console_tail(&self) -> String {
