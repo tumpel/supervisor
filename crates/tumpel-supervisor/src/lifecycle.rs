@@ -39,6 +39,7 @@ use tumpel_channel::{Ask, Key};
 use crate::boot::{self, Boot, BootOrder, Caches, Hold, Holds};
 use crate::bounded::{bounded, reported};
 use crate::exchange::{part_number, Answer, Answers, Cancels, Waiting, DIGESTS_PER_CHECK, DIGESTS_PER_PART};
+use crate::firecracker::BOX_SLICE;
 use crate::harness_result::{error_result, exit_result, turn_end};
 use crate::images;
 use crate::layers::LayerCache;
@@ -357,10 +358,18 @@ struct LiveBox<M: Machine> {
     credential_file: Option<String>,
     box_retention: BoxRetention,
     idle: Duration,
+    oom_kills: Option<u64>,
 }
 
 impl<M: Machine> LiveBox<M> {
-    fn booted(turn: &BoxTurn, machine: M, guest: M::Guest, tap: Tap, base: Base, image: Boot, hold: Hold) -> Self {
+    fn booted(
+        turn: &BoxTurn,
+        (machine, guest, tap): Attached<M>,
+        base: Base,
+        image: Boot,
+        hold: Hold,
+        oom_kills: Option<u64>,
+    ) -> Self {
         Self {
             session_id: turn.session_id.clone(),
             box_id: turn.box_id.clone(),
@@ -374,8 +383,91 @@ impl<M: Machine> LiveBox<M> {
             credential_file: None,
             box_retention: turn.box_retention.clone(),
             idle: Duration::from_secs(u64::from(turn.idle_seconds.get())),
+            oom_kills,
         }
     }
+}
+
+const CGROUP_MOUNT: &str = "/sys/fs/cgroup";
+
+fn with_count(detail: String, counted: Option<String>) -> String {
+    let Some(counted) = counted else {
+        return detail;
+    };
+    if detail.ends_with('.') {
+        return format!("{detail} {counted}.");
+    }
+    format!("{detail}. {counted}.")
+}
+
+enum Resume {
+    Resumed,
+    Failed(String),
+    TimedOut,
+    Exited,
+}
+
+enum Booted<G> {
+    Started(Result<(G, GuestHello), String>),
+    Exited,
+}
+
+async fn boot_or_exit<M: Machine>(machine: &mut M, image: &Boot, restore: Option<&Path>) -> Booted<M::Guest> {
+    let exit = machine.exit();
+    let racing = async {
+        tokio::select! {
+            biased;
+            exited = exit => match exited {
+                Ok(()) => Booted::Exited,
+                Err(error) => Booted::Started(Err(error)),
+            },
+            started = machine.start(image, restore) => Booted::Started(started),
+        }
+    };
+    telemetry::timed(Phase::Boot, racing, |booted| matches!(booted, Booted::Started(Ok(_)))).await
+}
+
+struct SliceSample {
+    oom_kills: u64,
+    held_bytes: u64,
+    cap_bytes: u64,
+}
+
+fn slice_figure(slice: &Path, file: &str, field: Option<&str>) -> Result<u64, String> {
+    let path = slice.join(file);
+    let text = std::fs::read_to_string(&path).map_err(|error| format!("reading {}: {error}", path.display()))?;
+    let value = match field {
+        Some(field) => text
+            .lines()
+            .find_map(|line| line.strip_prefix(field)?.strip_prefix(' '))
+            .ok_or_else(|| format!("{} names no {field}", path.display()))?,
+        None => text.as_str(),
+    };
+    value
+        .trim()
+        .parse()
+        .map_err(|error| format!("{} holds {}: {error}", path.display(), value.trim()))
+}
+
+fn oom_kills(slice: &Path) -> Result<u64, String> {
+    slice_figure(slice, "memory.events", Some("oom_kill"))
+}
+
+fn slice_sample(slice: &Path) -> Result<SliceSample, String> {
+    Ok(SliceSample {
+        oom_kills: oom_kills(slice)?,
+        held_bytes: slice_figure(slice, "memory.current", None)?,
+        cap_bytes: slice_figure(slice, "memory.max", None)?,
+    })
+}
+
+fn oom_sentence(baseline: u64, sample: &SliceSample) -> Option<String> {
+    let counted = sample.oom_kills.checked_sub(baseline).filter(|counted| *counted > 0)?;
+    Some(format!(
+        "{BOX_SLICE} counted {counted} OOM kills while this box ran; its boxes held {} MiB of its {} MiB cap",
+        sample.held_bytes / (1024 * 1024),
+        sample.cap_bytes / (1024 * 1024)
+    ))
 }
 
 impl<M: Machine> LiveBox<M> {
@@ -589,6 +681,7 @@ impl Left {
 }
 
 type Attached<M> = (M, <M as Machine>::Guest, Tap);
+type Adopted<M> = (Attached<M>, Option<u64>);
 
 struct Parked {
     turn_id: EntityId,
@@ -730,6 +823,7 @@ impl<M: Machine> Default for Slot<M> {
 #[derive(Clone)]
 enum Report {
     Turn(TurnFailureReason),
+    Lost(TurnFailureReason),
     Clone(RepositoryCloneFailureCause),
 }
 
@@ -788,7 +882,7 @@ pub(crate) fn turn_failed(
 
 fn report_failure(out: &UnboundedSender<ChannelHostMessage>, turn_id: &EntityId, report: Report, detail: String) {
     match report {
-        Report::Turn(reason) => turn_failed(out, turn_id, reason, detail),
+        Report::Turn(reason) | Report::Lost(reason) => turn_failed(out, turn_id, reason, detail),
         Report::Clone(cause) => emit(
             out,
             ChannelTurnRepositoryCloneFailed {
@@ -1045,6 +1139,7 @@ struct Runner<V: Vmm, S: Store> {
     cancels: Cancels,
     staging: Tally,
     reserves: Tally,
+    slice: Option<PathBuf>,
 }
 
 impl<V: Vmm, S: Store> Clone for Runner<V, S> {
@@ -1063,11 +1158,36 @@ impl<V: Vmm, S: Store> Clone for Runner<V, S> {
             cancels: self.cancels.clone(),
             staging: self.staging.clone(),
             reserves: self.reserves.clone(),
+            slice: self.slice.clone(),
         }
     }
 }
 
 impl<V: Vmm, S: Store> Runner<V, S> {
+    fn oom_baseline(&self) -> Option<u64> {
+        let slice = self.slice.as_deref()?;
+        match oom_kills(slice) {
+            Ok(kills) => Some(kills),
+            Err(error) => {
+                eprintln!("tumpel-supervisor: {error}; a failure of this box names no OOM kills");
+                None
+            }
+        }
+    }
+
+    fn oom_counted(&self, baseline: Option<u64>) -> Option<String> {
+        let (Some(slice), Some(baseline)) = (self.slice.as_deref(), baseline) else {
+            return None;
+        };
+        match slice_sample(slice) {
+            Ok(sample) => oom_sentence(baseline, &sample),
+            Err(error) => {
+                eprintln!("tumpel-supervisor: {error}; this box's failure names no OOM kills");
+                None
+            }
+        }
+    }
+
     async fn boot(
         &self,
         order: &BootOrder,
@@ -1138,6 +1258,26 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         }
     }
 
+    async fn resume(&self, live: &mut LiveBox<V::Machine>) -> Resume {
+        let exit = live.machine.exit();
+        let resume = timeout(
+            self.settings.budgets.boot,
+            telemetry::timed(Phase::Boot, live.machine.resume(), Result::is_ok),
+        );
+        tokio::select! {
+            biased;
+            exited = exit => match exited {
+                Ok(()) => Resume::Exited,
+                Err(error) => Resume::Failed(error),
+            },
+            resumed = resume => match resumed {
+                Ok(Ok(())) => Resume::Resumed,
+                Ok(Err(error)) => Resume::Failed(error),
+                Err(_) => Resume::TimedOut,
+            },
+        }
+    }
+
     async fn warm_turn(&self, mut live: LiveBox<V::Machine>, turn: &BoxTurn) -> Outcome<V::Machine> {
         live.box_retention = turn.box_retention.clone();
         live.idle = Duration::from_secs(u64::from(turn.idle_seconds.get()));
@@ -1151,30 +1291,37 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             }
         };
         let seconds = self.settings.budgets.boot.as_secs();
-        let failed = match self.standing.put(&live, Some(&turn.turn_id)) {
-            Err(error) => format!(
-                "recording the box of session {} for a supervisor restart failed: {error}",
-                *turn.session_id
+        let (failed, counted) = match self.standing.put(&live, Some(&turn.turn_id)) {
+            Err(error) => (
+                format!(
+                    "recording the box of session {} for a supervisor restart failed: {error}",
+                    *turn.session_id
+                ),
+                None,
             ),
-            Ok(()) => match claiming
-                .during(timeout(
-                    self.settings.budgets.boot,
-                    telemetry::timed(Phase::Boot, live.machine.resume(), Result::is_ok),
-                ))
-                .await
-            {
+            Ok(()) => match claiming.during(self.resume(&mut live)).await {
                 Err(()) => {
                     self.cancels.forget(&turn.turn_id);
                     return self.pause(live).await;
                 }
-                Ok(Ok(Ok(()))) => return self.run_turn(live, turn, files, claiming).await,
-                Ok(Ok(Err(error))) => format!(
-                    "resuming the paused box of session {} failed: {error}",
-                    *turn.session_id
+                Ok(Resume::Resumed) => return self.run_turn(live, turn, files, claiming).await,
+                Ok(Resume::Failed(error)) => (
+                    format!("resuming the paused box of session {} failed: {error}", *turn.session_id),
+                    None,
                 ),
-                Ok(Err(_)) => format!(
-                    "the paused box of session {} did not resume within {seconds} s; send the turn again",
-                    *turn.session_id
+                Ok(Resume::TimedOut) => (
+                    format!(
+                        "the paused box of session {} did not resume within {seconds} s; send the turn again",
+                        *turn.session_id
+                    ),
+                    None,
+                ),
+                Ok(Resume::Exited) => (
+                    format!(
+                        "the Firecracker process of the paused box of session {} ended while it resumed; send the turn again",
+                        *turn.session_id
+                    ),
+                    self.oom_counted(live.oom_kills),
                 ),
             },
         };
@@ -1184,7 +1331,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             &self.out,
             &turn.turn_id,
             TurnFailureReason::BoxBootFailed,
-            format!("{failed}. Console: {tail}"),
+            with_count(format!("{failed}. Console: {tail}"), counted),
         );
         box_gone(&self.out, gone);
         Outcome::Gone(tap, stopped)
@@ -1265,8 +1412,13 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             });
         let entries = base.manifest.len() as u64;
         let budget = restore_budget(self.settings.budgets.boot, archived, entries);
-        let booting = telemetry::timed(Phase::Boot, machine.start(&image, restore.as_deref()), Result::is_ok);
+        let oom_kills = self.oom_baseline();
+        let booting = boot_or_exit(&mut machine, &image, restore.as_deref());
         let started = claiming.during(timeout(budget, booting)).await;
+        let counted = match &started {
+            Ok(Ok(Booted::Exited)) => self.oom_counted(oom_kills),
+            _ => None,
+        };
         let cleaned = restore.as_deref().map_or(Ok(()), remove_file);
         drop(charge);
         let Ok(started) = started else {
@@ -1282,28 +1434,43 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             return Outcome::Gone(tap, stopped.and(cleaned));
         };
         let failed = match (started, cleaned) {
-            (Ok(Ok((guest, hello))), Ok(())) => match mismatch(&hello, &image) {
+            (Ok(Booted::Started(Ok((guest, hello)))), Ok(())) => match mismatch(&hello, &image) {
                 None => {
-                    let live = LiveBox::booted(turn, machine, guest, tap, base, image, hold);
+                    let live = LiveBox::booted(turn, (machine, guest, tap), base, image, hold, oom_kills);
                     return self.first_turn(live, turn, files, claiming).await;
                 }
                 Some(mismatch) => mismatch,
             },
-            (Ok(Ok(_)), Err(error)) => format!("box {} booted, then {error}", *turn.box_id),
-            (Ok(Err(error)), _) => format!("booting box {} failed: {error}", *turn.box_id),
+            (Ok(Booted::Started(Ok(_))), Err(error)) => format!("box {} booted, then {error}", *turn.box_id),
+            (Ok(Booted::Started(Err(error))), _) => format!("booting box {} failed: {error}", *turn.box_id),
+            (Ok(Booted::Exited), _) => format!(
+                "the Firecracker process of box {} ended while it booted; send the turn again",
+                *turn.box_id
+            ),
             (Err(_), _) => format!(
                 "box {} did not say GuestHello within {} s of booting with a restore archive of {archived} bytes in {entries} entries; send the turn again",
                 *turn.box_id,
                 budget.as_secs()
             ),
         };
+        self.boot_failed(machine, tap, turn, failed, counted).await
+    }
+
+    async fn boot_failed(
+        &self,
+        machine: V::Machine,
+        tap: Tap,
+        turn: &BoxTurn,
+        failed: String,
+        counted: Option<String>,
+    ) -> Outcome<V::Machine> {
         let tail = machine.console_tail();
         let stopped = end_box(machine, tap.index(), &turn.session_id, &turn.box_id, BoxEnd::BootFailed).await;
         turn_failed(
             &self.out,
             &turn.turn_id,
             TurnFailureReason::BoxBootFailed,
-            format!("{failed}. Console: {tail}"),
+            with_count(format!("{failed}. Console: {tail}"), counted),
         );
         Outcome::Gone(tap, stopped)
     }
@@ -1906,14 +2073,18 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         };
         self.cancels.forget(turn_id);
         live.dirty = true;
+        let console = console_during_turn(&live.machine.console_tail());
         let result = result.map_err(|failure| match failure.report {
             Report::Turn(_) => Failure {
-                detail: format!(
-                    "{} {}",
-                    failure.detail,
-                    console_during_turn(&live.machine.console_tail())
-                ),
+                detail: format!("{} {console}", failure.detail),
                 ..failure
+            },
+            Report::Lost(reason) => Failure {
+                report: Report::Turn(reason),
+                detail: with_count(
+                    format!("{} {console}", failure.detail),
+                    self.oom_counted(live.oom_kills),
+                ),
             },
             Report::Clone(_) => failure,
         });
@@ -2095,10 +2266,10 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             match received {
                 Ok(GuestMessage::Unrecognised(_)) => tumpel_channel::update_required(),
                 Err(error) => {
-                    return Followed::Ended(Err(Failure::turn(
-                        TurnFailureReason::HarnessExited,
-                        format!("the guest connection dropped mid-turn: {error}."),
-                    )))
+                    return Followed::Ended(Err(Failure {
+                        report: Report::Lost(TurnFailureReason::HarnessExited),
+                        detail: format!("the guest connection dropped mid-turn: {error}."),
+                    }))
                 }
                 Ok(GuestMessage::TurnRepositoryReady(ready))
                     if ready.turn_id == *turn_id && !state.repository_ready =>
@@ -2535,6 +2706,9 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 cancels: Cancels::default(),
                 staging: Tally::default(),
                 reserves: pool.reserves(),
+                slice: pool
+                    .slice()
+                    .map(|slice| Path::new(CGROUP_MOUNT).join(slice.trim_start_matches('/'))),
             },
             pool,
             slots: HashMap::new(),
@@ -3004,7 +3178,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         self.runner.vmm.remove_leftovers(&claimed, &sessions)
     }
 
-    fn attach(&mut self, handed: &SupervisorHandoverBox) -> Result<Attached<V::Machine>, String> {
+    fn attach(&mut self, handed: &SupervisorHandoverBox) -> Result<Adopted<V::Machine>, String> {
         let claimed = self.runner.vmm.booted_memory(&handed.machine).and_then(|memory_mib| {
             let disk_mib = self.runner.vmm.booted_disk(&handed.session_id)?;
             self.pool.claim_device(handed.tap_index, Size { memory_mib, disk_mib })
@@ -3022,7 +3196,8 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 if !inside {
                     self.pool.outside_slice(&tap);
                 }
-                Ok((machine, guest, tap))
+                let oom_kills = inside.then(|| self.runner.oom_baseline()).flatten();
+                Ok(((machine, guest, tap), oom_kills))
             }
             Err(error) => {
                 self.pool.release(tap);
@@ -3035,7 +3210,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         let session = handed.session_id.to_string();
         let read = decode_box(&handed);
         let attached = read.and_then(|read| self.attach(&handed).map(|attached| (attached, read)));
-        let ((machine, guest, tap), (record, image, queue)) = match attached {
+        let (((machine, guest, tap), oom_kills), (record, image, queue)) = match attached {
             Ok(attached) => attached,
             Err(error) => {
                 let detail = format!(
@@ -3074,6 +3249,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             credential_file: handed.credential_file.map(String::from),
             box_retention: handed.box_retention,
             idle: duration(handed.idle_milliseconds),
+            oom_kills,
         });
         match (handed.state, taken) {
             (SupervisorHandoverBoxState::Unrecognised(_), _) => {
@@ -3701,7 +3877,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             );
             return Ok(());
         }
-        let Some(box_id) = slot.live.as_ref().map(|live| live.box_id.clone()) else {
+        let Some((box_id, oom_kills)) = slot.live.as_ref().map(|live| (live.box_id.clone(), live.oom_kills)) else {
             return Ok(());
         };
         if let Some(parked) = slot.parked.take() {
@@ -3710,9 +3886,12 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 &self.runner.out,
                 &parked.turn_id,
                 TurnFailureReason::HarnessExited,
-                format!(
-                    "the Firecracker process of box {} ended during turn {}, so the turn ended; send the turn again",
-                    *box_id, *parked.turn_id
+                with_count(
+                    format!(
+                        "the Firecracker process of box {} ended during turn {}, so the turn ended; send the turn again",
+                        *box_id, *parked.turn_id
+                    ),
+                    self.runner.oom_counted(oom_kills),
                 ),
             );
         }
