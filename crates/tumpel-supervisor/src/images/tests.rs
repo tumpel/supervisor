@@ -10,7 +10,7 @@ use tumpel_api::types::TurnFailureReason;
 use super::{adopt, cached, resolve, stage, ImageOrder};
 use crate::boot::Holds;
 use crate::snapshot::hex;
-use crate::store::{DownloadError, Store, UploadError};
+use crate::store::{Store, TransferError};
 
 fn sha256(bytes: &[u8]) -> String {
     hex(digest(&SHA256, bytes).as_ref())
@@ -202,16 +202,16 @@ fn a_verified_image_replaces_every_unheld_image_of_its_harness_and_whatever_no_v
 struct Unreachable;
 
 impl Store for Unreachable {
-    fn upload(&self, url: &str, _: &Path) -> impl Future<Output = Result<(), UploadError>> + Send {
-        std::future::ready(Err(UploadError::Rejected(format!("PUT {url} is not served"))))
+    fn upload(&self, url: &str, _: &Path) -> impl Future<Output = Result<(), TransferError>> + Send {
+        std::future::ready(Err(TransferError::Refused(format!("PUT {url} is not served"))))
     }
 
-    fn upload_checked(&self, url: &str, _: &Path, _: &str) -> impl Future<Output = Result<(), UploadError>> + Send {
-        std::future::ready(Err(UploadError::Rejected(format!("PUT {url} is not served"))))
+    fn upload_checked(&self, url: &str, _: &Path, _: &str) -> impl Future<Output = Result<(), TransferError>> + Send {
+        std::future::ready(Err(TransferError::Refused(format!("PUT {url} is not served"))))
     }
 
-    fn download(&self, url: &str, _: &Path) -> impl Future<Output = Result<(), DownloadError>> + Send {
-        std::future::ready(Err(DownloadError::Refused(format!("GET {url} is not served"))))
+    fn download(&self, url: &str, _: &Path) -> impl Future<Output = Result<(), TransferError>> + Send {
+        std::future::ready(Err(TransferError::Refused(format!("GET {url} is not served"))))
     }
 
     fn download_range(
@@ -220,8 +220,8 @@ impl Store for Unreachable {
         _: &Path,
         _: u64,
         _: u64,
-    ) -> impl Future<Output = Result<(), DownloadError>> + Send {
-        std::future::ready(Err(DownloadError::Refused(format!("GET {url} is not served"))))
+    ) -> impl Future<Output = Result<(), TransferError>> + Send {
+        std::future::ready(Err(TransferError::Refused(format!("GET {url} is not served"))))
     }
 }
 
