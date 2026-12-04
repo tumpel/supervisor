@@ -601,3 +601,26 @@ async fn an_update_goes_only_to_a_newer_supervisor_version() {
     );
     assert_eq!(text(&layout.binary), good_script());
 }
+
+#[tokio::test]
+async fn a_closed_updater_swaps_nothing_even_for_a_notice_already_waiting_for_idle() {
+    let layout = layout("closed");
+    let busy = FakeIdle(watch::Sender::new(1));
+    let mut run = updater(&layout, FakeSource::binary(&good_script()), &busy, limits());
+    let notice = run.updater.announced(GRACE);
+    tokio::pin!(notice);
+    tokio::select! {
+        outcome = &mut notice => panic!("the busy host updated at once: {outcome:?}"),
+        () = tokio::task::yield_now() => {}
+    }
+    run.updater.close();
+    busy.0.send_replace(0);
+    assert_eq!(notice.await, Outcome::Busy);
+    assert_eq!(run.updater.now().await, Outcome::Busy);
+    assert_eq!(run.updater.announced(Duration::ZERO).await, Outcome::Busy);
+    assert_eq!(text(&layout.binary), OLD_BINARY);
+    assert_eq!(
+        seen(&mut run.events),
+        [Seen::Step(SupervisorUpdatePhase::WaitingForIdle)]
+    );
+}

@@ -1,11 +1,14 @@
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::future::Fuse;
+use futures_util::{FutureExt, SinkExt, StreamExt};
 use ring::signature::Ed25519KeyPair;
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::num::NonZeroU32;
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::signal::unix::{signal, SignalKind};
@@ -35,7 +38,7 @@ use crate::firecracker::Firecracker;
 use crate::guest_drive;
 use crate::lifecycle::{
     turn_failed, Abandoned, BoxTurn, Budgets, Command, IdleGate, Input, Lifecycle, Settings, SetupCommand, SetupOrder,
-    Taken, TeardownOrder,
+    Taken, TeardownOrder, Vmm,
 };
 use crate::pool::{memory_budget_mib, mib, Held, Size, TapPool};
 use crate::store::{jitter, HttpStore};
@@ -92,13 +95,6 @@ pub enum Stopped {
     Revoked,
     Updated,
     Terminated,
-}
-
-enum Served {
-    Revoked,
-    Updated,
-    Terminated,
-    BoxesStopped(Failure),
 }
 
 type HostUpdater = Updater<HttpSource, IdleGate>;
@@ -471,14 +467,31 @@ fn boxes_stopped(ended: Result<Result<(), String>, JoinError>) -> Failure {
     )
 }
 
-async fn terminate(
+async fn hand_over(
     commands: &UnboundedSender<BoxCommand>,
     layout: &Layout,
     out: &UnboundedSender<ChannelHostMessage>,
-) -> Result<(), Failure> {
-    let (reply, answer) = oneshot::channel();
+    updates: &Updates,
+    serving: Pin<&mut Fuse<impl Future<Output = Result<Stopped, Failure>>>>,
+    mut exit: Result<Stopped, Failure>,
+) -> Result<Stopped, Failure> {
+    updates.updater.close();
+    let (reply, mut answer) = oneshot::channel();
     let _ = commands.send(BoxCommand::HandOver(reply));
-    let handover = answer.await.map_err(|_| {
+    let handover = tokio::select! {
+        biased;
+        handover = &mut answer => handover,
+        served = serving => {
+            if !keeps_boxes(&served) {
+                return served;
+            }
+            if let Err(failure) = served {
+                exit = Err(failure);
+            }
+            answer.await
+        }
+    }
+    .map_err(|_| {
         fail(
             SupervisorFailure::ChannelStateLost,
             "the box runner stopped before it handed its boxes over",
@@ -505,7 +518,15 @@ async fn terminate(
         "tumpel-supervisor: stopped and left {} boxes running; the next start of the unit takes them over",
         handover.boxes.len()
     );
-    Ok(())
+    exit
+}
+
+fn keeps_boxes(exit: &Result<Stopped, Failure>) -> bool {
+    match exit {
+        Ok(Stopped::Revoked) => false,
+        Ok(_) => true,
+        Err(failure) => restarts(&failure.kind),
+    }
 }
 
 fn restarts(kind: &SupervisorFailure) -> bool {
@@ -842,34 +863,49 @@ pub async fn run(
         restart,
         grace,
     };
-    let served = tokio::select! {
-        served = serve(&mut channel, &url, heartbeat, &usage, &commands, &mut from_box, &config, &dir, &updates) => served,
-        Some(()) = restarted.recv() => Ok(Served::Updated),
-        Some(()) = terminated.recv() => Ok(Served::Terminated),
-        ended = &mut runner => Ok(Served::BoxesStopped(boxes_stopped(ended))),
+    let mut serving = Box::pin(
+        serve(
+            &mut channel,
+            &url,
+            heartbeat,
+            &usage,
+            &commands,
+            &mut from_box,
+            &config,
+            &dir,
+            &updates,
+        )
+        .fuse(),
+    );
+    let exit = tokio::select! {
+        served = &mut serving => served,
+        Some(()) = restarted.recv() => Ok(Stopped::Updated),
+        Some(()) = terminated.recv() => Ok(Stopped::Terminated),
+        ended = &mut runner => Err(boxes_stopped(ended)),
     };
-    let stopped = match served {
-        Ok(Served::Revoked) => Ok(Stopped::Revoked),
-        Ok(Served::Updated) => terminate(&commands, &started.layout, &out)
-            .await
-            .map(|()| Stopped::Updated),
-        Ok(Served::Terminated) => terminate(&commands, &started.layout, &out)
-            .await
-            .map(|()| Stopped::Terminated),
-        Err(failure) if restarts(&failure.kind) => {
-            if let Err(lost) = terminate(&commands, &started.layout, &out).await {
-                store_unsent(&mut channel, &mut from_box)?;
-                return Err(lost.into());
-            }
-            Err(failure)
-        }
-        Ok(Served::BoxesStopped(failure)) | Err(failure) => Err(failure),
+    let mut exit = if keeps_boxes(&exit) && !runner.is_finished() {
+        hand_over(&commands, &started.layout, &out, &updates, serving.as_mut(), exit).await
+    } else {
+        exit
     };
-    if stopped.is_err() {
+    drop(serving);
+    if exit.is_err() || matches!(exit, Ok(Stopped::Revoked)) {
         abandon(&commands, abandoned()).await;
     }
+    if !keeps_boxes(&exit) {
+        if let Err(error) = Firecracker::new(&started.runtime).end_unclaimed(&[]) {
+            if matches!(exit, Ok(Stopped::Revoked)) {
+                exit = Err(fail(
+                    SupervisorFailure::HostRevoked,
+                    format!("{error}; the tumpel-box scopes of the revoked host are still running"),
+                ));
+            } else {
+                eprintln!("tumpel-supervisor: {error}; stop the tumpel-box scopes by hand");
+            }
+        }
+    }
     store_unsent(&mut channel, &mut from_box)?;
-    stopped.map_err(Into::into)
+    exit.map_err(Into::into)
 }
 
 fn store_unsent(channel: &mut Channel, from_box: &mut UnboundedReceiver<ChannelHostMessage>) -> Result<(), Failure> {
@@ -892,7 +928,7 @@ async fn serve(
     config: &SupervisorConfig,
     dir: &Path,
     updates: &Updates,
-) -> Result<Served, Failure> {
+) -> Result<Stopped, Failure> {
     let mut backoff = Backoff::default();
     let mut limit = RateLimit::default();
     loop {
@@ -914,12 +950,12 @@ async fn serve(
                     "host {} was revoked: {reason}; deleted its key and stopped",
                     *config.host_id
                 );
-                return Ok(Served::Revoked);
+                return Ok(Stopped::Revoked);
             }
             Next::Update(reason) => {
                 eprintln!("the control plane refused this supervisor's protocol ({reason}); updating now");
                 if updates.updater.now().await == Outcome::Restart {
-                    return Ok(Served::Updated);
+                    return Ok(Stopped::Updated);
                 }
                 return Err(fail(SupervisorFailure::ProtocolError, reason));
             }
@@ -1176,6 +1212,282 @@ async fn session(
 mod tests {
     use super::*;
     use tumpel_api::types::ChannelProtocol;
+
+    struct Wired {
+        _release_lookup: std::net::TcpListener,
+        channel: Channel,
+        usage: Usage,
+        config: SupervisorConfig,
+        updates: Updates,
+        layout: Layout,
+        dir: PathBuf,
+    }
+
+    fn host(name: &str) -> Wired {
+        let release_lookup = std::net::TcpListener::bind("127.0.0.1:0").expect("a release lookup that never answers");
+        let port = release_lookup.local_addr().expect("address").port();
+        let dir = std::env::temp_dir().join(format!("tumpel-run-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("the state directory is created");
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).expect("a host key");
+        let key = HostKey(Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).expect("the host key parses"));
+        let config: SupervisorConfig = serde_json::from_value(serde_json::json!({
+            "endpoint": format!("http://127.0.0.1:{port}"),
+            "hostId": "host-1",
+            "tenantId": "tenant-1"
+        }))
+        .expect("the config parses");
+        let channel = HostChannel::new(
+            tumpel_channel::empty_state(),
+            ChannelFile(dir.join(CHANNEL_FILE)),
+            key,
+            config.host_id.clone(),
+            "0.1.0".to_string(),
+        );
+        let usage = Usage {
+            box_capacity: NonZeroU32::MIN,
+            warm: watch::channel(0).1,
+            running: watch::channel(1).1,
+            sessions: watch::channel(Vec::new()).1,
+            claude_setups: watch::channel(Vec::new()).1,
+            turns: watch::channel(Vec::new()).1,
+            holdings: watch::channel(Held::default()).1,
+            data_dir: dir.clone(),
+            telemetry: Telemetry::new(16),
+        };
+        let layout = Layout::new(dir.join("tumpel-supervisor"), dir.clone(), dir.join("unit"));
+        let updater = Updater::new(
+            HttpSource::new(&config.endpoint).expect("the update source"),
+            layout.clone(),
+            Limits::HOST,
+            "a".repeat(64).try_into().expect("a digest"),
+            env!("TUMPEL_RELEASE_VERSION").parse().expect("the version"),
+            IdleGate::new(watch::channel(1).1, watch::channel(1).1),
+            unbounded_channel().0,
+        );
+        assert!(updater.first_online());
+        Wired {
+            _release_lookup: release_lookup,
+            channel,
+            usage,
+            config,
+            updates: Updates {
+                updater: Arc::new(updater),
+                restart: unbounded_channel().0,
+                grace: Duration::ZERO,
+            },
+            layout,
+            dir,
+        }
+    }
+
+    async fn greeted(listener: &tokio::net::TcpListener) -> tokio_tungstenite::WebSocketStream<tokio::net::TcpStream> {
+        let (stream, _) = listener.accept().await.expect("connection");
+        let mut socket = tokio_tungstenite::accept_async(stream).await.expect("websocket");
+        let challenge = serde_json::json!({"type": "Challenge", "nonce": "n".repeat(43)});
+        socket
+            .send(Message::text(challenge.to_string()))
+            .await
+            .expect("challenge");
+        socket.next().await.expect("hello").expect("hello");
+        socket
+    }
+
+    fn frame(seq: i64, message: &serde_json::Value) -> Message {
+        Message::text(serde_json::json!({"type": "Frame", "seq": seq, "ack": 0, "message": message}).to_string())
+    }
+
+    #[tokio::test]
+    async fn a_settling_handover_keeps_answering_and_beating_until_the_boxes_are_handed_over() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("listener");
+        let address = listener.local_addr().expect("address");
+        let mut host = host("live-settle");
+        let url = format!("ws://{address}");
+        let (commands, mut boxes) = unbounded_channel();
+        let (out, mut from_box) = unbounded_channel();
+        let (settling, settle_started) = oneshot::channel();
+        let (beat, beaten) = oneshot::channel();
+        let (welcomed, welcome) = oneshot::channel();
+        let control_plane = async {
+            let mut socket = greeted(&listener).await;
+            let welcome = serde_json::json!({"type": "Welcome", "hostId": "host-1", "protocolVersion": tumpel_api::types::ChannelProtocol::VERSION});
+            socket.send(Message::text(welcome.to_string())).await.expect("welcome");
+            settle_started.await.expect("the settle starts");
+            let packs = serde_json::json!({"type": "SnapshotPackUploads", "snapshotId": "snapshot-1", "part": 1, "uploadExpiresAt": "2026-12-04T12:00:00Z", "uploads": []});
+            socket.send(frame(1, &packs)).await.expect("pack uploads");
+            let downloads = serde_json::json!({"type": "RestoreDownloads", "turnId": "turn-1", "part": 1, "downloadExpiresAt": "2026-12-04T12:00:00Z", "packs": []});
+            socket.send(frame(2, &downloads)).await.expect("restore downloads");
+            loop {
+                let message = socket.next().await.expect("the host stays connected").expect("a frame");
+                if message
+                    .to_text()
+                    .is_ok_and(|text| text.contains(r#""type":"Heartbeat""#))
+                {
+                    break;
+                }
+            }
+            beat.send(()).expect("the box runner waits for the heartbeat");
+            socket
+        };
+        let box_runner = async {
+            let Some(BoxCommand::Welcomed(_)) = boxes.recv().await else {
+                panic!("the welcome comes first");
+            };
+            welcomed.send(()).expect("the settle waits for the welcome");
+            let Some(BoxCommand::HandOver(reply)) = boxes.recv().await else {
+                panic!("the handover comes next");
+            };
+            settling.send(()).expect("the control plane waits for the settle");
+            let mut answered = Vec::new();
+            while answered.len() < 2 {
+                match boxes.recv().await.expect("an answer") {
+                    BoxCommand::Answer(Answer::PackUploads(uploads)) => answered.push(uploads.snapshot_id.to_string()),
+                    BoxCommand::Answer(Answer::Downloads(downloads)) => answered.push(downloads.turn_id.to_string()),
+                    _ => panic!("only answers arrive during the settle"),
+                }
+            }
+            beaten.await.expect("a heartbeat goes out during the settle");
+            let handover = SupervisorHandover {
+                boxes: Vec::new(),
+                handed_at: chrono::Utc::now().fixed_offset(),
+            };
+            reply.send(handover).expect("the settle waits for the handover");
+            answered
+        };
+        let Wired {
+            _release_lookup,
+            channel,
+            usage,
+            config,
+            updates,
+            layout,
+            dir,
+        } = &mut host;
+        let mut serving = Box::pin(
+            serve(
+                channel,
+                &url,
+                Duration::from_secs(1),
+                usage,
+                &commands,
+                &mut from_box,
+                config,
+                dir,
+                updates,
+            )
+            .fuse(),
+        );
+        let settle = async {
+            tokio::select! {
+                _ = &mut serving => panic!("serving ended before the settle"),
+                _ = welcome => {}
+            }
+            hand_over(&commands, layout, &out, updates, serving.as_mut(), Ok(Stopped::Updated)).await
+        };
+        let (settled, answered, _socket) = tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(settle, box_runner, control_plane)
+        })
+        .await
+        .expect("the settle ends");
+        assert!(matches!(settled, Ok(Stopped::Updated)));
+        assert_eq!(answered, ["snapshot-1", "turn-1"]);
+        assert!(layout.handover().exists());
+    }
+
+    #[tokio::test]
+    async fn a_protocol_refusal_during_a_settle_still_waits_for_the_handover() {
+        use tumpel_api::types::ChannelProtocol;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("listener");
+        let address = listener.local_addr().expect("address");
+        let mut host = host("refused-settle");
+        let url = format!("ws://{address}");
+        let (commands, mut boxes) = unbounded_channel();
+        let (out, mut from_box) = unbounded_channel();
+        let (settling, settle_started) = oneshot::channel();
+        let (refused, all_refused) = oneshot::channel();
+        let (welcomed, welcome) = oneshot::channel();
+        let refusal = || {
+            Message::Close(Some(CloseFrame {
+                code: CloseCode::from(ChannelCloseCode::UNSUPPORTED_VERSION),
+                reason: "update the supervisor".into(),
+            }))
+        };
+        let control_plane = async {
+            let mut socket = greeted(&listener).await;
+            let welcome =
+                serde_json::json!({"type": "Welcome", "hostId": "host-1", "protocolVersion": ChannelProtocol::VERSION});
+            socket.send(Message::text(welcome.to_string())).await.expect("welcome");
+            settle_started.await.expect("the settle starts");
+            socket.send(refusal()).await.expect("refusal");
+            while let Some(Ok(_)) = socket.next().await {}
+            for _ in ChannelProtocol::OLDEST..ChannelProtocol::VERSION {
+                let mut socket = greeted(&listener).await;
+                socket.send(refusal()).await.expect("refusal");
+                while let Some(Ok(_)) = socket.next().await {}
+            }
+            refused.send(()).expect("the box runner waits for the refusals");
+        };
+        let box_runner = async {
+            let Some(BoxCommand::Welcomed(_)) = boxes.recv().await else {
+                panic!("the welcome comes first");
+            };
+            welcomed.send(()).expect("the settle waits for the welcome");
+            let Some(BoxCommand::HandOver(reply)) = boxes.recv().await else {
+                panic!("the handover comes next");
+            };
+            settling.send(()).expect("the control plane waits for the settle");
+            all_refused.await.expect("the control plane refuses every protocol");
+            let handover = SupervisorHandover {
+                boxes: Vec::new(),
+                handed_at: chrono::Utc::now().fixed_offset(),
+            };
+            reply
+                .send(handover)
+                .expect("the settle waits for the handover after the refusal");
+        };
+        let Wired {
+            _release_lookup,
+            channel,
+            usage,
+            config,
+            updates,
+            layout,
+            dir,
+        } = &mut host;
+        let mut serving = Box::pin(
+            serve(
+                channel,
+                &url,
+                Duration::from_secs(1),
+                usage,
+                &commands,
+                &mut from_box,
+                config,
+                dir,
+                updates,
+            )
+            .fuse(),
+        );
+        let settle = async {
+            tokio::select! {
+                _ = &mut serving => panic!("serving ended before the settle"),
+                _ = welcome => {}
+            }
+            hand_over(&commands, layout, &out, updates, serving.as_mut(), Ok(Stopped::Updated)).await
+        };
+        let (settled, (), ()) = tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(settle, box_runner, control_plane)
+        })
+        .await
+        .expect("the settle ends");
+        assert!(matches!(
+            settled,
+            Err(Failure {
+                kind: SupervisorFailure::ProtocolError,
+                ..
+            })
+        ));
+        assert!(layout.handover().exists());
+    }
 
     #[test]
     fn a_setup_box_boots_the_harness_its_offer_names_and_claude_code_without_one() {
