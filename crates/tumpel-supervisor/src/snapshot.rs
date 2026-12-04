@@ -357,6 +357,22 @@ fn placed(places: &mut Places, packs: &[PackFile]) {
     }
 }
 
+fn pack_missing(
+    digests: &[String],
+    known: Places,
+    held: Places,
+    cache: &ChunkCache,
+    dir: &Path,
+    pack_bytes: u64,
+) -> Result<(Places, Vec<PackFile>), String> {
+    let mut places = known;
+    places.extend(held);
+    let mut packs = Vec::new();
+    pack(&fresh(digests, &places), cache, dir, &mut packs, pack_bytes)?;
+    placed(&mut places, &packs);
+    Ok((places, packs))
+}
+
 fn placements(digests: &[String], places: &Places, what: &str) -> Result<Vec<Place>, String> {
     digests
         .iter()
@@ -397,21 +413,23 @@ pub fn cut_stream(upper: &dyn Upper, cache: &ChunkCache) -> Result<Vec<String>, 
     let (reader, writer) =
         std::io::pipe().map_err(|error| format!("opening a pipe for the snapshot stream: {error}"))?;
     std::thread::scope(|scope| {
-        let cutter = scope.spawn(move || {
-            StreamCDC::with_level(
-                reader,
-                STREAM_MIN_CHUNK_BYTES,
-                STREAM_AVERAGE_CHUNK_BYTES,
-                STREAM_MAX_CHUNK_BYTES,
-                Normalization::Level3,
-            )
-            .map(|chunk| {
-                chunk
-                    .map_err(|error| format!("cutting the snapshot stream: {error}"))
-                    .and_then(|chunk| cache.put(&chunk.data))
+        let cutter = std::thread::Builder::new()
+            .spawn_scoped(scope, move || {
+                StreamCDC::with_level(
+                    reader,
+                    STREAM_MIN_CHUNK_BYTES,
+                    STREAM_AVERAGE_CHUNK_BYTES,
+                    STREAM_MAX_CHUNK_BYTES,
+                    Normalization::Level3,
+                )
+                .map(|chunk| {
+                    chunk
+                        .map_err(|error| format!("cutting the snapshot stream: {error}"))
+                        .and_then(|chunk| cache.put(&chunk.data))
+                })
+                .collect::<Result<Vec<_>, _>>()
             })
-            .collect::<Result<Vec<_>, _>>()
-        });
+            .map_err(|error| format!("starting a thread to cut the snapshot stream: {error}"))?;
         let written = write_archive(
             scan.iter().map(|(path, found)| (path.as_slice(), &found.entry, ())),
             |path, _, ()| upper.open(path),
@@ -481,11 +499,7 @@ pub fn stage_stream(
     cache: &ChunkCache,
     dir: &Path,
 ) -> Result<StagedStream, String> {
-    let mut places = known;
-    places.extend(held);
-    let mut packs = Vec::new();
-    pack(&fresh(digests, &places), cache, dir, &mut packs, STREAM_PACK_BYTES)?;
-    placed(&mut places, &packs);
+    let (mut places, mut packs) = pack_missing(digests, known, held, cache, dir, STREAM_PACK_BYTES)?;
     let chunks = placements(digests, &places, "stream")?;
     let (root_places, root) = write_root(
         &encode_chunk_list(&chunks)?,
@@ -511,16 +525,7 @@ pub fn stage(
     cache: &ChunkCache,
     dir: &Path,
 ) -> Result<Staged, String> {
-    let mut places = known;
-    places.extend(held);
-    let missing: Vec<String> = new
-        .iter()
-        .filter(|digest| !places.contains_key(*digest))
-        .cloned()
-        .collect();
-    let mut packs = Vec::new();
-    pack(&missing, cache, dir, &mut packs, PACK_BYTES)?;
-    placed(&mut places, &packs);
+    let (mut places, mut packs) = pack_missing(new, known, held, cache, dir, PACK_BYTES)?;
     let manifest = seal(cut.draft, &places)?;
     let placements: usize = manifest.values().map(|stored| stored.chunks.len()).sum();
     let chunk_count = i32::try_from(placements)

@@ -500,14 +500,8 @@ fn a_staged_stream_of_small_files_cuts_about_one_chunk_a_mib_and_restores_the_sa
                 .iter()
                 .find(|pack| pack.digest == fetch.pack)
                 .expect("pack");
-            let read = std::fs::read(&pack.path).expect("pack bytes");
-            let read = match fetch.span {
-                Span::Whole => read.as_slice(),
-                Span::Range { first, last } => {
-                    &read[usize::try_from(first).expect("first")..=usize::try_from(last).expect("last")]
-                }
-            };
-            unpack(&fetch, read, &second.cache).expect("unpack");
+            assert_eq!(fetch.span, Span::Whole);
+            unpack(&fetch, &std::fs::read(&pack.path).expect("pack bytes"), &second.cache).expect("unpack");
         }
     };
     let root_places = decode_root(&std::fs::read(&staged.root).expect("root")).expect("root json");
@@ -524,4 +518,14 @@ fn a_staged_stream_of_small_files_cuts_about_one_chunk_a_mib_and_restores_the_sa
     write_stream(&listed, &second.cache, &mut archive, &AtomicBool::new(false)).expect("restore");
 
     assert_eq!(listing(archive), expected);
+
+    let known: Places = staged
+        .chunks
+        .iter()
+        .chain(&staged.root_places)
+        .map(|place| (place.digest.clone(), place.clone()))
+        .collect();
+    let again = stage_stream(&digests, known, Places::new(), &first.cache, &first.packs).expect("stage again");
+    assert!(again.packs.is_empty());
+    assert_eq!(again.chunks, staged.chunks);
 }
