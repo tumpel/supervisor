@@ -3,7 +3,7 @@ use std::future::Future;
 use std::io::BufWriter;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -59,7 +59,6 @@ pub use setup::{SetupCommand, SetupInput, SetupOrder};
 const TRANSFERS: usize = 16;
 const CHECKS_IN_FLIGHT: usize = 8;
 const CHUNKS: &str = "chunks";
-const HOST_OUT_OF_MEMORY_PROTOCOL: u16 = 43;
 const HANDOVER_REPORT_ALLOWANCE: Duration = Duration::from_secs(60);
 const CANCEL_END: Duration = Duration::from_secs(10);
 const DISK_CHECK: Duration = Duration::from_secs(1);
@@ -153,7 +152,6 @@ pub trait Machine: Send + 'static {
     fn record(&self) -> Result<SupervisorHandoverMachine, String>;
     fn reconnect(&mut self, guest: &mut Self::Guest) -> impl Future<Output = Result<(), String>> + Send;
     fn exit(&self) -> Self::Exit;
-    fn oom_killed(&self) -> bool;
 }
 
 pub struct Stopped {
@@ -1034,8 +1032,6 @@ struct Runner<V: Vmm, S: Store> {
     cancels: Cancels,
     staging: Tally,
     reserves: Tally,
-    protocol: Arc<AtomicU16>,
-    holdings: watch::Receiver<Held>,
 }
 
 impl<V: Vmm, S: Store> Clone for Runner<V, S> {
@@ -1054,27 +1050,11 @@ impl<V: Vmm, S: Store> Clone for Runner<V, S> {
             cancels: self.cancels.clone(),
             staging: self.staging.clone(),
             reserves: self.reserves.clone(),
-            protocol: Arc::clone(&self.protocol),
-            holdings: self.holdings.clone(),
         }
     }
 }
 
 impl<V: Vmm, S: Store> Runner<V, S> {
-    fn out_of_memory(&self, live: &LiveBox<V::Machine>) -> Option<String> {
-        if self.protocol.load(Ordering::SeqCst) < HOST_OUT_OF_MEMORY_PROTOCOL || !live.machine.oom_killed() {
-            return None;
-        }
-        let held = self.holdings.borrow().clone();
-        Some(format!(
-            "the kernel ended box {} of {} MiB because this host's boxes held {} MiB of the {} MiB it gives boxes and touched more than that; send the turn again",
-            *live.box_id,
-            live.tap.memory_mib(),
-            held.memory_held_mib,
-            held.memory_budget_mib
-        ))
-    }
-
     async fn boot(
         &self,
         order: &BootOrder,
@@ -1918,16 +1898,14 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         self.cancels.forget(turn_id);
         live.dirty = true;
         let result = result.map_err(|failure| match failure.report {
-            Report::Turn(_) => {
-                let console = console_during_turn(&live.machine.console_tail());
-                match self.out_of_memory(&live) {
-                    Some(detail) => Failure::turn(TurnFailureReason::HostOutOfMemory, format!("{detail} {console}")),
-                    None => Failure {
-                        detail: format!("{} {console}", failure.detail),
-                        ..failure
-                    },
-                }
-            }
+            Report::Turn(_) => Failure {
+                detail: format!(
+                    "{} {}",
+                    failure.detail,
+                    console_during_turn(&live.machine.console_tail())
+                ),
+                ..failure
+            },
             Report::Clone(_) => failure,
         });
         match (result, live.credential_file.take()) {
@@ -2511,6 +2489,7 @@ pub struct Lifecycle<V: Vmm, S: Store> {
     mode: Mode,
     parking: watch::Sender<bool>,
     handing: Option<(oneshot::Sender<SupervisorHandover>, AbortHandle)>,
+    session_protocol: Option<u16>,
     adopted: Vec<String>,
     exit_waits: u64,
 }
@@ -2550,8 +2529,6 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 cancels: Cancels::default(),
                 staging: Tally::default(),
                 reserves: pool.reserves(),
-                protocol: Arc::default(),
-                holdings: holdings.subscribe(),
             },
             pool,
             slots: HashMap::new(),
@@ -2569,6 +2546,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             mode: Mode::TakingTurns,
             parking,
             handing: None,
+            session_protocol: None,
             adopted: Vec::new(),
             exit_waits: 0,
         }
@@ -3365,7 +3343,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
     }
 
     async fn welcomed(&mut self, protocol: u16) -> Result<(), String> {
-        self.runner.protocol.store(protocol, Ordering::SeqCst);
+        self.session_protocol = Some(protocol);
         for session in std::mem::take(&mut self.adopted) {
             self.drain(session).await?;
         }
@@ -3373,7 +3351,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
     }
 
     fn start_snapshot(&mut self, session: String, order: SnapshotOrder) {
-        if self.runner.protocol.load(Ordering::SeqCst) == 0 {
+        if self.session_protocol.is_none() {
             emit(
                 &self.runner.out,
                 ChannelSnapshotFailed {
@@ -3692,26 +3670,20 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             );
             return Ok(());
         }
-        let Some((box_id, out_of_memory)) = slot
-            .live
-            .as_ref()
-            .map(|live| (live.box_id.clone(), self.runner.out_of_memory(live)))
-        else {
+        let Some(box_id) = slot.live.as_ref().map(|live| live.box_id.clone()) else {
             return Ok(());
         };
         if let Some(parked) = slot.parked.take() {
             self.runner.cancels.forget(&parked.turn_id);
-            let (reason, detail) = match out_of_memory {
-                Some(detail) => (TurnFailureReason::HostOutOfMemory, detail),
-                None => (
-                    TurnFailureReason::HarnessExited,
-                    format!(
-                        "the Firecracker process of box {} ended during turn {}, so the turn ended; send the turn again",
-                        *box_id, *parked.turn_id
-                    ),
+            turn_failed(
+                &self.runner.out,
+                &parked.turn_id,
+                TurnFailureReason::HarnessExited,
+                format!(
+                    "the Firecracker process of box {} ended during turn {}, so the turn ended; send the turn again",
+                    *box_id, *parked.turn_id
                 ),
-            };
-            turn_failed(&self.runner.out, &parked.turn_id, reason, detail);
+            );
         }
         self.box_gone(TeardownOrder {
             session_id: held_session(&session),

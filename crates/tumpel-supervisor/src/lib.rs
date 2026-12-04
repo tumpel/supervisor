@@ -12,7 +12,6 @@ mod images;
 mod install;
 pub mod layers;
 mod lifecycle;
-mod oom;
 mod persona_files;
 mod pool;
 mod report;

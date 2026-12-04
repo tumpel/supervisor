@@ -260,7 +260,6 @@ struct MemoryMachine {
     memory_mib: NonZeroU32,
     console: String,
     ended: Ended,
-    oom_killed: Ended,
 }
 
 impl MemoryMachine {
@@ -397,9 +396,6 @@ impl Machine for MemoryMachine {
             Ok(())
         })
     }
-    fn oom_killed(&self) -> bool {
-        self.oom_killed.borrow().contains(&self.session)
-    }
 }
 
 #[derive(Clone)]
@@ -411,18 +407,10 @@ struct MemoryVmm {
     log: Log,
     hands: Hands,
     ended: Ended,
-    oom_killed: Ended,
     free_disk_mib: Arc<AtomicU64>,
 }
 
 impl MemoryVmm {
-    fn oom_kill(&self, session: &str) {
-        self.oom_killed.send_modify(|killed| {
-            killed.insert(session.to_string());
-        });
-        self.end(session);
-    }
-
     fn end(&self, session: &str) {
         self.ended.send_modify(|ended| {
             ended.insert(session.to_string());
@@ -447,7 +435,6 @@ impl Vmm for MemoryVmm {
             memory_mib: tap.memory_mib(),
             console: String::new(),
             ended: Arc::clone(&self.ended),
-            oom_killed: Arc::clone(&self.oom_killed),
         })
     }
 
@@ -993,7 +980,6 @@ fn host_on(
         log: Arc::default(),
         hands: Arc::default(),
         ended: Arc::new(tokio::sync::watch::Sender::new(BTreeSet::new())),
-        oom_killed: Arc::new(tokio::sync::watch::Sender::new(BTreeSet::new())),
         free_disk_mib: Arc::new(AtomicU64::new(1 << 30)),
     };
     start_host(
@@ -3812,56 +3798,4 @@ async fn an_exit_while_a_turn_holds_the_box_answers_box_gone_once() {
     host.turn("turn-2", "session-2", "two", Vec::new());
     host.settle_until("claim turn-2").await;
     assert_eq!(host.log()[0], "boot session-2 on tumpel0");
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_box_whose_scope_counted_an_oom_kill_fails_its_turn_host_out_of_memory() {
-    let mut host = host("oom-own", 1, Harness::Silent, Boot::Works);
-    host.turn("turn-1", "session-1", "one", Vec::new());
-    host.settle_until("claim turn-1").await;
-    host.vmm.oom_kill("session-1");
-    let seen = host.settle_until("box gone session-1").await;
-    assert!(
-        seen.iter().any(|failed| failed.starts_with(&format!(
-            "failed {}: the kernel ended box box-session-1 of 4096 MiB because this host's boxes held 4096 MiB of the 4096 MiB it gives boxes",
-            TurnFailureReason::HostOutOfMemory
-        ))),
-        "{seen:?}"
-    );
-}
-
-#[tokio::test(start_paused = true)]
-async fn an_oom_kill_in_another_scope_keeps_the_turn_s_own_reason() {
-    let mut host = host("oom-other", 1, Harness::Silent, Boot::Works);
-    host.turn("turn-1", "session-1", "one", Vec::new());
-    host.settle_until("claim turn-1").await;
-    host.vmm.oom_killed.send_modify(|killed| {
-        killed.insert("session-2".to_string());
-    });
-    host.vmm.end("session-1");
-    let seen = host.settle_until("box gone session-1").await;
-    assert!(
-        seen.iter().any(|failed| failed.starts_with(&format!(
-            "failed {}: the guest connection dropped mid-turn",
-            TurnFailureReason::HarnessExited
-        ))),
-        "{seen:?}"
-    );
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_channel_at_42_never_sends_host_out_of_memory() {
-    let mut host = host("oom-42", 1, Harness::Silent, Boot::Works);
-    host.welcome(42);
-    host.turn("turn-1", "session-1", "one", Vec::new());
-    host.settle_until("claim turn-1").await;
-    host.vmm.oom_kill("session-1");
-    let seen = host.settle_until("box gone session-1").await;
-    assert!(
-        seen.iter().any(|failed| failed.starts_with(&format!(
-            "failed {}: the guest connection dropped mid-turn",
-            TurnFailureReason::HarnessExited
-        ))) && !seen.iter().any(|failed| failed.contains("HostOutOfMemory")),
-        "{seen:?}"
-    );
 }
