@@ -2613,6 +2613,46 @@ async fn a_turn_mid_frame_parks_only_after_the_frame_completes() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_handover_waits_until_the_control_plane_accepts_the_snapshot_in_flight() {
+    let mut old = host("handover-snapshot-accepted", 1, Harness::Echo, Boot::Works);
+    old.accepting.store(false, Ordering::SeqCst);
+    old.turn("turn-1", "session-1", "one", Vec::new());
+    old.settle_until("complete 1").await;
+    let snapshot = old.snapshot("session-1");
+    assert_eq!(old.settle_until("snapshot done").await, ["snapshot done"]);
+    let mut handover = old.ask_handover();
+    old.settle(Duration::from_mins(20)).await;
+    assert!(
+        handover.try_recv().is_err(),
+        "the handover waits for the snapshot's answer"
+    );
+    old.commands
+        .send(Input::SnapshotAccepted(snapshot.snapshot_id))
+        .expect("send");
+    let handover = handover.await.expect("the boxes are handed over");
+    assert!(!handover.boxes[0].dirty, "the accepted snapshot holds the turn");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_teardown_of_an_earlier_box_during_a_handover_is_answered_at_once_and_not_handed_over() {
+    let mut old = host("handover-stale-teardown", 1, Harness::SlowLine, Boot::Works);
+    old.turn("turn-1", "session-1", "one\ntwo", Vec::new());
+    assert_eq!(old.settle_until("line 1 one").await, ["claim turn-1", "line 1 one"]);
+    tokio::time::sleep(SLOW_LINE / 2).await;
+    let handover = old.ask_handover();
+    old.send(Command::Teardown(TeardownOrder {
+        session_id: "session-1".try_into().expect("session id"),
+        box_id: "box-earlier".try_into().expect("box id"),
+    }));
+    assert_eq!(old.settle(SETTLE).await, ["box gone session-1"]);
+    assert_eq!(old.settle_until("line 2 two").await, ["line 2 two"]);
+    let handover = handover.await.expect("the boxes are handed over");
+    assert_eq!(handover.boxes[0].queued, []);
+    let mut new = old.successor(&handover);
+    assert_eq!(new.settle_until("complete 2").await, ["complete 2"]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_turn_waiting_for_its_claim_at_a_handover_is_given_back_and_its_warm_box_finishes_it_on_the_new_supervisor() {
     let mut old = host("handover-unclaimed", 1, Harness::Echo, Boot::Works);
     old.turn("late-1", "session-1", "one", Vec::new());
