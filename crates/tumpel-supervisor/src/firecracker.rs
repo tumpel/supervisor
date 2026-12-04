@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::future::Future;
 use std::num::NonZeroU32;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt};
@@ -16,7 +17,6 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufRead
 use tokio::net::unix::pipe;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::process::{Child, Command};
-use tokio::task::AbortHandle;
 use tumpel_api::types::{EntityId, GuestHello, GuestInput, GuestMessage, SupervisorHandoverMachine, SupervisorRuntime};
 use tumpel_guest::setup_output::{redacted, strip_ansi};
 use tumpel_guest::{encode, Decoder, GUEST_CID, GUEST_PORT, READY_PORT};
@@ -352,6 +352,7 @@ enum Owner {
 
 struct Adopted {
     pid: libc::pid_t,
+    pidfd: OwnedFd,
     owner: Option<Owner>,
 }
 
@@ -359,7 +360,10 @@ impl Adopted {
     fn end(&mut self) -> String {
         match self.owner.take() {
             None => "had already been ended".to_string(),
-            Some(Owner::Child) => end_child(self.pid),
+            Some(Owner::Child) => end_pinned(&self.pidfd),
+            Some(Owner::Scope(_)) if ended(&self.pidfd) => {
+                "ended; systemd holds its exit status, as this supervisor did not start it".to_string()
+            }
             Some(Owner::Scope(scope)) => match stop_scopes(std::slice::from_ref(&scope)) {
                 Ok(()) => format!(
                     "was stopped with {scope}; systemd holds its exit status, as this supervisor did not start it"
@@ -433,72 +437,70 @@ fn exited(status: ExitStatus) -> String {
 }
 
 fn end_child(pid: libc::pid_t) -> String {
-    let mut status = 0;
-    match unsafe { libc::waitpid(pid, &raw mut status, libc::WNOHANG) } {
-        0 => {}
-        waited if waited == pid => return format!("had already ended with {}", exited(ExitStatus::from_raw(status))),
-        _ => return format!("could not be waited for: {}", std::io::Error::last_os_error()),
-    }
-    unsafe { libc::kill(pid, libc::SIGKILL) };
-    if unsafe { libc::waitpid(pid, &raw mut status, 0) } == pid {
-        return format!("was stopped and ended with {}", exited(ExitStatus::from_raw(status)));
-    }
-    format!(
-        "was killed and could not be waited for: {}",
-        std::io::Error::last_os_error()
-    )
+    pin(pid).map_or_else(|error| error, |pidfd| end_pinned(&pidfd))
 }
 
-fn peek_exit(pidfd: &OwnedFd) -> String {
-    let Ok(id) = libc::id_t::try_from(pidfd.as_raw_fd()) else {
-        return format!("has a pidfd {} no wait can name", pidfd.as_raw_fd());
-    };
+fn waited(pidfd: &OwnedFd, flags: i32) -> Result<Option<ExitStatus>, std::io::Error> {
+    let id = libc::id_t::try_from(pidfd.as_raw_fd()).map_err(std::io::Error::other)?;
     let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-    if unsafe { libc::waitid(libc::P_PIDFD, id, &raw mut info, libc::WEXITED | libc::WNOWAIT) } < 0 {
-        return format!(
-            "ended with a status this supervisor cannot read: {}",
-            std::io::Error::last_os_error()
-        );
+    if unsafe { libc::waitid(libc::P_PIDFD, id, &raw mut info, libc::WEXITED | flags) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if unsafe { info.si_pid() } == 0 {
+        return Ok(None);
     }
     let status = unsafe { info.si_status() };
-    match info.si_code {
-        libc::CLD_EXITED => format!("ended with exit status {status}"),
-        libc::CLD_KILLED | libc::CLD_DUMPED => format!("ended with signal {status}"),
-        code => format!("ended with wait code {code} and status {status}"),
+    Ok(Some(match info.si_code {
+        libc::CLD_EXITED => ExitStatus::from_raw(status << 8),
+        _ => ExitStatus::from_raw(status),
+    }))
+}
+
+fn end_pinned(pidfd: &OwnedFd) -> String {
+    match waited(pidfd, libc::WNOHANG) {
+        Ok(Some(status)) => return format!("had already ended with {}", exited(status)),
+        Ok(None) => {}
+        Err(error) => return format!("could not be waited for: {error}"),
+    }
+    let raw = pidfd.as_raw_fd();
+    if unsafe { libc::syscall(libc::SYS_pidfd_send_signal, raw, libc::SIGKILL, 0, 0) } < 0 {
+        return format!("could not be killed: {}", std::io::Error::last_os_error());
+    }
+    match waited(pidfd, 0) {
+        Ok(Some(status)) => format!("was stopped and ended with {}", exited(status)),
+        Ok(None) => "was killed and did not end".to_string(),
+        Err(error) => format!("was killed and could not be waited for: {error}"),
     }
 }
 
-fn watch(
-    index: u8,
-    pid: libc::pid_t,
-    session: String,
-    console: &Arc<Mutex<VecDeque<u8>>>,
-    scoped: bool,
-) -> Result<AbortHandle, String> {
+fn pin(pid: libc::pid_t) -> Result<OwnedFd, String> {
     let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
     if raw < 0 {
         return Err(format!(
-            "watching Firecracker process {pid}: {}",
+            "its Firecracker process {pid} is gone: {}",
             std::io::Error::last_os_error()
         ));
     }
-    let raw = i32::try_from(raw).map_err(|error| format!("watching Firecracker process {pid}: {error}"))?;
-    let pidfd = unsafe { AsyncFd::register_with_interest(OwnedFd::from_raw_fd(raw), Interest::READABLE) }
-        .map_err(|error| format!("watching Firecracker process {pid}: {error}"))?;
-    let console = Arc::clone(console);
-    let watcher = tokio::spawn(async move {
-        let status = match pidfd.readable().await {
-            Ok(_) if scoped => "ended; systemd holds its exit status, as this supervisor did not start it".to_string(),
-            Ok(_) => peek_exit(pidfd.get_ref()),
-            Err(error) => format!("could no longer be watched: {error}"),
-        };
-        eprintln!(
-            "tumpel-supervisor: box {index} ({}) of session {session} ended on its own: Firecracker process {pid} {status}. Console: {}",
-            scope_of(index),
-            console_text(&tail_bytes(&console))
-        );
-    });
-    Ok(watcher.abort_handle())
+    let raw = i32::try_from(raw).map_err(|error| format!("pinning Firecracker process {pid}: {error}"))?;
+    Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+}
+
+fn watched(pidfd: &OwnedFd) -> Result<Arc<AsyncFd<OwnedFd>>, String> {
+    let copy = pidfd
+        .try_clone()
+        .map_err(|error| format!("watching the Firecracker process: {error}"))?;
+    unsafe { AsyncFd::register_with_interest(copy, Interest::READABLE) }
+        .map(Arc::new)
+        .map_err(|error| format!("watching the Firecracker process: {error}"))
+}
+
+fn ended(pidfd: &OwnedFd) -> bool {
+    let mut poll = libc::pollfd {
+        fd: pidfd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    (unsafe { libc::poll(&raw mut poll, 1, 0) }) > 0
 }
 
 fn in_scope(pid: libc::pid_t, scope: &str) -> bool {
@@ -529,19 +531,18 @@ fn move_into_scope(pid: libc::pid_t, scope: &str) -> Result<(), String> {
     ))
 }
 
-fn alive(pid: libc::pid_t, scope: &str) -> Result<Owner, String> {
-    let mut status = 0;
-    let waited = unsafe { libc::waitpid(pid, &raw mut status, libc::WNOHANG) };
-    if waited == 0 {
-        return Ok(Owner::Child);
+fn alive(pidfd: &OwnedFd, pid: libc::pid_t, scope: &str) -> Result<Owner, String> {
+    match waited(pidfd, libc::WNOHANG | libc::WNOWAIT) {
+        Ok(None) => return Ok(Owner::Child),
+        Ok(Some(status)) => {
+            return Err(format!(
+                "its Firecracker process {pid} ended during the handover with {}",
+                exited(status)
+            ))
+        }
+        Err(_) => {}
     }
-    if waited == pid {
-        return Err(format!(
-            "its Firecracker process {pid} ended during the handover with {}",
-            exited(ExitStatus::from_raw(status))
-        ));
-    }
-    if in_scope(pid, scope) {
+    if in_scope(pid, scope) && !ended(pidfd) {
         return Ok(Owner::Scope(scope.to_string()));
     }
     Err(format!(
@@ -626,6 +627,7 @@ impl Firecracker {
         session_id: &EntityId,
         tap: &Tap,
         handed: &SupervisorHandoverMachine,
+        pidfd: &OwnedFd,
         taken: &mut Taken,
     ) -> Result<(FirecrackerBox, VsockGuest), String> {
         let mut machine = self.machine(session_id, tap)?;
@@ -640,7 +642,7 @@ impl Firecracker {
             ));
         }
         let pid = handed_pid(handed).ok_or_else(|| format!("process id {} is out of range", handed.process_id))?;
-        let owner = alive(pid, &scope_of(tap.index()))?;
+        let owner = alive(pidfd, pid, &scope_of(tap.index()))?;
         let guest = adopt(taken.guest.take(), "the guest connection", true)?;
         let stdout = adopt(taken.stdout.take(), "the box's standard output", false)?;
         let stderr = adopt(taken.stderr.take(), "the box's standard error", false)?;
@@ -662,18 +664,14 @@ impl Firecracker {
         }
         machine.stdout = Some(stdout);
         machine.stderr = Some(stderr);
-        let scoped = matches!(owner, Owner::Scope(_));
+        machine.exit = Some(watched(pidfd)?);
         machine.process = Some(Process::Adopted(Adopted {
             pid,
+            pidfd: pidfd
+                .try_clone()
+                .map_err(|error| format!("keeping Firecracker process {pid}: {error}"))?,
             owner: Some(owner),
         }));
-        machine.watcher = Some(watch(
-            tap.index(),
-            pid,
-            machine.session_name(),
-            &machine.console,
-            scoped,
-        )?);
         Ok((machine, VsockGuest { stream, decoder }))
     }
 }
@@ -853,7 +851,7 @@ impl Vmm for Firecracker {
             memory_mib: tap.memory_mib(),
             overlay_bytes: u64::from(tap.disk_mib().get()) * 1024 * 1024,
             process: None,
-            watcher: None,
+            exit: None,
             stdout: None,
             stderr: None,
             console: Arc::new(Mutex::new(VecDeque::with_capacity(CONSOLE_TAIL))),
@@ -867,13 +865,19 @@ impl Vmm for Firecracker {
         handed: &SupervisorHandoverMachine,
     ) -> Result<(FirecrackerBox, VsockGuest), String> {
         let mut taken = Taken::from(handed);
+        let pidfd = handed_pid(handed)
+            .ok_or_else(|| format!("process id {} is out of range", handed.process_id))
+            .and_then(pin)?;
         let attached = self
-            .attach_box(session_id, tap, handed, &mut taken)
+            .attach_box(session_id, tap, handed, &pidfd, &mut taken)
             .and_then(|(machine, guest)| machine.home(&guest).map(|()| (machine, guest)));
         if attached.is_err() {
-            if let Some(pid) = handed_pid(handed) {
-                end_child(pid);
-            }
+            let ended = end_pinned(&pidfd);
+            eprintln!(
+                "tumpel-supervisor: ending box {} that was not taken over: Firecracker process {} {ended}",
+                tap.index(),
+                handed.process_id
+            );
         }
         drop(taken);
         attached
@@ -965,7 +969,7 @@ pub struct FirecrackerBox {
     memory_mib: NonZeroU32,
     overlay_bytes: u64,
     process: Option<Process>,
-    watcher: Option<AbortHandle>,
+    exit: Option<Arc<AsyncFd<OwnedFd>>>,
     stdout: Option<OwnedFd>,
     stderr: Option<OwnedFd>,
     console: Arc<Mutex<VecDeque<u8>>>,
@@ -973,7 +977,6 @@ pub struct FirecrackerBox {
 
 impl Drop for FirecrackerBox {
     fn drop(&mut self) {
-        self.unwatch();
         if self.process.is_some() {
             eprintln!(
                 "tumpel-supervisor: box {} ({}) of session {} was dropped while its Firecracker process ran, which ends that process unlogged. Console: {}",
@@ -991,12 +994,6 @@ impl FirecrackerBox {
         self.session
             .file_name()
             .map_or_default(|name| name.to_string_lossy().into_owned())
-    }
-
-    fn unwatch(&mut self) {
-        if let Some(watcher) = self.watcher.take() {
-            watcher.abort();
-        }
     }
 
     fn home(&self, guest: &VsockGuest) -> Result<(), String> {
@@ -1097,8 +1094,7 @@ impl FirecrackerBox {
             .id()
             .and_then(|pid| libc::pid_t::try_from(pid).ok())
             .ok_or_else(|| "Firecracker ended right after opening its API socket".to_string())?;
-        self.unwatch();
-        self.watcher = Some(watch(self.index, pid, self.session_name(), &self.console, false)?);
+        self.exit = Some(watched(&pin(pid)?)?);
         Ok(())
     }
 
@@ -1194,8 +1190,11 @@ impl FirecrackerBox {
     }
 }
 
+type Exit = std::pin::Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
+
 impl Machine for FirecrackerBox {
     type Guest = VsockGuest;
+    type Exit = Exit;
 
     async fn start(&mut self, boot: &Boot, restore: Option<&Path>) -> Result<(VsockGuest, GuestHello), String> {
         let layout = self.layout(boot)?;
@@ -1284,7 +1283,7 @@ impl Machine for FirecrackerBox {
     }
 
     async fn stop(mut self) -> Stopped {
-        self.unwatch();
+        self.exit = None;
         let exit = match self.process.take() {
             Some(process) => process.kill().await,
             None => "was not running".to_string(),
@@ -1294,6 +1293,21 @@ impl Machine for FirecrackerBox {
             .and_then(|()| remove_dir(&self.dir))
             .map_err(|error| format!("BoxNotCleared: tearing down box {}: {error}", self.index));
         Stopped { exit, cleared }
+    }
+
+    fn exit(&self) -> Exit {
+        let (exit, index) = (self.exit.clone(), self.index);
+        Box::pin(async move {
+            let Some(exit) = exit else {
+                return std::future::pending().await;
+            };
+            exit.readable().await.map(drop).map_err(|error| {
+                format!(
+                    "watching the Firecracker process of box {index} ({}) for its end failed: {error}",
+                    scope_of(index)
+                )
+            })
+        })
     }
 
     fn console_tail(&self) -> String {
@@ -1351,7 +1365,7 @@ impl Machine for FirecrackerBox {
             )?,
             ..self.record()?
         };
-        self.unwatch();
+        self.exit = None;
         if let Some(process) = self.process.take() {
             process.keep();
         }

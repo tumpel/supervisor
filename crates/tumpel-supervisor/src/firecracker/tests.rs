@@ -3,6 +3,9 @@ use std::num::NonZeroU32;
 use std::os::fd::{AsRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use futures_util::FutureExt;
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
@@ -10,7 +13,7 @@ use serde_json::json;
 use tumpel_api::types::{EntityId, GuestMessage, SupervisorHandoverMachine};
 use tumpel_guest::encode;
 
-use super::{adopt, alive, booted_memory, take, Firecracker, Owner, Taken};
+use super::{adopt, alive, booted_memory, end_child, pin, take, Firecracker, Owner, Taken};
 use crate::lifecycle::{Guest, Machine, Vmm};
 use crate::pool::{Disk, Size, TapPool};
 
@@ -45,7 +48,7 @@ fn zombie(pid: libc::pid_t) {
 const SCOPE: &str = "tumpel-box0.scope";
 
 fn reaped(pid: libc::pid_t) -> bool {
-    alive(pid, SCOPE).is_err_and(|error| error.contains("is no child"))
+    pin(pid).is_err()
 }
 
 fn own_cgroup() -> String {
@@ -61,12 +64,16 @@ fn own_cgroup() -> String {
 #[test]
 fn alive_tells_a_running_child_from_a_zombie_and_a_stranger() {
     let pid = sleeper();
-    assert_eq!(alive(pid, SCOPE), Ok(Owner::Child));
+    let pidfd = pin(pid).expect("the child is pinned");
+    assert_eq!(alive(&pidfd, pid, SCOPE), Ok(Owner::Child));
     zombie(pid);
-    let ended = alive(pid, SCOPE).expect_err("a zombie is no live box");
+    let ended = alive(&pidfd, pid, SCOPE).expect_err("a zombie is no live box");
     assert!(ended.contains("ended during the handover with signal 9"), "{ended}");
-    assert!(reaped(pid), "alive reaps the zombie it reports");
-    let stranger = alive(1, SCOPE).expect_err("init runs in no box scope");
+    assert!(!reaped(pid), "alive leaves the pinned zombie to its cleanup");
+    end_child(pid);
+    assert!(reaped(pid), "the cleanup reaps the zombie");
+    let init = pin(1).expect("init is pinned");
+    let stranger = alive(&init, 1, SCOPE).expect_err("init runs in no box scope");
     assert!(stranger.contains("runs in no tumpel-box0.scope"), "{stranger}");
 }
 
@@ -82,8 +89,9 @@ fn a_process_that_is_no_child_is_a_box_only_inside_the_scope_of_its_box() {
         .parse()
         .expect("a pid");
     let scope = own_cgroup();
-    let adopted = alive(pid, &scope);
-    let other = alive(pid, "tumpel-box9.scope");
+    let pidfd = pin(pid).expect("the process is pinned");
+    let adopted = alive(&pidfd, pid, &scope);
+    let other = alive(&pidfd, pid, "tumpel-box9.scope");
     unsafe { libc::kill(pid, libc::SIGKILL) };
     assert_eq!(adopted, Ok(Owner::Scope(scope)));
     assert!(other.is_err_and(|error| error.contains("runs in no tumpel-box9.scope")));
@@ -198,7 +206,13 @@ async fn reattach_adopts_a_live_child_and_its_guest_connection_where_the_old_bin
     let mut handed = handed(&vmm, pid, true);
     let session = "session-1".try_into().expect("session id");
     let (machine, mut guest) = vmm
-        .attach_box(&session, &tap, &handed.machine, &mut Taken::from(&handed.machine))
+        .attach_box(
+            &session,
+            &tap,
+            &handed.machine,
+            &pin(pid).expect("pinned"),
+            &mut Taken::from(&handed.machine),
+        )
         .expect("the box is adopted");
     handed
         .peer
@@ -667,4 +681,66 @@ fn a_scan_reports_the_step_that_fails_for_each_box_and_scans_the_rest() {
         failed[4].1,
         "tumpel-box4.scope runs 2 processes, and a box scope runs its Firecracker process alone"
     );
+}
+
+#[tokio::test]
+async fn an_adopted_box_signals_its_exit_once_its_child_ends_and_its_stop_reaps_it() {
+    let vmm = firecracker("exit-after-adoption");
+    let tap = TapPool::new(4096, BOX).claim(BOX, ROOMY).expect("tap");
+    let Handed { mut machine, peer, .. } = handed(&vmm, 1, true);
+    let id = std::process::Command::new("sleep")
+        .arg("60")
+        .stdin(std::process::Stdio::from(OwnedFd::from(peer)))
+        .spawn()
+        .map(|child| child.id())
+        .expect("sleep starts holding the guest peer");
+    let pid = libc::pid_t::try_from(id).expect("a pid");
+    machine.process_id = NonZeroU32::new(id).expect("a pid");
+    let session = "session-1".try_into().expect("session id");
+    let pidfd = pin(pid).expect("the child is pinned");
+    let (machine, mut guest) = vmm
+        .attach_box(&session, &tap, &machine, &pidfd, &mut Taken::from(&machine))
+        .expect("the box is adopted");
+    let mut exit = machine.exit();
+    assert!((&mut exit).now_or_never().is_none(), "a running child has not ended");
+    unsafe { libc::kill(pid, libc::SIGKILL) };
+    tokio::time::timeout(Duration::from_secs(5), exit)
+        .await
+        .expect("the ended child is signalled")
+        .expect("the end is confirmed");
+    assert!(guest.receive().await.is_err(), "the guest reads end of file");
+    let stopped = machine.stop().await;
+    assert!(
+        stopped.exit.contains("had already ended with signal 9"),
+        "{}",
+        stopped.exit
+    );
+    assert!(reaped(pid), "the stop reaps the child through its pin");
+}
+
+#[tokio::test]
+async fn a_child_killed_after_its_pin_is_refused_reaped_and_its_descriptors_closed() {
+    let vmm = firecracker("exit-before-attach");
+    let tap = TapPool::new(4096, BOX).claim(BOX, ROOMY).expect("tap");
+    let mut handed = handed(&vmm, 1, true);
+    let id = std::process::Command::new("sleep")
+        .arg("60")
+        .stdin(std::process::Stdio::from(OwnedFd::from(
+            handed.peer.try_clone().expect("a copy of the guest peer"),
+        )))
+        .spawn()
+        .map(|child| child.id())
+        .expect("sleep starts holding the guest peer");
+    let pid = libc::pid_t::try_from(id).expect("a pid");
+    handed.machine.process_id = NonZeroU32::new(id).expect("a pid");
+    let pidfd = pin(pid).expect("the child is pinned");
+    zombie(pid);
+    let session = "session-1".try_into().expect("session id");
+    let Err(error) = vmm.reattach(&session, &tap, &handed.machine) else {
+        panic!("a child that ended after its pin is not adopted");
+    };
+    assert!(error.contains("ended during the handover with signal 9"), "{error}");
+    assert!(reaped(pid), "the refused child is reaped through its pin");
+    drop(pidfd);
+    assert!(closed(&mut handed), "every handed descriptor is closed");
 }
