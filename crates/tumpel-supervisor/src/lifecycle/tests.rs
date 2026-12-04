@@ -29,7 +29,7 @@ use super::{
 use crate::boot::BootOrder;
 use crate::exchange::{Answer, Answers, Cancels};
 use crate::images::ImageOrder;
-use crate::pool::{Disk, Held, Size, Tap, TapPool};
+use crate::pool::{Disk, Held, Size, Tally, Tap, TapPool};
 use crate::snapshot::{decode, decode_root, Born, Entry, Found, Kind, Layout, Scan, Stored, Upper};
 use crate::store::{HttpStore, Store, TransferError};
 use crate::test_http::{backed_off, Fault, ObjectServer, Seen, BUCKET};
@@ -785,6 +785,7 @@ pub(crate) struct Host {
     sessions: tokio::sync::watch::Receiver<Vec<EntityId>>,
     holdings: tokio::sync::watch::Receiver<Held>,
     runner: tokio::task::JoinHandle<Result<(), String>>,
+    staging: Tally,
     answering: Arc<AtomicBool>,
     pub(crate) accepting: Arc<AtomicBool>,
     pub(crate) answers: Answers,
@@ -1066,6 +1067,7 @@ fn start_host(
     let sessions = lifecycle.sessions();
     let holdings = lifecycle.holdings();
     let cancels = lifecycle.cancels();
+    let staging = lifecycle.staging();
     if let Some(protocol) = welcome {
         commands
             .send(Input::Welcomed(protocol))
@@ -1089,6 +1091,7 @@ fn start_host(
         sessions,
         holdings,
         runner,
+        staging,
         answering,
         accepting,
         answers,
@@ -1890,6 +1893,137 @@ async fn a_format_2_chunk_list_without_an_idx_restores_its_tar_stream_through_re
             "pause session-1"
         ]
     );
+}
+
+fn publish_stream(host: &Host, name: &str, stream: &[u8]) -> ChannelSnapshotDownload {
+    let dir = staging(&format!("{name}-packs"));
+    let cache = crate::snapshot::ChunkCache::new(dir.join("chunks"));
+    cache.create().expect("a chunk cache");
+    let digests: Vec<String> = crate::snapshot::chunks(stream)
+        .map(|chunk| cache.put(&chunk.expect("a chunk")).expect("a cached chunk"))
+        .collect();
+    let staged = crate::snapshot::stage_stream(
+        &digests,
+        crate::snapshot::Places::new(),
+        crate::snapshot::Places::new(),
+        &cache,
+        &dir,
+    )
+    .expect("the staged stream");
+    for pack in &staged.packs {
+        host.store
+            .upload_checked_now(&pack_url(&pack.digest), &pack.path, &pack.digest)
+            .map_err(String::from)
+            .expect("the pack uploads");
+        host.store.2.lock().expect("index").packs.insert(
+            pack.digest.clone(),
+            std::num::NonZeroU64::new(pack.size).expect("a size"),
+        );
+    }
+    let root_url = format!("https://store.example/session-1/{name}");
+    host.store
+        .upload_now(&root_url, &staged.root)
+        .map_err(String::from)
+        .expect("the root uploads");
+    serde_json::from_value(json!({
+        "snapshotId": name,
+        "snapshotSeq": 1,
+        "storageKey": format!("tenant/session-1/{name}"),
+        "downloadUrl": root_url,
+        "downloadExpiresAt": in_seconds(60).to_rfc3339(),
+    }))
+    .expect("download")
+}
+
+fn inode_dense_stream(sizes: &[usize]) -> Vec<u8> {
+    let mut tar = tar::Builder::new(Vec::new());
+    for (index, size) in sizes.iter().enumerate() {
+        tar.append_pax_extensions([("mtime", b"1.5".as_slice())])
+            .expect("a pax record");
+        let mut header = tar::Header::new_gnu();
+        header.set_mode(0o644);
+        header.set_uid(0);
+        header.set_gid(0);
+        header.set_size(*size as u64);
+        header.set_mtime(1);
+        tar.append_data(&mut header, format!("root/f{index:02}"), vec![7u8; *size].as_slice())
+            .expect("a tar entry");
+    }
+    tar.into_inner().expect("the tar stream")
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_format_2_image_that_fills_the_box_disk_restores_though_its_stream_is_larger_than_the_disk() {
+    let mut host = host("format-2-full", 1, Harness::Echo, Boot::Works);
+    let sizes: Vec<usize> = [vec![16 * 1024; 44], vec![12 * 1024; 20]].concat();
+    let stream = inode_dense_stream(&sizes);
+    assert_eq!(sizes.iter().sum::<usize>(), 966_656);
+    assert_eq!(stream.len(), 1_065_984);
+    let tree = staging("format-2-full-tree");
+    tar::Archive::new(stream.as_slice())
+        .unpack(tree.join("upper"))
+        .expect("the stream extracts");
+    let formatted = std::process::Command::new(crate::snapshot::tests::sbin("mkfs.ext4"))
+        .args([
+            "-q",
+            "-F",
+            "-I",
+            "256",
+            "-E",
+            "lazy_itable_init=1,lazy_journal_init=1,nodiscard",
+            "-d",
+        ])
+        .arg(&tree)
+        .arg(tree.with_extension("ext4"))
+        .arg("1M")
+        .output()
+        .expect("mkfs.ext4 runs");
+    assert!(
+        formatted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&formatted.stderr)
+    );
+    let download = publish_stream(&host, "full", &stream);
+    let mut turn = host.box_turn("turn-2", "session-1", "two", vec![download], 300);
+    turn.box_disk_mib = Some(1);
+
+    host.send(Command::Turn(Box::new(turn)));
+
+    assert_eq!(host.settle(SETTLE).await, ["claim turn-2", "line 1 two", "complete 1"]);
+    assert!(
+        host.log().contains(&"boot session-1 on tumpel0".to_string()),
+        "{:?}",
+        host.log()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_format_2_image_with_one_byte_or_one_entry_beyond_the_box_disk_is_refused_after_reassembly() {
+    let mut fills = vec![16 * 1024; 64];
+    fills[0] += 1;
+    let mut crowds = vec![16 * 1024; 64];
+    crowds.push(0);
+    for (name, sizes, refusal) in [
+        ("over-bytes", fills, "holds 1048577 bytes, more than the 1048576 bytes of the box's disk; raise the persona's boxDiskMib"),
+        ("over-entries", crowds, "holds 65 entries, more than the 64 files the box's disk of 1048576 bytes can hold; raise the persona's boxDiskMib"),
+    ] {
+        let mut host = host(&format!("format-2-{name}"), 1, Harness::Echo, Boot::Works);
+        let download = publish_stream(&host, name, &inode_dense_stream(&sizes));
+        let mut turn = host.box_turn("turn-2", "session-1", "two", vec![download], 300);
+        turn.box_disk_mib = Some(1);
+
+        host.send(Command::Turn(Box::new(turn)));
+
+        let seen = host.settle(SETTLE).await;
+        assert!(
+            seen.len() == 2
+                && seen[1].starts_with(&format!("failed {}", TurnFailureReason::SnapshotUnreadable))
+                && seen[1].contains(refusal),
+            "{seen:?}"
+        );
+        assert!(!host.log().iter().any(|line| line.starts_with("boot")), "{:?}", host.log());
+        assert_eq!(host.staging.mib(), 0);
+    }
 }
 
 #[tokio::test(start_paused = true)]

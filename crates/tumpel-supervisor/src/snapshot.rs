@@ -1175,14 +1175,41 @@ pub fn write_restore<W: Write>(
 pub fn write_stream<W: Write>(
     chunks: &[Place],
     cache: &ChunkCache,
-    mut out: W,
+    out: W,
     cancel: &AtomicBool,
-) -> Result<(), String> {
+) -> Result<(u64, u64), String> {
     let size = chunks.iter().map(|place| u64::from(place.length)).sum();
-    let mut stream = reassembled(b"the restore stream", size, chunks, cache, cancel)?;
-    std::io::copy(&mut stream, &mut out)
-        .and_then(|_| out.flush())
-        .map_err(|error| format!("writing the restore archive: {error}"))
+    let stream = reassembled(b"the restore stream", size, chunks, cache, cancel)?;
+    let mut archive = tar::Archive::new(Tee { stream, out });
+    let (mut bytes, mut entries) = (0u64, 0u64);
+    for entry in archive
+        .entries()
+        .map_err(|error| format!("reading the restore stream: {error}"))?
+    {
+        let entry = entry.map_err(|error| format!("reading the restore stream: {error}"))?;
+        if entry.header().entry_type().is_file() {
+            bytes = bytes.saturating_add(entry.size());
+        }
+        entries += 1;
+    }
+    let mut tee = archive.into_inner();
+    std::io::copy(&mut tee, &mut std::io::sink())
+        .and_then(|_| tee.out.flush())
+        .map_err(|error| format!("writing the restore archive: {error}"))?;
+    Ok((bytes, entries))
+}
+
+struct Tee<R, W> {
+    stream: R,
+    out: W,
+}
+
+impl<R: Read, W: Write> Read for Tee<R, W> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.stream.read(buf)?;
+        self.out.write_all(&buf[..read])?;
+        Ok(read)
+    }
 }
 
 pub struct Ext4Upper {
@@ -1294,4 +1321,4 @@ mod cache;
 mod opaque;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
