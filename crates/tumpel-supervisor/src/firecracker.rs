@@ -34,6 +34,7 @@ use crate::snapshot::Ext4Upper;
 const BOOT_ARGS: &str = "console=ttyS0 reboot=k panic=1 pci=off init=/usr/local/sbin/tumpel-init";
 const CONSOLE_TAIL: usize = 4096;
 pub const OVERLAY_DRIVE: &str = "overlay.ext4";
+pub(crate) const BOX_SLICE: &str = "tumpel-boxes.slice";
 const API_WAIT_STEP: Duration = Duration::from_millis(5);
 const API_ANSWER: Duration = Duration::from_secs(5);
 
@@ -325,6 +326,40 @@ fn scope_of(index: u8) -> String {
     format!("tumpel-box{index}.scope")
 }
 
+fn scope_args(scope: &str) -> [&str; 8] {
+    [
+        "--user",
+        "--scope",
+        "--quiet",
+        "--collect",
+        "--slice",
+        BOX_SLICE,
+        "--unit",
+        scope,
+    ]
+}
+
+pub fn memory_delegated(uid: u32) -> Result<&'static str, String> {
+    let path = format!("/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/cgroup.controllers");
+    let controllers = std::fs::read_to_string(&path).map_err(|error| {
+        format!("reading {path} failed: {error}; log in as this user so systemd starts its user manager")
+    })?;
+    memory_controller(uid, &controllers)
+}
+
+fn memory_controller(uid: u32, controllers: &str) -> Result<&'static str, String> {
+    if controllers.split_whitespace().any(|controller| controller == "memory") {
+        return Ok("the user manager runs with the memory controller");
+    }
+    Err(format!(
+        "user@{uid}.service runs without the memory controller, so the supervisor cannot cap the memory its boxes use; drain this host's boxes, add Delegate=memory pids cpu under [Service] in a drop-in for user@.service, run sudo systemctl daemon-reload and sudo systemctl restart user@{uid}.service, then start the supervisor again"
+    ))
+}
+
+pub fn own_uid() -> u32 {
+    rustix::process::getuid().as_raw()
+}
+
 fn stop_scopes(scopes: &[String]) -> Result<(), String> {
     let stopped = std::process::Command::new("systemctl")
         .args(["--user", "stop"])
@@ -510,7 +545,8 @@ fn in_scope(pid: libc::pid_t, scope: &str) -> bool {
 
 fn move_into_scope(pid: libc::pid_t, scope: &str) -> Result<(), String> {
     let moved = std::process::Command::new("systemd-run")
-        .args(["--user", "--scope", "--quiet", "--collect", "--unit", scope, "--"])
+        .args(scope_args(scope))
+        .arg("--")
         .args([
             "/bin/sh",
             "-c",
@@ -1043,8 +1079,7 @@ impl FirecrackerBox {
         create_private_dir(&self.dir)?;
         self.clear_sockets()?;
         let mut child = Command::new("systemd-run")
-            .args(["--user", "--scope", "--quiet", "--collect", "--unit"])
-            .arg(scope_of(self.index))
+            .args(scope_args(&scope_of(self.index)))
             .arg("--")
             .arg(&self.binary)
             .arg("--api-sock")

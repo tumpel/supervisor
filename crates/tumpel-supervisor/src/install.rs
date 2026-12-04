@@ -9,6 +9,7 @@ use tumpel_api::types::SupervisorRuntime;
 
 use crate::dir::{self, CONFIG_FILE, RUNTIME_FILE, SUPERVISOR_UNIT};
 use crate::enrol;
+use crate::firecracker;
 use crate::pool::TAP_POOL;
 
 const FIRECRACKER_ARCHIVE_URL: &str =
@@ -652,6 +653,7 @@ pub async fn install(enrolment: Option<Enrolment>) -> Result<()> {
         );
     }
     let account = account()?;
+    firecracker::memory_delegated(account.uid).map_err(|error| anyhow!(error))?;
     let token_on_stdin = enrolment
         .as_ref()
         .is_some_and(|enrolment| enrolment.token_file == Path::new("-"));

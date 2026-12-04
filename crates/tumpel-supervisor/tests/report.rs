@@ -121,8 +121,12 @@ fn a_healthy_bare_report_passes_without_writing_or_connecting() {
     let before = contents(&host.root).expect("read initial state");
     let output = host.command(Path::new(BINARY)).output().expect("report exits");
     let report = String::from_utf8(output.stdout).expect("report text");
-    assert!(output.status.success(), "{report}");
-    assert_eq!(report.lines().count(), CHECKS.len() + 1, "{report}");
+    assert_eq!(
+        output.status.success(),
+        report.contains("PASS memory controller: "),
+        "{report}"
+    );
+    assert_eq!(report.lines().count(), CHECKS.len() + 2, "{report}");
     for check in CHECKS {
         assert!(report.contains(&format!("PASS {check}: ")), "{report}");
     }
@@ -179,7 +183,11 @@ fn the_image_cache_check_fails_a_read_only_guest_drive_directory_without_writing
         let before = contents(&host.root).expect("read initial state");
         let output = command.output().expect("report exits");
         let report = String::from_utf8(output.stdout).expect("report text");
-        assert_eq!(output.status.success(), status == "PASS", "{report}");
+        assert_eq!(
+            output.status.success(),
+            status == "PASS" && report.contains("PASS memory controller: "),
+            "{report}"
+        );
         assert!(report.contains(&format!("{status} image cache: ")), "{report}");
         assert_eq!(contents(&host.root).expect("read state after report"), before);
     }

@@ -34,7 +34,7 @@ use crate::boot::BootOrder;
 use crate::dir::{self, ChannelFile, CHANNEL_FILE, CONFIG_FILE, KEY_FILE, RUNTIME_FILE};
 use crate::exchange::{Answer, Answers, Cancels};
 use crate::fd_store;
-use crate::firecracker::Firecracker;
+use crate::firecracker::{Firecracker, BOX_SLICE};
 use crate::guest_drive;
 use crate::lifecycle::{
     turn_failed, Abandoned, BoxTurn, Budgets, Command, IdleGate, Input, Lifecycle, Settings, SetupCommand, SetupOrder,
@@ -131,13 +131,13 @@ impl Updates {
     }
 }
 
-pub(crate) async fn refresh_unit(layout: &Layout) -> Result<(), String> {
+pub(crate) async fn refresh_unit(layout: &Layout, memory_budget_mib: u64) -> Result<(), String> {
     let failed = |detail: String| format!("Refreshing {} failed. {detail}", layout.unit.display());
-    if !update::refresh_unit(layout).map_err(failed)? {
+    if !update::refresh_unit(layout, memory_budget_mib).map_err(failed)? {
         return Ok(());
     }
     eprintln!(
-        "rewrote {} to the unit this binary installs; reloading systemd",
+        "rewrote {} or {BOX_SLICE} to the units this binary installs; reloading systemd",
         layout.unit.display()
     );
     systemctl(&["daemon-reload"]).await.map_err(failed)
@@ -404,7 +404,7 @@ async fn boxes(
 )]
 fn start_boxes(
     runtime: &SupervisorRuntime,
-    box_size: Size,
+    pool: TapPool,
     store: HttpStore,
     received: UnboundedReceiver<BoxCommand>,
     out: UnboundedSender<ChannelHostMessage>,
@@ -414,8 +414,6 @@ fn start_boxes(
 ) -> Result<(Usage, IdleGate, BoxRunner), Failure> {
     let unreadable = |error: anyhow::Error| fail(SupervisorFailure::UsageUnreadable, format!("{error:#}"));
     usage::prepare_data_dir(Path::new(&*runtime.data_dir)).map_err(unreadable)?;
-    let total_mib = usage::memory_bytes().map_err(unreadable)?.get() / (1024 * 1024);
-    let pool = TapPool::new(memory_budget_mib(total_mib), box_size);
     let settings = Settings {
         budgets: Budgets::from(&runtime.budgets),
         layer_cache_mib: runtime.layer_cache_mib,
@@ -807,6 +805,14 @@ fn taken(
     Ok(taken)
 }
 
+fn box_pool(box_size: Size) -> Result<TapPool, Failure> {
+    let total_mib = usage::memory_bytes()
+        .map_err(|error| fail(SupervisorFailure::UsageUnreadable, format!("{error:#}")))?
+        .get()
+        / (1024 * 1024);
+    Ok(TapPool::new(memory_budget_mib(total_mib), box_size))
+}
+
 pub async fn run(
     telemetry: Telemetry,
     handed: bool,
@@ -821,7 +827,10 @@ pub async fn run(
     let (out, mut from_box) = unbounded_channel();
     let started = start()?;
     started.layout.clear_candidate().map_err(RunFailure::Startup)?;
-    refresh_unit(&started.layout).await.map_err(RunFailure::Startup)?;
+    let pool = box_pool(started.box_size)?;
+    refresh_unit(&started.layout, pool.budget_mib())
+        .await
+        .map_err(RunFailure::Startup)?;
     let taken = taken(&started.layout, &out, handed, received)?;
     let dir = dir::supervisor_dir();
     guest_drive::write(Path::new(&*started.runtime.image_cache_dir))
@@ -830,7 +839,7 @@ pub async fn run(
     let (commands, received) = unbounded_channel();
     let (usage, idle, mut runner) = start_boxes(
         &started.runtime,
-        started.box_size,
+        pool,
         started.store,
         received,
         out.clone(),

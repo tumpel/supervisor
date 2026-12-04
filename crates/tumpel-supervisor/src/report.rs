@@ -7,7 +7,7 @@ use tumpel_guest::setup_output::{redacted, strip_ansi};
 
 use crate::run::start;
 use crate::update::{BOXES_FILE, HANDOVER_FILE};
-use crate::{dir, guest_drive, lifecycle};
+use crate::{dir, firecracker, guest_drive, lifecycle};
 
 pub(crate) const CHANNEL_PROTOCOL_LINE: &str = "PASS channel protocol ";
 
@@ -35,6 +35,10 @@ fn write_report(mut out: impl Write) -> io::Result<bool> {
                 .as_ref()
                 .map(|_| "host settings, host key and channel.json loaded")
                 .map_err(|failure| format!("{}: {}", failure.kind, failure.detail)),
+        ),
+        (
+            "memory controller",
+            firecracker::memory_delegated(firecracker::own_uid()),
         ),
         (BOXES_FILE, read_boxes(&state.join(BOXES_FILE))),
         (HANDOVER_FILE, read_boxes(&state.join(HANDOVER_FILE))),
