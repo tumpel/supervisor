@@ -2284,6 +2284,105 @@ async fn a_restore_asks_once_for_fresh_urls_when_a_pack_answers_403_and_runs_the
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_restore_part_whose_packs_answer_403_asks_once_for_fresh_urls_and_fails_when_they_answer_403() {
+    let mut host = host("part-renewal", 1, Harness::Echo, Boot::Works);
+    let sha256 = |bytes: &[u8]| crate::snapshot::hex(ring::digest::digest(&ring::digest::SHA256, bytes).as_ref());
+    let mut seed = 7u32;
+    let notes: Vec<u8> = (0..600 * 1024)
+        .map(|_| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            seed.to_le_bytes()[2]
+        })
+        .collect();
+    let mut tar = tar::Builder::new(Vec::new());
+    let mut header = tar::Header::new_gnu();
+    header.set_mode(0o644);
+    header.set_size(notes.len() as u64);
+    header.set_mtime(1);
+    tar.append_data(&mut header, "root/notes", notes.as_slice())
+        .expect("a tar entry");
+    let stream = tar.into_inner().expect("the tar stream");
+    let chunks: Vec<Vec<u8>> = crate::snapshot::chunks(stream.as_slice())
+        .collect::<Result<_, _>>()
+        .expect("the chunks");
+    assert!(chunks.len() > 2, "{}", chunks.len());
+    let (first, second) = chunks.split_at(chunks.len() / 2);
+    let packs = [first.concat(), second.concat()];
+    let mut list = b"TPCL".to_vec();
+    for word in [1u32, 2, u32::try_from(chunks.len()).expect("a count")] {
+        list.extend(word.to_le_bytes());
+    }
+    for pack in &packs {
+        list.extend(ring::digest::digest(&ring::digest::SHA256, pack).as_ref());
+    }
+    for (index, half) in [first, second].into_iter().enumerate() {
+        let mut offset = 0u32;
+        for chunk in half {
+            let length = u32::try_from(chunk.len()).expect("a length");
+            list.extend(ring::digest::digest(&ring::digest::SHA256, chunk).as_ref());
+            for word in [u32::try_from(index).expect("an index"), offset, length] {
+                list.extend(word.to_le_bytes());
+            }
+            offset += length;
+        }
+    }
+    let list_digest = sha256(&list);
+    let root = crate::snapshot::encode_root(&[crate::snapshot::Place {
+        digest: list_digest.clone(),
+        pack: list_digest.clone(),
+        offset: 0,
+        length: u32::try_from(list.len()).expect("a length"),
+    }])
+    .expect("the root");
+    let root_url = "https://store.example/session-1/part-renewal";
+    {
+        let mut objects = host.store.0.lock().expect("store");
+        let mut index = host.store.2.lock().expect("index");
+        objects.insert(root_url.to_string(), root);
+        for pack in packs.iter().chain([&list]) {
+            objects.insert(pack_url(&sha256(pack)), pack.clone());
+            index.packs.insert(
+                sha256(pack),
+                std::num::NonZeroU64::new(pack.len() as u64).expect("a size"),
+            );
+        }
+    }
+    let download: ChannelSnapshotDownload = serde_json::from_value(json!({
+        "snapshotId": "snapshot-1",
+        "snapshotSeq": 1,
+        "storageKey": "tenant/session-1/1",
+        "downloadUrl": root_url,
+        "downloadExpiresAt": in_seconds(60).to_rfc3339(),
+    }))
+    .expect("download");
+    let server = host.store.serve().await;
+    server.fail([
+        Fault::Pass,
+        Fault::Status(403),
+        Fault::Status(403),
+        Fault::Status(403),
+        Fault::Status(403),
+    ]);
+
+    host.turn("turn-2", "session-1", "two", vec![download]);
+    let events = host.settle_until_starts("failed").await;
+    assert!(
+        events.len() == 2 && events[1].starts_with(&format!("failed {}", TurnFailureReason::SnapshotUnreadable)),
+        "{events:?}"
+    );
+    assert_eq!(host.store.2.lock().expect("index").restore_asks, 3);
+    let asks: Vec<String> = server
+        .seen()
+        .iter()
+        .map(|seen| seen.target.rsplit('?').next().expect("a query").to_string())
+        .collect();
+    assert!(
+        asks[..3] == ["ask=1", "ask=2", "ask=2"] && asks[3..].iter().all(|ask| ask == "ask=3"),
+        "{asks:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_restore_stops_retrying_a_pack_after_ten_attempts_and_fails_snapshot_unreadable() {
     let (mut host, snapshot) = restoring("pack-retry-cap", settings()).await;
     let server = host.store.serve().await;
@@ -2322,12 +2421,12 @@ async fn a_restore_names_the_attempts_when_a_retried_pack_is_damaged() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_snapshot_sends_a_pack_answered_500_again_with_its_checksum_and_is_stored() {
+async fn a_snapshot_sends_a_pack_answered_500_with_a_stalled_body_again_with_its_checksum_and_is_stored() {
     let mut host = host("upload-retry", 1, Harness::Echo, Boot::Works);
     host.turn("turn-1", "session-1", "one", Vec::new());
     host.settle(SETTLE).await;
     let server = host.store.serve().await;
-    server.fail([Fault::Status(500)]);
+    server.fail([Fault::StatusThenStall(500)]);
     let snapshot = host.snapshot("session-1");
     assert_eq!(host.settle_until("snapshot done").await, ["snapshot done"]);
     assert!(host.store.holds(snapshot.download_url.as_ref()));

@@ -1503,7 +1503,6 @@ impl<V: Vmm, S: Store> Runner<V, S> {
                 Some(fresh) => (url_of(fresh.as_ref().map_err(Clone::clone)?, &fetch.pack)?, None),
             };
             transfer(
-                deadline,
                 url,
                 |url| {
                     let (fetch, staged) = (&fetch, &staged);
@@ -1584,7 +1583,6 @@ impl<V: Vmm, S: Store> Runner<V, S> {
     async fn restore_root(&self, snapshot: &ChannelSnapshotDownload, file: &Path, named: &str) -> Result<(), String> {
         let expires = snapshot.download_expires_at;
         let download = transfer::<GaveUp, _, Unrenewable>(
-            instant_at(expires),
             snapshot.download_url.to_string(),
             |url| async move { self.store.download(&url, file).await },
             None,
@@ -2259,7 +2257,6 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             deadline,
             futures_util::stream::iter(uploads.iter().map(Ok)).try_for_each_concurrent(TRANSFERS, |(url, pack)| {
                 let upload = transfer::<GaveUp, _, Unrenewable>(
-                    deadline,
                     String::clone(url),
                     move |url| async move { store.upload_checked(&url, &pack.path, &pack.digest).await },
                     None,
@@ -2277,7 +2274,6 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             .map_err(|error| unreadable(format!("sizing {}: {error}", staged.root.display())))?
             .len();
         let upload = transfer::<GaveUp, _, Unrenewable>(
-            deadline,
             order.upload_url.clone(),
             |url| {
                 let root = &staged.root;

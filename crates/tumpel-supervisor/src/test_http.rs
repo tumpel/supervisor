@@ -11,14 +11,16 @@ use tokio::time::Instant;
 pub const BUCKET: &str = "https://store.example";
 
 pub enum Fault {
+    Pass,
     Status(u16),
+    StatusThenStall(u16),
     Stall,
+    Trickle(Duration),
 }
 
 #[derive(Debug, Clone)]
 pub struct Seen {
     pub at: Instant,
-    pub method: String,
     pub target: String,
     pub checksum: Option<String>,
 }
@@ -88,7 +90,6 @@ impl ObjectServer {
         }
         self.seen.lock().expect("seen").push(Seen {
             at: Instant::now(),
-            method: method.clone(),
             target: target.clone(),
             checksum: headers.get("x-amz-checksum-sha256").cloned(),
         });
@@ -97,21 +98,33 @@ impl ObjectServer {
             .starts_with("/packs/")
             .then(|| self.faults.lock().expect("faults").pop_front())
             .flatten();
-        let (status, reply) = match fault {
+        let (status, reply) = match &fault {
             Some(Fault::Stall) => {
                 std::future::pending::<()>().await;
                 return;
             }
-            Some(Fault::Status(status)) => (status, Vec::new()),
-            None => self.object(&method, path, &headers, body),
+            Some(Fault::Status(status)) => (*status, Vec::new()),
+            Some(Fault::StatusThenStall(status)) => {
+                let head = format!("HTTP/1.1 {status} X\r\ncontent-length: 100\r\nconnection: close\r\n\r\n");
+                stream.write_all(head.as_bytes()).await.expect("a response head");
+                std::future::pending::<()>().await;
+                return;
+            }
+            Some(Fault::Pass | Fault::Trickle(_)) | None => self.object(&method, path, &headers, body),
         };
-        let mut response = format!(
+        let head = format!(
             "HTTP/1.1 {status} X\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
             reply.len()
-        )
-        .into_bytes();
-        response.extend(reply);
-        stream.write_all(&response).await.expect("a response");
+        );
+        stream.write_all(head.as_bytes()).await.expect("a response head");
+        let Some(Fault::Trickle(every)) = fault else {
+            stream.write_all(&reply).await.expect("a response body");
+            return;
+        };
+        for byte in reply {
+            tokio::time::sleep(every).await;
+            stream.write_all(&[byte]).await.expect("a response byte");
+        }
     }
 
     fn object(&self, method: &str, path: &str, headers: &HashMap<String, String>, body: Vec<u8>) -> (u16, Vec<u8>) {

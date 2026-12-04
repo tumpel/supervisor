@@ -9,7 +9,6 @@ use base64::Engine;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_LENGTH, RANGE};
 use reqwest::StatusCode;
 use tokio::io::AsyncWriteExt;
-use tokio::time::{timeout_at, Instant};
 
 pub enum TransferError {
     Transient(String),
@@ -57,13 +56,9 @@ pub type Unrenewable = std::future::Ready<Result<String, GaveUp>>;
 pub const TRANSFER_ATTEMPTS: u32 = 10;
 const FIRST_WAIT: Duration = Duration::from_millis(250);
 const LAST_WAIT: Duration = Duration::from_secs(8);
+const READ_STALL: Duration = Duration::from_secs(30);
 
-pub async fn transfer<E, F, R>(
-    deadline: Instant,
-    mut url: String,
-    send: impl Fn(String) -> F,
-    mut renewal: Option<R>,
-) -> Result<u32, E>
+pub async fn transfer<E, F, R>(mut url: String, send: impl Fn(String) -> F, mut renewal: Option<R>) -> Result<u32, E>
 where
     E: From<GaveUp>,
     F: Future<Output = Result<(), TransferError>>,
@@ -71,16 +66,8 @@ where
 {
     let mut attempt = 1;
     loop {
-        let started = Instant::now();
-        let bound = started + deadline.saturating_duration_since(started) / 2;
-        let error = match timeout_at(bound, send(url.clone())).await {
-            Ok(Ok(())) => return Ok(attempt),
-            Ok(Err(error)) => error,
-            Err(_) => TransferError::Transient(format!(
-                "{} did not answer within {:?}",
-                without_query(&url),
-                bound - started
-            )),
+        let Err(error) = send(url.clone()).await else {
+            return Ok(attempt);
         };
         let gave_up = GaveUp {
             error,
@@ -136,15 +123,23 @@ pub trait Store: Send + Sync + 'static {
     ) -> impl Future<Output = Result<(), TransferError>> + Send;
 }
 
-pub struct HttpStore(reqwest::Client);
+pub struct HttpStore {
+    uploads: reqwest::Client,
+    downloads: reqwest::Client,
+}
 
 impl HttpStore {
     pub fn new() -> Result<Self, String> {
-        reqwest::Client::builder()
-            .retry(reqwest::retry::never())
-            .build()
-            .map(Self)
-            .map_err(|error| format!("building the snapshot HTTP client: {error}"))
+        let client = |builder: reqwest::ClientBuilder| {
+            builder
+                .retry(reqwest::retry::never())
+                .build()
+                .map_err(|error| format!("building the snapshot HTTP client: {error}"))
+        };
+        Ok(Self {
+            uploads: client(reqwest::Client::builder())?,
+            downloads: client(reqwest::Client::builder().read_timeout(READ_STALL))?,
+        })
     }
 
     async fn put(&self, url: &str, file: &Path, headers: HeaderMap) -> Result<(), TransferError> {
@@ -157,31 +152,17 @@ impl HttpStore {
             .map_err(|error| TransferError::Unreadable(format!("sizing {}: {error}", file.display())))?
             .len();
         let request = self
-            .0
+            .uploads
             .put(url)
             .header(CONTENT_LENGTH, size)
             .headers(headers)
             .body(reqwest::Body::from(opened));
-        let response = self.execute("PUT", url, request).await?;
+        let response = execute("PUT", url, request).await?;
         let status = response.status();
         if status.is_success() {
             return Ok(());
         }
         Err(failed(status, format!("PUT {} answered {status}", without_query(url))))
-    }
-
-    async fn execute(
-        &self,
-        method: &str,
-        url: &str,
-        request: reqwest::RequestBuilder,
-    ) -> Result<reqwest::Response, TransferError> {
-        let request = request.build().map_err(|error| {
-            TransferError::Refused(format!("{method} {}: {}", without_query(url), error.without_url()))
-        })?;
-        self.0.execute(request).await.map_err(|error| {
-            TransferError::Transient(format!("{method} {}: {}", without_query(url), error.without_url()))
-        })
     }
 
     async fn get(
@@ -191,7 +172,7 @@ impl HttpStore {
         headers: HeaderMap,
         accepts: fn(StatusCode) -> bool,
     ) -> Result<(), TransferError> {
-        let mut response = self.execute("GET", url, self.0.get(url).headers(headers)).await?;
+        let mut response = execute("GET", url, self.downloads.get(url).headers(headers)).await?;
         let status = response.status();
         if !accepts(status) {
             return Err(failed(status, format!("GET {} answered {status}", without_query(url))));
@@ -212,6 +193,24 @@ impl HttpStore {
             .await
             .map_err(|error| TransferError::Refused(format!("writing {}: {error}", file.display())))
     }
+}
+
+async fn execute(
+    method: &str,
+    url: &str,
+    request: reqwest::RequestBuilder,
+) -> Result<reqwest::Response, TransferError> {
+    let failed = |error: reqwest::Error| {
+        let builder = error.is_builder();
+        let detail = format!("{method} {}: {}", without_query(url), error.without_url());
+        if builder {
+            TransferError::Refused(detail)
+        } else {
+            TransferError::Transient(detail)
+        }
+    };
+    let (client, request) = request.build_split();
+    client.execute(request.map_err(failed)?).await.map_err(failed)
 }
 
 fn failed(status: StatusCode, detail: String) -> TransferError {
