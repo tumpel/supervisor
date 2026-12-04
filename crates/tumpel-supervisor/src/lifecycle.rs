@@ -8,45 +8,47 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, FixedOffset};
-use futures_util::TryStreamExt;
+use futures_util::{StreamExt, TryStreamExt};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
-use tokio::sync::{oneshot, watch, Mutex};
+use tokio::sync::{oneshot, watch, Mutex, OnceCell};
 use tokio::task::{AbortHandle, JoinHandle};
 use tokio::time::{timeout, timeout_at, Instant};
 use tracing::Instrument;
 use tumpel_api::types::{
     BoxBudgets, BoxRetention, ChannelBoxGone, ChannelBoxGoneType, ChannelBoxTeardownFailed,
-    ChannelBoxTeardownFailedType, ChannelBoxTeardownFailureReason, ChannelDispatchGrant, ChannelHostMessage,
-    ChannelPack, ChannelPersonaFileDownload, ChannelRestoreChunks, ChannelRestoreChunksType, ChannelRestoreDownloads,
-    ChannelSnapshotChunks, ChannelSnapshotChunksType, ChannelSnapshotDone, ChannelSnapshotDoneType,
-    ChannelSnapshotDownload, ChannelSnapshotFailed, ChannelSnapshotFailedType, ChannelSnapshotFailureReason,
-    ChannelSnapshotPacks, ChannelSnapshotPacksType, ChannelSnapshotRequest, ChannelTurnClaim, ChannelTurnClaimType,
-    ChannelTurnComplete, ChannelTurnCompleteType, ChannelTurnCompleteWarning, ChannelTurnFailed, ChannelTurnFailedType,
-    ChannelTurnImageFetching, ChannelTurnImageFetchingType, ChannelTurnLines, ChannelTurnLinesType,
-    ChannelTurnRepositoryCloneFailed, ChannelTurnRepositoryCloneFailedType, ChannelTurnRepositoryReady,
-    ChannelTurnRepositoryReadyType, CredentialText, DisplayName, EmailAddress, EntityId, GuestHello, GuestInput,
-    GuestMessage, GuestPersonaFile, GuestProtocol, GuestTurnCancel, GuestTurnCancelType, GuestTurnStart,
-    GuestTurnStartPrebuildCommitSha, GuestTurnStartType, ModelName, Prompt, RepositoryCloneFailureCause, RepositoryUrl,
-    Sequence, Sha256Digest, SupervisorHandover, SupervisorHandoverBox, SupervisorHandoverBoxState,
-    SupervisorHandoverCommand, SupervisorHandoverDiscard, SupervisorHandoverDiscardKind, SupervisorHandoverMachine,
-    SupervisorHandoverSnapshot, SupervisorHandoverSnapshotKind, SupervisorHandoverTeardown,
-    SupervisorHandoverTeardownKind, SupervisorHandoverTurn, SupervisorHandoverTurnError, SupervisorHandoverTurnKind,
-    SupervisorHandoverWarm, SupervisorHandoverWarmKind, TurnFailureReason,
+    ChannelBoxTeardownFailedType, ChannelBoxTeardownFailureReason, ChannelChunkPlacement, ChannelDispatchGrant,
+    ChannelHostMessage, ChannelPack, ChannelPersonaFileDownload, ChannelRestoreChunks, ChannelRestoreChunksType,
+    ChannelRestoreDownloads, ChannelSnapshotChunkCheck, ChannelSnapshotChunkCheckType, ChannelSnapshotDone,
+    ChannelSnapshotDoneType, ChannelSnapshotDownload, ChannelSnapshotFailed, ChannelSnapshotFailedType,
+    ChannelSnapshotFailureReason, ChannelSnapshotPacks, ChannelSnapshotPacksType, ChannelSnapshotRequest,
+    ChannelTurnClaim, ChannelTurnClaimType, ChannelTurnComplete, ChannelTurnCompleteType, ChannelTurnCompleteWarning,
+    ChannelTurnFailed, ChannelTurnFailedType, ChannelTurnImageFetching, ChannelTurnImageFetchingType, ChannelTurnLines,
+    ChannelTurnLinesType, ChannelTurnRepositoryCloneFailed, ChannelTurnRepositoryCloneFailedType,
+    ChannelTurnRepositoryReady, ChannelTurnRepositoryReadyType, CredentialText, DisplayName, EmailAddress, EntityId,
+    GuestHarnessProtocol, GuestHello, GuestInput, GuestMessage, GuestPersonaFile, GuestProtocol, GuestTurnCancel,
+    GuestTurnCancelType, GuestTurnLine, GuestTurnStart, GuestTurnStartPrebuildCommitSha, GuestTurnStartType, ModelName,
+    Prompt, RepositoryCloneFailureCause, RepositoryUrl, Sequence, Sha256Digest, SupervisorHandover,
+    SupervisorHandoverBox, SupervisorHandoverBoxState, SupervisorHandoverCommand, SupervisorHandoverDiscard,
+    SupervisorHandoverDiscardKind, SupervisorHandoverMachine, SupervisorHandoverSnapshot,
+    SupervisorHandoverSnapshotKind, SupervisorHandoverTeardown, SupervisorHandoverTeardownKind, SupervisorHandoverTurn,
+    SupervisorHandoverTurnError, SupervisorHandoverTurnKind, SupervisorHandoverWarm, SupervisorHandoverWarmKind,
+    TurnFailureReason,
 };
-use tumpel_channel::{Outgoing, PACK_REUSE};
+use tumpel_channel::{Ask, Key};
 
 use crate::boot::{self, Boot, BootOrder, Caches, Hold, Holds};
 use crate::bounded::{bounded, reported};
-use crate::exchange::{part_number, Answer, Answers, Ask, Cancels, Key, Waiting, DIGESTS_PER_PART};
+use crate::exchange::{part_number, Answer, Answers, Cancels, Waiting, DIGESTS_PER_CHECK, DIGESTS_PER_PART};
 use crate::harness_result::{error_result, exit_result, turn_end};
 use crate::images;
 use crate::layers::LayerCache;
 use crate::pool::{mib, restore_charge_mib, Charge, Disk, Held, Size, Tally, Tap, TapPool};
 use crate::snapshot::{
-    assemble, cut, decode, decode_root, draft_digests, fetches, fresh, lacking, pack_parts, restore_parts, stage,
-    unpack, write_restore, Base, Births, ChunkCache, Cut, Fetch, Kind, Manifest, PackFile, Place, Places, Span,
+    assemble, cut, decode_layout, decode_root, draft_digests, fetches, fresh, lacking, pack_parts, restore_parts,
+    stage, unpack, write_restore, write_stream, Base, Births, ChunkCache, Cut, Fetch, Kind, Layout, Manifest, PackFile,
+    Place, Places, Span,
 };
-use crate::store::{wait, DownloadError, Store, UploadError, ATTEMPTS_PER_URL, DOWNLOAD_ATTEMPTS};
+use crate::store::{counted, transfer, GaveUp, Store, TransferError, Unrenewable};
 use crate::telemetry::{self, Phase};
 use crate::update::Idle;
 
@@ -55,6 +57,7 @@ pub(crate) mod setup;
 pub use setup::{SetupCommand, SetupInput, SetupOrder};
 
 const TRANSFERS: usize = 16;
+const CHECKS_IN_FLIGHT: usize = 8;
 const CHUNKS: &str = "chunks";
 const HANDOVER_REPORT_ALLOWANCE: Duration = Duration::from_secs(60);
 const CANCEL_END: Duration = Duration::from_secs(10);
@@ -73,20 +76,25 @@ fn positive_mib(value: Option<i32>) -> Result<Option<NonZeroU32>, i32> {
     value.map(|value| mib(value.into()).ok_or(value)).transpose()
 }
 
-fn restore_size(named: &str, manifest: &Manifest, overlay: u64) -> Result<(u64, u64), String> {
-    let bytes = manifest
-        .values()
-        .map(|stored| match stored.entry.kind {
-            Kind::File { size } => size,
-            _ => 0,
-        })
-        .fold(0, u64::saturating_add);
+fn restore_size(named: &str, layout: &Layout, overlay: u64) -> Result<(u64, u64), String> {
+    let (bytes, entries) = match layout {
+        Layout::Files(manifest) => (
+            manifest
+                .values()
+                .map(|stored| match stored.entry.kind {
+                    Kind::File { size } => size,
+                    _ => 0,
+                })
+                .fold(0, u64::saturating_add),
+            manifest.len() as u64,
+        ),
+        Layout::Stream(chunks) => (chunks.iter().map(|place| u64::from(place.length)).sum(), 0),
+    };
     if bytes > overlay {
         return Err(format!(
             "{named} holds {bytes} bytes, more than the {overlay} bytes of the box's disk; raise the persona's boxDiskMib or start a new session"
         ));
     }
-    let entries = manifest.len() as u64;
     let inodes = overlay / OVERLAY_BYTES_PER_INODE;
     if entries > inodes {
         return Err(format!(
@@ -123,6 +131,7 @@ pub struct Settings {
 pub trait Guest: Send + 'static {
     fn send(&mut self, input: &GuestInput) -> impl Future<Output = Result<(), String>> + Send;
     fn receive(&mut self) -> impl Future<Output = Result<GuestMessage, String>> + Send;
+    fn between_frames(&self) -> bool;
 }
 
 pub trait Machine: Send + 'static {
@@ -157,6 +166,7 @@ pub(crate) enum BoxEnd {
     Shutdown,
     BootFailed,
     ResumeFailed,
+    ClaimRefused,
     NotRecorded,
     RecoverFailed,
     PauseFailed,
@@ -195,13 +205,23 @@ pub trait Vmm: Send + Sync + 'static {
     fn booted_disk(&self, session_id: &EntityId) -> Result<NonZeroU32, String>;
     fn disk(&self, drives: &[String]) -> Result<Disk, String>;
     fn discard(&self, handed: &SupervisorHandoverMachine);
-    fn keep_boxes(&self);
     fn end_unclaimed(&self, claimed: &[u8]) -> Result<(), String>;
+    /// Lists the running box scopes, each with its process, session, image and size, or the step that failed for it.
+    fn scan(&self) -> Result<ScannedBoxes, String>;
     fn remove_leftovers(&self, boxes: &[u8], sessions: &[EntityId]) -> Result<(), String>;
     fn open_upper(&self, drive: &Path) -> Result<Self::Upper, String>;
     fn staging(&self, session_id: &EntityId) -> Result<PathBuf, String>;
     fn image_cache(&self) -> PathBuf;
 }
+
+pub struct Scanned {
+    pub pid: libc::pid_t,
+    pub session_id: EntityId,
+    pub image: Boot,
+    pub size: Size,
+}
+
+pub type ScannedBoxes = Vec<(u8, Result<Scanned, String>)>;
 
 pub struct BoxTurn {
     pub turn_id: EntityId,
@@ -512,7 +532,6 @@ impl Standing {
 
 enum Outcome<M: Machine> {
     Kept(LiveBox<M>),
-    SnapshotDone(LiveBox<M>),
     Parked(LiveBox<M>, Box<Parked>),
     Gone(Tap, Result<(), String>),
 }
@@ -572,8 +591,8 @@ struct Parked {
 }
 
 enum Running {
-    Turn(EntityId, EntityId),
-    Snapshot(EntityId),
+    Turn(EntityId),
+    Snapshot,
 }
 
 fn milliseconds(duration: Duration) -> i64 {
@@ -623,6 +642,8 @@ struct Slot<M: Machine> {
     idle: Option<AbortHandle>,
     idle_end: Option<Instant>,
     snapshot: Option<Awaited>,
+    snapshots: Vec<EntityId>,
+    not_stored: bool,
 }
 
 enum Awaited {
@@ -631,23 +652,10 @@ enum Awaited {
 }
 
 impl<M: Machine> Slot<M> {
-    fn box_id(&self) -> Option<&EntityId> {
-        if let Some(live) = &self.live {
-            return Some(&live.box_id);
-        }
-        match &self.task.as_ref()?.0 {
-            Running::Turn(_, box_id) | Running::Snapshot(box_id) => Some(box_id),
-        }
-    }
-
-    fn settling(&self) -> bool {
-        self.busy || matches!(self.snapshot, Some(Awaited::Pending(_)))
-    }
-
     fn turns(&self) -> Vec<EntityId> {
         let running = self.task.iter().filter_map(|(running, _)| match running {
-            Running::Turn(turn_id, _) => Some(turn_id.clone()),
-            Running::Snapshot(_) => None,
+            Running::Turn(turn_id) => Some(turn_id.clone()),
+            Running::Snapshot => None,
         });
         let queued = self.queue.iter().filter_map(|command| match command {
             Command::Turn(turn) => Some(turn.turn_id.clone()),
@@ -656,6 +664,19 @@ impl<M: Machine> Slot<M> {
         let parked = self.parked.iter().map(|parked| parked.turn_id.clone());
         running.chain(queued).chain(parked).collect()
     }
+}
+
+fn drop_base<M: Machine>(slot: &mut Slot<M>, standing: &Standing) -> Result<(), String> {
+    if !slot.not_stored {
+        return Ok(());
+    }
+    let Some(live) = slot.live.as_mut() else {
+        return Ok(());
+    };
+    slot.not_stored = false;
+    live.base = Arc::new(Base::default());
+    live.dirty = true;
+    standing.put(live, None)
 }
 
 impl<M: Machine> Default for Slot<M> {
@@ -670,6 +691,8 @@ impl<M: Machine> Default for Slot<M> {
             idle: None,
             idle_end: None,
             snapshot: None,
+            snapshots: Vec::new(),
+            not_stored: false,
         }
     }
 }
@@ -702,20 +725,20 @@ pub fn instant_at(at: DateTime<FixedOffset>) -> Instant {
     Instant::now() + (at - now()).to_std().unwrap_or(Duration::ZERO)
 }
 
-fn emit(out: &UnboundedSender<Outgoing>, message: impl Into<ChannelHostMessage>) {
+fn emit(out: &UnboundedSender<ChannelHostMessage>, message: impl Into<ChannelHostMessage>) {
     let message = message.into();
     telemetry::ended(&message);
-    send_out(out, Outgoing::Message(message));
+    send_out(out, message);
 }
 
-fn send_out(out: &UnboundedSender<Outgoing>, outgoing: Outgoing) {
+fn send_out(out: &UnboundedSender<ChannelHostMessage>, outgoing: ChannelHostMessage) {
     if out.send(outgoing).is_err() {
         eprintln!("tumpel-supervisor: the channel stopped taking box messages; the supervisor is shutting down");
     }
 }
 
 pub(crate) fn turn_failed(
-    out: &UnboundedSender<Outgoing>,
+    out: &UnboundedSender<ChannelHostMessage>,
     turn_id: &EntityId,
     reason: TurnFailureReason,
     detail: impl AsRef<str>,
@@ -733,7 +756,7 @@ pub(crate) fn turn_failed(
     );
 }
 
-fn report_failure(out: &UnboundedSender<Outgoing>, turn_id: &EntityId, report: Report, detail: String) {
+fn report_failure(out: &UnboundedSender<ChannelHostMessage>, turn_id: &EntityId, report: Report, detail: String) {
     match report {
         Report::Turn(reason) => turn_failed(out, turn_id, reason, detail),
         Report::Clone(cause) => emit(
@@ -796,20 +819,30 @@ impl Drop for CancelOnDrop {
 }
 
 fn rebuild_archive(
-    manifest: Manifest,
+    layout: Layout,
     cache: &ChunkCache,
     output: &Path,
-    chunks: &Path,
     cancelled: &AtomicBool,
 ) -> Result<(Manifest, u64), String> {
-    let out = std::fs::File::create(output).map_err(|error| format!("creating {}: {error}", output.display()))?;
-    let written = write_restore(&manifest, cache, BufWriter::new(out), cancelled);
+    let out = std::fs::OpenOptions::new()
+        .write(true)
+        .open(output)
+        .map_err(|error| format!("opening {}: {error}", output.display()))?;
     if cancelled.load(Ordering::Relaxed) {
-        remove_file(output)?;
+        return Err(crate::snapshot::CANCELLED.to_string());
     }
-    written?;
-    remove_dir(chunks)?;
-    let archived = std::fs::metadata(output)
+    let manifest = match layout {
+        Layout::Files(manifest) => {
+            write_restore(&manifest, cache, BufWriter::new(&out), cancelled)?;
+            manifest
+        }
+        Layout::Stream(chunks) => {
+            write_stream(&chunks, cache, BufWriter::new(&out), cancelled)?;
+            Manifest::new()
+        }
+    };
+    let archived = out
+        .metadata()
         .map_err(|error| format!("reading the size of {}: {error}", output.display()))?
         .len();
     Ok((manifest, archived))
@@ -868,11 +901,12 @@ struct Asking {
 
 impl Asking {
     async fn answer(&mut self) -> Option<Answer> {
-        let waiting = self.waiting.take()?;
+        let waiting = self.waiting.as_mut()?;
         let answer = match self.deadline {
             Some(deadline) => timeout_at(deadline, waiting).await.ok().and_then(Result::ok),
             None => waiting.await.ok(),
         };
+        self.waiting = None;
         if answer.is_none() {
             self.answers.forget(&self.key);
         }
@@ -883,10 +917,32 @@ impl Asking {
 struct Claiming {
     asking: Asking,
     phase: tracing::Span,
+    early: Option<Answer>,
 }
 
 impl Claiming {
+    async fn during<T>(&mut self, setup: impl Future<Output = T>) -> Result<T, ()> {
+        if self.asking.waiting.is_none() {
+            return Ok(setup.await);
+        }
+        tokio::pin!(setup);
+        tokio::select! {
+            biased;
+            answer = self.answer() => match answer {
+                Some(Answer::Refused(..)) => Err(()),
+                answer => {
+                    self.early = answer;
+                    Ok(setup.await)
+                }
+            },
+            done = &mut setup => Ok(done),
+        }
+    }
+
     async fn answer(&mut self) -> Option<Answer> {
+        if let Some(answer) = self.early.take() {
+            return Some(answer);
+        }
         let answer = self.asking.answer().await;
         if matches!(answer, Some(Answer::Claimed(_))) {
             telemetry::reached(&self.phase);
@@ -904,13 +960,34 @@ impl Drop for Asking {
     }
 }
 
+#[derive(Clone)]
+struct RestoreFailure {
+    report: Option<TurnFailureReason>,
+    detail: String,
+}
+
+impl From<GaveUp> for RestoreFailure {
+    fn from(gave: GaveUp) -> Self {
+        Self::from(gave.to_string())
+    }
+}
+
+impl From<String> for RestoreFailure {
+    fn from(detail: String) -> Self {
+        Self {
+            report: Some(TurnFailureReason::SnapshotUnreadable),
+            detail,
+        }
+    }
+}
+
 type Restored = (PathBuf, Base, u64, Charge);
 
 struct Runner<V: Vmm, S: Store> {
     vmm: Arc<V>,
     store: Arc<S>,
     settings: Settings,
-    out: UnboundedSender<Outgoing>,
+    out: UnboundedSender<ChannelHostMessage>,
     answers: Answers,
     fetching: Arc<Mutex<()>>,
     layers: LayerCache,
@@ -1006,15 +1083,24 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             },
             None,
         );
-        Claiming { asking, phase }
+        Claiming {
+            asking,
+            phase,
+            early: None,
+        }
     }
 
     async fn warm_turn(&self, mut live: LiveBox<V::Machine>, turn: &BoxTurn) -> Outcome<V::Machine> {
         live.box_retention = turn.box_retention.clone();
         live.idle = Duration::from_secs(u64::from(turn.idle_seconds.get()));
-        let claiming = self.claim(turn);
-        let Some(files) = self.files(turn).await else {
-            return Outcome::Kept(live);
+        let mut claiming = self.claim(turn);
+        let files = match claiming.during(self.files(turn)).await {
+            Ok(Some(files)) => files,
+            Ok(None) => return Outcome::Kept(live),
+            Err(()) => {
+                self.cancels.forget(&turn.turn_id);
+                return Outcome::Kept(live);
+            }
         };
         let seconds = self.settings.budgets.boot.as_secs();
         let failed = match self.standing.put(&live, Some(&turn.turn_id)) {
@@ -1022,18 +1108,23 @@ impl<V: Vmm, S: Store> Runner<V, S> {
                 "recording the box of session {} for a supervisor restart failed: {error}",
                 *turn.session_id
             ),
-            Ok(()) => match timeout(
-                self.settings.budgets.boot,
-                telemetry::timed(Phase::Boot, live.machine.resume(), Result::is_ok),
-            )
-            .await
+            Ok(()) => match claiming
+                .during(timeout(
+                    self.settings.budgets.boot,
+                    telemetry::timed(Phase::Boot, live.machine.resume(), Result::is_ok),
+                ))
+                .await
             {
-                Ok(Ok(())) => return self.run_turn(live, turn, files, claiming).await,
-                Ok(Err(error)) => format!(
+                Err(()) => {
+                    self.cancels.forget(&turn.turn_id);
+                    return self.pause(live).await;
+                }
+                Ok(Ok(Ok(()))) => return self.run_turn(live, turn, files, claiming).await,
+                Ok(Ok(Err(error))) => format!(
                     "resuming the paused box of session {} failed: {error}",
                     *turn.session_id
                 ),
-                Err(_) => format!(
+                Ok(Err(_)) => format!(
                     "the paused box of session {} did not resume within {seconds} s; send the turn again",
                     *turn.session_id
                 ),
@@ -1049,47 +1140,60 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         Outcome::Gone(tap, stopped)
     }
 
-    async fn cold_turn(&self, tap: Tap, turn: &BoxTurn) -> Outcome<V::Machine> {
-        let claiming = self.claim(turn);
-        let Some(files) = self.files(turn).await else {
-            return Outcome::Gone(tap, Ok(()));
-        };
+    async fn restore_for_turn(&self, turn: &BoxTurn, tap: &Tap) -> Result<Option<Restored>, RestoreFailure> {
         let restoring = (!turn.snapshots.is_empty())
             .then(|| expired(&turn.credential, "before its snapshot was restored"))
             .flatten();
         if let Some(detail) = restoring {
-            turn_failed(
-                &self.out,
-                &turn.turn_id,
-                TurnFailureReason::DispatchCredentialExpired,
+            return Err(RestoreFailure {
+                report: Some(TurnFailureReason::DispatchCredentialExpired),
                 detail,
-            );
-            return Outcome::Gone(tap, Ok(()));
+            });
         }
-        let restored = match timeout_at(instant_at(turn.credential.expires_at), self.restore(turn, &tap)).await {
-            Ok(Ok(restored)) => restored,
-            Ok(Err((reason, detail))) => {
-                turn_failed(&self.out, &turn.turn_id, reason, detail);
-                return Outcome::Gone(tap, Ok(()));
-            }
-            Err(_) => {
-                turn_failed(
-                    &self.out,
-                    &turn.turn_id,
-                    TurnFailureReason::DispatchCredentialExpired,
-                    credential_expired(&turn.credential, "while its snapshot was restored"),
-                );
+        timeout_at(instant_at(turn.credential.expires_at), self.restore(turn, tap))
+            .await
+            .map_err(|_| RestoreFailure {
+                report: Some(TurnFailureReason::DispatchCredentialExpired),
+                detail: credential_expired(&turn.credential, "while its snapshot was restored"),
+            })?
+    }
+
+    async fn cold_turn(&self, tap: Tap, turn: &BoxTurn) -> Outcome<V::Machine> {
+        let mut claiming = self.claim(turn);
+        let files = match claiming.during(self.files(turn)).await {
+            Ok(Some(files)) => files,
+            Ok(None) => return Outcome::Gone(tap, Ok(())),
+            Err(()) => {
+                self.cancels.forget(&turn.turn_id);
                 return Outcome::Gone(tap, Ok(()));
             }
         };
-        let (image, hold) = match self.image(turn).await {
-            Ok(booted) => booted,
-            Err(refusal) => {
+        let restored = match claiming.during(self.restore_for_turn(turn, &tap)).await {
+            Ok(Ok(restored)) => restored,
+            Ok(Err(RestoreFailure {
+                report: Some(reason),
+                detail,
+            })) => {
+                turn_failed(&self.out, &turn.turn_id, reason, detail);
+                return Outcome::Gone(tap, Ok(()));
+            }
+            Ok(Err(RestoreFailure { report: None, .. })) | Err(()) => {
+                self.cancels.forget(&turn.turn_id);
+                return Outcome::Gone(tap, Ok(()));
+            }
+        };
+        let (image, hold) = match claiming.during(self.image(turn)).await {
+            Ok(Ok(booted)) => booted,
+            Ok(Err(refusal)) => {
                 let detail = match restored.as_ref().map(|(path, _, _, _)| remove_file(path)) {
                     Some(Err(error)) => format!("{}; then {error}", refusal.detail),
                     _ => refusal.detail,
                 };
                 turn_failed(&self.out, &turn.turn_id, refusal.reason, detail);
+                return Outcome::Gone(tap, Ok(()));
+            }
+            Err(()) => {
+                self.cancels.forget(&turn.turn_id);
                 return Outcome::Gone(tap, Ok(()));
             }
         };
@@ -1112,9 +1216,21 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         let entries = base.manifest.len() as u64;
         let budget = restore_budget(self.settings.budgets.boot, archived, entries);
         let booting = telemetry::timed(Phase::Boot, machine.start(&image, restore.as_deref()), Result::is_ok);
-        let started = timeout(budget, booting).await;
+        let started = claiming.during(timeout(budget, booting)).await;
         let cleaned = restore.as_deref().map_or(Ok(()), remove_file);
         drop(charge);
+        let Ok(started) = started else {
+            let stopped = end_box(
+                machine,
+                tap.index(),
+                &turn.session_id,
+                &turn.box_id,
+                BoxEnd::ClaimRefused,
+            )
+            .await;
+            self.cancels.forget(&turn.turn_id);
+            return Outcome::Gone(tap, stopped.and(cleaned));
+        };
         let failed = match (started, cleaned) {
             (Ok(Ok((guest, hello))), Ok(())) => match mismatch(&hello, &image) {
                 None => {
@@ -1166,12 +1282,8 @@ impl<V: Vmm, S: Store> Runner<V, S> {
     }
 
     fn send(&self, key: Key, message: impl Into<ChannelHostMessage>, deadline: Option<Instant>) -> Asking {
-        self.send_outgoing(key, Outgoing::Message(message.into()), deadline)
-    }
-
-    fn send_outgoing(&self, key: Key, outgoing: Outgoing, deadline: Option<Instant>) -> Asking {
         let Waiting { key, answer } = self.answers.expect(key);
-        send_out(&self.out, outgoing);
+        send_out(&self.out, message.into());
         Asking {
             answers: self.answers.clone(),
             key,
@@ -1181,12 +1293,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
     }
 
     async fn ask(&self, key: Key, message: impl Into<ChannelHostMessage>, deadline: Instant) -> Result<Answer, String> {
-        self.ask_outgoing(key, Outgoing::Message(message.into()), deadline)
-            .await
-    }
-
-    async fn ask_outgoing(&self, key: Key, outgoing: Outgoing, deadline: Instant) -> Result<Answer, String> {
-        let mut asking = self.send_outgoing(key, outgoing, Some(deadline));
+        let mut asking = self.send(key, message, Some(deadline));
         asking.answer().await.ok_or_else(|| {
             format!(
                 "the control plane did not answer {} before its URLs would expire; check the channel to the control plane",
@@ -1196,26 +1303,16 @@ impl<V: Vmm, S: Store> Runner<V, S> {
     }
 
     async fn held(&self, snapshot_id: &EntityId, digests: &[String], deadline: Instant) -> Result<Places, String> {
+        let checks: Vec<_> = digests
+            .chunks(DIGESTS_PER_CHECK)
+            .enumerate()
+            .map(|(index, digests)| self.check(snapshot_id, index, digests, deadline))
+            .collect();
+        let checks = futures_util::stream::iter(checks).buffered(CHECKS_IN_FLIGHT);
+        tokio::pin!(checks);
         let mut held = Places::new();
-        for (index, part) in digests.chunks(DIGESTS_PER_PART).enumerate() {
-            let key = Key {
-                ask: Ask::SnapshotChunks,
-                id: snapshot_id.clone(),
-                part: part_number(index)?,
-            };
-            let message = ChannelSnapshotChunks {
-                digests: part
-                    .iter()
-                    .map(|digest| sha256_digest(digest))
-                    .collect::<Result<_, _>>()?,
-                part: key.part,
-                snapshot_id: snapshot_id.clone(),
-                type_: ChannelSnapshotChunksType::SnapshotChunks,
-            };
-            let Answer::ChunksHeld(answer) = self.ask(key.clone(), message, deadline).await? else {
-                return Err(unexpected(&key));
-            };
-            for placement in &answer.held {
+        while let Some(Some(placements)) = checks.try_next().await? {
+            for placement in &placements {
                 let place = Place::from_wire(placement)?;
                 held.insert(place.digest.clone(), place);
             }
@@ -1223,21 +1320,44 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         Ok(held)
     }
 
+    async fn check(
+        &self,
+        snapshot_id: &EntityId,
+        index: usize,
+        digests: &[String],
+        deadline: Instant,
+    ) -> Result<Option<Vec<ChannelChunkPlacement>>, String> {
+        let key = Key {
+            ask: Ask::SnapshotChunkCheck,
+            id: snapshot_id.clone(),
+            part: part_number(index)?,
+        };
+        let message = ChannelSnapshotChunkCheck {
+            check: key.part,
+            digests: digests
+                .iter()
+                .map(|digest| sha256_digest(digest))
+                .collect::<Result<_, _>>()?,
+            snapshot_id: snapshot_id.clone(),
+            type_: ChannelSnapshotChunkCheckType::SnapshotChunkCheck,
+        };
+        match self.ask(key.clone(), message, deadline).await? {
+            Answer::ChunkCheckHeld(answer) => Ok(Some(answer.held)),
+            Answer::Refused(..) => Ok(None),
+            _ => Err(unexpected(&key)),
+        }
+    }
+
     async fn pack_uploads(
         &self,
         snapshot_id: &EntityId,
         packs: &[PackFile],
         reused: &[String],
-        protocol: u16,
         deadline: Instant,
     ) -> Result<BTreeMap<String, String>, String> {
         let sizes: BTreeMap<&str, u64> = packs.iter().map(|pack| (pack.digest.as_str(), pack.size)).collect();
         let placed: Vec<&Place> = packs.iter().flat_map(|pack| pack.chunks.iter()).collect();
-        let parts = if protocol < PACK_REUSE {
-            placed.chunks(DIGESTS_PER_PART).map(|part| (part, &[][..])).collect()
-        } else {
-            pack_parts(&placed, reused, DIGESTS_PER_PART)
-        };
+        let parts = pack_parts(&placed, reused, DIGESTS_PER_PART);
         let mut urls = BTreeMap::new();
         for (index, (part, reused)) in parts.into_iter().enumerate() {
             let key = Key {
@@ -1270,8 +1390,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
                 snapshot_id: snapshot_id.clone(),
                 type_: ChannelSnapshotPacksType::SnapshotPacks,
             };
-            let outgoing = Outgoing::Snapshot(message.into(), protocol);
-            let Answer::PackUploads(answer) = self.ask_outgoing(key.clone(), outgoing, deadline).await? else {
+            let Answer::PackUploads(answer) = self.ask(key.clone(), message, deadline).await? else {
                 return Err(unexpected(&key));
             };
             urls.extend(
@@ -1291,7 +1410,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         cache: &Arc<ChunkCache>,
         dir: &Path,
         deadline: Instant,
-    ) -> Result<(), String> {
+    ) -> Result<(), RestoreFailure> {
         let parts = restore_parts(wanted, DIGESTS_PER_PART);
         let (jobs, queue) = unbounded_channel::<(Arc<PartUrls>, Fetch)>();
         let asking = async move {
@@ -1316,18 +1435,19 @@ impl<V: Vmm, S: Store> Runner<V, S> {
                 let urls = Arc::new(PartUrls {
                     key,
                     message,
-                    urls: Mutex::new((0, pack_urls(answer))),
+                    initial: pack_urls(answer),
+                    fresh: OnceCell::new(),
                 });
                 for fetch in fetches(&part, &sizes)? {
                     jobs.send((Arc::clone(&urls), fetch))
                         .map_err(|_| "the pack downloads stopped".to_string())?;
                 }
             }
-            Ok::<(), String>(())
+            Ok::<(), RestoreFailure>(())
         };
         let runner = self.clone();
         let downloading = futures_util::stream::unfold(queue, |mut queue| async move {
-            queue.recv().await.map(|job| (Ok::<_, String>(job), queue))
+            queue.recv().await.map(|job| (Ok::<_, RestoreFailure>(job), queue))
         })
         .try_for_each_concurrent(TRANSFERS, move |(urls, fetch)| {
             let runner = runner.clone();
@@ -1343,26 +1463,24 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         key: &Key,
         message: ChannelRestoreChunks,
         deadline: Instant,
-    ) -> Result<ChannelRestoreDownloads, String> {
-        let Answer::Downloads(answer) = self.ask(key.clone(), message, deadline).await? else {
-            return Err(unexpected(key));
-        };
-        Ok(answer)
+    ) -> Result<ChannelRestoreDownloads, RestoreFailure> {
+        match self.ask(key.clone(), message, deadline).await? {
+            Answer::Downloads(answer) => Ok(answer),
+            Answer::Refused(_, detail) => Err(RestoreFailure { report: None, detail }),
+            _ => Err(RestoreFailure::from(unexpected(key))),
+        }
     }
 
-    async fn refresh(
-        &self,
-        urls: &PartUrls,
-        seen: u32,
-        pack: &str,
-        deadline: Instant,
-    ) -> Result<(u32, String), String> {
-        let mut held = urls.urls.lock().await;
-        if held.0 == seen {
-            let answer = self.restore_urls(&urls.key, urls.message.clone(), deadline).await?;
-            *held = (seen + 1, pack_urls(answer));
-        }
-        url_of(&held, pack)
+    async fn renewed(&self, urls: &PartUrls, pack: &str, deadline: Instant) -> Result<String, RestoreFailure> {
+        let fresh = urls
+            .fresh
+            .get_or_init(|| async {
+                self.restore_urls(&urls.key, urls.message.clone(), deadline)
+                    .await
+                    .map(pack_urls)
+            })
+            .await;
+        Ok(url_of(fresh.as_ref().map_err(Clone::clone)?, pack)?)
     }
 
     async fn download_pack(
@@ -1372,36 +1490,33 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         cache: Arc<ChunkCache>,
         dir: PathBuf,
         deadline: Instant,
-    ) -> Result<(), String> {
+    ) -> Result<(), RestoreFailure> {
         let named = fetch
             .chunks
             .first()
             .map_or(fetch.pack.as_str(), |place| place.digest.as_str());
         let staged = dir.join(format!("pack-{named}.part"));
-        let (mut generation, mut url) = url_of(&*urls.urls.lock().await, &fetch.pack)?;
-        let mut attempt = 1;
-        loop {
-            let fetched = match fetch.span {
-                Span::Whole => self.store.download(&url, &staged).await,
-                Span::Range { first, last } => self.store.download_range(&url, &staged, first, last).await,
+        let attempts = {
+            let renewal = self.renewed(&urls, &fetch.pack, deadline);
+            let (url, renewal) = match urls.fresh.get() {
+                None => (url_of(&urls.initial, &fetch.pack)?, Some(renewal)),
+                Some(fresh) => (url_of(fresh.as_ref().map_err(Clone::clone)?, &fetch.pack)?, None),
             };
-            let stale = match fetched {
-                Ok(()) => break,
-                Err(DownloadError::Refused(error)) => {
-                    return Err(format!("pack {} is unreadable: {error}", fetch.pack))
-                }
-                Err(error) if attempt >= DOWNLOAD_ATTEMPTS => {
-                    return Err(format!("pack {} is unreadable: {error}", fetch.pack))
-                }
-                Err(DownloadError::Expired(_)) => true,
-                Err(DownloadError::Transient(_)) => attempt % ATTEMPTS_PER_URL == 0,
-            };
-            wait(attempt).await;
-            if stale {
-                (generation, url) = self.refresh(&urls, generation, &fetch.pack, deadline).await?;
-            }
-            attempt += 1;
-        }
+            transfer(
+                url,
+                |url| {
+                    let (fetch, staged) = (&fetch, &staged);
+                    async move {
+                        match fetch.span {
+                            Span::Whole => self.store.download(&url, staged).await,
+                            Span::Range { first, last } => self.store.download_range(&url, staged, first, last).await,
+                        }
+                    }
+                },
+                renewal,
+            )
+            .await?
+        };
         tokio::task::spawn_blocking(move || -> Result<(), String> {
             let bytes = std::fs::read(&staged).map_err(|error| format!("reading {}: {error}", staged.display()))?;
             remove_file(&staged)?;
@@ -1409,17 +1524,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         })
         .await
         .map_err(|error| format!("unpacking a pack stopped: {error}"))?
-    }
-
-    async fn download_root(&self, url: &str, file: &Path) -> Result<(), DownloadError> {
-        let mut attempt = 1;
-        loop {
-            match self.store.download(url, file).await {
-                Err(DownloadError::Transient(_)) if attempt < DOWNLOAD_ATTEMPTS => wait(attempt).await,
-                done => return done,
-            }
-            attempt += 1;
-        }
+        .map_err(|error| RestoreFailure::from(counted(error, attempts)))
     }
 
     async fn fetch_within(
@@ -1430,33 +1535,39 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         dir: &Path,
         named: &str,
         expires: DateTime<FixedOffset>,
-    ) -> Result<(), String> {
+    ) -> Result<(), RestoreFailure> {
         if wanted.is_empty() {
             return Ok(());
         }
         let deadline = instant_at(expires);
         match timeout_at(deadline, self.fetch(&turn.turn_id, wanted, cache, dir, deadline)).await {
             Ok(Ok(())) => Ok(()),
-            Ok(Err(error)) => Err(format!(
-                "restoring {named}: {error}; offer the turn again for fresh download URLs, or start a new session when the snapshot is damaged"
-            )),
-            Err(_) => Err(format!(
+            Ok(Err(error)) if error.report.is_none() => Err(error),
+            Ok(Err(error)) => Err(RestoreFailure::from(format!(
+                "restoring {named}: {}; offer the turn again for fresh download URLs, or start a new session when the snapshot is damaged",
+                error.detail
+            ))),
+            Err(_) => Err(RestoreFailure::from(format!(
                 "the packs of {named} did not download before their URLs expired at {}; check the host's bandwidth to object storage and offer the turn again",
                 expires.to_rfc3339()
-            )),
+            ))),
         }
     }
 
-    async fn restore(&self, turn: &BoxTurn, tap: &Tap) -> Result<Option<Restored>, (TurnFailureReason, String)> {
+    async fn restore(&self, turn: &BoxTurn, tap: &Tap) -> Result<Option<Restored>, RestoreFailure> {
         telemetry::timed(Phase::Restore, self.restore_snapshot(turn, tap), |restored| {
             matches!(restored, Ok(Some(_)))
         })
         .await
-        .map_err(|(reason, detail)| match self.host_disk_full() {
-            Some(full) if reason == TurnFailureReason::SnapshotUnreadable => {
-                (TurnFailureReason::BoxDiskFull, format!("{full}; {detail}"))
+        .map_err(|mut failure| {
+            if failure.report != Some(TurnFailureReason::SnapshotUnreadable) {
+                return failure;
             }
-            _ => (reason, detail),
+            if let Some(full) = self.host_disk_full() {
+                failure.report = Some(TurnFailureReason::BoxDiskFull);
+                failure.detail = format!("{full}; {}", failure.detail);
+            }
+            failure
         })
     }
 
@@ -1471,8 +1582,13 @@ impl<V: Vmm, S: Store> Runner<V, S> {
 
     async fn restore_root(&self, snapshot: &ChannelSnapshotDownload, file: &Path, named: &str) -> Result<(), String> {
         let expires = snapshot.download_expires_at;
-        match timeout_at(instant_at(expires), self.download_root(&snapshot.download_url, file)).await {
-            Ok(Ok(())) => Ok(()),
+        let download = transfer::<GaveUp, _, Unrenewable>(
+            snapshot.download_url.to_string(),
+            |url| async move { self.store.download(&url, file).await },
+            None,
+        );
+        match timeout_at(instant_at(expires), download).await {
+            Ok(Ok(_)) => Ok(()),
             Ok(Err(error)) => {
                 Err(format!(
                     "{named} is unreadable: {error}; offer the turn again for fresh download URLs"
@@ -1487,17 +1603,15 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         }
     }
 
-    fn charge_restore(&self, named: &str, bytes: u64, tap: &Tap) -> Result<Charge, (TurnFailureReason, String)> {
+    fn charge_restore(&self, named: &str, bytes: u64, tap: &Tap) -> Result<Charge, RestoreFailure> {
         let charge_mib = restore_charge_mib(bytes, tap.disk_mib());
         self.vmm
             .disk(&[])
             .map_err(|error| format!("reading the host's free disk failed: {error}"))
             .and_then(|disk| disk.stages(self.reserves.mib(), self.staging.mib(), charge_mib))
-            .map_err(|detail| {
-                (
-                    TurnFailureReason::BoxDiskFull,
-                    format!("restoring {named} of {bytes} bytes: {detail}"),
-                )
+            .map_err(|detail| RestoreFailure {
+                report: Some(TurnFailureReason::BoxDiskFull),
+                detail: format!("restoring {named} of {bytes} bytes: {detail}"),
             })?;
         Ok(self.staging.charge(charge_mib))
     }
@@ -1511,12 +1625,8 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         })
     }
 
-    async fn restore_snapshot(
-        &self,
-        turn: &BoxTurn,
-        tap: &Tap,
-    ) -> Result<Option<Restored>, (TurnFailureReason, String)> {
-        let unreadable = |detail: String| (TurnFailureReason::SnapshotUnreadable, detail);
+    async fn restore_snapshot(&self, turn: &BoxTurn, tap: &Tap) -> Result<Option<Restored>, RestoreFailure> {
+        let unreadable = RestoreFailure::from;
         let Some(snapshot) = turn.snapshots.last() else {
             return Ok(None);
         };
@@ -1549,54 +1659,64 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         .map_err(|error| unreadable(format!("reading the root of {named} stopped: {error}")))?;
         remove_file(&file).map_err(unreadable)?;
         let (root, wanted) = read.map_err(damaged)?;
-        self.fetch_within(turn, wanted, &cache, &dir, &named, expires)
-            .await
-            .map_err(unreadable)?;
+        self.fetch_within(turn, wanted, &cache, &dir, &named, expires).await?;
         let reading = Arc::clone(&cache);
         let manifest_places = root.clone();
-        let read = tokio::task::spawn_blocking(move || -> Result<(Manifest, Vec<Place>), String> {
-            let manifest = decode(&assemble(&manifest_places, &reading)?)?;
-            let wanted = lacking(manifest.values().flat_map(|stored| stored.chunks.iter()), &reading)?;
-            Ok((manifest, wanted))
+        let read = tokio::task::spawn_blocking(move || -> Result<(Layout, Vec<Place>), String> {
+            let layout = decode_layout(&assemble(&manifest_places, &reading)?)?;
+            let wanted = match &layout {
+                Layout::Files(manifest) => {
+                    lacking(manifest.values().flat_map(|stored| stored.chunks.iter()), &reading)?
+                }
+                Layout::Stream(chunks) => lacking(chunks, &reading)?,
+            };
+            Ok((layout, wanted))
         })
         .await
         .map_err(|error| unreadable(format!("reading the manifest of {named} stopped: {error}")))?;
-        let (manifest, wanted) = read.map_err(damaged)?;
+        let (layout, wanted) = read.map_err(damaged)?;
         let overlay = u64::from(tap.disk_mib().get()) * 1024 * 1024;
-        let (bytes, entries) = restore_size(&named, &manifest, overlay).map_err(unreadable)?;
+        let (bytes, entries) = restore_size(&named, &layout, overlay).map_err(unreadable)?;
         let charge = self.charge_restore(&named, bytes, tap)?;
-        self.fetch_within(turn, wanted, &cache, &dir, &named, expires)
-            .await
-            .map_err(unreadable)?;
+        self.fetch_within(turn, wanted, &cache, &dir, &named, expires).await?;
         let target = dir.join("restore.tar");
         let output = target.clone();
         let chunks = dir.join(CHUNKS);
         let cancel = CancelOnDrop(Arc::new(AtomicBool::new(false)));
         let cancelled = Arc::clone(&cancel.0);
-        let rebuild =
-            tokio::task::spawn_blocking(move || rebuild_archive(manifest, &cache, &output, &chunks, &cancelled));
+
         let budget = restore_budget(self.settings.budgets.boot, bytes, entries);
         let seconds = budget.as_secs();
-        let outcome = timeout(budget, rebuild).await;
+        let outcome = timeout(budget, async {
+            tokio::fs::File::create(&target)
+                .await
+                .map_err(|error| format!("creating {}: {error}", target.display()))?;
+            tokio::task::spawn_blocking(move || rebuild_archive(layout, &cache, &output, &cancelled))
+                .await
+                .map_err(|error| format!("reassembling the files of {named} stopped: {error}"))?
+        })
+        .await;
         if outcome.is_err() {
             cancel.0.store(true, Ordering::Relaxed);
             remove_file(&target).map_err(unreadable)?;
         }
         match outcome {
-            Ok(Ok(Ok((manifest, archived)))) => Ok(Some((
-                target,
-                Base {
-                    manifest,
-                    root,
-                    births: Births::new(),
-                },
-                archived,
-                charge,
-            ))),
-            Ok(Ok(Err(error))) => Err(unreadable(format!(
+            Ok(Ok((manifest, archived))) => {
+                remove_dir(&chunks).map_err(unreadable)?;
+                Ok(Some((
+                    target,
+                    Base {
+                        manifest,
+                        root,
+                        births: Births::new(),
+                    },
+                    archived,
+                    charge,
+                )))
+            }
+            Ok(Err(error)) => Err(unreadable(format!(
                 "reassembling the files of {named} failed: {error}; the stored snapshot is damaged, so start a new session"
             ))),
-            Ok(Err(error)) => Err(unreadable(format!("reassembling the files of {named} stopped: {error}"))),
             Err(_) => Err(unreadable(format!(
                 "reassembling the files of {named} took longer than {seconds} s for {bytes} bytes in {entries} entries; send the turn again"
             ))),
@@ -1699,6 +1819,10 @@ impl<V: Vmm, S: Store> Runner<V, S> {
                     "tumpel-supervisor: the control plane withdrew turn {} before its harness started; the box stays warm and ran nothing",
                     *turn.turn_id
                 );
+                return self.pause(live).await;
+            }
+            Some(Answer::Refused(..)) => {
+                self.cancels.forget(&turn.turn_id);
                 return self.pause(live).await;
             }
             Some(_) => Followed::Ended(Err(Failure::turn(
@@ -1857,6 +1981,27 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         }
     }
 
+    fn line(&self, state: &mut Follow, protocol: &GuestHarnessProtocol, output: GuestTurnLine) -> Result<(), Failure> {
+        state.seen_line = true;
+        state.error = state.error.take().or_else(|| error_result(protocol, &output.text));
+        let Some(first_line_seq) = u64::try_from(output.line_seq.0).ok().and_then(NonZeroU64::new) else {
+            return Err(Failure::turn(
+                TurnFailureReason::HarnessExited,
+                format!("the guest sent line {}; line numbers start at 1", output.line_seq.0),
+            ));
+        };
+        emit(
+            &self.out,
+            ChannelTurnLines {
+                first_line_seq,
+                lines: vec![output.text],
+                turn_id: output.turn_id,
+                type_: ChannelTurnLinesType::TurnLines,
+            },
+        );
+        Ok(())
+    }
+
     async fn follow(
         &self,
         live: &mut LiveBox<V::Machine>,
@@ -1874,7 +2019,12 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             let received = tokio::select! {
                 biased;
                 () = self.cancels.cancelled(turn_id), if !cancelling => None,
-                Ok(_) = parking.wait_for(|parking| *parking) => return Followed::Parked(state.park()),
+                Ok(_) = parking.wait_for(|parking| *parking), if live.guest.between_frames() => {
+                    if live.guest.between_frames() {
+                        return Followed::Parked(state.park());
+                    }
+                    continue;
+                }
                 _ = disk_check.tick() => match self.disk_failure() {
                     Some(failure) => return Followed::Ended(Err(failure)),
                     None => continue,
@@ -1917,26 +2067,12 @@ impl<V: Vmm, S: Store> Runner<V, S> {
                     );
                 }
                 Ok(GuestMessage::TurnLine(output)) if output.turn_id == *turn_id => {
-                    state.seen_line = true;
                     if let Some(phase) = first_output.take() {
                         telemetry::reached(&phase);
                     }
-                    state.error = state.error.or_else(|| error_result(&protocol, &output.text));
-                    let Some(first_line_seq) = u64::try_from(output.line_seq.0).ok().and_then(NonZeroU64::new) else {
-                        return Followed::Ended(Err(Failure::turn(
-                            TurnFailureReason::HarnessExited,
-                            format!("the guest sent line {}; line numbers start at 1", output.line_seq.0),
-                        )));
-                    };
-                    emit(
-                        &self.out,
-                        ChannelTurnLines {
-                            first_line_seq,
-                            lines: vec![output.text],
-                            turn_id: output.turn_id,
-                            type_: ChannelTurnLinesType::TurnLines,
-                        },
-                    );
+                    if let Err(failure) = self.line(&mut state, &protocol, output) {
+                        return Followed::Ended(Err(failure));
+                    }
                 }
                 Ok(GuestMessage::TurnEnd(end)) if end.turn_id == *turn_id => {
                     live.credential_file = end.credential_file.as_deref().cloned();
@@ -1962,14 +2098,9 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         }
     }
 
-    async fn snapshot(
-        &self,
-        mut live: LiveBox<V::Machine>,
-        order: &SnapshotOrder,
-        protocol: u16,
-    ) -> Outcome<V::Machine> {
+    async fn snapshot(&self, mut live: LiveBox<V::Machine>, order: &SnapshotOrder) -> Outcome<V::Machine> {
         let drive = live.machine.drive();
-        let stored = self.store_snapshot(drive, &live.base, order, protocol).await;
+        let stored = self.store_snapshot(drive, &live.base, order).await;
         self.cancels.forget(&order.snapshot_id);
         let outgoing = match stored {
             Ok(None) => return Outcome::Kept(live),
@@ -1981,7 +2112,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
                     type_: ChannelSnapshotDoneType::SnapshotDone,
                     uploaded_bytes,
                 };
-                Outgoing::Snapshot(done.into(), protocol)
+                done.into()
             }
             Err((reason, detail)) => {
                 let failed = ChannelSnapshotFailed {
@@ -1991,18 +2122,12 @@ impl<V: Vmm, S: Store> Runner<V, S> {
                     snapshot_id: order.snapshot_id.clone(),
                     type_: ChannelSnapshotFailedType::SnapshotFailed,
                 };
-                Outgoing::Message(failed.into())
+                failed.into()
             }
         };
-        let (Outgoing::Snapshot(message, _) | Outgoing::Message(message)) = &outgoing;
-        telemetry::ended(message);
-        let done = matches!(message, ChannelHostMessage::SnapshotDone(_));
+        telemetry::ended(&outgoing);
         send_out(&self.out, outgoing);
-        if done {
-            Outcome::SnapshotDone(live)
-        } else {
-            Outcome::Kept(live)
-        }
+        Outcome::Kept(live)
     }
 
     async fn store_snapshot(
@@ -2010,7 +2135,6 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         drive: PathBuf,
         base: &Arc<Base>,
         order: &SnapshotOrder,
-        protocol: u16,
     ) -> Result<Option<(i64, i32, Base)>, (ChannelSnapshotFailureReason, String)> {
         let unreadable = |detail: String| (ChannelSnapshotFailureReason::UpperDirectoryUnreadable, detail);
         let dir = self
@@ -2022,7 +2146,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         let staged = tokio::select! {
             biased;
             () = self.cancels.cancelled(&order.snapshot_id) => Ok(None),
-            staged = self.stage_snapshot(drive, base, order, &dir, protocol) => staged.map(Some),
+            staged = self.stage_snapshot(drive, base, order, &dir) => staged.map(Some),
         };
         let stored = staged.map_err(|(reason, detail)| match self.host_disk_full() {
             Some(full) => (reason, format!("{full}; {detail}")),
@@ -2075,7 +2199,6 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         base: &Arc<Base>,
         order: &SnapshotOrder,
         dir: &Path,
-        protocol: u16,
     ) -> Result<(i64, i32, Base), (ChannelSnapshotFailureReason, String)> {
         let unreadable = |detail: String| (ChannelSnapshotFailureReason::UpperDirectoryUnreadable, detail);
         let expired = |detail: String| {
@@ -2097,6 +2220,10 @@ impl<V: Vmm, S: Store> Runner<V, S> {
                 ),
             )
         };
+        let not_stored = |gave: GaveUp| match gave.error {
+            TransferError::Unreadable(_) => unreadable(gave.to_string()),
+            _ => rejected(gave.to_string()),
+        };
         let deadline = instant_at(order.upload_expires_at);
         if deadline <= Instant::now() {
             return Err(expired("the request reached the box too late".to_string()));
@@ -2117,7 +2244,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             Err(_) => return Err(expired("its chunks were still being packed".to_string())),
         };
         let urls = self
-            .pack_uploads(&order.snapshot_id, &staged.packs, &staged.reused, protocol, deadline)
+            .pack_uploads(&order.snapshot_id, &staged.packs, &staged.reused, deadline)
             .await
             .map_err(expired)?;
         let uploads: Vec<(&String, &PackFile)> = staged
@@ -2129,23 +2256,34 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         let sent = timeout_at(
             deadline,
             futures_util::stream::iter(uploads.iter().map(Ok)).try_for_each_concurrent(TRANSFERS, |(url, pack)| {
-                store.upload_checked(url, &pack.path, &pack.digest)
+                let upload = transfer::<GaveUp, _, Unrenewable>(
+                    String::clone(url),
+                    move |url| async move { store.upload_checked(&url, &pack.path, &pack.digest).await },
+                    None,
+                );
+                async move { upload.await.map(|_| ()) }
             }),
         )
         .await;
         match sent {
             Ok(Ok(())) => {}
-            Ok(Err(UploadError::Rejected(detail))) => return Err(rejected(detail)),
-            Ok(Err(UploadError::Unreadable(detail))) => return Err(unreadable(detail)),
+            Ok(Err(gave)) => return Err(not_stored(gave)),
             Err(_) => return Err(expired(format!("{} packs were still uploading", uploads.len()))),
         }
         let root_bytes = std::fs::metadata(&staged.root)
             .map_err(|error| unreadable(format!("sizing {}: {error}", staged.root.display())))?
             .len();
-        match timeout_at(deadline, self.store.upload(&order.upload_url, &staged.root)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(UploadError::Rejected(detail))) => return Err(rejected(detail)),
-            Ok(Err(UploadError::Unreadable(detail))) => return Err(unreadable(detail)),
+        let upload = transfer::<GaveUp, _, Unrenewable>(
+            order.upload_url.clone(),
+            |url| {
+                let root = &staged.root;
+                async move { self.store.upload(&url, root).await }
+            },
+            None,
+        );
+        match timeout_at(deadline, upload).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(gave)) => return Err(not_stored(gave)),
             Err(_) => return Err(expired("the root was still uploading".to_string())),
         }
         let uploaded = uploads.iter().map(|(_, pack)| pack.size).sum::<u64>() + root_bytes;
@@ -2162,7 +2300,8 @@ impl<V: Vmm, S: Store> Runner<V, S> {
 struct PartUrls {
     key: Key,
     message: ChannelRestoreChunks,
-    urls: Mutex<(u32, BTreeMap<String, String>)>,
+    initial: BTreeMap<String, String>,
+    fresh: OnceCell<Result<BTreeMap<String, String>, RestoreFailure>>,
 }
 
 fn pack_urls(answer: ChannelRestoreDownloads) -> BTreeMap<String, String> {
@@ -2173,11 +2312,8 @@ fn pack_urls(answer: ChannelRestoreDownloads) -> BTreeMap<String, String> {
         .collect()
 }
 
-fn url_of(held: &(u32, BTreeMap<String, String>), pack: &str) -> Result<(u32, String), String> {
-    held.1
-        .get(pack)
-        .map(|url| (held.0, url.clone()))
-        .ok_or_else(|| format!("pack {pack} has no URL"))
+fn url_of(urls: &BTreeMap<String, String>, pack: &str) -> Result<String, String> {
+    urls.get(pack).cloned().ok_or_else(|| format!("pack {pack} has no URL"))
 }
 
 fn sha256_digest(digest: &str) -> Result<Sha256Digest, String> {
@@ -2231,20 +2367,18 @@ pub enum Taken {
     Crashed,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum SettleFor {
-    Update,
-    Stop,
+pub struct Abandoned {
+    pub reason: TurnFailureReason,
+    pub cause: String,
 }
-
-pub type HandoverReply = oneshot::Sender<Result<SupervisorHandover, String>>;
 
 pub enum Input {
     Command(Command),
-    HandOver(SettleFor, HandoverReply),
-    Leave(oneshot::Sender<()>),
+    HandOver(oneshot::Sender<SupervisorHandover>),
+    Abandon(oneshot::Sender<()>, Abandoned),
     SnapshotAccepted(EntityId),
     SnapshotFailed(EntityId),
+    SnapshotNotStored(EntityId),
     Welcomed(u16),
 }
 
@@ -2310,9 +2444,10 @@ pub struct Lifecycle<V: Vmm, S: Store> {
     turns: watch::Sender<Vec<EntityId>>,
     holdings: watch::Sender<Held>,
     setups: HashMap<String, UnboundedSender<SetupInput>>,
+    setup_tasks: HashMap<String, JoinHandle<()>>,
     mode: Mode,
     parking: watch::Sender<bool>,
-    handing: Option<(SettleFor, HandoverReply, AbortHandle)>,
+    handing: Option<(oneshot::Sender<SupervisorHandover>, AbortHandle)>,
     session_protocol: Option<u16>,
     adopted: Vec<String>,
 }
@@ -2323,7 +2458,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         store: S,
         settings: Settings,
         pool: TapPool,
-        out: UnboundedSender<Outgoing>,
+        out: UnboundedSender<ChannelHostMessage>,
         standing: PathBuf,
     ) -> Self {
         let (events, finished) = unbounded_channel();
@@ -2365,6 +2500,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             turns: watch::Sender::new(Vec::new()),
             holdings,
             setups: HashMap::new(),
+            setup_tasks: HashMap::new(),
             mode: Mode::TakingTurns,
             parking,
             handing: None,
@@ -2472,10 +2608,11 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             tokio::select! {
                 input = inputs.recv() => match input {
                     Some(Input::Command(command)) => self.command(command).await?,
-                    Some(Input::HandOver(reason, reply)) => self.start_handover(reason, reply),
-                    Some(Input::Leave(reply)) => return self.leave(reply),
+                    Some(Input::HandOver(reply)) => self.start_handover(reply),
+                    Some(Input::Abandon(reply, abandoned)) => self.abandon(reply, abandoned).await,
                     Some(Input::SnapshotAccepted(snapshot_id)) => self.snapshot_accepted(&snapshot_id).await?,
-                    Some(Input::SnapshotFailed(snapshot_id)) => self.snapshot_failed(snapshot_id),
+                    Some(Input::SnapshotFailed(snapshot_id)) => self.snapshot_failed(&snapshot_id)?,
+                    Some(Input::SnapshotNotStored(snapshot_id)) => self.snapshot_not_stored(&snapshot_id)?,
                     Some(Input::Welcomed(protocol)) => self.welcomed(protocol).await?,
                     None => break,
                 },
@@ -2539,11 +2676,11 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         );
     }
 
-    fn start_handover(&mut self, reason: SettleFor, reply: HandoverReply) {
+    fn start_handover(&mut self, reply: oneshot::Sender<SupervisorHandover>) {
         self.mode = Mode::HandingOver;
         self.parking.send_replace(true);
         eprintln!(
-            "tumpel-supervisor: handing {} boxes to the new supervisor binary: waiting up to {} s for turns to park, boots and snapshots to settle, and setups to stop",
+            "tumpel-supervisor: handing {} boxes to the new supervisor binary: this host claims no new turn, parks each running turn at its next guest message, gives back each turn still waiting for its claim and waits for the boots and snapshots in flight, logging every {} s while any runs",
             self.box_count(),
             self.handover_report_interval().as_secs()
         );
@@ -2566,75 +2703,83 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         for inputs in self.setups.values() {
             let _ = inputs.send(SetupInput::Discard);
         }
-        self.handing = Some((reason, reply, self.handover_timer()));
+        self.handing = Some((reply, self.handover_timer()));
     }
 
     fn handover_timer(&self) -> AbortHandle {
         let events = self.events.clone();
-        let deadline = Instant::now() + self.handover_report_interval();
+        let limit = self.handover_report_interval();
         tokio::spawn(async move {
-            tokio::time::sleep_until(deadline).await;
-            drop(events.send(Event::HandoverExpired));
+            tokio::time::sleep(limit).await;
+            let _ = events.send(Event::HandoverExpired);
         })
         .abort_handle()
     }
 
     fn settle_handover(&mut self) -> Result<(), String> {
-        if self.handing.is_none() || !self.setups.is_empty() || self.slots.values().any(Slot::settling) {
+        if self.handing.is_none() || !self.setups.is_empty() || self.slots.values().any(|slot| slot.busy) {
             return Ok(());
         }
         self.finish_handover()
     }
 
     async fn handover_expired(&mut self) -> Result<(), String> {
-        let Some((reason, reply, _)) = self.handing.take() else {
+        if self.handing.is_none() {
             return Ok(());
-        };
-        let busy = self.slots.values().filter(|slot| slot.settling()).count();
-        let error = format!(
-            "HandoverTimedOut: {busy} boxes and {} setups did not settle within {} s",
-            self.setups.len(),
+        }
+        let setups: Vec<(String, JoinHandle<()>)> = self.setup_tasks.drain().collect();
+        for (claude_setup_id, task) in setups {
+            task.abort();
+            let _ = task.await;
+            self.setups.remove(&claude_setup_id);
+            self.free_disk(&claude_setup_id)?;
+        }
+        let busy = self.slots.values().filter(|slot| slot.busy).count();
+        if busy == 0 {
+            return self.finish_handover();
+        }
+        eprintln!(
+            "tumpel-supervisor: HandoverTimedOut: {busy} boxes are still booting or snapshotting {} s into the handover; this supervisor keeps them running and hands every box over once each reaches a point it can be handed over",
             self.handover_report_interval().as_secs()
         );
-        if reason == SettleFor::Update {
-            self.mode = Mode::TakingTurns;
-            self.parking.send_replace(false);
-            let sessions: Vec<_> = self.slots.keys().cloned().collect();
-            for session in sessions {
-                self.resume(session.clone());
-                self.drain(session).await?;
-            }
+        let timer = self.handover_timer();
+        if let Some((_, waiting)) = self.handing.as_mut() {
+            *waiting = timer;
         }
-        drop(reply.send(Err(error)));
         Ok(())
     }
 
-    fn leave(&self, reply: oneshot::Sender<()>) -> Result<(), String> {
-        let recorded = self
-            .runner
-            .standing
-            .boxes
-            .lock()
-            .map_err(|_| "the record of running boxes was poisoned by a panic".to_string())?;
-        for (running, _) in self.slots.values().filter_map(|slot| slot.task.as_ref()) {
-            let Running::Turn(turn_id, box_id) = running else {
+    async fn abandon(&mut self, reply: oneshot::Sender<()>, abandoned: Abandoned) {
+        let sessions: Vec<String> = self.slots.keys().cloned().collect();
+        for session in sessions {
+            let Some(slot) = self.slots.get_mut(&session) else {
                 continue;
             };
-            if self.runner.answers.claimed(turn_id)
-                && !recorded.values().any(|box_| {
-                    &box_.box_id == box_id
-                        && matches!(&box_.state, SupervisorHandoverBoxState::Turn(turn) if &turn.turn_id == turn_id)
-                })
-            {
-                let detail =
-                    format!("the supervisor stopped before recording the box for turn {turn_id}. Send the turn again");
-                turn_failed(&self.runner.out, turn_id, TurnFailureReason::HarnessExited, detail);
+            let turn_id = match (slot.task.take(), slot.parked.take()) {
+                (Some((running, task)), _) => {
+                    task.abort();
+                    let _ = task.await;
+                    match running {
+                        Running::Turn(turn_id) => Some(turn_id),
+                        Running::Snapshot => None,
+                    }
+                }
+                (None, Some(parked)) => Some(parked.turn_id),
+                (None, None) => None,
+            };
+            if let Some(turn_id) = turn_id {
+                turn_failed(
+                    &self.runner.out,
+                    &turn_id,
+                    abandoned.reason.clone(),
+                    format!(
+                        "{}, so the box of turn {} ended with it; send the turn again",
+                        abandoned.cause, *turn_id
+                    ),
+                );
             }
         }
-        self.runner.vmm.keep_boxes();
-        reply
-            .send(())
-            .map_err(|()| "the supervisor left before the box runner replied".to_string())
+        let _ = reply.send(());
     }
 
     fn answer_lost(&self, session: &str, queue: VecDeque<Command>) {
@@ -2662,7 +2807,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
     }
 
     fn finish_handover(&mut self) -> Result<(), String> {
-        let Some((_, reply, timer)) = self.handing.take() else {
+        let Some((reply, timer)) = self.handing.take() else {
             return Ok(());
         };
         let mut freed = Ok(());
@@ -2757,10 +2902,10 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 }
             }
         }
-        drop(reply.send(Ok(SupervisorHandover {
+        let _ = reply.send(SupervisorHandover {
             boxes,
             handed_at: now(),
-        })));
+        });
         freed
     }
 
@@ -2776,7 +2921,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         };
         slot.busy = true;
         let runner = self.runner.clone();
-        let running = Running::Turn(parked.turn_id.clone(), live.box_id.clone());
+        let running = Running::Turn(parked.turn_id.clone());
         self.spawn(session, Work::Turn, running, async move {
             runner.resume_turn(live, parked).await
         });
@@ -2893,12 +3038,9 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 let live = slot.live.take()?;
                 slot.busy = true;
                 let runner = self.runner.clone();
-                self.spawn(
-                    session,
-                    Work::Turn,
-                    Running::Turn(turn.turn_id, live.box_id.clone()),
-                    async move { runner.recover(live).await },
-                );
+                self.spawn(session, Work::Turn, Running::Turn(turn.turn_id), async move {
+                    runner.recover(live).await
+                });
             }
             (SupervisorHandoverBoxState::Turn(turn), Taken::Handed) => {
                 if turn.cancelled == Some(true) {
@@ -2927,15 +3069,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         }
         let session = command.session();
         let slot = self.slots.entry(session.clone()).or_default();
-        if self.mode == Mode::HandingOver || slot.busy || slot.parked.is_some() {
-            let command = match command {
-                Command::Teardown(order) | Command::Discard(order) if slot.box_id() != Some(&order.box_id) => {
-                    self.prune(&session);
-                    self.box_gone(order);
-                    return Ok(());
-                }
-                command => command,
-            };
+        if slot.busy || slot.parked.is_some() {
             slot.queue.push_back(command);
             return self.record_queue(&session);
         }
@@ -3027,7 +3161,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         let runner = self.runner.clone();
         let events = self.events.clone();
         let named = id.clone();
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             let (tap, stopped) = runner.claude_setup(tap, order, received).await;
             let _ = events.send(Event::SetupFinished {
                 claude_setup_id: named,
@@ -3035,6 +3169,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 tap,
             });
         });
+        self.setup_tasks.insert(id, task);
     }
 
     fn spawn(
@@ -3086,7 +3221,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         let runner = self.runner.clone();
         telemetry::start_kind(&root, warm.is_some());
         if let Some(live) = warm {
-            let running = Running::Turn(turn.turn_id.clone(), turn.box_id.clone());
+            let running = Running::Turn(turn.turn_id.clone());
             self.spawn(
                 session,
                 Work::Turn,
@@ -3148,9 +3283,8 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 return Ok(());
             }
         };
-        let slot = self.slots.entry(session.clone()).or_default();
-        slot.busy = true;
-        let running = Running::Turn(turn.turn_id.clone(), turn.box_id.clone());
+        self.slots.entry(session.clone()).or_default().busy = true;
+        let running = Running::Turn(turn.turn_id.clone());
         self.spawn(
             session,
             Work::Turn,
@@ -3169,7 +3303,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
     }
 
     fn start_snapshot(&mut self, session: String, order: SnapshotOrder) {
-        let Some(protocol) = self.session_protocol else {
+        if self.session_protocol.is_none() {
             emit(
                 &self.runner.out,
                 ChannelSnapshotFailed {
@@ -3184,11 +3318,12 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 },
             );
             return;
-        };
+        }
         let live = self.slots.get_mut(&session).and_then(|slot| {
             let live = slot.live.take()?;
             slot.busy = true;
             slot.snapshot = Some(Awaited::Pending(order.snapshot_id.clone()));
+            slot.snapshots.push(order.snapshot_id.clone());
             Some(live)
         });
         let Some(live) = live else {
@@ -3210,9 +3345,9 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             return;
         };
         let runner = self.runner.clone();
-        let running = Running::Snapshot(live.box_id.clone());
+        let running = Running::Snapshot;
         self.spawn(session, Work::Snapshot, running, async move {
-            runner.snapshot(live, &order, protocol).await
+            runner.snapshot(live, &order).await
         });
     }
 
@@ -3331,6 +3466,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         let Some(live) = slot.live.take() else {
             return Ok(());
         };
+        slot.snapshots.clear();
         let (tap, _, stopped) = stop_box(&self.runner.standing, live, end).await;
         self.pool.release(tap);
         stopped?;
@@ -3358,6 +3494,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 stopped,
             } => {
                 self.setups.remove(&claude_setup_id);
+                self.setup_tasks.remove(&claude_setup_id);
                 self.pool.release(tap);
                 stopped?;
                 self.free_disk(&claude_setup_id)
@@ -3416,32 +3553,26 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
     async fn finished(&mut self, session: String, work: Work, outcome: Outcome<V::Machine>) -> Result<(), String> {
         let slot = self.slots.entry(session.clone()).or_default();
         slot.busy = false;
-        if let Some((Running::Turn(turn_id, _), _)) = slot.task.take() {
-            self.runner.answers.forget(&Key::claim(&turn_id));
-        }
-        if matches!(work, Work::Snapshot) && !matches!(outcome, Outcome::SnapshotDone(_)) {
-            slot.snapshot = None;
-        }
+        slot.task = None;
         let mut freed = None;
         match outcome {
             Outcome::Parked(live, parked) => {
                 slot.live = Some(live);
                 slot.parked = Some(parked);
-                if self.mode == Mode::TakingTurns {
-                    self.resume(session);
-                }
                 return Ok(());
             }
-            Outcome::Kept(live) | Outcome::SnapshotDone(live) => {
+            Outcome::Kept(live) => {
                 if matches!(work, Work::Turn) {
                     slot.paused = true;
                     slot.idle_end = Some(Instant::now() + live.idle);
                     self.runner.standing.idle_until(&session, slot.idle_end);
                 }
                 slot.live = Some(live);
+                drop_base(slot, &self.runner.standing)?;
             }
             Outcome::Gone(tap, stopped) => {
                 slot.paused = false;
+                slot.snapshots.clear();
                 freed = Some((tap, stopped));
             }
         }
@@ -3454,17 +3585,57 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         self.drain(session).await
     }
 
-    fn snapshot_failed(&mut self, snapshot_id: EntityId) {
+    fn snapshot_failed(&mut self, snapshot_id: &EntityId) -> Result<(), String> {
         let running = self.slots.values_mut().find_map(|slot| {
-            if !matches!(&slot.snapshot, Some(Awaited::Pending(pending)) if *pending == snapshot_id) {
+            if !matches!(&slot.snapshot, Some(Awaited::Pending(pending)) if pending == snapshot_id) {
                 return None;
             }
             slot.snapshot = None;
-            Some(matches!(slot.task, Some((Running::Snapshot(_), _))))
+            Some(matches!(slot.task, Some((Running::Snapshot, _))))
         });
         if running == Some(true) {
-            self.runner.cancels.cancel(snapshot_id);
+            self.runner.cancels.cancel(snapshot_id.clone());
         }
+        self.snapshot_not_stored(snapshot_id)
+    }
+
+    fn snapshot_not_stored(&mut self, snapshot_id: &EntityId) -> Result<(), String> {
+        let Some(slot) = self
+            .slots
+            .values_mut()
+            .find(|slot| slot.snapshots.contains(snapshot_id))
+        else {
+            eprintln!(
+                "tumpel-supervisor: the control plane did not store snapshot {}, but no box here took it; the box is gone, so nothing changes",
+                **snapshot_id
+            );
+            return Ok(());
+        };
+        if matches!(&slot.snapshot, Some(Awaited::Pending(pending)) if pending == snapshot_id) {
+            slot.snapshot = None;
+        }
+        slot.not_stored = true;
+        slot.snapshots.retain(|taken| taken != snapshot_id);
+        if let (Some(Awaited::Pending(running)), Some((Running::Snapshot, _))) = (&slot.snapshot, &slot.task) {
+            self.runner.cancels.cancel(running.clone());
+            let detail = format!(
+                "snapshot {} was built on snapshot {}, which the control plane did not store, so it was stopped; the next snapshot starts from an empty base",
+                **running, **snapshot_id
+            );
+            emit(
+                &self.runner.out,
+                ChannelSnapshotFailed {
+                    detail: reported("the snapshot failure detail", &detail),
+                    failed_at: now(),
+                    reason: ChannelSnapshotFailureReason::NotAnswered,
+                    snapshot_id: running.clone(),
+                    type_: ChannelSnapshotFailedType::SnapshotFailed,
+                },
+            );
+            slot.snapshots.retain(|taken| taken != running);
+            slot.snapshot = None;
+        }
+        drop_base(slot, &self.runner.standing)
     }
 
     async fn snapshot_accepted(&mut self, snapshot_id: &EntityId) -> Result<(), String> {
@@ -3473,6 +3644,9 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 return None;
             }
             slot.snapshot = Some(Awaited::Accepted);
+            if let Some(at) = slot.snapshots.iter().position(|taken| taken == snapshot_id) {
+                slot.snapshots.drain(..at);
+            }
             Some(session.clone())
         });
         let Some(session) = waiting else {
@@ -3513,9 +3687,6 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
     }
 
     async fn drain(&mut self, session: String) -> Result<(), String> {
-        if self.mode == Mode::HandingOver {
-            return Ok(());
-        }
         loop {
             let next = self
                 .slots

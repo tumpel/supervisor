@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use ring::digest::{digest, SHA256};
 use serde_json::json;
@@ -9,7 +10,7 @@ use tumpel_api::types::TurnFailureReason;
 use super::{adopt, cached, resolve, stage, ImageOrder};
 use crate::boot::Holds;
 use crate::snapshot::hex;
-use crate::store::{DownloadError, Store, UploadError};
+use crate::store::{Store, TransferError};
 
 fn sha256(bytes: &[u8]) -> String {
     hex(digest(&SHA256, bytes).as_ref())
@@ -201,16 +202,16 @@ fn a_verified_image_replaces_every_unheld_image_of_its_harness_and_whatever_no_v
 struct Unreachable;
 
 impl Store for Unreachable {
-    fn upload(&self, url: &str, _: &Path) -> impl Future<Output = Result<(), UploadError>> + Send {
-        std::future::ready(Err(UploadError::Rejected(format!("PUT {url} is not served"))))
+    fn upload(&self, url: &str, _: &Path) -> impl Future<Output = Result<(), TransferError>> + Send {
+        std::future::ready(Err(TransferError::Refused(format!("PUT {url} is not served"))))
     }
 
-    fn upload_checked(&self, url: &str, _: &Path, _: &str) -> impl Future<Output = Result<(), UploadError>> + Send {
-        std::future::ready(Err(UploadError::Rejected(format!("PUT {url} is not served"))))
+    fn upload_checked(&self, url: &str, _: &Path, _: &str) -> impl Future<Output = Result<(), TransferError>> + Send {
+        std::future::ready(Err(TransferError::Refused(format!("PUT {url} is not served"))))
     }
 
-    fn download(&self, url: &str, _: &Path) -> impl Future<Output = Result<(), DownloadError>> + Send {
-        std::future::ready(Err(DownloadError::Refused(format!("GET {url} is not served"))))
+    fn download(&self, url: &str, _: &Path) -> impl Future<Output = Result<(), TransferError>> + Send {
+        std::future::ready(Err(TransferError::Refused(format!("GET {url} is not served"))))
     }
 
     fn download_range(
@@ -219,8 +220,8 @@ impl Store for Unreachable {
         _: &Path,
         _: u64,
         _: u64,
-    ) -> impl Future<Output = Result<(), DownloadError>> + Send {
-        std::future::ready(Err(DownloadError::Refused(format!("GET {url} is not served"))))
+    ) -> impl Future<Output = Result<(), TransferError>> + Send {
+        std::future::ready(Err(TransferError::Refused(format!("GET {url} is not served"))))
     }
 }
 
@@ -229,7 +230,7 @@ async fn the_fetch_budget_counts_the_wait_for_another_image_from_turn_image_fetc
     let cache = cache("waiting");
     let new = image("new rootfs", "1");
     let order = order_within(&new, "1", 30);
-    let lock = tokio::sync::Mutex::new(());
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
     let _another = lock.lock().await;
     let started = tokio::time::Instant::now();
     let mut sent = None;

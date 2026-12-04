@@ -34,15 +34,16 @@ pub use firecracker::{Firecracker, FirecrackerBox, VsockGuest};
 pub use images::{ImageOrder, Refusal};
 pub use install::{install, Enrolment};
 pub use lifecycle::{
-    BoxTurn, Budgets, Command, Guest, IdleGate, Input, Lifecycle, Machine, Settings, SettleFor, SnapshotOrder, Taken,
-    Vmm,
+    BoxTurn, Budgets, Command, Guest, IdleGate, Input, Lifecycle, Machine, Settings, SnapshotOrder, Taken, Vmm,
 };
 pub use pool::{Disk, PoolExhausted, Size, Tap, TapPool};
 pub use report::report;
 pub use run::{run, Failure, RunFailure, Stopped};
 pub use snapshot::{Entry, Ext4Upper, Kind, Manifest, Scan, Upper};
-pub use store::{DownloadError, HttpStore, Store, UploadError};
+pub use store::{HttpStore, Store, TransferError};
 pub use telemetry::{install as install_telemetry, Telemetry};
 
+#[cfg(test)]
+mod test_http;
 #[cfg(test)]
 mod test_logs;

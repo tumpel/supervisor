@@ -1,13 +1,11 @@
-use std::collections::{BTreeMap, VecDeque};
-use std::future::Future;
+use std::collections::VecDeque;
 use std::num::NonZeroU32;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
-use std::task::Poll;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD;
@@ -23,12 +21,14 @@ use tumpel_api::types::{EntityId, GuestHello, GuestInput, GuestMessage, Supervis
 use tumpel_guest::setup_output::{redacted, strip_ansi};
 use tumpel_guest::{encode, Decoder, GUEST_CID, GUEST_PORT, READY_PORT};
 
-use crate::boot::Boot;
+use crate::boot::{Boot, Layered};
 use crate::bounded::bounded;
 use crate::fd_store;
 use crate::guest_drive;
-use crate::lifecycle::{remove_dir, Guest, Machine, Stopped, Vmm};
-use crate::pool::{Disk, Tap};
+use crate::images;
+use crate::layers::{self, LayerCache};
+use crate::lifecycle::{remove_dir, Guest, Machine, Scanned, ScannedBoxes, Stopped, Vmm};
+use crate::pool::{Disk, Size, Tap};
 use crate::snapshot::Ext4Upper;
 
 const BOOT_ARGS: &str = "console=ttyS0 reboot=k panic=1 pci=off init=/usr/local/sbin/tumpel-init";
@@ -65,6 +65,13 @@ fn boot_word(value: &str, named: &str) -> Result<String, String> {
     ))
 }
 
+fn left_in_frame(buffered: &[u8]) -> usize {
+    match buffered.first_chunk::<4>() {
+        Some(header) => 4 + u32::from_be_bytes(*header) as usize - buffered.len(),
+        None => 4 - buffered.len(),
+    }
+}
+
 pub struct VsockGuest {
     stream: UnixStream,
     decoder: Decoder,
@@ -81,9 +88,10 @@ impl VsockGuest {
                 }
                 return Ok(message);
             }
+            let wanted = left_in_frame(self.decoder.buffered()).min(buffer.len());
             let read = self
                 .stream
-                .read(&mut buffer)
+                .read(&mut buffer[..wanted])
                 .await
                 .map_err(|error| format!("reading from the guest: {error}"))?;
             if read == 0 {
@@ -112,6 +120,10 @@ impl Guest for VsockGuest {
 
     async fn receive(&mut self) -> Result<GuestMessage, String> {
         self.read_message().await
+    }
+
+    fn between_frames(&self) -> bool {
+        self.decoder.buffered().is_empty()
     }
 }
 
@@ -370,14 +382,6 @@ impl Drop for Adopted {
     }
 }
 
-type BoxProcess = Mutex<Option<Process>>;
-
-fn keep_process(process: &BoxProcess) {
-    if let Some(process) = process.lock().unwrap_or_else(PoisonError::into_inner).take() {
-        process.keep();
-    }
-}
-
 enum Process {
     Spawned(Child),
     Adopted(Adopted),
@@ -602,7 +606,6 @@ pub struct Firecracker {
     images: PathBuf,
     data: PathBuf,
     vcpus: u32,
-    processes: Mutex<BTreeMap<u8, Weak<BoxProcess>>>,
 }
 
 impl Firecracker {
@@ -613,7 +616,6 @@ impl Firecracker {
             images: PathBuf::from(&*runtime.image_cache_dir),
             data: PathBuf::from(&*runtime.data_dir),
             vcpus: runtime.vcpu_count.get(),
-            processes: Mutex::default(),
         }
     }
 }
@@ -661,7 +663,7 @@ impl Firecracker {
         machine.stdout = Some(stdout);
         machine.stderr = Some(stderr);
         let scoped = matches!(owner, Owner::Scope(_));
-        *machine.process() = Some(Process::Adopted(Adopted {
+        machine.process = Some(Process::Adopted(Adopted {
             pid,
             owner: Some(owner),
         }));
@@ -676,47 +678,186 @@ impl Firecracker {
     }
 }
 
+fn scopes(listing: &str) -> Vec<(u8, String)> {
+    listing
+        .split("\n\n")
+        .filter_map(|unit| {
+            let mut index = None;
+            let mut group = String::new();
+            for line in unit.lines() {
+                if let Some(scope) = line.strip_prefix("Id=") {
+                    index = scope
+                        .strip_prefix("tumpel-box")
+                        .and_then(|rest| rest.strip_suffix(".scope"))
+                        .and_then(|number| number.parse::<u8>().ok())
+                        .filter(|index| scope_of(*index) == scope);
+                }
+                if let Some(path) = line.strip_prefix("ControlGroup=") {
+                    group = path.to_string();
+                }
+            }
+            Some((index?, group))
+        })
+        .collect()
+}
+
+fn box_scopes(command: &[&str]) -> Result<String, String> {
+    let listed = std::process::Command::new("systemctl")
+        .arg("--user")
+        .args(command)
+        .arg("tumpel-box*.scope")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| format!("starting systemctl to list the box scopes: {error}"))?;
+    if !listed.status.success() {
+        return Err(format!(
+            "listing the box scopes failed with {}: {}; run the supervisor from its systemd user unit",
+            listed.status,
+            String::from_utf8_lossy(&listed.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&listed.stdout).into_owned())
+}
+
+fn scope_pid(cgroups: &Path, index: u8, group: &str) -> Result<libc::pid_t, String> {
+    let scope = scope_of(index);
+    if group.is_empty() {
+        return Err(format!("{scope} runs no process"));
+    }
+    let procs = cgroups.join(group.trim_start_matches('/')).join("cgroup.procs");
+    let listed = std::fs::read_to_string(&procs).map_err(|error| format!("reading {}: {error}", procs.display()))?;
+    match listed.split_whitespace().collect::<Vec<_>>()[..] {
+        [pid] => pid
+            .parse()
+            .map_err(|error| format!("{} lists {pid:?}, not a process id: {error}", procs.display())),
+        ref pids => Err(format!(
+            "{scope} runs {} processes, and a box scope runs its Firecracker process alone",
+            pids.len()
+        )),
+    }
+}
+
+#[derive(Default)]
+struct Held {
+    session: Option<String>,
+    image: Option<String>,
+    layer: Option<String>,
+}
+
+impl Firecracker {
+    fn scanned(&self, listing: &str, cgroups: &Path) -> Result<ScannedBoxes, String> {
+        let canonical = |dir: &Path| {
+            dir.canonicalize()
+                .map_err(|error| format!("resolving {}: {error}", dir.display()))
+        };
+        let layers = LayerCache::new(&canonical(&self.images)?, NonZeroU32::MIN);
+        let sessions = canonical(&self.data)?.join("sessions");
+        Ok(scopes(listing)
+            .into_iter()
+            .map(|(index, group)| (index, self.scan_box(cgroups, &sessions, &layers, index, &group)))
+            .collect())
+    }
+
+    fn scan_box(
+        &self,
+        cgroups: &Path,
+        sessions: &Path,
+        layers: &LayerCache,
+        index: u8,
+        group: &str,
+    ) -> Result<Scanned, String> {
+        let pid = scope_pid(cgroups, index, group)?;
+        let held = held(pid, sessions, layers)?;
+        let session = held
+            .session
+            .ok_or_else(|| format!("Firecracker process {pid} holds no box disk open"))?;
+        let session_id = EntityId::try_from(session.as_str())
+            .map_err(|error| format!("Firecracker process {pid} holds the disk of session {session:?}: {error}"))?;
+        let digest = held
+            .image
+            .ok_or_else(|| format!("Firecracker process {pid} holds no image from the image cache open"))?;
+        let missing = |named: &str| {
+            format!("Firecracker process {pid} runs {named}, and its manifest is gone from the image cache")
+        };
+        let image = match held.layer {
+            None => Boot::Full(
+                images::cached(&self.images, &digest)
+                    .map_err(|refusal| refusal.detail)?
+                    .ok_or_else(|| missing(&format!("image {digest}")))?,
+            ),
+            Some(layer) => Boot::Layered(Layered {
+                base: images::cached_base(&self.images, &digest)
+                    .map_err(|refusal| refusal.detail)?
+                    .ok_or_else(|| missing(&format!("base {digest}")))?,
+                layer: layers::cached(layers, &layer)
+                    .map_err(|refusal| refusal.detail)?
+                    .ok_or_else(|| missing(&format!("harness layer {layer}")))?,
+            }),
+        };
+        let size = Size {
+            memory_mib: booted_memory(&self.data.join(format!("box{index}")).join("api.sock"))?,
+            disk_mib: self.booted_disk(&session_id)?,
+        };
+        Ok(Scanned {
+            pid,
+            session_id,
+            image,
+            size,
+        })
+    }
+}
+
+fn held(pid: libc::pid_t, sessions: &Path, layers: &LayerCache) -> Result<Held, String> {
+    let fds = PathBuf::from(format!("/proc/{pid}/fd"));
+    let listed = std::fs::read_dir(&fds)
+        .and_then(Iterator::collect::<std::io::Result<Vec<_>>>)
+        .map_err(|error| format!("listing {}: {error}", fds.display()))?;
+    let mut held = Held::default();
+    for entry in listed {
+        let path = match std::fs::read_link(entry.path()) {
+            Ok(path) => path,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(format!("reading {}: {error}", entry.path().display())),
+        };
+        let stem = path.file_stem().map(|stem| stem.to_string_lossy().into_owned());
+        let extension = path.extension().and_then(|extension| extension.to_str());
+        if let Ok(inside) = path.strip_prefix(sessions) {
+            held.session = inside
+                .components()
+                .next()
+                .map(|session| session.as_os_str().to_string_lossy().into_owned());
+        } else if path.parent() == Some(layers.images.as_path()) && extension == Some("ext4") {
+            held.image = stem;
+        } else if path.parent() == Some(layers.dir.as_path()) && extension == Some("squashfs") {
+            held.layer = stem;
+        }
+    }
+    Ok(held)
+}
+
 impl Vmm for Firecracker {
     type Machine = FirecrackerBox;
     type Upper = Ext4Upper;
 
     fn machine(&self, session_id: &EntityId, tap: &Tap) -> Result<FirecrackerBox, String> {
-        let session = session_dir(&self.data, session_id)?;
-        let process = Arc::new(Mutex::new(None));
-        self.processes
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(tap.index(), Arc::downgrade(&process));
         Ok(FirecrackerBox {
             binary: self.binary.clone(),
             images: self.images.clone(),
             dir: self.data.join(format!("box{}", tap.index())),
             index: tap.index(),
-            session,
+            session: session_dir(&self.data, session_id)?,
             device: tap.device(),
             mac: tap.guest_mac(),
             boot_args: format!("{BOOT_ARGS} {}", tap.kernel_ip()),
             vcpus: self.vcpus,
             memory_mib: tap.memory_mib(),
             overlay_bytes: u64::from(tap.disk_mib().get()) * 1024 * 1024,
-            process,
+            process: None,
             watcher: None,
             stdout: None,
             stderr: None,
             console: Arc::new(Mutex::new(VecDeque::with_capacity(CONSOLE_TAIL))),
         })
-    }
-
-    fn keep_boxes(&self) {
-        for process in self
-            .processes
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .values()
-            .filter_map(Weak::upgrade)
-        {
-            keep_process(&process);
-        }
     }
 
     fn reattach(
@@ -770,28 +911,15 @@ impl Vmm for Firecracker {
         drop(taken);
     }
 
+    fn scan(&self) -> Result<ScannedBoxes, String> {
+        let listed = box_scopes(&["show", "--property=Id,ControlGroup"])?;
+        self.scanned(&listed, Path::new("/sys/fs/cgroup"))
+    }
+
     fn end_unclaimed(&self, claimed: &[u8]) -> Result<(), String> {
-        let listed = std::process::Command::new("systemctl")
-            .args([
-                "--user",
-                "list-units",
-                "--all",
-                "--plain",
-                "--no-legend",
-                "tumpel-box*.scope",
-            ])
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|error| format!("starting systemctl to list the box scopes: {error}"))?;
-        if !listed.status.success() {
-            return Err(format!(
-                "listing the box scopes failed with {}: {}; run the supervisor from its systemd user unit",
-                listed.status,
-                String::from_utf8_lossy(&listed.stderr).trim()
-            ));
-        }
+        let listed = box_scopes(&["list-units", "--all", "--plain", "--no-legend"])?;
         let kept: Vec<String> = claimed.iter().copied().map(scope_of).collect();
-        let unclaimed: Vec<String> = String::from_utf8_lossy(&listed.stdout)
+        let unclaimed: Vec<String> = listed
             .lines()
             .filter_map(|line| line.split_whitespace().next())
             .filter(|scope| !kept.iter().any(|kept| kept == scope))
@@ -836,7 +964,7 @@ pub struct FirecrackerBox {
     vcpus: u32,
     memory_mib: NonZeroU32,
     overlay_bytes: u64,
-    process: Arc<BoxProcess>,
+    process: Option<Process>,
     watcher: Option<AbortHandle>,
     stdout: Option<OwnedFd>,
     stderr: Option<OwnedFd>,
@@ -846,18 +974,19 @@ pub struct FirecrackerBox {
 impl Drop for FirecrackerBox {
     fn drop(&mut self) {
         self.unwatch();
+        if self.process.is_some() {
+            eprintln!(
+                "tumpel-supervisor: box {} ({}) of session {} was dropped while its Firecracker process ran, which ends that process unlogged. Console: {}",
+                self.index,
+                scope_of(self.index),
+                self.session_name(),
+                self.console_tail()
+            );
+        }
     }
 }
 
 impl FirecrackerBox {
-    fn process(&self) -> MutexGuard<'_, Option<Process>> {
-        self.process.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn pid(&self) -> Option<u32> {
-        self.process().as_ref().and_then(Process::id)
-    }
-
     fn session_name(&self) -> String {
         self.session
             .file_name()
@@ -872,7 +1001,9 @@ impl FirecrackerBox {
 
     fn home(&self, guest: &VsockGuest) -> Result<(), String> {
         let pid = self
-            .pid()
+            .process
+            .as_ref()
+            .and_then(Process::id)
             .and_then(|pid| libc::pid_t::try_from(pid).ok())
             .ok_or_else(|| "the box has no running Firecracker process".to_string())?;
         let scope = scope_of(self.index);
@@ -949,22 +1080,21 @@ impl FirecrackerBox {
             fd_store::keep(self.index, fd_store::STDERR, stderr.as_fd())?;
             self.stderr = Some(stderr);
         }
-        *self.process() = Some(Process::Spawned(child));
         let socket = self.api_socket();
+        self.process = Some(Process::Spawned(child));
+        let Some(Process::Spawned(child)) = self.process.as_mut() else {
+            return Err("the box is not running".to_string());
+        };
         while UnixStream::connect(&socket).await.is_err() {
-            let status = match self.process().as_mut() {
-                Some(Process::Spawned(child)) => child.try_wait(),
-                _ => return Err("the box is not running".to_string()),
-            };
-            if let Ok(Some(status)) = status {
+            if let Ok(Some(status)) = child.try_wait() {
                 return Err(format!(
                     "Firecracker exited with {status} before opening its API socket; check that firecrackerPath in runtime.json names it"
                 ));
             }
             tokio::time::sleep(API_WAIT_STEP).await;
         }
-        let pid = self
-            .pid()
+        let pid = child
+            .id()
             .and_then(|pid| libc::pid_t::try_from(pid).ok())
             .ok_or_else(|| "Firecracker ended right after opening its API socket".to_string())?;
         self.unwatch();
@@ -1119,12 +1249,12 @@ impl Machine for FirecrackerBox {
         .await?;
         self.call("PUT", "/actions", &json!({ "action_type": "InstanceStart" }))
             .await?;
+        let Some(Process::Spawned(process)) = self.process.as_mut() else {
+            return Err("the box is not running".to_string());
+        };
         let announcement = tokio::select! {
             accepted = ready.accept() => accepted.map_err(|error| format!("accepting the guest's ready call: {error}"))?.0,
-            status = std::future::poll_fn(|cx| match self.process().as_mut() {
-                Some(Process::Spawned(child)) => std::pin::pin!(child.wait()).poll(cx),
-                _ => Poll::Ready(Err(std::io::Error::other("the box is not running"))),
-            }) => {
+            status = process.wait() => {
                 return Err(format!("the box shut down while booting ({})", status.map_or_else(|error| error.to_string(), |status| status.to_string())));
             }
         };
@@ -1155,8 +1285,7 @@ impl Machine for FirecrackerBox {
 
     async fn stop(mut self) -> Stopped {
         self.unwatch();
-        let process = self.process().take();
-        let exit = match process {
+        let exit = match self.process.take() {
             Some(process) => process.kill().await,
             None => "was not running".to_string(),
         };
@@ -1179,7 +1308,9 @@ impl Machine for FirecrackerBox {
 
     fn record(&self) -> Result<SupervisorHandoverMachine, String> {
         let process_id = self
-            .pid()
+            .process
+            .as_ref()
+            .and_then(Process::id)
             .and_then(std::num::NonZeroU32::new)
             .ok_or_else(|| "the box has no running Firecracker process".to_string())?;
         Ok(SupervisorHandoverMachine {
@@ -1221,7 +1352,9 @@ impl Machine for FirecrackerBox {
             ..self.record()?
         };
         self.unwatch();
-        keep_process(&self.process);
+        if let Some(process) = self.process.take() {
+            process.keep();
+        }
         Ok(machine)
     }
 }

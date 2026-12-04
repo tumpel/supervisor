@@ -3,16 +3,14 @@ use std::num::{NonZeroU32, NonZeroU64};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, FixedOffset, Utc};
-use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tumpel_api::frozen::{v37, v38};
 use tumpel_api::types::{
     ChannelControlEnvelope, ChannelControlFrame, ChannelControlMessage, ChannelFrameRateLimited, ChannelFrameRefused,
     ChannelHello, ChannelHelloType, ChannelHostHeartbeat, ChannelHostHeartbeatType, ChannelHostMessage,
-    ChannelProtocol, ChannelSnapshotFailed, ChannelStoredHostFrame, ChannelStoredHostFrameType, ChannelTurnLines,
-    ChannelTurnLinesType, ChannelWelcome, EntityId, HostReportedHealth, HostUsage, MetricBatch, Sequence,
-    SupervisorChannelState,
+    ChannelProtocol, ChannelSnapshotDone, ChannelSnapshotFailed, ChannelStoredHostFrame, ChannelStoredHostFrameType,
+    ChannelTurnFailed, ChannelTurnFailedType, ChannelTurnLines, ChannelWelcome, EntityId, HostReportedHealth,
+    HostUsage, MetricBatch, Sequence, SupervisorChannelState, TurnFailureReason,
 };
 
 pub const HEARTBEAT_DEADLINE: Duration = Duration::from_secs(30);
@@ -20,7 +18,6 @@ pub const FIRST_BACKOFF: Duration = Duration::from_secs(1);
 pub const LAST_BACKOFF: Duration = Duration::from_secs(30);
 pub const RATE_WINDOW: Duration = Duration::from_secs(60);
 const ASSUMED_FRAMES_PER_MINUTE: u32 = 600;
-pub const PACK_REUSE: u16 = 39;
 pub const TURN_LINES_MAX_LINES: usize = 200;
 pub const TURN_LINES_MAX_BYTES: usize = 256_000;
 pub const TURN_LINES_WAIT: Duration = Duration::from_secs(2);
@@ -60,35 +57,6 @@ pub fn resend_from(state: &SupervisorChannelState) -> Result<NonZeroU64, Channel
         .ok_or_else(|| ChannelError::Store(format!("channel.json resends from seq {next}, below 1")))
 }
 
-fn legacy_line(message: &Value) -> Result<Option<Value>, ChannelError> {
-    if message.get("type").and_then(Value::as_str) != Some("TurnLine") {
-        return Ok(None);
-    }
-    let line: v37::types::ChannelTurnLine = serde_json::from_value(message.clone())
-        .map_err(|error| ChannelError::Store(format!("channel.json holds a TurnLine that does not parse: {error}")))?;
-    let first_line_seq = u64::try_from(line.line_seq.0)
-        .ok()
-        .and_then(NonZeroU64::new)
-        .ok_or_else(|| {
-            ChannelError::Store(format!(
-                "channel.json holds line {} of turn {} with no positive lineSeq",
-                line.line_seq.0, *line.turn_id
-            ))
-        })?;
-    let text = serde_json::to_value(&line.text)
-        .and_then(serde_json::from_value)
-        .map_err(|error| ChannelError::Store(format!("channel.json holds a TurnLine that does not parse: {error}")))?;
-    let turn_id = EntityId::try_from(line.turn_id.as_str())
-        .map_err(|error| ChannelError::Store(format!("channel.json holds a TurnLine that does not parse: {error}")))?;
-    to_value(&ChannelHostMessage::TurnLines(ChannelTurnLines {
-        first_line_seq,
-        lines: vec![text],
-        turn_id,
-        type_: ChannelTurnLinesType::TurnLines,
-    }))
-    .map(Some)
-}
-
 fn batch_bytes(lines: &[Value]) -> usize {
     lines.iter().filter_map(Value::as_str).map(str::len).sum()
 }
@@ -122,67 +90,21 @@ fn append_lines(batch: &mut Value, added: &ChannelTurnLines) -> bool {
     true
 }
 
-#[derive(Debug)]
-pub enum Outgoing {
-    Message(ChannelHostMessage),
-    Snapshot(ChannelHostMessage, u16),
-}
-
-impl From<ChannelHostMessage> for Outgoing {
-    fn from(message: ChannelHostMessage) -> Self {
-        Self::Message(message)
-    }
-}
-
-fn reuses_packs(version: u16) -> bool {
-    version >= PACK_REUSE
-}
-
-fn built_for(message: &Value) -> Option<u16> {
-    let field = match message.get("type").and_then(Value::as_str) {
-        Some("SnapshotPacks") => "reusedPackDigests",
-        Some("SnapshotDone") => "chunkCount",
-        _ => return None,
-    };
-    Some(if message.get(field).is_some() {
-        PACK_REUSE
-    } else {
-        PACK_REUSE - 1
-    })
-}
-
-fn build_snapshot(message: &ChannelHostMessage, version: u16) -> Result<Value, ChannelError> {
-    let what = format!("protocol {version} frame");
-    match message {
-        ChannelHostMessage::SnapshotPacks(_) | ChannelHostMessage::SnapshotDone(_) if reuses_packs(version) => {
-            to_value(message)
-        }
-        ChannelHostMessage::SnapshotPacks(packs) if packs.reused_pack_digests.is_empty() => {
-            frozen::<v38::types::ChannelSnapshotPacks>(to_value(message)?, &what)
-        }
-        ChannelHostMessage::SnapshotDone(_) => frozen::<v38::types::ChannelSnapshotDone>(to_value(message)?, &what),
-        _ => Err(protocol(format!(
-            "a {what} must be a SnapshotPacks or SnapshotDone, and below protocol {PACK_REUSE} it names no reused packs"
-        ))),
-    }
-}
-
 fn snapshot_id(message: &Value) -> Option<EntityId> {
     let snapshot_id = message.get("snapshotId").and_then(Value::as_str)?;
     EntityId::try_from(snapshot_id.to_string()).ok()
 }
 
-fn mismatched(message: &Value, built: u16, session: u16) -> Result<Value, ChannelError> {
-    let kind = message.get("type").and_then(Value::as_str).unwrap_or_default();
+fn snapshot_failed(message: &Value, detail: &str) -> Result<Value, ChannelError> {
     let failed = serde_json::json!({
         "type": "SnapshotFailed",
         "snapshotId": message.get("snapshotId").cloned().unwrap_or(Value::Null),
         "reason": "NotAnswered",
         "failedAt": Utc::now().fixed_offset(),
-        "detail": format!("this host built the snapshot's {kind} for channel protocol {built}, but the session speaks {session}; ask for the snapshot again"),
+        "detail": detail,
     });
-    let failed: ChannelSnapshotFailed = serde_json::from_value(failed)
-        .map_err(|error| protocol(format!("failing a {kind} built for protocol {built}: {error}")))?;
+    let failed: ChannelSnapshotFailed =
+        serde_json::from_value(failed).map_err(|error| protocol(format!("building a SnapshotFailed: {error}")))?;
     serde_json::to_value(&failed).map_err(|error| protocol(format!("encoding a SnapshotFailed: {error}")))
 }
 
@@ -359,6 +281,61 @@ impl RateLimit {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Ask {
+    SnapshotChunkCheck,
+    SnapshotPacks,
+    RestoreChunks,
+    TurnClaim,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Key {
+    pub ask: Ask,
+    pub id: EntityId,
+    pub part: NonZeroU32,
+}
+
+impl Key {
+    fn check(message: &Value) -> Option<Self> {
+        Some(Self {
+            ask: Ask::SnapshotChunkCheck,
+            id: message["snapshotId"].as_str()?.try_into().ok()?,
+            part: serde_json::from_value(message["check"].clone()).ok()?,
+        })
+    }
+
+    fn restore(message: &Value) -> Option<Self> {
+        Some(Self {
+            ask: Ask::RestoreChunks,
+            id: message["turnId"].as_str()?.try_into().ok()?,
+            part: serde_json::from_value(message["part"].clone()).ok()?,
+        })
+    }
+
+    #[must_use]
+    pub fn claim(turn_id: &EntityId) -> Self {
+        Self {
+            ask: Ask::TurnClaim,
+            id: turn_id.clone(),
+            part: NonZeroU32::MIN,
+        }
+    }
+}
+
+impl fmt::Display for Key {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let id = &*self.id;
+        let part = self.part;
+        match self.ask {
+            Ask::SnapshotChunkCheck => write!(out, "SnapshotChunkCheck {part} of snapshot {id}"),
+            Ask::SnapshotPacks => write!(out, "SnapshotPacks part {part} of snapshot {id}"),
+            Ask::RestoreChunks => write!(out, "RestoreChunks part {part} of turn {id}"),
+            Ask::TurnClaim => write!(out, "the TurnClaim of turn {id}"),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum Event {
     None,
@@ -369,6 +346,7 @@ pub enum Event {
     FrameRefused {
         seq: i64,
         reason: String,
+        key: Option<Key>,
     },
     FrameRateLimited {
         seq: i64,
@@ -399,14 +377,9 @@ pub struct HostChannel<S: Store, K: Signer> {
 }
 
 fn snapshot_done(message: &Value) -> Option<EntityId> {
-    v38::types::ChannelSnapshotDone::deserialize(message)
+    ChannelSnapshotDone::deserialize(message)
         .ok()
         .and_then(|done| EntityId::try_from(done.snapshot_id.to_string()).ok())
-}
-
-fn frozen<F: DeserializeOwned + Serialize>(value: Value, what: &str) -> Result<Value, ChannelError> {
-    let frozen: F = serde_json::from_value(value).map_err(|error| protocol(format!("encoding a {what}: {error}")))?;
-    serde_json::to_value(&frozen).map_err(|error| protocol(format!("encoding a {what}: {error}")))
 }
 
 fn encode(report: &impl Serialize, kind: &str) -> Result<String, ChannelError> {
@@ -497,25 +470,10 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
 
     /// # Errors
     /// Fails when the state cannot be saved or the port refuses the frame.
-    pub fn send(&mut self, outgoing: impl Into<Outgoing>, port: &mut impl Port) -> Result<(), ChannelError> {
-        match outgoing.into() {
-            Outgoing::Message(ChannelHostMessage::TurnLines(lines)) => self.store_lines(lines)?,
-            Outgoing::Message(ChannelHostMessage::SnapshotPacks(_) | ChannelHostMessage::SnapshotDone(_)) => {
-                return Err(protocol(
-                    "a snapshot frame reached the channel built for no protocol version",
-                ));
-            }
-            Outgoing::Message(message) => self.push(to_value(&message)?),
-            Outgoing::Snapshot(message, built) => {
-                let message = build_snapshot(&message, built)?;
-                let message = if self.phase == Phase::Open && reuses_packs(built) != reuses_packs(self.version) {
-                    self.failed.extend(snapshot_id(&message));
-                    mismatched(&message, built, self.version)?
-                } else {
-                    message
-                };
-                self.push(message);
-            }
+    pub fn send(&mut self, message: ChannelHostMessage, port: &mut impl Port) -> Result<(), ChannelError> {
+        match message {
+            ChannelHostMessage::TurnLines(lines) => self.store_lines(lines)?,
+            message => self.push(to_value(&message)?),
         }
         self.store.save(&self.state)?;
         self.transmit_due(Instant::now(), port)
@@ -696,12 +654,7 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
                 self.phase
             )));
         }
-        self.offering = self
-            .state
-            .unacked
-            .iter()
-            .filter_map(|frame| built_for(&frame.message))
-            .fold(self.hello_version, u16::min);
+        self.offering = self.hello_version;
         let hello = ChannelHello {
             box_capacity,
             channel_protocol_oldest: NonZeroU32::new(u32::from(ChannelProtocol::OLDEST)),
@@ -785,26 +738,10 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
                     self.offering
                 ))
             })?;
-        self.reshape()?;
         self.store.save(&self.state)?;
         self.withheld = self.state.unacked.first().map(|first| first.seq.0);
         self.phase = Phase::Open;
         Ok(Event::Welcomed)
-    }
-
-    fn reshape(&mut self) -> Result<(), ChannelError> {
-        for frame in &mut self.state.unacked {
-            if let Some(batch) = legacy_line(&frame.message)? {
-                frame.message = batch;
-            }
-            if let Some(built) =
-                built_for(&frame.message).filter(|built| reuses_packs(*built) != reuses_packs(self.version))
-            {
-                self.failed.extend(snapshot_id(&frame.message));
-                frame.message = mismatched(&frame.message, built, self.version)?;
-            }
-        }
-        Ok(())
     }
 
     fn drop_acked(&mut self, ack: i64) -> Result<(), ChannelError> {
@@ -826,11 +763,50 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
 
     fn refused(&mut self, refused: ChannelFrameRefused) -> Result<Event, ChannelError> {
         self.progressed = true;
-        self.state.unacked.retain(|own| own.seq.0 != refused.seq.0);
+        let message = self
+            .state
+            .unacked
+            .iter()
+            .position(|own| own.seq == refused.seq)
+            .map_or(Value::Null, |index| self.state.unacked.remove(index).message);
+        let (key, snapshot) = match message["type"].as_str() {
+            Some("TurnClaim") => {
+                let turn_id = message["turnId"].as_str().and_then(|id| id.try_into().ok());
+                (turn_id.as_ref().map(Key::claim), None)
+            }
+            Some("SnapshotDone" | "SnapshotChunks" | "SnapshotPacks") => {
+                self.push(snapshot_failed(&message, refused.reason.as_str())?);
+                (None, snapshot_id(&message))
+            }
+            Some("RestoreChunks") => (Key::restore(&message), None),
+            Some("SnapshotChunkCheck") => (Key::check(&message), None),
+            _ => (None, None),
+        };
+        if let Some(key) = key.as_ref().filter(|key| key.ask != Ask::SnapshotChunkCheck) {
+            let failed = ChannelTurnFailed {
+                credential_file: None,
+                detail: refused
+                    .reason
+                    .as_str()
+                    .try_into()
+                    .map_err(|error| protocol(format!("reporting the refusal of {key}: {error}")))?,
+                failed_at: Utc::now().fixed_offset(),
+                reason: if key.ask == Ask::TurnClaim {
+                    TurnFailureReason::Undelivered
+                } else {
+                    TurnFailureReason::SnapshotUnreadable
+                },
+                turn_id: key.id.clone(),
+                type_: ChannelTurnFailedType::TurnFailed,
+            };
+            self.push(to_value(&failed.into())?);
+        }
         self.store.save(&self.state)?;
+        self.failed.extend(snapshot);
         Ok(Event::FrameRefused {
             seq: refused.seq.0,
             reason: String::from(refused.reason),
+            key,
         })
     }
 

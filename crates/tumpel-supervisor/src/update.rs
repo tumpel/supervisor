@@ -10,6 +10,7 @@ use std::num::NonZeroU32;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
@@ -20,9 +21,8 @@ use tumpel_api::types::{
     ChannelHostMessage, ChannelSupervisorUpdateFailed, ChannelSupervisorUpdateFailedType, ChannelSupervisorUpdateStep,
     ChannelSupervisorUpdateStepReleaseVersion, ChannelSupervisorUpdateStepType, HostArchitecture,
     ReleaseManifestReleaseVersion, ReleaseSupervisorSupervisorVersion, Sha256Digest, SupervisorUpdateFailureReason,
-    SupervisorUpdatePending, SupervisorUpdatePhase, SupervisorUpdateRefusal,
+    SupervisorUpdatePhase, SupervisorUpdateRefusal,
 };
-use tumpel_channel::Outgoing;
 use tumpel_guest::setup_output::{redacted, strip_ansi};
 
 use crate::bounded::reported;
@@ -32,7 +32,6 @@ use crate::report::CHANNEL_PROTOCOL_LINE;
 use crate::snapshot::hex;
 
 pub const REFUSAL_FILE: &str = "update-refusal.json";
-const PENDING_FILE: &str = "update-pending.json";
 pub const HANDOVER_FILE: &str = "handover.json";
 pub const BOXES_FILE: &str = "boxes.json";
 const TAIL_LINES: usize = 20;
@@ -84,10 +83,6 @@ impl Layout {
 
     pub(crate) fn clear_candidate(&self) -> Result<(), String> {
         remove(&self.candidate)
-    }
-
-    fn pending(&self) -> PathBuf {
-        self.state.join(PENDING_FILE)
     }
 
     fn refusal(&self) -> PathBuf {
@@ -360,10 +355,11 @@ pub struct Updater<S: Source, I: Idle> {
     layout: Layout,
     limits: Limits,
     running: Sha256Digest,
-    version: &'static str,
+    version: ChannelSupervisorUpdateStepReleaseVersion,
     idle: I,
-    out: UnboundedSender<Outgoing>,
-    running_update: Mutex<Option<Release>>,
+    out: UnboundedSender<ChannelHostMessage>,
+    running_update: Mutex<()>,
+    online: AtomicBool,
 }
 
 impl<S: Source, I: Idle> Updater<S, I> {
@@ -372,9 +368,9 @@ impl<S: Source, I: Idle> Updater<S, I> {
         layout: Layout,
         limits: Limits,
         running: Sha256Digest,
-        version: &'static str,
+        version: ChannelSupervisorUpdateStepReleaseVersion,
         idle: I,
-        out: UnboundedSender<Outgoing>,
+        out: UnboundedSender<ChannelHostMessage>,
     ) -> Self {
         Self {
             source,
@@ -384,37 +380,46 @@ impl<S: Source, I: Idle> Updater<S, I> {
             version,
             idle,
             out,
-            running_update: Mutex::new(None),
+            running_update: Mutex::new(()),
+            online: AtomicBool::new(false),
         }
     }
 
-    pub async fn now(&self) -> Outcome {
-        let mut running = self.running_update.lock().await;
-        if running.is_some() {
-            return Outcome::Restart;
+    #[must_use]
+    pub fn first_online(&self) -> bool {
+        if self.online.swap(true, Ordering::SeqCst) {
+            return false;
         }
+        self.step(
+            &self.version,
+            &self.running,
+            SupervisorUpdatePhase::Online,
+            self.idle.boxes(),
+        );
+        true
+    }
+
+    pub async fn now(&self) -> Outcome {
+        let _running = self.running_update.lock().await;
         match self.due().await {
-            Ok(release) => self.apply(release, &mut running).await,
+            Ok(release) => self.apply(&release).await,
             Err(outcome) => outcome,
         }
     }
 
     pub async fn announced(&self, grace: Duration) -> Outcome {
-        let Ok(mut running) = self.running_update.try_lock() else {
+        let Ok(_running) = self.running_update.try_lock() else {
             return Outcome::Busy;
         };
-        if running.is_some() {
-            return Outcome::Busy;
-        }
         let release = match self.due().await {
             Ok(release) => release,
             Err(outcome) => return outcome,
         };
-        if let Some(refusal) = version_refusal(self.version, &release.supervisor_version, release.rollback) {
+        if let Some(refusal) = version_refusal(&self.version, &release.supervisor_version, release.rollback) {
             eprintln!(
                 "tumpel-supervisor: refusing supervisor update to {}: {refusal}; supervisor {} ({}) keeps running",
                 named(&release),
-                self.version,
+                *self.version,
                 short(&self.running)
             );
             return Outcome::Refused;
@@ -426,13 +431,18 @@ impl<S: Source, I: Idle> Updater<S, I> {
                 self.idle.busy(),
                 grace.as_secs()
             );
-            self.step(&release, SupervisorUpdatePhase::WaitingForIdle, self.idle.boxes());
+            self.step(
+                &release.version,
+                &release.sha256,
+                SupervisorUpdatePhase::WaitingForIdle,
+                self.idle.boxes(),
+            );
             tokio::select! {
                 () = tokio::time::sleep(grace) => {}
                 () = self.idle.settled() => {}
             }
         }
-        self.apply(release, &mut running).await
+        self.apply(&release).await
     }
 
     async fn due(&self) -> Result<Release, Outcome> {
@@ -464,47 +474,59 @@ impl<S: Source, I: Idle> Updater<S, I> {
         }
     }
 
-    async fn apply(&self, release: Release, running: &mut Option<Release>) -> Outcome {
-        if let Err(stopped) = self.prepare(&release).await {
+    async fn apply(&self, release: &Release) -> Outcome {
+        if let Err(stopped) = self.prepare(release).await {
             let reason = stopped.reason.clone();
             self.fail(&release.sha256, stopped);
             return Outcome::Failed(reason);
         }
-        self.step(&release, SupervisorUpdatePhase::Restarting, self.idle.boxes());
-        *running = Some(release);
-        Outcome::Restart
-    }
-
-    pub(crate) async fn settle_timed_out(&self, error: String) -> Result<(), String> {
-        let mut running = self.running_update.lock().await;
-        let release = running.take().ok_or("no supervisor update is staged")?;
-        self.fail(
-            &release.sha256,
-            stop(SupervisorUpdateFailureReason::SupervisorUpdateIdleTimedOut, error),
+        eprintln!(
+            "tumpel-supervisor: swapping supervisor {} ({}) for {} and handing its boxes over",
+            *self.version,
+            short(&self.running),
+            named(release)
         );
-        Ok(())
+        self.step(
+            &release.version,
+            &release.sha256,
+            SupervisorUpdatePhase::Restarting,
+            self.idle.boxes(),
+        );
+        match self.swap(&release.sha256) {
+            Ok(()) => Outcome::Restart,
+            Err(stopped) => {
+                let reason = stopped.reason.clone();
+                self.fail(&release.sha256, stopped);
+                Outcome::Failed(reason)
+            }
+        }
     }
 
-    fn step(&self, release: &Release, phase: SupervisorUpdatePhase, boxes: u32) {
-        let _ = self.out.send(
-            ChannelHostMessage::SupervisorUpdateStep(ChannelSupervisorUpdateStep {
+    fn step(
+        &self,
+        version: &ChannelSupervisorUpdateStepReleaseVersion,
+        to: &Sha256Digest,
+        phase: SupervisorUpdatePhase,
+        boxes: u32,
+    ) {
+        let _ = self
+            .out
+            .send(ChannelHostMessage::SupervisorUpdateStep(ChannelSupervisorUpdateStep {
                 type_: ChannelSupervisorUpdateStepType::SupervisorUpdateStep,
                 from_sha256: self.running.clone(),
-                to_sha256: release.sha256.clone(),
-                release_version: release.version.clone(),
+                to_sha256: to.clone(),
+                release_version: version.clone(),
                 boxes_running: i32::try_from(boxes).unwrap_or(i32::MAX),
                 phase,
                 at: Utc::now().fixed_offset(),
-            })
-            .into(),
-        );
+            }));
     }
 
     fn fail(&self, to: &Sha256Digest, stopped: Stop) {
         let detail = redacted(&stopped.detail);
         eprintln!("tumpel-supervisor: {}: {detail}", stopped.reason);
-        let _ = self.out.send(
-            ChannelHostMessage::SupervisorUpdateFailed(ChannelSupervisorUpdateFailed {
+        let _ = self.out.send(ChannelHostMessage::SupervisorUpdateFailed(
+            ChannelSupervisorUpdateFailed {
                 type_: ChannelSupervisorUpdateFailedType::SupervisorUpdateFailed,
                 from_sha256: self.running.clone(),
                 to_sha256: to.clone(),
@@ -516,9 +538,8 @@ impl<S: Source, I: Idle> Updater<S, I> {
                     .map(|line| reported("an update output line", &line))
                     .collect(),
                 failed_at: Utc::now().fixed_offset(),
-            })
-            .into(),
-        );
+            },
+        ));
     }
 
     fn refuse(&self, to: &Sha256Digest, stopped: Stop) -> Stop {
@@ -541,7 +562,12 @@ impl<S: Source, I: Idle> Updater<S, I> {
 
     async fn prepare(&self, release: &Release) -> Result<(), Stop> {
         use SupervisorUpdateFailureReason as Reason;
-        self.step(release, SupervisorUpdatePhase::Fetching, self.idle.boxes());
+        self.step(
+            &release.version,
+            &release.sha256,
+            SupervisorUpdatePhase::Fetching,
+            self.idle.boxes(),
+        );
         let bytes = match timeout(self.limits.download, self.source.binary()).await {
             Ok(Ok(bytes)) => bytes,
             Ok(Err(error)) => return Err(stop(Reason::SupervisorUpdateFetchFailed, error)),
@@ -580,7 +606,12 @@ impl<S: Source, I: Idle> Updater<S, I> {
             ));
         }
         self.place_candidate(&bytes).await?;
-        self.step(release, SupervisorUpdatePhase::DryRunning, self.idle.boxes());
+        self.step(
+            &release.version,
+            &release.sha256,
+            SupervisorUpdatePhase::DryRunning,
+            self.idle.boxes(),
+        );
         if let Err(stopped) = self.dry_run(release).await {
             return Err(self.refuse(&release.sha256, stopped));
         }
@@ -710,59 +741,20 @@ impl<S: Source, I: Idle> Updater<S, I> {
         Ok(())
     }
 
-    pub(crate) async fn swap(&self, boxes: usize) -> Result<(), String> {
-        let running = self.running_update.lock().await;
-        let release = running.as_ref().ok_or("no supervisor update is staged")?;
-        let path = self.layout.pending();
-        let pending = SupervisorUpdatePending {
-            from_sha256: self.running.clone(),
-            to_sha256: release.sha256.clone(),
-            swapped_at: Utc::now().fixed_offset(),
-        };
-        dir::write_json(&path, &pending).map_err(|error| format!("{error:#}"))?;
-        if let Err(error) = std::fs::rename(&self.layout.candidate, &self.layout.binary) {
+    fn swap(&self, to: &Sha256Digest) -> Result<(), Stop> {
+        let candidate = &self.layout.candidate;
+        let binary = &self.layout.binary;
+        std::fs::rename(candidate, binary).map_err(|error| {
             let detail = format!(
                 "moving {} over {} failed: {error}",
-                self.layout.candidate.display(),
-                self.layout.binary.display()
+                candidate.display(),
+                binary.display()
             );
-            remove(&path).map_err(|error| format!("{detail}. {error}"))?;
-            return Err(self
-                .refuse(
-                    &release.sha256,
-                    stop(SupervisorUpdateFailureReason::SupervisorUpdateSwapFailed, detail),
-                )
-                .detail);
-        }
-        eprintln!(
-            "tumpel-supervisor: swapping supervisor {} ({}) for {} ({}) with {boxes} boxes running",
-            self.version, self.running, release.supervisor_version, release.sha256,
-        );
-        Ok(())
-    }
-
-    pub(crate) fn confirm(&self, send: impl FnOnce(ChannelHostMessage) -> Result<(), String>) -> Result<(), String> {
-        let path = self.layout.pending();
-        let Some(pending) = read::<SupervisorUpdatePending>(&path, "SupervisorUpdatePending")? else {
-            return Ok(());
-        };
-        if pending.to_sha256 != self.running {
-            return Ok(());
-        }
-        let release_version = self
-            .version
-            .parse()
-            .map_err(|error| format!("the supervisor version is empty: {error}"))?;
-        send(ChannelHostMessage::SupervisorUpdateStep(ChannelSupervisorUpdateStep {
-            type_: ChannelSupervisorUpdateStepType::SupervisorUpdateStep,
-            from_sha256: pending.from_sha256,
-            to_sha256: pending.to_sha256,
-            release_version,
-            boxes_running: i32::try_from(self.idle.boxes()).unwrap_or(i32::MAX),
-            phase: SupervisorUpdatePhase::Online,
-            at: Utc::now().fixed_offset(),
-        }))?;
-        remove(&path)
+            self.refuse(
+                to,
+                stop(SupervisorUpdateFailureReason::SupervisorUpdateSwapFailed, detail),
+            )
+        })
     }
 }
 
