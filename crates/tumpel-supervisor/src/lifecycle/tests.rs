@@ -411,6 +411,7 @@ struct MemoryVmm {
     hands: Hands,
     ended: Ended,
     free_disk_mib: Arc<AtomicU64>,
+    disk_reads: Arc<Mutex<VecDeque<Result<u64, String>>>>,
 }
 
 impl MemoryVmm {
@@ -481,9 +482,10 @@ impl Vmm for MemoryVmm {
     }
 
     fn disk(&self, _: &[String]) -> Result<Disk, String> {
+        let read = self.disk_reads.lock().expect("disk reads").pop_front();
         Ok(Disk {
             total_mib: 100_000,
-            free_mib: self.free_disk_mib.load(Ordering::SeqCst),
+            free_mib: read.unwrap_or_else(|| Ok(self.free_disk_mib.load(Ordering::SeqCst)))?,
             written_mib: 0,
         })
     }
@@ -984,6 +986,7 @@ fn host_on(
         hands: Arc::default(),
         ended: Arc::new(tokio::sync::watch::Sender::new(BTreeSet::new())),
         free_disk_mib: Arc::new(AtomicU64::new(1 << 30)),
+        disk_reads: Arc::default(),
     };
     start_host(
         vmm,
@@ -3609,6 +3612,7 @@ fn a_snapshot_larger_than_the_box_disk_names_both_sizes_and_the_persona_setting(
 #[tokio::test(start_paused = true)]
 async fn a_turn_on_a_host_disk_under_its_headroom_fails_box_disk_full_naming_the_host_disk() {
     let mut host = host("disk-full", 3, Harness::Echo, Boot::Works);
+    host.vmm.disk_reads.lock().expect("disk reads").push_back(Ok(1 << 30));
     host.vmm.free_disk_mib.store(5000, Ordering::SeqCst);
     host.turn("turn-1", "session-1", "one", Vec::new());
     let seen = host.settle(SETTLE).await;
@@ -3622,9 +3626,48 @@ async fn a_turn_on_a_host_disk_under_its_headroom_fails_box_disk_full_naming_the
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_running_turn_whose_host_disk_read_fails_stops_with_the_read_error_not_box_disk_full() {
+    let mut host = host("disk-unread", 3, Harness::Echo, Boot::Works);
+    host.vmm.disk_reads.lock().expect("disk reads").extend([
+        Ok(1 << 30),
+        Err("statvfs on the data directory failed: Input/output error".to_string()),
+    ]);
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    assert_eq!(
+        host.settle(SETTLE).await,
+        [
+            "claim turn-1".to_string(),
+            format!(
+            "failed {}: The turn stopped because reading the host's free disk failed: statvfs on the data directory failed: Input/output error; check the disk under the supervisor's data directory. The box's console printed nothing during the turn.",
+            TurnFailureReason::HostDegraded
+        ),
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_claim_whose_host_disk_read_fails_fails_with_the_read_error_not_pool_exhausted() {
+    let mut host = host("claim-unread", 3, Harness::Echo, Boot::Works);
+    host.vmm.disk_reads.lock().expect("disk reads").push_back(Err(
+        "statvfs on the data directory failed: Input/output error".to_string(),
+    ));
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    assert_eq!(
+        host.settle(SETTLE).await,
+        [format!(
+            "failed {}: reading the disk this host has free failed: statvfs on the data directory failed: Input/output error; check the disk under the supervisor's data directory",
+            TurnFailureReason::BoxBootFailed
+        )]
+    );
+    assert!(host.log().is_empty(), "a box without a disk reading never boots");
+    host.turn("turn-2", "session-1", "two", Vec::new());
+    assert_eq!(host.settle(SETTLE).await, ["claim turn-2", "line 1 two", "complete 1"]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_box_whose_disk_does_not_fit_the_host_is_refused_until_a_teardown_frees_disk() {
     let mut host = host("disk", 3, Harness::Echo, Boot::Works);
-    host.vmm.free_disk_mib.store(30_000, Ordering::SeqCst);
+    host.vmm.free_disk_mib.store(38_000, Ordering::SeqCst);
     host.turn("turn-1", "session-1", "one", Vec::new());
     host.settle(SETTLE).await;
     host.turn("turn-2", "session-2", "two", Vec::new());
@@ -3636,7 +3679,7 @@ async fn a_box_whose_disk_does_not_fit_the_host_is_refused_until_a_teardown_free
         refused.len() == 1
             && refused[0].starts_with(&format!("failed {}", TurnFailureReason::PoolExhausted))
             && refused[0].contains(
-                "this host has 30000 MiB of free disk and keeps 10000 MiB of it free; its 2 boxes keep 16384 MiB to grow into, so the 8192 MiB a box disk of 32768 MiB keeps does not fit"
+                "this host has 38000 MiB of free disk and keeps 18192 MiB of it free; its 2 boxes keep 16384 MiB to grow into, so the 8192 MiB a box disk of 32768 MiB keeps does not fit"
             ),
         "{refused:?}"
     );
@@ -3700,6 +3743,7 @@ fn release(archive: &Path) {
 #[tokio::test]
 async fn a_restore_without_host_disk_for_its_staging_fails_box_disk_full_and_releases_its_charge() {
     let (mut host, snapshot) = restoring("restore-disk", settings()).await;
+    host.vmm.disk_reads.lock().expect("disk reads").push_back(Ok(1 << 30));
     host.vmm.free_disk_mib.store(10_001, Ordering::SeqCst);
     let mut turn = host.box_turn("turn-2", "session-1", "two", vec![snapshot.clone()], 300);
     turn.box_disk_mib = Some(1);
@@ -3710,12 +3754,35 @@ async fn a_restore_without_host_disk_for_its_staging_fails_box_disk_full_and_rel
             && line.contains("staging it needs 1 MiB of host disk beyond the box's reserve, but the host has 10001 MiB free, keeps 10000 MiB free, its boxes keep 1 MiB to grow into and other restores hold 0 MiB")),
         "{refused:?}"
     );
+    host.vmm.disk_reads.lock().expect("disk reads").push_back(Ok(1 << 30));
     host.vmm.free_disk_mib.store(10_002, Ordering::SeqCst);
     let mut again = host.box_turn("turn-3", "session-1", "three", vec![snapshot], 300);
     again.box_disk_mib = Some(1);
     host.send(Command::Turn(Box::new(again)));
     let restored = host.settle_until("complete 1").await;
     assert!(!restored.iter().any(|line| line.starts_with("failed")), "{restored:?}");
+}
+
+#[tokio::test]
+async fn a_restore_whose_host_disk_read_fails_fails_with_the_read_error_not_box_disk_full() {
+    let (mut host, snapshot) = restoring("restore-unread", settings()).await;
+    host.vmm.disk_reads.lock().expect("disk reads").extend([
+        Ok(1 << 30),
+        Err("statvfs on the data directory failed: Input/output error".to_string()),
+    ]);
+    host.send(Command::Turn(Box::new(host.box_turn(
+        "turn-2",
+        "session-1",
+        "two",
+        vec![snapshot],
+        300,
+    ))));
+    let refused = host.settle(Duration::from_secs(2)).await;
+    assert!(
+        refused.iter().any(|line| line.starts_with(&format!("failed {}", TurnFailureReason::BoxBootFailed))
+            && line.contains("reading the host's free disk failed: statvfs on the data directory failed: Input/output error; check the disk under the supervisor's data directory")),
+        "{refused:?}"
+    );
 }
 
 #[tokio::test]

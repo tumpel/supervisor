@@ -8,6 +8,8 @@ pub const TAP_POOL: u8 = 64;
 
 pub const BOX_DISK_RESERVE_MIB: u32 = 8192;
 
+const DISK_FLOOR_MIB: u64 = 16_384;
+
 #[must_use]
 pub fn reserve_mib(disk_mib: NonZeroU32) -> u64 {
     u64::from(disk_mib.get().min(BOX_DISK_RESERVE_MIB))
@@ -83,6 +85,11 @@ impl Disk {
     #[must_use]
     pub fn headroom_mib(&self) -> u64 {
         (self.total_mib / 10).max(8192)
+    }
+
+    #[must_use]
+    pub fn floor_mib(&self) -> u64 {
+        (self.headroom_mib() + u64::from(BOX_DISK_RESERVE_MIB)).max(DISK_FLOOR_MIB)
     }
 
     #[must_use]
@@ -213,7 +220,7 @@ impl fmt::Display for PoolExhausted {
                 formatter,
                 "this host has {} MiB of free disk and keeps {} MiB of it free; its {boxes} boxes keep {held_mib} MiB to grow into, so the {} MiB a box disk of {requested_mib} MiB keeps does not fit; free disk on the host",
                 disk.free_mib,
-                disk.headroom_mib(),
+                disk.floor_mib(),
                 reserve_mib(*requested_mib)
             ),
         }
@@ -286,10 +293,7 @@ impl TapPool {
                 requested_mib: memory_mib,
             });
         }
-        if self.held_mib == 0 {
-            return Ok(());
-        }
-        if self.disk_reserved_mib() + reserve_mib(size.disk_mib) + disk.headroom_mib() > disk.free_mib {
+        if self.disk_reserved_mib() + reserve_mib(size.disk_mib) + disk.floor_mib() > disk.free_mib {
             return Err(PoolExhausted::Disk {
                 boxes: self.held.len(),
                 held_mib: self.disk_reserved_mib(),
@@ -560,7 +564,7 @@ mod tests {
         assert_eq!(pool.disk_reserved_mib(), 81_920);
         let full = Disk {
             total_mib: 395_700,
-            free_mib: 123_457,
+            free_mib: 129_682,
             written_mib: 230_000,
         };
         assert_eq!(
@@ -574,7 +578,7 @@ mod tests {
         );
         assert_eq!(
             pool.claim(BOX, full).map_err(|refused| refused.to_string()),
-            Err("this host has 123457 MiB of free disk and keeps 39570 MiB of it free; its 10 boxes keep 81920 MiB to grow into, so the 8192 MiB a box disk of 32768 MiB keeps does not fit; free disk on the host".to_string())
+            Err("this host has 129682 MiB of free disk and keeps 47762 MiB of it free; its 10 boxes keep 81920 MiB to grow into, so the 8192 MiB a box disk of 32768 MiB keeps does not fit; free disk on the host".to_string())
         );
         let mut taps = taps.into_iter();
         pool.release(taps.next().expect("the first box"));
@@ -605,21 +609,39 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_host_admits_a_box_disk_larger_than_its_disk_budget() {
+    fn an_empty_host_refuses_a_box_whose_reserve_would_leave_less_than_the_floor() {
         let small = Disk {
             total_mib: 40_000,
-            free_mib: 20_000,
+            free_mib: 24_575,
             written_mib: 0,
         };
-        assert_eq!(small.headroom_mib(), 8192);
-        assert_eq!(small.budget_mib(), 11_808);
+        assert_eq!((small.headroom_mib(), small.floor_mib()), (8192, 16_384));
         let mut pool = TapPool::new(1_048_576, BOX);
-        let only = pool.claim(BOX, small).expect("an empty host admits any box");
+        assert_eq!(
+            pool.claim(BOX, small),
+            Err(PoolExhausted::Disk {
+                boxes: 0,
+                held_mib: 0,
+                disk: small,
+                requested_mib: BOX.disk_mib
+            })
+        );
+        let fits = Disk {
+            free_mib: 24_576,
+            ..small
+        };
+        let only = pool.claim(BOX, fits).expect("a box that leaves the floor free");
         assert_eq!(only.disk_mib(), BOX.disk_mib);
         assert!(matches!(
-            pool.claim(BOX, small),
+            pool.claim(BOX, fits),
             Err(PoolExhausted::Disk { boxes: 1, .. })
         ));
+        let large = Disk {
+            total_mib: 395_700,
+            free_mib: 0,
+            written_mib: 0,
+        };
+        assert_eq!((large.headroom_mib(), large.floor_mib()), (39_570, 47_762));
     }
 
     #[test]

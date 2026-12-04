@@ -42,7 +42,7 @@ use crate::exchange::{part_number, Answer, Answers, Cancels, Waiting, DIGESTS_PE
 use crate::harness_result::{error_result, exit_result, turn_end};
 use crate::images;
 use crate::layers::LayerCache;
-use crate::pool::{mib, restore_charge_mib, Charge, Disk, Held, Size, Tally, Tap, TapPool};
+use crate::pool::{mib, restore_charge_mib, Charge, Disk, Held, PoolExhausted, Size, Tally, Tap, TapPool};
 use crate::snapshot::{
     assemble, cut, decode_layout, decode_root, draft_digests, fetches, fresh, lacking, pack_parts, restore_parts,
     stage, unpack, write_restore, write_stream, Base, Births, ChunkCache, Cut, Fetch, Kind, Layout, Manifest, PackFile,
@@ -821,6 +821,17 @@ fn remove_file(path: &Path) -> Result<(), String> {
         }
         _ => Ok(()),
     }
+}
+
+fn turn_claim(claimed: Result<Result<Tap, PoolExhausted>, String>) -> Result<Tap, (TurnFailureReason, String)> {
+    claimed
+        .map_err(|unread| (TurnFailureReason::BoxBootFailed, unread))?
+        .map_err(|refused| {
+            (
+                TurnFailureReason::PoolExhausted,
+                format!("{refused}; the control plane offers the turn again"),
+            )
+        })
 }
 
 fn disk_checks() -> tokio::time::Interval {
@@ -1613,21 +1624,24 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             if failure.report != Some(TurnFailureReason::SnapshotUnreadable) {
                 return failure;
             }
-            if let Some(full) = self.host_disk_full() {
-                failure.report = Some(TurnFailureReason::BoxDiskFull);
-                failure.detail = format!("{full}; {}", failure.detail);
+            match self.host_disk_full() {
+                Ok(None) => {}
+                Ok(Some(full)) => {
+                    failure.report = Some(TurnFailureReason::BoxDiskFull);
+                    failure.detail = format!("{full}; {}", failure.detail);
+                }
+                Err(error) => failure.detail = format!("{}; {error}", failure.detail),
             }
             failure
         })
     }
 
-    fn host_disk_full(&self) -> Option<String> {
-        match self.vmm.disk(&[]) {
-            Ok(disk) => disk.full(),
-            Err(error) => Some(format!(
-                "reading the host's free disk failed: {error}, so the box stopped rather than risk filling it"
-            )),
-        }
+    fn host_disk_full(&self) -> Result<Option<String>, String> {
+        self.vmm.disk(&[]).map(|disk| disk.full()).map_err(|error| {
+            format!(
+                "reading the host's free disk failed: {error}; check the disk under the supervisor's data directory"
+            )
+        })
     }
 
     async fn restore_root(&self, snapshot: &ChannelSnapshotDownload, file: &Path, named: &str) -> Result<(), String> {
@@ -1655,10 +1669,11 @@ impl<V: Vmm, S: Store> Runner<V, S> {
 
     fn charge_restore(&self, named: &str, bytes: u64, tap: &Tap) -> Result<Charge, RestoreFailure> {
         let charge_mib = restore_charge_mib(bytes, tap.disk_mib());
-        self.vmm
-            .disk(&[])
-            .map_err(|error| format!("reading the host's free disk failed: {error}"))
-            .and_then(|disk| disk.stages(self.reserves.mib(), self.staging.mib(), charge_mib))
+        let disk = self.vmm.disk(&[]).map_err(|error| RestoreFailure {
+            report: Some(TurnFailureReason::BoxBootFailed),
+            detail: format!("restoring {named} of {bytes} bytes: reading the host's free disk failed: {error}; check the disk under the supervisor's data directory"),
+        })?;
+        disk.stages(self.reserves.mib(), self.staging.mib(), charge_mib)
             .map_err(|detail| RestoreFailure {
                 report: Some(TurnFailureReason::BoxDiskFull),
                 detail: format!("restoring {named} of {bytes} bytes: {detail}"),
@@ -1667,12 +1682,18 @@ impl<V: Vmm, S: Store> Runner<V, S> {
     }
 
     fn disk_failure(&self) -> Option<Failure> {
-        self.host_disk_full().map(|full| {
-            Failure::turn(
-                TurnFailureReason::BoxDiskFull,
-                format!("The turn stopped before the host disk filled under the box: {full}."),
-            )
-        })
+        match self.host_disk_full() {
+            Ok(full) => full.map(|full| {
+                Failure::turn(
+                    TurnFailureReason::BoxDiskFull,
+                    format!("The turn stopped before the host disk filled under the box: {full}."),
+                )
+            }),
+            Err(error) => Some(Failure::turn(
+                TurnFailureReason::HostDegraded,
+                format!("The turn stopped because {error}."),
+            )),
+        }
     }
 
     async fn restore_snapshot(&self, turn: &BoxTurn, tap: &Tap) -> Result<Option<Restored>, RestoreFailure> {
@@ -2203,8 +2224,8 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             staged = self.stage_snapshot(drive, base, order, &dir) => staged.map(Some),
         };
         let stored = staged.map_err(|(reason, detail)| match self.host_disk_full() {
-            Some(full) => (reason, format!("{full}; {detail}")),
-            None => (reason, detail),
+            Ok(Some(note)) | Err(note) => (reason, format!("{note}; {detail}")),
+            Ok(None) => (reason, detail),
         });
         let removed = remove_dir(&dir).map_err(unreadable);
         let stored = stored?;
@@ -3226,8 +3247,15 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             return;
         }
         let tap = match self.claim(None, None) {
-            Ok(tap) => tap,
-            Err(full) => {
+            Ok(Ok(tap)) => tap,
+            Err(unread) => {
+                emit(
+                    &self.runner.out,
+                    refused(format!("{unread}; start the Claude setup again")),
+                );
+                return;
+            }
+            Ok(Err(full)) => {
                 emit(
                     &self.runner.out,
                     refused(format!(
@@ -3349,17 +3377,10 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 return Ok(());
             }
         };
-        let tap = match self.claim(memory_mib, disk_mib) {
+        let tap = match turn_claim(self.claim(memory_mib, disk_mib)) {
             Ok(tap) => tap,
-            Err(refused) => {
-                root.in_scope(|| {
-                    turn_failed(
-                        &self.runner.out,
-                        &turn.turn_id,
-                        TurnFailureReason::PoolExhausted,
-                        format!("{refused}; the control plane offers the turn again"),
-                    );
-                });
+            Err((reason, detail)) => {
+                root.in_scope(|| turn_failed(&self.runner.out, &turn.turn_id, reason, detail));
                 self.prune(&session);
                 return Ok(());
             }
@@ -3497,11 +3518,14 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         Ok(())
     }
 
-    fn claim(&mut self, memory_mib: Option<NonZeroU32>, disk_mib: Option<NonZeroU32>) -> Result<Tap, String> {
+    fn claim(
+        &mut self,
+        memory_mib: Option<NonZeroU32>,
+        disk_mib: Option<NonZeroU32>,
+    ) -> Result<Result<Tap, PoolExhausted>, String> {
         let size = self.pool.size(memory_mib, disk_mib);
-        self.pool
-            .claim(size, self.disk()?)
-            .map_err(|exhausted| exhausted.to_string())
+        let disk = self.disk()?;
+        Ok(self.pool.claim(size, disk))
     }
 
     fn current_holdings(&self) -> Held {
@@ -3521,7 +3545,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 free_mib: disk.free_mib.saturating_sub(self.runner.staging.mib()),
                 ..disk
             })
-            .map_err(|error| format!("reading the disk this host has free failed: {error}"))
+            .map_err(|error| format!("reading the disk this host has free failed: {error}; check the disk under the supervisor's data directory"))
     }
 
     fn free_disk(&self, session: &str) -> Result<(), String> {
