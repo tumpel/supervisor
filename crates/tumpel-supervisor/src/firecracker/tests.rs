@@ -118,7 +118,7 @@ fn adopt_takes_only_the_descriptor_kind_it_was_handed() {
 
 pub(super) struct Handed {
     pub(super) machine: SupervisorHandoverMachine,
-    peer: UnixStream,
+    pub(super) peer: UnixStream,
     stdout: std::io::PipeWriter,
     stderr: std::io::PipeWriter,
     rest: Vec<u8>,
@@ -140,6 +140,10 @@ pub(super) fn firecracker(name: &str) -> Firecracker {
 }
 
 pub(super) fn handed(vmm: &Firecracker, pid: libc::pid_t, guest_is_socket: bool) -> Handed {
+    handed_at(vmm, pid, guest_is_socket, 0)
+}
+
+pub(super) fn handed_at(vmm: &Firecracker, pid: libc::pid_t, guest_is_socket: bool, index: u8) -> Handed {
     let (guest, peer) = UnixStream::pair().expect("a socket pair");
     let (out, stdout) = std::io::pipe().expect("a pipe");
     let (err, stderr) = std::io::pipe().expect("a pipe");
@@ -155,7 +159,7 @@ pub(super) fn handed(vmm: &Firecracker, pid: libc::pid_t, guest_is_socket: bool)
             .expect("a guest message");
     let frame = encode(&message).expect("a frame");
     let (first, rest) = frame.split_at(3);
-    let dir = vmm.data.join("box0");
+    let dir = vmm.data.join(format!("box{index}"));
     Handed {
         machine: SupervisorHandoverMachine {
             api_socket: dir

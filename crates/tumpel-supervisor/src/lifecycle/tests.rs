@@ -23,8 +23,8 @@ use tumpel_api::types::{
 use tumpel_channel::{Ask, Key};
 
 use super::{
-    restore_budget, BoxTurn, Budgets, Command, Guest, Input, Lifecycle, Machine, ScannedBoxes, Settings, SnapshotOrder,
-    Stopped, Taken, TeardownOrder, Vmm,
+    oom_sentence, restore_budget, BoxTurn, Budgets, Command, Guest, Input, Lifecycle, Machine, ScannedBoxes, Settings,
+    SliceSample, SnapshotOrder, Stopped, Taken, TeardownOrder, Vmm,
 };
 use crate::boot::BootOrder;
 use crate::exchange::{Answer, Answers, Cancels};
@@ -3952,4 +3952,41 @@ async fn an_exit_while_a_turn_holds_the_box_answers_box_gone_once() {
     host.turn("turn-2", "session-2", "two", Vec::new());
     host.settle_until("claim turn-2").await;
     assert_eq!(host.log()[0], "boot session-2 on tumpel0");
+}
+
+#[test]
+fn the_slice_sentence_names_the_kills_since_the_baseline_and_nothing_when_none_rose() {
+    let sample = SliceSample {
+        oom_kills: 7,
+        held_bytes: 6_442_450_944,
+        cap_bytes: 8_589_934_592,
+    };
+
+    assert_eq!(oom_sentence(7, &sample), None);
+    assert_eq!(
+        oom_sentence(5, &sample).as_deref(),
+        Some("tumpel-boxes.slice counted 2 OOM kills while this box ran; its boxes held 6144 MiB of its 8192 MiB cap")
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_box_whose_record_cannot_be_written_fails_with_that_detail_alone() {
+    let mut host = host("standing-put-fails", 1, Harness::Echo, Boot::Works);
+    let record = host.vmm.staging.join("boxes.json");
+    if record.is_file() {
+        std::fs::remove_file(&record).expect("the record file goes");
+    }
+    std::fs::create_dir_all(&record).expect("a directory where the record belongs");
+
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    let seen = host.settle(SETTLE).await;
+
+    assert!(
+        seen.len() == 2
+            && seen[0] == "claim turn-1"
+            && seen[1].starts_with(&format!("failed {}", TurnFailureReason::BoxBootFailed))
+            && seen[1].contains("booted, then recording it for a supervisor restart failed: writing ")
+            && !seen[1].contains("OOM kills"),
+        "{seen:?}"
+    );
 }
