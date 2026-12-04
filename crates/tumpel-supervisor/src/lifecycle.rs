@@ -823,17 +823,6 @@ fn remove_file(path: &Path) -> Result<(), String> {
     }
 }
 
-fn turn_claim(claimed: Result<Result<Tap, PoolExhausted>, String>) -> Result<Tap, (TurnFailureReason, String)> {
-    claimed
-        .map_err(|unread| (TurnFailureReason::BoxBootFailed, unread))?
-        .map_err(|refused| {
-            (
-                TurnFailureReason::PoolExhausted,
-                format!("{refused}; the control plane offers the turn again"),
-            )
-        })
-}
-
 fn disk_checks() -> tokio::time::Interval {
     let mut checks = tokio::time::interval(DISK_CHECK);
     checks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1620,20 +1609,6 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             matches!(restored, Ok(Some(_)))
         })
         .await
-        .map_err(|mut failure| {
-            if failure.report != Some(TurnFailureReason::SnapshotUnreadable) {
-                return failure;
-            }
-            match self.host_disk_full() {
-                Ok(None) => {}
-                Ok(Some(full)) => {
-                    failure.report = Some(TurnFailureReason::BoxDiskFull);
-                    failure.detail = format!("{full}; {}", failure.detail);
-                }
-                Err(error) => failure.detail = format!("{}; {error}", failure.detail),
-            }
-            failure
-        })
     }
 
     fn host_disk_full(&self) -> Result<Option<String>, String> {
@@ -2223,12 +2198,8 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             () = self.cancels.cancelled(&order.snapshot_id) => Ok(None),
             staged = self.stage_snapshot(drive, base, order, &dir) => staged.map(Some),
         };
-        let stored = staged.map_err(|(reason, detail)| match self.host_disk_full() {
-            Ok(Some(note)) | Err(note) => (reason, format!("{note}; {detail}")),
-            Ok(None) => (reason, detail),
-        });
         let removed = remove_dir(&dir).map_err(unreadable);
-        let stored = stored?;
+        let stored = staged?;
         removed?;
         Ok(stored)
     }
@@ -3377,22 +3348,22 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 return Ok(());
             }
         };
-        let tap = match turn_claim(self.claim(memory_mib, disk_mib)) {
-            Ok(tap) => tap,
-            Err((reason, detail)) => {
-                root.in_scope(|| turn_failed(&self.runner.out, &turn.turn_id, reason, detail));
-                self.prune(&session);
+        let (reason, detail) = match self.claim(memory_mib, disk_mib) {
+            Ok(Ok(tap)) => {
+                self.slots.entry(session.clone()).or_default().busy = true;
+                let running = Running::Turn(turn.turn_id.clone(), turn.box_id.clone());
+                let cold = async move { runner.cold_turn(tap, &turn).await };
+                self.spawn(session, Work::Turn, running, cold.instrument(root));
                 return Ok(());
             }
+            Err(unread) => (TurnFailureReason::BoxBootFailed, unread),
+            Ok(Err(refused)) => (
+                TurnFailureReason::PoolExhausted,
+                format!("{refused}; send the turn again when the host has room"),
+            ),
         };
-        self.slots.entry(session.clone()).or_default().busy = true;
-        let running = Running::Turn(turn.turn_id.clone(), turn.box_id.clone());
-        self.spawn(
-            session,
-            Work::Turn,
-            running,
-            async move { runner.cold_turn(tap, &turn).await }.instrument(root),
-        );
+        root.in_scope(|| turn_failed(&self.runner.out, &turn.turn_id, reason, detail));
+        self.prune(&session);
         Ok(())
     }
 
@@ -3540,7 +3511,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
     fn disk(&self) -> Result<Disk, String> {
         self.runner
             .vmm
-            .disk(&self.current_holdings().drives)
+            .disk(&[])
             .map(|disk| Disk {
                 free_mib: disk.free_mib.saturating_sub(self.runner.staging.mib()),
                 ..disk
