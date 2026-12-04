@@ -3866,4 +3866,4 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

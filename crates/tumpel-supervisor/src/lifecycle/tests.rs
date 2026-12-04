@@ -35,7 +35,7 @@ use crate::store::{HttpStore, Store, TransferError};
 use crate::test_http::{backed_off, Fault, ObjectServer, Seen, BUCKET};
 
 #[derive(Clone, Copy, PartialEq)]
-enum Harness {
+pub(crate) enum Harness {
     Echo,
     Reader,
     Silent,
@@ -47,7 +47,7 @@ enum Harness {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Boot {
+pub(crate) enum Boot {
     Works,
     Slow,
     Hangs,
@@ -737,9 +737,9 @@ fn describe(message: ChannelHostMessage) -> Option<String> {
     })
 }
 
-struct Host {
-    commands: UnboundedSender<Input>,
-    cancels: Cancels,
+pub(crate) struct Host {
+    pub(crate) commands: UnboundedSender<Input>,
+    pub(crate) cancels: Cancels,
     received: UnboundedReceiver<ChannelHostMessage>,
     store: MemoryStore,
     log: Log,
@@ -755,8 +755,8 @@ struct Host {
     holdings: tokio::sync::watch::Receiver<Held>,
     runner: tokio::task::JoinHandle<Result<(), String>>,
     answering: Arc<AtomicBool>,
-    accepting: Arc<AtomicBool>,
-    answers: Answers,
+    pub(crate) accepting: Arc<AtomicBool>,
+    pub(crate) answers: Answers,
 }
 
 fn staging(name: &str) -> PathBuf {
@@ -769,7 +769,7 @@ fn staging(name: &str) -> PathBuf {
     dir
 }
 
-fn host(name: &str, capacity: u32, harness: Harness, boot: Boot) -> Host {
+pub(crate) fn host(name: &str, capacity: u32, harness: Harness, boot: Boot) -> Host {
     host_with(name, capacity, harness, boot, settings(), 120)
 }
 
@@ -1160,7 +1160,7 @@ impl Host {
         self.commands.send(Input::Welcomed(protocol)).expect("send");
     }
 
-    fn turn(&self, turn_id: &str, session_id: &str, prompt: &str, snapshots: Vec<ChannelSnapshotDownload>) {
+    pub(crate) fn turn(&self, turn_id: &str, session_id: &str, prompt: &str, snapshots: Vec<ChannelSnapshotDownload>) {
         self.turn_expiring(turn_id, session_id, prompt, snapshots, 300);
     }
 
@@ -1311,7 +1311,7 @@ impl Host {
         self.send(Command::Teardown(order));
     }
 
-    fn snapshot(&mut self, session_id: &str) -> ChannelSnapshotDownload {
+    pub(crate) fn snapshot(&mut self, session_id: &str) -> ChannelSnapshotDownload {
         self.snapshot_expiring(session_id, 60)
     }
 
@@ -1346,7 +1346,7 @@ impl Host {
         seen
     }
 
-    async fn settle_until(&mut self, last: &str) -> Vec<String> {
+    pub(crate) async fn settle_until(&mut self, last: &str) -> Vec<String> {
         let mut seen = Vec::new();
         while seen.last().map(String::as_str) != Some(last) {
             let message = tokio::time::timeout(settings().budgets.snapshot, self.received.recv())
