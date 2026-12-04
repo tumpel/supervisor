@@ -883,18 +883,25 @@ pub async fn run(
         Some(()) = terminated.recv() => Ok(Stopped::Terminated),
         ended = &mut runner => Err(boxes_stopped(ended)),
     };
-    let exit = if keeps_boxes(&exit) && !runner.is_finished() {
+    let mut exit = if keeps_boxes(&exit) && !runner.is_finished() {
         hand_over(&commands, &started.layout, &out, &updates, serving.as_mut(), exit).await
     } else {
         exit
     };
     drop(serving);
-    if exit.is_err() {
+    if exit.is_err() || matches!(exit, Ok(Stopped::Revoked)) {
         abandon(&commands, abandoned()).await;
     }
     if !keeps_boxes(&exit) {
         if let Err(error) = Firecracker::new(&started.runtime).end_unclaimed(&[]) {
-            eprintln!("tumpel-supervisor: {error}; stop the tumpel-box scopes by hand");
+            if matches!(exit, Ok(Stopped::Revoked)) {
+                exit = Err(fail(
+                    SupervisorFailure::HostRevoked,
+                    format!("{error}; the tumpel-box scopes of the revoked host are still running"),
+                ));
+            } else {
+                eprintln!("tumpel-supervisor: {error}; stop the tumpel-box scopes by hand");
+            }
         }
     }
     store_unsent(&mut channel, &mut from_box)?;
