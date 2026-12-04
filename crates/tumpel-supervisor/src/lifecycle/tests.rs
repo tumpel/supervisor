@@ -396,6 +396,9 @@ impl Machine for MemoryMachine {
             Ok(())
         })
     }
+    fn in_slice(&self, _slice: &str) -> bool {
+        true
+    }
 }
 
 #[derive(Clone)]
@@ -2885,12 +2888,11 @@ async fn an_upload_past_its_url_expiry_fails_upload_expired_and_keeps_the_box_di
         )),
         "{seen:?}"
     );
-    host.turn("turn-2", "session-2", "two", Vec::new());
-    let refused = host.settle(SETTLE).await;
-    assert!(
-        refused[0].starts_with(&format!("failed {}", TurnFailureReason::PoolExhausted)),
-        "{refused:?}"
-    );
+    host.log();
+    host.turn("turn-2", "session-1", "two", Vec::new());
+    assert_eq!(host.settle(SETTLE).await, ["claim turn-2", "line 1 two", "complete 1"]);
+    let log = host.log();
+    assert!(!log.iter().any(|line| line.starts_with("boot")), "{log:?}");
 }
 
 #[tokio::test]

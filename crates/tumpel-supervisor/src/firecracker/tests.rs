@@ -116,15 +116,15 @@ fn adopt_takes_only_the_descriptor_kind_it_was_handed() {
     );
 }
 
-struct Handed {
-    machine: SupervisorHandoverMachine,
+pub(super) struct Handed {
+    pub(super) machine: SupervisorHandoverMachine,
     peer: UnixStream,
     stdout: std::io::PipeWriter,
     stderr: std::io::PipeWriter,
     rest: Vec<u8>,
 }
 
-fn firecracker(name: &str) -> Firecracker {
+pub(super) fn firecracker(name: &str) -> Firecracker {
     let data = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../target/firecracker-tests")
         .join(name);
@@ -139,7 +139,7 @@ fn firecracker(name: &str) -> Firecracker {
     }
 }
 
-fn handed(vmm: &Firecracker, pid: libc::pid_t, guest_is_socket: bool) -> Handed {
+pub(super) fn handed(vmm: &Firecracker, pid: libc::pid_t, guest_is_socket: bool) -> Handed {
     let (guest, peer) = UnixStream::pair().expect("a socket pair");
     let (out, stdout) = std::io::pipe().expect("a pipe");
     let (err, stderr) = std::io::pipe().expect("a pipe");
@@ -472,7 +472,7 @@ impl Drop for ScanDir {
     }
 }
 
-fn answer_machine_config(socket: &Path, mem_size_mib: u32) -> std::thread::JoinHandle<()> {
+pub(super) fn answer_machine_config(socket: &Path, mem_size_mib: u32) -> std::thread::JoinHandle<()> {
     std::fs::create_dir_all(socket.parent().expect("the box directory")).expect("the box directory");
     let listener = std::os::unix::net::UnixListener::bind(socket).expect("the API socket");
     std::thread::spawn(move || {
@@ -490,7 +490,7 @@ fn answer_machine_config(socket: &Path, mem_size_mib: u32) -> std::thread::JoinH
     })
 }
 
-fn overlay(data: &Path, session: &str, mib: u64) -> PathBuf {
+pub(super) fn overlay(data: &Path, session: &str, mib: u64) -> PathBuf {
     let dir = data.join("sessions").join(session);
     std::fs::create_dir_all(&dir).expect("the session directory");
     let drive = dir.join("overlay.ext4");
