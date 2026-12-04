@@ -1067,7 +1067,7 @@ fn start_host(
     let sessions = lifecycle.sessions();
     let holdings = lifecycle.holdings();
     let cancels = lifecycle.cancels();
-    let staging = lifecycle.runner.staging.clone();
+    let staging = lifecycle.staging();
     if let Some(protocol) = welcome {
         commands
             .send(Input::Welcomed(protocol))
@@ -1896,45 +1896,35 @@ async fn a_format_2_chunk_list_without_an_idx_restores_its_tar_stream_through_re
 }
 
 fn publish_stream(host: &Host, name: &str, stream: &[u8]) -> ChannelSnapshotDownload {
-    let sha256 = |bytes: &[u8]| crate::snapshot::hex(ring::digest::digest(&ring::digest::SHA256, bytes).as_ref());
-    let chunks: Vec<Vec<u8>> = crate::snapshot::chunks(stream)
-        .collect::<Result<_, _>>()
-        .expect("the chunks");
-    let data_pack = chunks.concat();
-    let data_digest = sha256(&data_pack);
-    let mut list = b"TPCL".to_vec();
-    for word in [1u32, 1, u32::try_from(chunks.len()).expect("a count")] {
-        list.extend(word.to_le_bytes());
+    let dir = staging(&format!("{name}-packs"));
+    let cache = crate::snapshot::ChunkCache::new(dir.join("chunks"));
+    cache.create().expect("a chunk cache");
+    let digests: Vec<String> = crate::snapshot::chunks(stream)
+        .map(|chunk| cache.put(&chunk.expect("a chunk")).expect("a cached chunk"))
+        .collect();
+    let staged = crate::snapshot::stage_stream(
+        &digests,
+        crate::snapshot::Places::new(),
+        crate::snapshot::Places::new(),
+        &cache,
+        &dir,
+    )
+    .expect("the staged stream");
+    for pack in &staged.packs {
+        host.store
+            .upload_checked_now(&pack_url(&pack.digest), &pack.path, &pack.digest)
+            .map_err(String::from)
+            .expect("the pack uploads");
+        host.store.2.lock().expect("index").packs.insert(
+            pack.digest.clone(),
+            std::num::NonZeroU64::new(pack.size).expect("a size"),
+        );
     }
-    list.extend(ring::digest::digest(&ring::digest::SHA256, &data_pack).as_ref());
-    let mut offset = 0u32;
-    for chunk in &chunks {
-        let length = u32::try_from(chunk.len()).expect("a length");
-        list.extend(ring::digest::digest(&ring::digest::SHA256, chunk).as_ref());
-        for word in [0u32, offset, length] {
-            list.extend(word.to_le_bytes());
-        }
-        offset += length;
-    }
-    let list_digest = sha256(&list);
-    let root = crate::snapshot::encode_root(&[crate::snapshot::Place {
-        digest: list_digest.clone(),
-        pack: list_digest.clone(),
-        offset: 0,
-        length: u32::try_from(list.len()).expect("a length"),
-    }])
-    .expect("the root");
     let root_url = format!("https://store.example/session-1/{name}");
-    let mut objects = host.store.0.lock().expect("store");
-    objects.insert(root_url.clone(), root);
-    objects.insert(pack_url(&data_digest), data_pack.clone());
-    objects.insert(pack_url(&list_digest), list.clone());
-    let mut index = host.store.2.lock().expect("index");
-    for (digest, size) in [(data_digest, data_pack.len()), (list_digest, list.len())] {
-        index
-            .packs
-            .insert(digest, std::num::NonZeroU64::new(size as u64).expect("a size"));
-    }
+    host.store
+        .upload_now(&root_url, &staged.root)
+        .map_err(String::from)
+        .expect("the root uploads");
     serde_json::from_value(json!({
         "snapshotId": name,
         "snapshotSeq": 1,
@@ -1963,12 +1953,36 @@ fn inode_dense_stream(sizes: &[usize]) -> Vec<u8> {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_format_2_image_that_fills_the_box_disk_with_its_files_restores_though_its_stream_is_larger() {
+async fn a_format_2_image_that_fills_the_box_disk_restores_though_its_stream_is_larger_than_the_disk() {
     let mut host = host("format-2-full", 1, Harness::Echo, Boot::Works);
-    let sizes = [16 * 1024; 64];
+    let sizes: Vec<usize> = [vec![16 * 1024; 44], vec![12 * 1024; 20]].concat();
     let stream = inode_dense_stream(&sizes);
-    assert_eq!(sizes.iter().sum::<usize>(), 1024 * 1024);
-    assert!(stream.len() > 1024 * 1024 + 64 * 1024, "{}", stream.len());
+    assert_eq!(sizes.iter().sum::<usize>(), 966_656);
+    assert_eq!(stream.len(), 1_065_984);
+    let tree = staging("format-2-full-tree");
+    tar::Archive::new(stream.as_slice())
+        .unpack(tree.join("upper"))
+        .expect("the stream extracts");
+    let formatted = std::process::Command::new(crate::snapshot::tests::sbin("mkfs.ext4"))
+        .args([
+            "-q",
+            "-F",
+            "-I",
+            "256",
+            "-E",
+            "lazy_itable_init=1,lazy_journal_init=1,nodiscard",
+            "-d",
+        ])
+        .arg(&tree)
+        .arg(tree.with_extension("ext4"))
+        .arg("1M")
+        .output()
+        .expect("mkfs.ext4 runs");
+    assert!(
+        formatted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&formatted.stderr)
+    );
     let download = publish_stream(&host, "full", &stream);
     let mut turn = host.box_turn("turn-2", "session-1", "two", vec![download], 300);
     turn.box_disk_mib = Some(1);

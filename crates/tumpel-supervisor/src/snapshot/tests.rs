@@ -14,7 +14,7 @@ use super::{
     Found, Kind, Manifest, Places, Scan, Span, Staged, Stored, Upper,
 };
 
-pub(super) fn sbin(tool: &str) -> PathBuf {
+pub(crate) fn sbin(tool: &str) -> PathBuf {
     ["/usr/sbin", "/sbin"]
         .iter()
         .map(|dir| Path::new(dir).join(tool))
@@ -549,10 +549,12 @@ fn a_restore_stream_is_written_byte_for_byte_and_counts_an_entry_with_a_pax_reco
     dir.set_mtime(1);
     tar.append_data(&mut dir, "root/dir", std::io::empty()).expect("a dir");
     let stream = tar.into_inner().expect("the stream");
-    let places: Vec<super::Place> = super::chunks(stream.as_slice())
+    assert_eq!(stream.len(), 3584);
+    assert!(stream[2560..].iter().all(|byte| *byte == 0));
+    let places: Vec<super::Place> = [&stream[..1537], &stream[1537..2560], &stream[2560..]]
+        .into_iter()
         .map(|chunk| {
-            let chunk = chunk.expect("a chunk");
-            let digest = host.cache.put(&chunk).expect("cached");
+            let digest = host.cache.put(chunk).expect("cached");
             super::Place {
                 pack: digest.clone(),
                 digest,

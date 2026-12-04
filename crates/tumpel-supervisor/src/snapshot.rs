@@ -1321,4 +1321,4 @@ mod cache;
 mod opaque;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

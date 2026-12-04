@@ -77,7 +77,9 @@ fn positive_mib(value: Option<i32>) -> Result<Option<NonZeroU32>, i32> {
     value.map(|value| mib(value.into()).ok_or(value)).transpose()
 }
 
-fn restore_size(named: &str, layout: &Layout, overlay: u64) -> Result<(u64, u64), String> {
+type Totals = (u64, u64);
+
+fn restore_size(named: &str, layout: &Layout, overlay: u64) -> Result<Totals, String> {
     let manifest = match layout {
         Layout::Files(manifest) => manifest,
         Layout::Stream(chunks) => return Ok((chunks.iter().map(|place| u64::from(place.length)).sum(), 0)),
@@ -89,12 +91,10 @@ fn restore_size(named: &str, layout: &Layout, overlay: u64) -> Result<(u64, u64)
             _ => 0,
         })
         .fold(0, u64::saturating_add);
-    let entries = manifest.len() as u64;
-    fits(named, bytes, entries, overlay)?;
-    Ok((bytes, entries))
+    fits(named, (bytes, manifest.len() as u64), overlay)
 }
 
-fn fits(named: &str, bytes: u64, entries: u64, overlay: u64) -> Result<(), String> {
+fn fits(named: &str, (bytes, entries): Totals, overlay: u64) -> Result<Totals, String> {
     if bytes > overlay {
         return Err(format!(
             "{named} holds {bytes} bytes, more than the {overlay} bytes of the box's disk; raise the persona's boxDiskMib or start a new session"
@@ -106,7 +106,7 @@ fn fits(named: &str, bytes: u64, entries: u64, overlay: u64) -> Result<(), Strin
             "{named} holds {entries} entries, more than the {inodes} files the box's disk of {overlay} bytes can hold; raise the persona's boxDiskMib or start a new session"
         ));
     }
-    Ok(())
+    Ok((bytes, entries))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -945,8 +945,6 @@ impl Drop for CancelOnDrop {
         self.0.store(true, Ordering::Relaxed);
     }
 }
-
-type Totals = (u64, u64);
 
 fn rebuild_archive(
     layout: Layout,
@@ -1921,8 +1919,9 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         match outcome {
             Ok(Ok((manifest, archived, extracted))) => {
                 remove_dir(&chunks).map_err(unreadable)?;
-                let (bytes, entries) = extracted.unwrap_or((bytes, entries));
-                fits(&named, bytes, entries, overlay).map_err(unreadable)?;
+                let (_, entries) = extracted
+                    .map_or(Ok((bytes, entries)), |parsed| fits(&named, parsed, overlay))
+                    .map_err(unreadable)?;
                 Ok(Some((
                     target,
                     Base {
