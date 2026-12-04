@@ -805,6 +805,14 @@ fn taken(
     Ok(taken)
 }
 
+fn box_pool(box_size: Size) -> Result<TapPool, RunFailure> {
+    let total_mib = usage::memory_bytes()
+        .map_err(|error| fail(SupervisorFailure::UsageUnreadable, format!("{error:#}")))?
+        .get()
+        / (1024 * 1024);
+    Ok(TapPool::new(memory_budget_mib(total_mib), box_size))
+}
+
 pub async fn run(
     telemetry: Telemetry,
     handed: bool,
@@ -819,11 +827,7 @@ pub async fn run(
     let (out, mut from_box) = unbounded_channel();
     let started = start()?;
     started.layout.clear_candidate().map_err(RunFailure::Startup)?;
-    let total_mib = usage::memory_bytes()
-        .map_err(|error| fail(SupervisorFailure::UsageUnreadable, format!("{error:#}")))?
-        .get()
-        / (1024 * 1024);
-    let pool = TapPool::new(memory_budget_mib(total_mib), started.box_size);
+    let pool = box_pool(started.box_size)?;
     refresh_unit(&started.layout, pool.budget_mib())
         .await
         .map_err(RunFailure::Startup)?;
