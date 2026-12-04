@@ -396,6 +396,10 @@ impl Machine for MemoryMachine {
             Ok(())
         })
     }
+    fn exited(&self) -> bool {
+        self.ended.borrow().contains(&self.session)
+    }
+
     fn in_slice(&self, _slice: &str) -> bool {
         true
     }
@@ -411,6 +415,7 @@ struct MemoryVmm {
     hands: Hands,
     ended: Ended,
     free_disk_mib: Arc<AtomicU64>,
+    slice: Option<String>,
 }
 
 impl MemoryVmm {
@@ -984,6 +989,7 @@ fn host_on(
         hands: Arc::default(),
         ended: Arc::new(tokio::sync::watch::Sender::new(BTreeSet::new())),
         free_disk_mib: Arc::new(AtomicU64::new(1 << 30)),
+        slice: None,
     };
     start_host(
         vmm,
@@ -1008,11 +1014,15 @@ fn start_host(
     let log = Arc::clone(&vmm.log);
     let images = vmm.staging.join("images");
     let (out, from_lifecycle) = unbounded_channel();
+    let mut pool = TapPool::new(u64::from(capacity) * 4096, BOX);
+    if let Some(slice) = vmm.slice.clone() {
+        pool.slice_caps_memory(slice);
+    }
     let mut lifecycle = Lifecycle::new(
         vmm.clone(),
         store.clone(),
         settings,
-        TapPool::new(u64::from(capacity) * 4096, BOX),
+        pool,
         out,
         vmm.staging.join("boxes.json"),
     );
@@ -3970,23 +3980,52 @@ fn the_slice_sentence_names_the_kills_since_the_baseline_and_nothing_when_none_r
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_box_whose_record_cannot_be_written_fails_with_that_detail_alone() {
-    let mut host = host("standing-put-fails", 1, Harness::Echo, Boot::Works);
-    let record = host.vmm.staging.join("boxes.json");
-    if record.is_file() {
-        std::fs::remove_file(&record).expect("the record file goes");
-    }
+async fn a_warm_turn_whose_record_cannot_be_written_keeps_its_detail_after_the_slice_counted_a_kill() {
+    let staging = staging("warm-record-fails");
+    std::fs::create_dir_all(&staging).expect("the staging directory is created");
+    let slice = staging.join("slice");
+    std::fs::create_dir_all(&slice).expect("the slice directory");
+    std::fs::write(slice.join("memory.events"), "oom 0\noom_kill 3\n").expect("memory.events");
+    std::fs::write(slice.join("memory.current"), "1073741824\n").expect("memory.current");
+    std::fs::write(slice.join("memory.max"), "8589934592\n").expect("memory.max");
+    let vmm = MemoryVmm {
+        harness: Harness::Echo,
+        boot: Boot::Works,
+        staging: staging.clone(),
+        drives: Arc::default(),
+        log: Arc::default(),
+        hands: Arc::default(),
+        ended: Arc::new(tokio::sync::watch::Sender::new(BTreeSet::new())),
+        free_disk_mib: Arc::new(AtomicU64::new(1 << 30)),
+        slice: Some(format!("../../..{}", slice.display())),
+    };
+    let mut host = start_host(
+        vmm,
+        MemoryStore::default(),
+        1,
+        settings(),
+        120,
+        None,
+        Some(ChannelProtocol::VERSION),
+    );
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    host.settle_until("complete 1").await;
+    std::fs::write(slice.join("memory.events"), "oom 1\noom_kill 4\n").expect("memory.events");
+    let record = staging.join("boxes.json");
+    std::fs::remove_file(&record).expect("the record file goes");
     std::fs::create_dir_all(&record).expect("a directory where the record belongs");
 
-    host.turn("turn-1", "session-1", "one", Vec::new());
+    host.turn("turn-2", "session-1", "two", Vec::new());
     let seen = host.settle(SETTLE).await;
 
+    let failed = seen
+        .iter()
+        .find(|line| line.starts_with(&format!("failed {}", TurnFailureReason::BoxBootFailed)))
+        .expect("the warm turn fails");
     assert!(
-        seen.len() == 2
-            && seen[0] == "claim turn-1"
-            && seen[1].starts_with(&format!("failed {}", TurnFailureReason::BoxBootFailed))
-            && seen[1].contains("booted, then recording it for a supervisor restart failed: writing ")
-            && !seen[1].contains("OOM kills"),
+        failed.contains("recording the box of session session-1 for a supervisor restart failed: writing ")
+            && failed.contains("Console: ")
+            && !failed.contains("OOM kills"),
         "{seen:?}"
     );
 }

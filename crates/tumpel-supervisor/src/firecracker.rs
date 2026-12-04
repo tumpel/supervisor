@@ -1345,6 +1345,10 @@ impl Machine for FirecrackerBox {
         })
     }
 
+    fn exited(&self) -> bool {
+        self.exit.as_ref().is_some_and(|exit| ended(exit.get_ref()))
+    }
+
     fn in_slice(&self, slice: &str) -> bool {
         let group = format!("{slice}/{}", scope_of(self.index));
         box_scopes(&["show", "--property=Id,ControlGroup"])
