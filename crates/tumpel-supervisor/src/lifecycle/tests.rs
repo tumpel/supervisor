@@ -726,7 +726,7 @@ fn describe(message: ChannelHostMessage) -> Option<String> {
         ChannelHostMessage::SnapshotFailed(failed) => {
             format!("snapshot failed {}: {}", failed.reason, failed.detail)
         }
-        ChannelHostMessage::BoxGone(gone) => format!("box gone {}", *gone.session_id),
+        ChannelHostMessage::BoxGone(gone) => format!("box gone {} {}", *gone.session_id, *gone.box_id),
         ChannelHostMessage::BoxTeardownFailed(failed) => {
             format!("teardown failed {}: {}", failed.reason, failed.detail)
         }
@@ -1716,8 +1716,8 @@ async fn a_torn_down_box_restores_its_next_turn_from_the_latest_snapshot() {
     let second = host.snapshot("session-1");
     host.teardown("session-1");
     assert_eq!(
-        host.settle_until("box gone session-1").await,
-        ["snapshot done", "box gone session-1"]
+        host.settle_until("box gone session-1 box-session-1").await,
+        ["snapshot done", "box gone session-1 box-session-1"]
     );
     assert_eq!(host.log(), ["stop session-1"]);
     let uploads = host.store.uploads();
@@ -2537,7 +2537,7 @@ async fn a_full_pool_refuses_a_box_and_tears_down_no_other_box() {
     );
     assert_eq!(host.log(), Vec::<String>::new(), "the clean paused box stays");
     host.teardown("session-1");
-    assert_eq!(host.settle(SETTLE).await, ["box gone session-1"]);
+    assert_eq!(host.settle(SETTLE).await, ["box gone session-1 box-session-1"]);
     host.log();
     host.turn("turn-3", "session-2", "three", Vec::new());
     assert_eq!(
@@ -2634,22 +2634,50 @@ async fn a_handover_waits_until_the_control_plane_accepts_the_snapshot_in_flight
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_teardown_of_an_earlier_box_during_a_handover_is_answered_at_once_and_not_handed_over() {
-    let mut old = host("handover-stale-teardown", 1, Harness::SlowLine, Boot::Works);
-    old.turn("turn-1", "session-1", "one\ntwo", Vec::new());
-    assert_eq!(old.settle_until("line 1 one").await, ["claim turn-1", "line 1 one"]);
-    tokio::time::sleep(SLOW_LINE / 2).await;
+async fn a_handover_whose_snapshot_answers_are_lost_settles_with_the_box_dirty() {
+    let mut old = host("handover-answers-lost", 1, Harness::Echo, Boot::Works);
+    old.accepting.store(false, Ordering::SeqCst);
+    old.turn("turn-1", "session-1", "one", Vec::new());
+    old.settle_until("complete 1").await;
+    old.snapshot("session-1");
+    assert_eq!(old.settle_until("snapshot done").await, ["snapshot done"]);
     let handover = old.ask_handover();
-    old.send(Command::Teardown(TeardownOrder {
-        session_id: "session-1".try_into().expect("session id"),
-        box_id: "box-earlier".try_into().expect("box id"),
-    }));
-    assert_eq!(old.settle(SETTLE).await, ["box gone session-1"]);
-    assert_eq!(old.settle_until("line 2 two").await, ["line 2 two"]);
+    old.commands.send(Input::AnswersLost).expect("send");
     let handover = handover.await.expect("the boxes are handed over");
-    assert_eq!(handover.boxes[0].queued, []);
-    let mut new = old.successor(&handover);
-    assert_eq!(new.settle_until("complete 2").await, ["complete 2"]);
+    assert!(handover.boxes[0].dirty, "no accepted snapshot holds the turn");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_order_for_an_earlier_box_during_a_handover_is_answered_at_once_and_not_handed_over() {
+    for (name, order) in [
+        (
+            "handover-stale-teardown",
+            Command::Teardown as fn(TeardownOrder) -> Command,
+        ),
+        ("handover-stale-discard", Command::Discard),
+    ] {
+        let mut old = host(name, 1, Harness::SlowLine, Boot::Works);
+        old.turn("turn-1", "session-1", "one\ntwo", Vec::new());
+        assert_eq!(old.settle_until("line 1 one").await, ["claim turn-1", "line 1 one"]);
+        tokio::time::sleep(SLOW_LINE / 2).await;
+        let handover = old.ask_handover();
+        old.send(order(TeardownOrder {
+            session_id: "session-1".try_into().expect("session id"),
+            box_id: "box-earlier".try_into().expect("box id"),
+        }));
+        old.teardown("session-1");
+        assert_eq!(old.settle(SETTLE).await, ["box gone session-1 box-earlier"]);
+        assert_eq!(old.settle_until("line 2 two").await, ["line 2 two"]);
+        let handover = handover.await.expect("the boxes are handed over");
+        assert_eq!(
+            handover.boxes[0].queued,
+            [SupervisorHandoverCommand::Teardown(SupervisorHandoverTeardown {
+                kind: SupervisorHandoverTeardownKind::Teardown,
+            })]
+        );
+        let mut new = old.successor(&handover);
+        assert_eq!(new.settle_until("complete 2").await, ["complete 2"]);
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -2776,8 +2804,8 @@ async fn a_box_that_cannot_be_handed_over_answers_its_queued_teardown_with_box_g
         TurnFailureReason::HarnessExited
     );
     assert_eq!(
-        old.settle_until("box gone session-1").await,
-        [failed.as_str(), "box gone session-1"]
+        old.settle_until("box gone session-1 box-session-1").await,
+        [failed.as_str(), "box gone session-1 box-session-1"]
     );
 }
 
@@ -2795,8 +2823,8 @@ async fn a_handed_box_whose_process_ended_fails_its_turn_and_frees_its_tap() {
         TurnFailureReason::HarnessExited
     );
     assert_eq!(
-        new.settle_until("box gone session-1").await,
-        [failed.as_str(), "box gone session-1"]
+        new.settle_until("box gone session-1 box-session-1").await,
+        [failed.as_str(), "box gone session-1 box-session-1"]
     );
     new.log();
     new.turn("turn-2", "session-2", "two", Vec::new());
@@ -2853,7 +2881,10 @@ async fn a_warm_box_handed_over_with_a_queued_teardown_is_stopped_and_answers_bo
             kind: SupervisorHandoverTeardownKind::Teardown,
         }));
     let mut new = old.successor(&handover);
-    assert_eq!(new.settle_until("box gone session-1").await, ["box gone session-1"]);
+    assert_eq!(
+        new.settle_until("box gone session-1 box-session-1").await,
+        ["box gone session-1 box-session-1"]
+    );
     assert_eq!(
         new.log(),
         [
@@ -3094,7 +3125,10 @@ async fn a_snapshotted_box_idle_for_the_offered_idle_time_is_stopped_and_answers
     assert_eq!(host.settle_until("snapshot done").await, ["snapshot done"]);
     host.log();
     assert_eq!(host.settle(Duration::from_mins(4)).await, Vec::<String>::new());
-    assert_eq!(host.settle(Duration::from_mins(2)).await, ["box gone session-1"]);
+    assert_eq!(
+        host.settle(Duration::from_mins(2)).await,
+        ["box gone session-1 box-session-1"]
+    );
     assert_eq!(host.log(), ["stop session-1"]);
     assert!(!host.vmm.staging.join("session-1").exists());
 
@@ -3134,7 +3168,10 @@ async fn a_box_is_clean_once_its_snapshot_done_is_accepted_and_then_ends_on_idle
         .expect("send");
     host.settle(SETTLE).await;
     assert!(!host.standing().boxes[0].dirty);
-    assert_eq!(host.settle(Duration::from_mins(4)).await, ["box gone session-1"]);
+    assert_eq!(
+        host.settle(Duration::from_mins(4)).await,
+        ["box gone session-1 box-session-1"]
+    );
 }
 
 #[tokio::test]
@@ -3147,7 +3184,7 @@ async fn a_teardown_that_arrives_before_the_ack_of_its_snapshot_done_stops_the_b
     assert_eq!(host.settle_until("snapshot done").await, ["snapshot done"]);
     host.log();
     host.teardown("session-1");
-    assert_eq!(host.settle(SETTLE).await, ["box gone session-1"]);
+    assert_eq!(host.settle(SETTLE).await, ["box gone session-1 box-session-1"]);
     host.commands
         .send(Input::SnapshotAccepted(first.snapshot_id))
         .expect("send");
@@ -3231,7 +3268,10 @@ async fn a_box_snapshotted_late_is_stopped_once_the_idle_time_since_its_turn_run
     host.snapshot("session-1");
     assert_eq!(host.settle_until("snapshot done").await, ["snapshot done"]);
     assert_eq!(host.settle(Duration::from_mins(4)).await, Vec::<String>::new());
-    assert_eq!(host.settle(Duration::from_mins(2)).await, ["box gone session-1"]);
+    assert_eq!(
+        host.settle(Duration::from_mins(2)).await,
+        ["box gone session-1 box-session-1"]
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -3249,7 +3289,10 @@ async fn a_box_snapshotted_late_keeps_its_idle_deadline_across_a_crash() {
     let mut new = old.after_crash(standing);
     drop(old);
     assert_eq!(new.settle(Duration::from_mins(4)).await, Vec::<String>::new());
-    assert_eq!(new.settle(Duration::from_mins(2)).await, ["box gone session-1"]);
+    assert_eq!(
+        new.settle(Duration::from_mins(2)).await,
+        ["box gone session-1 box-session-1"]
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -3263,7 +3306,10 @@ async fn a_box_handed_over_while_idle_is_stopped_when_the_idle_time_left_runs_ou
     assert_eq!(old.settle(Duration::from_mins(10)).await, Vec::<String>::new());
     let mut new = old.hand_over().await;
     assert_eq!(new.settle(Duration::from_mins(4)).await, Vec::<String>::new());
-    assert_eq!(new.settle(Duration::from_mins(2)).await, ["box gone session-1"]);
+    assert_eq!(
+        new.settle(Duration::from_mins(2)).await,
+        ["box gone session-1 box-session-1"]
+    );
 }
 
 #[tokio::test]
@@ -3274,8 +3320,8 @@ async fn a_teardown_after_the_snapshot_stops_a_clean_box_and_the_next_turn_boots
     let first = host.snapshot("session-1");
     host.teardown("session-1");
     assert_eq!(
-        host.settle_until("box gone session-1").await,
-        ["snapshot done", "box gone session-1"]
+        host.settle_until("box gone session-1 box-session-1").await,
+        ["snapshot done", "box gone session-1 box-session-1"]
     );
     assert_eq!(
         host.log(),
@@ -3290,7 +3336,7 @@ async fn a_teardown_after_the_snapshot_stops_a_clean_box_and_the_next_turn_boots
     std::fs::create_dir_all(host.vmm.staging.join("session-1")).expect("a disk a lost box left");
 
     host.teardown("session-1");
-    assert_eq!(host.settle(SETTLE).await, ["box gone session-1"]);
+    assert_eq!(host.settle(SETTLE).await, ["box gone session-1 box-session-1"]);
     assert_eq!(host.log(), Vec::<String>::new());
     assert!(!host.vmm.staging.join("session-1").exists());
 
@@ -3321,8 +3367,8 @@ async fn a_cancelled_turn_ends_in_the_guest_with_its_credential_file_and_the_pla
     host.snapshot("session-1");
     host.teardown("session-1");
     assert_eq!(
-        host.settle_until("box gone session-1").await,
-        ["snapshot done", "box gone session-1"]
+        host.settle_until("box gone session-1 box-session-1").await,
+        ["snapshot done", "box gone session-1 box-session-1"]
     );
     assert_eq!(
         host.log(),
@@ -3450,7 +3496,7 @@ async fn a_discard_drops_a_box_with_an_unsnapshotted_turn_and_answers_box_gone()
     host.settle(SETTLE).await;
     host.log();
     host.discard("session-1");
-    assert_eq!(host.settle(SETTLE).await, ["box gone session-1"]);
+    assert_eq!(host.settle(SETTLE).await, ["box gone session-1 box-session-1"]);
     assert_eq!(host.log(), ["stop session-1"]);
 }
 
@@ -3747,7 +3793,7 @@ async fn a_warm_box_whose_process_exits_answers_box_gone_once_and_frees_its_tap(
     host.settle_until("complete 1").await;
     host.log();
     host.vmm.end("session-1");
-    assert_eq!(host.settle(SETTLE).await, ["box gone session-1"]);
+    assert_eq!(host.settle(SETTLE).await, ["box gone session-1 box-session-1"]);
     assert!(host.standing().boxes.is_empty(), "the lost box leaves the record");
     host.turn("turn-2", "session-2", "two", Vec::new());
     host.settle_until("complete 1").await;
@@ -3775,7 +3821,11 @@ async fn a_parked_turn_whose_box_exits_fails_harness_exited_then_answers_box_gon
     let handover = old.ask_handover();
     tokio::time::sleep(SETTLE).await;
     old.vmm.end("session-1");
-    let seen: Vec<String> = old.settle_until("box gone session-1").await.into_iter().collect();
+    let seen: Vec<String> = old
+        .settle_until("box gone session-1 box-session-1")
+        .await
+        .into_iter()
+        .collect();
     assert!(
         seen.len() == 2
             && seen[0].starts_with(&format!(
@@ -3800,9 +3850,10 @@ async fn a_box_that_dies_mid_turn_fails_the_turn_then_answers_box_gone() {
     host.turn("turn-1", "session-1", "one", Vec::new());
     host.settle_until("claim turn-1").await;
     host.vmm.end("session-1");
-    let seen = host.settle_until("box gone session-1").await;
+    let seen = host.settle_until("box gone session-1 box-session-1").await;
     assert!(
-        seen.last().is_some_and(|gone| gone == "box gone session-1")
+        seen.last()
+            .is_some_and(|gone| gone == "box gone session-1 box-session-1")
             && seen
                 .iter()
                 .rev()
@@ -3824,12 +3875,17 @@ async fn a_box_that_dies_at_its_pause_after_a_turn_answers_box_gone() {
     let mut host = host("exit-pause", 1, Harness::Echo, Boot::DiesAtPause);
     host.turn("turn-1", "session-1", "one", Vec::new());
     assert_eq!(
-        host.settle_until("box gone session-1").await,
-        ["claim turn-1", "line 1 one", "complete 1", "box gone session-1"]
+        host.settle_until("box gone session-1 box-session-1").await,
+        [
+            "claim turn-1",
+            "line 1 one",
+            "complete 1",
+            "box gone session-1 box-session-1"
+        ]
     );
     host.log();
     host.turn("turn-2", "session-2", "two", Vec::new());
-    host.settle_until("box gone session-2").await;
+    host.settle_until("box gone session-2 box-session-2").await;
     assert_eq!(host.log()[0], "boot session-2 on tumpel0");
 }
 
@@ -3839,7 +3895,7 @@ async fn a_warm_box_that_dies_at_its_resume_fails_box_boot_failed_then_answers_b
     host.turn("turn-1", "session-1", "one", Vec::new());
     host.settle_until("complete 1").await;
     host.turn("turn-2", "session-1", "two", Vec::new());
-    let seen = host.settle_until("box gone session-1").await;
+    let seen = host.settle_until("box gone session-1 box-session-1").await;
     assert!(
         seen.len() == 3
             && seen[1].starts_with(&format!(
@@ -3862,7 +3918,7 @@ async fn an_adopted_idle_box_whose_process_exits_answers_box_gone_and_frees_its_
     let mut new = old.hand_over().await;
     new.log();
     new.vmm.end("session-1");
-    assert_eq!(new.settle(SETTLE).await, ["box gone session-1"]);
+    assert_eq!(new.settle(SETTLE).await, ["box gone session-1 box-session-1"]);
     new.turn("turn-2", "session-2", "two", Vec::new());
     new.settle_until("complete 1").await;
     assert_eq!(
@@ -3884,7 +3940,9 @@ async fn an_exit_while_a_turn_holds_the_box_answers_box_gone_once() {
     host.vmm.end("session-1");
     let seen = host.settle(SLOW_CLONE * 2).await;
     assert_eq!(
-        seen.iter().filter(|seen| *seen == "box gone session-1").count(),
+        seen.iter()
+            .filter(|seen| *seen == "box gone session-1 box-session-1")
+            .count(),
         1,
         "{seen:?}"
     );

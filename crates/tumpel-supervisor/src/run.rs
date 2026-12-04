@@ -261,6 +261,7 @@ enum BoxCommand {
     SnapshotAccepted(EntityId),
     SnapshotFailed(EntityId),
     SnapshotNotStored(EntityId),
+    AnswersLost,
     Welcomed(u16),
 }
 
@@ -383,6 +384,13 @@ async fn boxes(
                 }
                 continue;
             }
+            BoxCommand::AnswersLost => {
+                if lifecycle.send(Input::AnswersLost).is_err() {
+                    eprintln!("tumpel-supervisor: the box runner stopped; restart the supervisor");
+                    return;
+                }
+                continue;
+            }
             BoxCommand::Welcomed(protocol) => {
                 if lifecycle.send(Input::Welcomed(protocol)).is_err() {
                     eprintln!("tumpel-supervisor: the box runner stopped; restart the supervisor");
@@ -488,6 +496,7 @@ async fn hand_over(
             if let Err(failure) = served {
                 exit = Err(failure);
             }
+            let _ = commands.send(BoxCommand::AnswersLost);
             answer.await
         }
     }

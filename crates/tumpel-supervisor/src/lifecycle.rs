@@ -2432,6 +2432,7 @@ pub enum Input {
     SnapshotAccepted(EntityId),
     SnapshotFailed(EntityId),
     SnapshotNotStored(EntityId),
+    AnswersLost,
     Welcomed(u16),
 }
 
@@ -2668,6 +2669,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                     Some(Input::SnapshotAccepted(snapshot_id)) => self.snapshot_accepted(&snapshot_id).await?,
                     Some(Input::SnapshotFailed(snapshot_id)) => self.snapshot_failed(&snapshot_id)?,
                     Some(Input::SnapshotNotStored(snapshot_id)) => self.snapshot_not_stored(&snapshot_id)?,
+                    Some(Input::AnswersLost) => self.answers_lost()?,
                     Some(Input::Welcomed(protocol)) => self.welcomed(protocol).await?,
                     None => break,
                 },
@@ -3771,6 +3773,21 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             slot.snapshot = None;
         }
         drop_base(slot, &self.runner.standing)
+    }
+
+    fn answers_lost(&mut self) -> Result<(), String> {
+        let pending: Vec<EntityId> = self
+            .slots
+            .values()
+            .filter_map(|slot| match &slot.snapshot {
+                Some(Awaited::Pending(snapshot_id)) => Some(snapshot_id.clone()),
+                _ => None,
+            })
+            .collect();
+        for snapshot_id in pending {
+            self.snapshot_failed(&snapshot_id)?;
+        }
+        Ok(())
     }
 
     async fn snapshot_accepted(&mut self, snapshot_id: &EntityId) -> Result<(), String> {
