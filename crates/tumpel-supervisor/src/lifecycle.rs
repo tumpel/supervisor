@@ -1392,6 +1392,17 @@ impl<V: Vmm, S: Store> Runner<V, S> {
                 budget.as_secs()
             ),
         };
+        self.boot_failed(machine, tap, turn, failed, oom_kills).await
+    }
+
+    async fn boot_failed(
+        &self,
+        machine: V::Machine,
+        tap: Tap,
+        turn: &BoxTurn,
+        failed: String,
+        oom_kills: Option<u64>,
+    ) -> Outcome<V::Machine> {
         let tail = machine.console_tail();
         let failed = self.oom_noted(failed, oom_kills);
         let stopped = end_box(machine, tap.index(), &turn.session_id, &turn.box_id, BoxEnd::BootFailed).await;
