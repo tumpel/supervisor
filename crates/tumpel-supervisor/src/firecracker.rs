@@ -541,6 +541,11 @@ fn ended(pidfd: &OwnedFd) -> bool {
     (unsafe { libc::poll(&raw mut poll, 1, 0) }) > 0
 }
 
+fn in_box_slice(pid: libc::pid_t) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/cgroup"))
+        .is_ok_and(|cgroups| cgroups.lines().any(|line| line.contains(&format!("/{BOX_SLICE}/"))))
+}
+
 fn in_scope(pid: libc::pid_t, scope: &str) -> bool {
     std::fs::read_to_string(format!("/proc/{pid}/cgroup"))
         .is_ok_and(|cgroups| cgroups.lines().any(|line| line.ends_with(&format!("/{scope}"))))
@@ -1346,6 +1351,14 @@ impl Machine for FirecrackerBox {
                 )
             })
         })
+    }
+
+    fn in_slice(&self) -> bool {
+        self.process
+            .as_ref()
+            .and_then(Process::id)
+            .and_then(|pid| libc::pid_t::try_from(pid).ok())
+            .is_some_and(in_box_slice)
     }
 
     fn console_tail(&self) -> String {

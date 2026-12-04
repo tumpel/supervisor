@@ -143,6 +143,48 @@ pub(crate) async fn refresh_unit(layout: &Layout, memory_budget_mib: u64) -> Res
     systemctl(&["daemon-reload"]).await.map_err(failed)
 }
 
+pub(crate) async fn slice_caps(budget_mib: u64) -> bool {
+    let cap = budget_mib * 1024 * 1024;
+    match slice_memory_max().await {
+        Ok(max) if max == cap.to_string() => true,
+        Ok(max) => {
+            eprintln!("tumpel-supervisor: {BOX_SLICE} caps box memory at {max}, not at the budget of {cap} bytes, so boxes are admitted only within the budget; restart the supervisor");
+            false
+        }
+        Err(error) => {
+            eprintln!("tumpel-supervisor: {error}, so boxes are admitted only within the memory budget; give user@.service the memory controller and restart the supervisor");
+            false
+        }
+    }
+}
+
+async fn slice_memory_max() -> Result<String, String> {
+    systemctl(&["start", BOX_SLICE]).await?;
+    let shown = tokio::time::timeout(
+        UNIT_RELOAD,
+        tokio::process::Command::new("systemctl")
+            .args(["--user", "show", BOX_SLICE, "-p", "ControlGroup", "--value"])
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| format!("systemctl --user show {BOX_SLICE} ran past {} s", UNIT_RELOAD.as_secs()))?
+    .map_err(|error| format!("starting systemctl --user show {BOX_SLICE} failed: {error}"))?;
+    let group = String::from_utf8_lossy(&shown.stdout).trim().to_string();
+    if !shown.status.success() || group.is_empty() {
+        return Err(format!(
+            "systemctl --user show {BOX_SLICE} named no control group and exited with {}",
+            shown.status
+        ));
+    }
+    let max = Path::new("/sys/fs/cgroup")
+        .join(group.trim_start_matches('/'))
+        .join("memory.max");
+    std::fs::read_to_string(&max)
+        .map(|read| read.trim().to_string())
+        .map_err(|error| format!("reading {}: {error}", max.display()))
+}
+
 async fn systemctl(args: &[&str]) -> Result<(), String> {
     let command = args.join(" ");
     let ran = tokio::time::timeout(
@@ -805,12 +847,19 @@ fn taken(
     Ok(taken)
 }
 
-fn box_pool(box_size: Size) -> Result<TapPool, RunFailure> {
+async fn box_pool(layout: &Layout, box_size: Size) -> Result<TapPool, RunFailure> {
     let total_mib = usage::memory_bytes()
         .map_err(|error| fail(SupervisorFailure::UsageUnreadable, format!("{error:#}")))?
         .get()
         / (1024 * 1024);
-    Ok(TapPool::new(memory_budget_mib(total_mib), box_size))
+    let mut pool = TapPool::new(memory_budget_mib(total_mib), box_size);
+    refresh_unit(layout, pool.budget_mib())
+        .await
+        .map_err(RunFailure::Startup)?;
+    if slice_caps(pool.budget_mib()).await {
+        pool.slice_caps_memory();
+    }
+    Ok(pool)
 }
 
 pub async fn run(
@@ -827,10 +876,7 @@ pub async fn run(
     let (out, mut from_box) = unbounded_channel();
     let started = start()?;
     started.layout.clear_candidate().map_err(RunFailure::Startup)?;
-    let pool = box_pool(started.box_size)?;
-    refresh_unit(&started.layout, pool.budget_mib())
-        .await
-        .map_err(RunFailure::Startup)?;
+    let pool = box_pool(&started.layout, started.box_size).await?;
     let taken = taken(&started.layout, &out, handed, received)?;
     let dir = dir::supervisor_dir();
     guest_drive::write(Path::new(&*started.runtime.image_cache_dir))

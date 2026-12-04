@@ -396,6 +396,9 @@ impl Machine for MemoryMachine {
             Ok(())
         })
     }
+    fn in_slice(&self) -> bool {
+        true
+    }
 }
 
 #[derive(Clone)]
@@ -2518,6 +2521,59 @@ async fn a_snapshot_stops_retrying_a_pack_upload_after_ten_attempts_and_fails_up
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_full_pool_refuses_a_box_and_tears_down_no_other_box() {
+    let mut host = host("pool", 1, Harness::Echo, Boot::Works);
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    host.settle(SETTLE).await;
+    host.snapshot("session-1");
+    assert_eq!(host.settle_until("snapshot done").await, ["snapshot done"]);
+    host.log();
+    host.turn("turn-2", "session-2", "two", Vec::new());
+    let refused = host.settle(SETTLE).await;
+    assert!(
+        refused.len() == 1
+            && refused[0].starts_with(&format!("failed {}", TurnFailureReason::PoolExhausted))
+            && refused[0].contains(
+                "this host's 1 boxes hold 4096 MiB of the 4096 MiB it gives boxes, so a box of 4096 MiB does not fit"
+            ),
+        "{refused:?}"
+    );
+    assert_eq!(host.log(), Vec::<String>::new(), "the clean paused box stays");
+    host.teardown("session-1");
+    assert_eq!(host.settle(SETTLE).await, ["box gone session-1"]);
+    host.log();
+    host.turn("turn-3", "session-2", "three", Vec::new());
+    assert_eq!(
+        host.settle(SETTLE).await,
+        ["claim turn-3", "line 1 three", "complete 1"]
+    );
+    assert_eq!(
+        host.log(),
+        ["boot session-2 on tumpel0", "reconnect session-2", "pause session-2"]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_box_handed_to_a_new_supervisor_is_charged_the_memory_it_booted_with() {
+    let mut old = host("handover-memory", 2, Harness::Echo, Boot::Works);
+    let mut large = old.box_turn("turn-1", "session-1", "one", Vec::new(), 300);
+    large.box_memory_mib = Some(8192);
+    old.send(Command::Turn(Box::new(large)));
+    old.settle_until("complete 1").await;
+    let mut new = old.hand_over().await;
+    new.log();
+    new.turn("turn-2", "session-2", "two", Vec::new());
+    let refused = new.settle(SETTLE).await;
+    assert!(
+        refused.len() == 1
+            && refused[0].contains(
+                "this host's 1 boxes hold 8192 MiB of the 8192 MiB it gives boxes, so a box of 4096 MiB does not fit"
+            ),
+        "{refused:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_turn_mid_flight_is_handed_to_the_new_supervisor_and_completes_there() {
     let mut old = host("handover-turn", 2, Harness::SlowClone, Boot::Works);
     old.turn("turn-1", "session-1", "one", Vec::new());
@@ -2834,7 +2890,7 @@ async fn an_upload_past_its_url_expiry_fails_upload_expired_and_keeps_the_box_di
     );
     host.log();
     host.turn("turn-2", "session-1", "two", Vec::new());
-    host.settle(SETTLE).await;
+    assert_eq!(host.settle(SETTLE).await, ["claim turn-2", "line 1 two", "complete 1"]);
     let log = host.log();
     assert!(!log.iter().any(|line| line.starts_with("boot")), "{log:?}");
 }

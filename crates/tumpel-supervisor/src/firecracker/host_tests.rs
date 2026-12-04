@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use tumpel_api::types::SupervisorHandoverMachine;
 
-use super::{scope_args, Firecracker, Process};
+use super::{in_box_slice, scope_args, Firecracker, Process};
 use crate::lifecycle::Vmm;
 use crate::pool::{Size, TapPool};
 use crate::update::Layout;
@@ -294,4 +294,59 @@ async fn a_box_scope_runs_under_the_box_slice_capped_at_the_budget() {
         "the scope runs under {slice}: {cgroup}"
     );
     assert_eq!(memory_max.expect("the slice's memory.max").trim(), "8589934592");
+}
+
+#[tokio::test]
+async fn the_start_reads_the_slice_cap_and_a_pre_slice_box_keeps_the_memory_budget() {
+    assert_no_supervisor();
+    let data = data("tumpel-host-slice-test");
+    std::fs::create_dir_all(&data).expect("the test directory");
+    let layout = Layout::new(data.join("tumpel-supervisor"), data.clone(), unit_path(SLICE_TEST_UNIT));
+    run::refresh_unit(&layout, BUDGET_MIB).await.expect("refresh the units");
+    assert!(run::slice_caps(BUDGET_MIB).await, "the slice caps memory at the budget");
+    assert!(
+        !run::slice_caps(BUDGET_MIB / 2).await,
+        "a cap other than the budget is not effective"
+    );
+    let mut sleeper = std::process::Command::new("systemd-run")
+        .args([
+            "--user",
+            "--scope",
+            "--quiet",
+            "--collect",
+            "--unit",
+            "tumpel-preslice-test.scope",
+        ])
+        .args(["--", "/bin/sh", "-c", "echo started; exec sleep 60"])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("systemd-run starts");
+    let mut started = String::new();
+    std::io::BufReader::new(sleeper.stdout.take().expect("the scope's output"))
+        .read_line(&mut started)
+        .expect("the scope starts");
+    let pid = libc::pid_t::try_from(sleeper.id()).expect("a process id");
+    let outside = !in_box_slice(pid);
+    sleeper.kill().expect("sleep ends");
+    sleeper.wait().expect("sleep is reaped");
+
+    assert!(outside, "a scope started without the slice runs outside it");
+    let size = Size {
+        memory_mib: NonZeroU32::new(4096).expect("4096"),
+        disk_mib: NonZeroU32::new(32_768).expect("32768"),
+    };
+    let mut pool = TapPool::new(BUDGET_MIB, size);
+    pool.slice_caps_memory();
+    let adopted = pool.claim_device(5, size).expect("the adopted box");
+    pool.outside_slice(&adopted);
+    let disk = crate::pool::Disk {
+        total_mib: 1 << 30,
+        free_mib: 1 << 29,
+        written_mib: 0,
+    };
+    pool.claim(size, disk).expect("a box within the budget");
+    assert!(
+        pool.claim(size, disk).is_err(),
+        "the budget holds while the adopted box runs outside the slice"
+    );
 }
