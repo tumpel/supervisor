@@ -152,7 +152,7 @@ pub trait Machine: Send + 'static {
     fn record(&self) -> Result<SupervisorHandoverMachine, String>;
     fn reconnect(&mut self, guest: &mut Self::Guest) -> impl Future<Output = Result<(), String>> + Send;
     fn exit(&self) -> Self::Exit;
-    fn in_slice(&self) -> bool;
+    fn in_slice(&self, slice: &str) -> bool;
 }
 
 pub struct Stopped {
@@ -3012,7 +3012,8 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         };
         match self.runner.vmm.reattach(&handed.session_id, &tap, &handed.machine) {
             Ok((machine, guest)) => {
-                if !machine.in_slice() {
+                let inside = self.pool.slice().is_some_and(|slice| machine.in_slice(slice));
+                if !inside {
                     self.pool.outside_slice(&tap);
                 }
                 Ok((machine, guest, tap))

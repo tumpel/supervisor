@@ -396,7 +396,7 @@ impl Machine for MemoryMachine {
             Ok(())
         })
     }
-    fn in_slice(&self) -> bool {
+    fn in_slice(&self, _slice: &str) -> bool {
         true
     }
 }

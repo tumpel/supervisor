@@ -226,7 +226,7 @@ pub struct TapPool {
     box_size: Size,
     held_mib: u64,
     reserved_disk: Tally,
-    slice_caps: bool,
+    slice: Option<String>,
     outside_slice: BTreeSet<u8>,
 }
 
@@ -239,7 +239,7 @@ impl TapPool {
             box_size,
             held_mib: 0,
             reserved_disk: Tally::default(),
-            slice_caps: false,
+            slice: None,
             outside_slice: BTreeSet::new(),
         }
     }
@@ -277,7 +277,7 @@ impl TapPool {
             return Err(PoolExhausted::Devices);
         }
         let memory_mib = size.memory_mib;
-        let reserves_memory = !self.slice_caps || !self.outside_slice.is_empty();
+        let reserves_memory = self.slice.is_none() || !self.outside_slice.is_empty();
         if reserves_memory && self.held_mib + u64::from(memory_mib.get()) > self.budget_mib {
             return Err(PoolExhausted::Memory {
                 boxes: self.held.len(),
@@ -310,8 +310,13 @@ impl TapPool {
         Ok(Tap { index, size })
     }
 
-    pub fn slice_caps_memory(&mut self) {
-        self.slice_caps = true;
+    pub fn slice_caps_memory(&mut self, slice: String) {
+        self.slice = Some(slice);
+    }
+
+    #[must_use]
+    pub fn slice(&self) -> Option<&str> {
+        self.slice.as_deref()
     }
 
     pub fn outside_slice(&mut self, tap: &Tap) {
@@ -405,7 +410,7 @@ mod tests {
     #[test]
     fn a_box_above_the_budget_is_admitted_while_the_slice_caps_memory_and_every_box_runs_in_it() {
         let mut pool = TapPool::new(8192, BOX);
-        pool.slice_caps_memory();
+        pool.slice_caps_memory("/user.slice/tumpel-boxes.slice".to_string());
         let taps: Vec<_> = (0..3).map(|_| pool.claim(BOX, ROOMY).expect("a 4 GiB box")).collect();
         assert_eq!(pool.held_mib(), 12_288);
         assert_eq!(taps.len(), 3);
@@ -428,7 +433,7 @@ mod tests {
     #[test]
     fn the_budget_holds_while_an_adopted_box_runs_outside_the_slice_and_lifts_when_it_releases() {
         let mut pool = TapPool::new(8192, BOX);
-        pool.slice_caps_memory();
+        pool.slice_caps_memory("/user.slice/tumpel-boxes.slice".to_string());
         let outside = pool.claim_device(5, BOX).expect("a handed box");
         pool.outside_slice(&outside);
         let inside = pool.claim(BOX, ROOMY).expect("a box within the budget");

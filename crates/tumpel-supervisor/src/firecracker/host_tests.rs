@@ -4,11 +4,18 @@ use std::os::fd::{IntoRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use tumpel_api::types::SupervisorHandoverMachine;
+use serde_json::json;
+use tumpel_api::types::{
+    BoxRetention, ChannelHostMessage, Sequence, SupervisorHandover, SupervisorHandoverMachine, TurnFailureReason,
+};
 
-use super::{in_box_slice, scope_args, Firecracker, Process};
-use crate::lifecycle::Vmm;
+use super::tests::{answer_machine_config, firecracker, handed, overlay};
+use super::{scope_args, Firecracker, Process};
+use crate::boot::BootOrder;
+use crate::images::ImageOrder;
+use crate::lifecycle::{BoxTurn, Budgets, Command, Input, Lifecycle, Settings, Taken as Handover, Vmm};
 use crate::pool::{Size, TapPool};
+use crate::store::HttpStore;
 use crate::update::Layout;
 use crate::{fd_store, run};
 
@@ -297,56 +304,150 @@ async fn a_box_scope_runs_under_the_box_slice_capped_at_the_budget() {
 }
 
 #[tokio::test]
-async fn the_start_reads_the_slice_cap_and_a_pre_slice_box_keeps_the_memory_budget() {
+async fn a_live_pre_slice_box_adopted_at_start_keeps_the_memory_budget() {
     assert_no_supervisor();
     let data = data("tumpel-host-slice-test");
     std::fs::create_dir_all(&data).expect("the test directory");
     let layout = Layout::new(data.join("tumpel-supervisor"), data.clone(), unit_path(SLICE_TEST_UNIT));
-    run::refresh_unit(&layout, BUDGET_MIB).await.expect("refresh the units");
-    assert!(run::slice_caps(BUDGET_MIB).await, "the slice caps memory at the budget");
-    assert!(
-        !run::slice_caps(BUDGET_MIB / 2).await,
-        "a cap other than the budget is not effective"
-    );
-    let mut sleeper = std::process::Command::new("systemd-run")
+    let size = Size {
+        memory_mib: NonZeroU32::new(4096).expect("4096"),
+        disk_mib: NonZeroU32::new(32_768).expect("32768"),
+    };
+    let Ok(pool) = run::box_pool(&layout, size).await else {
+        panic!("the supervisor does not start");
+    };
+    assert!(pool.slice().is_some(), "the start finds the slice capped at the budget");
+    let budget = u32::try_from(pool.budget_mib()).expect("a budget in MiB");
+    let mut pre_slice = std::process::Command::new("systemd-run")
         .args([
             "--user",
             "--scope",
             "--quiet",
             "--collect",
             "--unit",
-            "tumpel-preslice-test.scope",
+            "tumpel-box0.scope",
         ])
-        .args(["--", "/bin/sh", "-c", "echo started; exec sleep 60"])
+        .args(["--", "/bin/sh", "-c", "echo started; exec sleep 600"])
         .stdout(std::process::Stdio::piped())
         .spawn()
         .expect("systemd-run starts");
     let mut started = String::new();
-    std::io::BufReader::new(sleeper.stdout.take().expect("the scope's output"))
+    std::io::BufReader::new(pre_slice.stdout.take().expect("the scope's output"))
         .read_line(&mut started)
-        .expect("the scope starts");
-    let pid = libc::pid_t::try_from(sleeper.id()).expect("a process id");
-    let outside = !in_box_slice(pid);
-    sleeper.kill().expect("sleep ends");
-    sleeper.wait().expect("sleep is reaped");
-
-    assert!(outside, "a scope started without the slice runs outside it");
-    let size = Size {
-        memory_mib: NonZeroU32::new(4096).expect("4096"),
-        disk_mib: NonZeroU32::new(32_768).expect("32768"),
+        .expect("the pre-slice box starts");
+    let pid = libc::pid_t::try_from(pre_slice.id()).expect("a process id");
+    let vmm = firecracker("pre-slice-adoption");
+    let handed = handed(&vmm, pid, true);
+    let api = answer_machine_config(Path::new(&*handed.machine.api_socket), budget);
+    overlay(&vmm.data, "pre-slice-session", 32_768);
+    let digest = "a".repeat(64);
+    let handover: SupervisorHandover = serde_json::from_value(json!({
+        "handedAt": chrono::Utc::now().to_rfc3339(),
+        "boxes": [{
+            "boxId": "pre-slice-box",
+            "boxRetention": "Auto",
+            "dirty": false,
+            "idleMilliseconds": 600_000,
+            "image": { "kind": "Full", "manifest": {
+                "imageDigest": digest, "kernelUrl": "https://example.com/vmlinux", "kernelDigest": digest,
+                "baseRootfsUrl": "https://example.com/rootfs.squashfs", "baseRootfsDigest": digest,
+                "harness": { "harness": "Shell", "harnessVersion": "1", "protocol": "ShellLines",
+                    "command": ["/bin/sh", "-s"], "workingDirectory": "/root",
+                    "environment": { "PATH": "/usr/bin:/bin" }, "fixedVariables": [], "cloneSeconds": 120 },
+                "components": []
+            } },
+            "machine": handed.machine,
+            "queued": [],
+            "sessionId": "pre-slice-session",
+            "state": { "kind": "Warm" },
+            "tapIndex": 0
+        }]
+    }))
+    .expect("a handover record");
+    let settings = Settings {
+        budgets: Budgets {
+            boot: Duration::from_secs(30),
+            first_line: Duration::from_secs(10),
+            snapshot: Duration::from_secs(30),
+        },
+        layer_cache_mib: NonZeroU32::new(1024).expect("1024"),
     };
-    let mut pool = TapPool::new(BUDGET_MIB, size);
-    pool.slice_caps_memory();
-    let adopted = pool.claim_device(5, size).expect("the adopted box");
-    pool.outside_slice(&adopted);
-    let disk = crate::pool::Disk {
-        total_mib: 1 << 30,
-        free_mib: 1 << 29,
-        written_mib: 0,
-    };
-    pool.claim(size, disk).expect("a box within the budget");
-    assert!(
-        pool.claim(size, disk).is_err(),
-        "the budget holds while the adopted box runs outside the slice"
+    let (out, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let mut lifecycle = Lifecycle::new(
+        vmm,
+        HttpStore::new().expect("a store"),
+        settings,
+        pool,
+        out,
+        data.join("boxes.json"),
     );
+    lifecycle
+        .start(Some((handover, Handover::Handed)))
+        .expect("the start adopts the pre-slice box");
+    api.join().expect("the box answered its machine config");
+    let (commands, from_test) = tokio::sync::mpsc::unbounded_channel();
+    let running = tokio::spawn(lifecycle.run(from_test, tokio::sync::mpsc::unbounded_channel().1));
+    commands
+        .send(cold_turn(&digest, data.join("persona-files")))
+        .expect("the lifecycle reads its inputs");
+    let failed = loop {
+        if let ChannelHostMessage::TurnFailed(failed) = received.recv().await.expect("the turn is answered") {
+            break failed;
+        }
+    };
+    running.abort();
+    pre_slice.kill().expect("the pre-slice box ends");
+    pre_slice.wait().expect("the pre-slice box is reaped");
+
+    assert_eq!(failed.reason, TurnFailureReason::PoolExhausted, "{failed:?}");
+}
+
+#[cfg(test)]
+fn cold_turn(digest: &str, files_dir: PathBuf) -> Input {
+    let expires_at = (chrono::Utc::now() + chrono::Duration::minutes(5)).to_rfc3339();
+    Input::Command(Command::Turn(Box::new(BoxTurn {
+        turn_id: "above-budget-turn".try_into().expect("turn id"),
+        session_id: "new-session".try_into().expect("session id"),
+        box_id: "new-box".try_into().expect("box id"),
+        image: BootOrder::Full(ImageOrder {
+            download: serde_json::from_value(json!({
+                "kind": "Full",
+                "imageDigest": digest,
+                "kernelDigest": digest,
+                "manifestDigest": digest,
+                "imageUrl": "https://r2.example.test/image",
+                "kernelUrl": "https://r2.example.test/kernel",
+                "manifestUrl": "https://r2.example.test/manifest",
+                "downloadExpiresAt": expires_at,
+                "fetchSeconds": 600
+            }))
+            .expect("download"),
+            harness: "Shell".to_string(),
+            harness_version: "1".to_string(),
+        }),
+        model: "none".try_into().expect("model"),
+        prompt: "echo one".to_string().try_into().expect("prompt"),
+        credential: serde_json::from_value(json!({
+            "credentialHandoverId": "host-test-credential",
+            "expiresAt": expires_at,
+            "variables": [],
+            "connectors": []
+        }))
+        .expect("grant"),
+        last_line_seq: Sequence(0),
+        snapshots: Vec::new(),
+        persona_files: Vec::new(),
+        repository: "https://github.com/octocat/Hello-World.git"
+            .try_into()
+            .expect("repository"),
+        git_author_name: "Tumpel Agent".try_into().expect("author name"),
+        git_author_email: "agent@tumpel.invalid".try_into().expect("author email"),
+        files_dir,
+        prebuild_commit_sha: None,
+        box_memory_mib: None,
+        box_disk_mib: None,
+        turn_seconds: NonZeroU32::new(300).expect("five minutes"),
+        idle_seconds: NonZeroU32::new(900).expect("fifteen minutes"),
+        box_retention: BoxRetention::Auto,
+    })))
 }
