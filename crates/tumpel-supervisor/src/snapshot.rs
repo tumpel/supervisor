@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use ext4_view::{Ext4, FileType};
-use fastcdc::v2020::StreamCDC;
+use fastcdc::v2020::{Normalization, StreamCDC};
 use ring::digest::{Context, SHA256};
 use tar::{Builder, EntryType, Header};
 use tumpel_api::types::{
@@ -24,6 +24,11 @@ pub const MIN_CHUNK_BYTES: usize = 16 * 1024;
 pub const AVERAGE_CHUNK_BYTES: usize = 64 * 1024;
 pub const MAX_CHUNK_BYTES: usize = 256 * 1024;
 pub const PACK_BYTES: u64 = 8 * 1024 * 1024;
+
+const STREAM_MIN_CHUNK_BYTES: usize = 512 * 1024;
+const STREAM_AVERAGE_CHUNK_BYTES: usize = 1024 * 1024;
+const STREAM_MAX_CHUNK_BYTES: usize = 8 * 1024 * 1024;
+const STREAM_PACK_BYTES: u64 = 16 * 1024 * 1024;
 
 const CHUNK_LIST_MAGIC: &[u8] = b"TPCL";
 const CHUNK_LIST_VERSION: u32 = 1;
@@ -237,7 +242,13 @@ fn open_pack(dir: &Path, index: usize) -> Result<OpenPack, String> {
     })
 }
 
-pub fn pack(digests: &[String], cache: &ChunkCache, dir: &Path, packs: &mut Vec<PackFile>) -> Result<(), String> {
+pub fn pack(
+    digests: &[String],
+    cache: &ChunkCache,
+    dir: &Path,
+    packs: &mut Vec<PackFile>,
+    pack_bytes: u64,
+) -> Result<(), String> {
     let mut open: Option<OpenPack> = None;
     for digest in digests {
         let file = cache.path(digest);
@@ -246,7 +257,7 @@ pub fn pack(digests: &[String], cache: &ChunkCache, dir: &Path, packs: &mut Vec<
         let length = u32::try_from(bytes.len())
             .map_err(|_| format!("chunk {digest} holds {} bytes, more than a pack places", bytes.len()))?;
         let mut current = match open.take() {
-            Some(current) if current.size + u64::from(length) > PACK_BYTES => {
+            Some(current) if current.size + u64::from(length) > pack_bytes => {
                 packs.push(current.seal()?);
                 open_pack(dir, packs.len())?
             }
@@ -346,6 +357,166 @@ fn placed(places: &mut Places, packs: &[PackFile]) {
     }
 }
 
+fn pack_missing(
+    digests: &[String],
+    known: Places,
+    held: Places,
+    cache: &ChunkCache,
+    dir: &Path,
+    pack_bytes: u64,
+) -> Result<(Places, Vec<PackFile>), String> {
+    let mut places = known;
+    places.extend(held);
+    let mut packs = Vec::new();
+    pack(&fresh(digests, &places), cache, dir, &mut packs, pack_bytes)?;
+    placed(&mut places, &packs);
+    Ok((places, packs))
+}
+
+fn placements(digests: &[String], places: &Places, what: &str) -> Result<Vec<Place>, String> {
+    digests
+        .iter()
+        .map(|digest| {
+            places
+                .get(digest)
+                .cloned()
+                .ok_or_else(|| format!("{what} chunk {digest} lies in no pack"))
+        })
+        .collect()
+}
+
+fn write_root(
+    manifest: &[u8],
+    places: &mut Places,
+    cache: &ChunkCache,
+    dir: &Path,
+    packs: &mut Vec<PackFile>,
+    pack_bytes: u64,
+) -> Result<(Vec<Place>, PathBuf), String> {
+    let digests = cut_bytes(manifest, cache)?;
+    let written = packs.len();
+    pack(&fresh(digests.iter(), places), cache, dir, packs, pack_bytes)?;
+    placed(places, &packs[written..]);
+    let root = placements(&digests, places, "manifest")?;
+    let root_file = dir.join("root.json");
+    std::fs::write(&root_file, encode_root(&root)?)
+        .map_err(|error| format!("writing {}: {error}", root_file.display()))?;
+    Ok((root, root_file))
+}
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "snapshots switch to the stream once every host restores it")
+)]
+pub fn cut_stream(upper: &dyn Upper, cache: &ChunkCache) -> Result<Vec<String>, String> {
+    let scan = upper.scan()?;
+    let (reader, writer) =
+        std::io::pipe().map_err(|error| format!("opening a pipe for the snapshot stream: {error}"))?;
+    std::thread::scope(|scope| {
+        let cutter = std::thread::Builder::new()
+            .spawn_scoped(scope, move || {
+                StreamCDC::with_level(
+                    reader,
+                    STREAM_MIN_CHUNK_BYTES,
+                    STREAM_AVERAGE_CHUNK_BYTES,
+                    STREAM_MAX_CHUNK_BYTES,
+                    Normalization::Level3,
+                )
+                .map(|chunk| {
+                    chunk
+                        .map_err(|error| format!("cutting the snapshot stream: {error}"))
+                        .and_then(|chunk| cache.put(&chunk.data))
+                })
+                .collect::<Result<Vec<_>, _>>()
+            })
+            .map_err(|error| format!("starting a thread to cut the snapshot stream: {error}"))?;
+        let written = write_archive(
+            scan.iter().map(|(path, found)| (path.as_slice(), &found.entry, ())),
+            |path, _, ()| upper.open(path),
+            writer,
+            &AtomicBool::new(false),
+        );
+        let digests = cutter.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
+        written.map(|()| digests)
+    })
+}
+
+fn unhex(digest: &str) -> Result<Vec<u8>, String> {
+    (0..digest.len())
+        .step_by(2)
+        .map(|at| {
+            digest
+                .get(at..at + 2)
+                .and_then(|pair| u8::from_str_radix(pair, 16).ok())
+                .ok_or_else(|| format!("{digest} is not a hex digest"))
+        })
+        .collect()
+}
+
+fn encode_chunk_list(chunks: &[Place]) -> Result<Vec<u8>, String> {
+    let packs: BTreeSet<&str> = chunks.iter().map(|place| place.pack.as_str()).collect();
+    let index: BTreeMap<&str, usize> = packs.iter().enumerate().map(|(at, pack)| (*pack, at)).collect();
+    let count = |what: &str, count: usize| {
+        u32::try_from(count).map_err(|_| format!("the chunk list names {count} {what}, more than a u32 counts"))
+    };
+    let mut list = CHUNK_LIST_MAGIC.to_vec();
+    list.extend_from_slice(&CHUNK_LIST_VERSION.to_le_bytes());
+    list.extend_from_slice(&count("packs", packs.len())?.to_le_bytes());
+    list.extend_from_slice(&count("chunks", chunks.len())?.to_le_bytes());
+    for pack in &packs {
+        list.extend_from_slice(&unhex(pack)?);
+    }
+    for place in chunks {
+        let offset = u32::try_from(place.offset)
+            .map_err(|_| format!("chunk {} lies at offset {}, past a u32", place.digest, place.offset))?;
+        list.extend_from_slice(&unhex(&place.digest)?);
+        list.extend_from_slice(&count("packs", index[place.pack.as_str()])?.to_le_bytes());
+        list.extend_from_slice(&offset.to_le_bytes());
+        list.extend_from_slice(&place.length.to_le_bytes());
+    }
+    Ok(list)
+}
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "snapshots switch to the stream once every host restores it")
+)]
+pub struct StagedStream {
+    pub chunks: Vec<Place>,
+    pub root_places: Vec<Place>,
+    pub packs: Vec<PackFile>,
+    pub root: PathBuf,
+}
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "snapshots switch to the stream once every host restores it")
+)]
+pub fn stage_stream(
+    digests: &[String],
+    known: Places,
+    held: Places,
+    cache: &ChunkCache,
+    dir: &Path,
+) -> Result<StagedStream, String> {
+    let (mut places, mut packs) = pack_missing(digests, known, held, cache, dir, STREAM_PACK_BYTES)?;
+    let chunks = placements(digests, &places, "stream")?;
+    let (root_places, root) = write_root(
+        &encode_chunk_list(&chunks)?,
+        &mut places,
+        cache,
+        dir,
+        &mut packs,
+        STREAM_PACK_BYTES,
+    )?;
+    Ok(StagedStream {
+        chunks,
+        root_places,
+        packs,
+        root,
+    })
+}
+
 pub fn stage(
     cut: Cut,
     known: Places,
@@ -354,36 +525,12 @@ pub fn stage(
     cache: &ChunkCache,
     dir: &Path,
 ) -> Result<Staged, String> {
-    let mut places = known;
-    places.extend(held);
-    let missing: Vec<String> = new
-        .iter()
-        .filter(|digest| !places.contains_key(*digest))
-        .cloned()
-        .collect();
-    let mut packs = Vec::new();
-    pack(&missing, cache, dir, &mut packs)?;
-    placed(&mut places, &packs);
+    let (mut places, mut packs) = pack_missing(new, known, held, cache, dir, PACK_BYTES)?;
     let manifest = seal(cut.draft, &places)?;
     let placements: usize = manifest.values().map(|stored| stored.chunks.len()).sum();
     let chunk_count = i32::try_from(placements)
         .map_err(|_| format!("the snapshot places {placements} chunks, more than an int32 counts"))?;
-    let manifest_digests = cut_bytes(&encode(&manifest)?, cache)?;
-    let file_packs = packs.len();
-    pack(&fresh(manifest_digests.iter(), &places), cache, dir, &mut packs)?;
-    placed(&mut places, &packs[file_packs..]);
-    let root = manifest_digests
-        .iter()
-        .map(|digest| {
-            places
-                .get(digest)
-                .cloned()
-                .ok_or_else(|| format!("manifest chunk {digest} lies in no pack"))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let root_file = dir.join("root.json");
-    std::fs::write(&root_file, encode_root(&root)?)
-        .map_err(|error| format!("writing {}: {error}", root_file.display()))?;
+    let (root, root_file) = write_root(&encode(&manifest)?, &mut places, cache, dir, &mut packs, PACK_BYTES)?;
     Ok(Staged {
         reused: reused(&manifest, &root, &packs),
         chunk_count,
@@ -986,27 +1133,43 @@ fn reassembled<'a>(
 
 pub const CANCELLED: &str = "the restore was cancelled";
 
+fn write_archive<'a, 'r, S, W: Write>(
+    entries: impl IntoIterator<Item = (&'a [u8], &'a Entry, S)>,
+    mut open: impl FnMut(&[u8], u64, S) -> Result<Box<dyn Read + 'r>, String>,
+    out: W,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    let mut builder = Builder::new(out);
+    for (path, entry, source) in entries {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(CANCELLED.to_string());
+        }
+        let mut content = match entry.kind {
+            Kind::File { size } => open(path, size, source)?,
+            _ => Box::new(std::io::empty()),
+        };
+        append(&mut builder, path, entry, &mut content)?;
+    }
+    builder
+        .into_inner()
+        .and_then(|mut out| out.flush())
+        .map_err(|error| format!("finishing the archive: {error}"))
+}
+
 pub fn write_restore<W: Write>(
     manifest: &Manifest,
     cache: &ChunkCache,
     out: W,
     cancel: &AtomicBool,
 ) -> Result<(), String> {
-    let mut builder = Builder::new(out);
-    for (path, stored) in manifest {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(CANCELLED.to_string());
-        }
-        let mut content: Box<dyn Read> = match stored.entry.kind {
-            Kind::File { size } => Box::new(reassembled(path, size, &stored.chunks, cache, cancel)?),
-            _ => Box::new(std::io::empty()),
-        };
-        append(&mut builder, path, &stored.entry, &mut content)?;
-    }
-    builder
-        .into_inner()
-        .and_then(|mut out| out.flush())
-        .map_err(|error| format!("finishing the restore archive: {error}"))
+    write_archive(
+        manifest
+            .iter()
+            .map(|(path, stored)| (path.as_slice(), &stored.entry, stored.chunks.as_slice())),
+        |path, size, chunks| Ok(Box::new(reassembled(path, size, chunks, cache, cancel)?)),
+        out,
+        cancel,
+    )
 }
 
 pub fn write_stream<W: Write>(
