@@ -361,6 +361,7 @@ pub struct Updater<S: Source, I: Idle> {
     out: UnboundedSender<ChannelHostMessage>,
     running_update: Mutex<()>,
     online: AtomicBool,
+    closed: AtomicBool,
 }
 
 impl<S: Source, I: Idle> Updater<S, I> {
@@ -383,6 +384,7 @@ impl<S: Source, I: Idle> Updater<S, I> {
             out,
             running_update: Mutex::new(()),
             online: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
         }
     }
 
@@ -400,7 +402,14 @@ impl<S: Source, I: Idle> Updater<S, I> {
         true
     }
 
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+    }
+
     pub async fn now(&self) -> Outcome {
+        if self.closed.load(Ordering::SeqCst) {
+            return Outcome::Busy;
+        }
         let _running = self.running_update.lock().await;
         match self.due().await {
             Ok(release) => self.apply(&release).await,
@@ -448,6 +457,9 @@ impl<S: Source, I: Idle> Updater<S, I> {
 
     async fn due(&self) -> Result<Release, Outcome> {
         use SupervisorUpdateFailureReason as Reason;
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(Outcome::Busy);
+        }
         let release = match timeout(self.limits.release, self.source.release()).await {
             Ok(Ok(release)) => release,
             Ok(Err(error)) => {
@@ -476,10 +488,16 @@ impl<S: Source, I: Idle> Updater<S, I> {
     }
 
     async fn apply(&self, release: &Release) -> Outcome {
+        if self.closed.load(Ordering::SeqCst) {
+            return Outcome::Busy;
+        }
         if let Err(stopped) = self.prepare(release).await {
             let reason = stopped.reason.clone();
             self.fail(&release.sha256, stopped);
             return Outcome::Failed(reason);
+        }
+        if self.closed.load(Ordering::SeqCst) {
+            return Outcome::Busy;
         }
         eprintln!(
             "tumpel-supervisor: swapping supervisor {} ({}) for {} and handing its boxes over",

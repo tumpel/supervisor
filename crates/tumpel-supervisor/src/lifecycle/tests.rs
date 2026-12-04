@@ -54,6 +54,8 @@ enum Boot {
     OldImage,
     NewImage,
     RefusesHandover,
+    DiesAtPause,
+    DiesAtResume,
 }
 
 type Files = BTreeMap<Vec<u8>, (Found, Vec<u8>)>;
@@ -82,6 +84,13 @@ impl Upper for Tree {
 type Drives = Arc<Mutex<HashMap<PathBuf, Files>>>;
 type Log = Arc<Mutex<Vec<String>>>;
 type Hands = Arc<Mutex<HashMap<i32, (MemoryGuest, NonZeroU32)>>>;
+type Ended = Arc<tokio::sync::watch::Sender<BTreeSet<String>>>;
+
+async fn ended(mut ended: tokio::sync::watch::Receiver<BTreeSet<String>>, session: String) {
+    if ended.wait_for(|ended| ended.contains(&session)).await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
 
 fn note(log: &Log, event: String) {
     log.lock().expect("log").push(event);
@@ -96,6 +105,8 @@ struct MemoryGuest {
     pending: VecDeque<GuestMessage>,
     ready_at: Option<tokio::time::Instant>,
     mid_frame: Option<tokio::time::Instant>,
+    session: String,
+    ended: Ended,
 }
 
 fn message(value: serde_json::Value) -> GuestMessage {
@@ -193,10 +204,11 @@ impl Guest for MemoryGuest {
             tokio::time::sleep_until(complete_at).await;
             self.mid_frame = None;
         }
-        match self.pending.pop_front() {
-            Some(message) => Ok(message),
-            None => std::future::pending().await,
+        if let Some(message) = self.pending.pop_front() {
+            return Ok(message);
         }
+        ended(self.ended.subscribe(), self.session.clone()).await;
+        Err("the box's Firecracker process ended, so the guest connection closed".to_string())
     }
 
     fn between_frames(&self) -> bool {
@@ -247,6 +259,7 @@ struct MemoryMachine {
     hands: Hands,
     memory_mib: NonZeroU32,
     console: String,
+    ended: Ended,
 }
 
 impl MemoryMachine {
@@ -260,12 +273,27 @@ impl MemoryMachine {
             pending: VecDeque::new(),
             ready_at: None,
             mid_frame: None,
+            session: self.session.clone(),
+            ended: Arc::clone(&self.ended),
         }
+    }
+
+    fn die_at(&self, dies: Option<Boot>, step: &str) -> Result<(), String> {
+        if dies == Some(self.boot) {
+            self.ended.send_modify(|ended| {
+                ended.insert(self.session.clone());
+            });
+        }
+        if self.ended.borrow().contains(&self.session) {
+            return Err(format!("nothing answers {step}: the box's Firecracker process ended"));
+        }
+        Ok(())
     }
 }
 
 impl Machine for MemoryMachine {
     type Guest = MemoryGuest;
+    type Exit = std::pin::Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
 
     async fn start(
         &mut self,
@@ -303,12 +331,12 @@ impl Machine for MemoryMachine {
 
     fn pause(&mut self) -> impl Future<Output = Result<(), String>> + Send {
         note(&self.log, format!("pause {}", self.session));
-        std::future::ready(Ok(()))
+        std::future::ready(self.die_at(Some(Boot::DiesAtPause), "the pause"))
     }
 
     fn resume(&mut self) -> impl Future<Output = Result<(), String>> + Send {
         note(&self.log, format!("resume {}", self.session));
-        std::future::ready(Ok(()))
+        std::future::ready(self.die_at(Some(Boot::DiesAtResume), "the resume"))
     }
 
     fn drive(&self) -> PathBuf {
@@ -359,7 +387,14 @@ impl Machine for MemoryMachine {
     fn reconnect(&mut self, guest: &mut MemoryGuest) -> impl Future<Output = Result<(), String>> + Send {
         note(&self.log, format!("reconnect {}", self.session));
         *guest = self.guest();
-        std::future::ready(Ok(()))
+        std::future::ready(self.die_at(None, "the reconnect"))
+    }
+    fn exit(&self) -> Self::Exit {
+        let exit = ended(self.ended.subscribe(), self.session.clone());
+        Box::pin(async move {
+            exit.await;
+            Ok(())
+        })
     }
 }
 
@@ -371,7 +406,16 @@ struct MemoryVmm {
     drives: Drives,
     log: Log,
     hands: Hands,
+    ended: Ended,
     free_disk_mib: Arc<AtomicU64>,
+}
+
+impl MemoryVmm {
+    fn end(&self, session: &str) {
+        self.ended.send_modify(|ended| {
+            ended.insert(session.to_string());
+        });
+    }
 }
 
 impl Vmm for MemoryVmm {
@@ -390,6 +434,7 @@ impl Vmm for MemoryVmm {
             hands: Arc::clone(&self.hands),
             memory_mib: tap.memory_mib(),
             console: String::new(),
+            ended: Arc::clone(&self.ended),
         })
     }
 
@@ -934,6 +979,7 @@ fn host_on(
         drives: Arc::default(),
         log: Arc::default(),
         hands: Arc::default(),
+        ended: Arc::new(tokio::sync::watch::Sender::new(BTreeSet::new())),
         free_disk_mib: Arc::new(AtomicU64::new(1 << 30)),
     };
     start_host(
@@ -2708,7 +2754,10 @@ async fn a_handed_box_whose_process_ended_fails_its_turn_and_frees_its_tap() {
         "failed {}: box box-session-1 of session session-1 was lost in the handover to this supervisor binary: its Firecracker process 103 ended during the handover; send the turn again",
         TurnFailureReason::HarnessExited
     );
-    assert_eq!(new.settle_until(&failed).await, [failed]);
+    assert_eq!(
+        new.settle_until("box gone session-1").await,
+        [failed.as_str(), "box gone session-1"]
+    );
     new.log();
     new.turn("turn-2", "session-2", "two", Vec::new());
     new.settle_until("complete 1").await;
@@ -3649,4 +3698,158 @@ fn protocol_digit(protocol: &GuestHarnessProtocol) -> usize {
     .iter()
     .position(|known| known == protocol)
     .expect("a known harness protocol")
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_warm_box_whose_process_exits_answers_box_gone_once_and_frees_its_tap() {
+    let mut host = host("exit-warm", 1, Harness::Echo, Boot::Works);
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    host.settle_until("complete 1").await;
+    host.log();
+    host.vmm.end("session-1");
+    assert_eq!(host.settle(SETTLE).await, ["box gone session-1"]);
+    assert!(host.standing().boxes.is_empty(), "the lost box leaves the record");
+    host.turn("turn-2", "session-2", "two", Vec::new());
+    host.settle_until("complete 1").await;
+    assert_eq!(
+        host.log(),
+        [
+            "stop session-1",
+            "boot session-2 on tumpel0",
+            "reconnect session-2",
+            "pause session-2"
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_parked_turn_whose_box_exits_fails_harness_exited_then_answers_box_gone() {
+    let mut old = host("exit-parked", 2, Harness::SlowClone, Boot::Works);
+    old.turn("turn-2", "session-2", "two", Vec::new());
+    old.settle_until("complete 1").await;
+    let server = old.store.serve().await;
+    server.fail((0..20).map(|_| Fault::Status(500)));
+    old.snapshot("session-2");
+    old.turn("turn-1", "session-1", "one", Vec::new());
+    old.settle_until("claim turn-1").await;
+    let handover = old.ask_handover();
+    tokio::time::sleep(SETTLE).await;
+    old.vmm.end("session-1");
+    let seen: Vec<String> = old.settle_until("box gone session-1").await.into_iter().collect();
+    assert!(
+        seen.len() == 2
+            && seen[0].starts_with(&format!(
+                "failed {}: the Firecracker process of box box-session-1 ended during turn turn-1",
+                TurnFailureReason::HarnessExited
+            )),
+        "{seen:?}"
+    );
+    let handover = handover.await.expect("the boxes are handed over");
+    let mut new = old.successor(&handover);
+    new.turn("turn-3", "session-3", "three", Vec::new());
+    new.settle_until("complete 1").await;
+    assert!(
+        new.log().contains(&"boot session-3 on tumpel1".to_string()),
+        "the lost box's TAP device is free again"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_box_that_dies_mid_turn_fails_the_turn_then_answers_box_gone() {
+    let mut host = host("exit-mid-turn", 1, Harness::Silent, Boot::Works);
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    host.settle_until("claim turn-1").await;
+    host.vmm.end("session-1");
+    let seen = host.settle_until("box gone session-1").await;
+    assert!(
+        seen.last().is_some_and(|gone| gone == "box gone session-1")
+            && seen
+                .iter()
+                .rev()
+                .nth(1)
+                .is_some_and(|failed| failed.starts_with(&format!(
+                    "failed {}: the guest connection dropped mid-turn",
+                    TurnFailureReason::HarnessExited
+                ))),
+        "{seen:?}"
+    );
+    host.log();
+    host.turn("turn-2", "session-2", "two", Vec::new());
+    host.settle_until("claim turn-2").await;
+    assert_eq!(host.log()[0], "boot session-2 on tumpel0");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_box_that_dies_at_its_pause_after_a_turn_answers_box_gone() {
+    let mut host = host("exit-pause", 1, Harness::Echo, Boot::DiesAtPause);
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    assert_eq!(
+        host.settle_until("box gone session-1").await,
+        ["claim turn-1", "line 1 one", "complete 1", "box gone session-1"]
+    );
+    host.log();
+    host.turn("turn-2", "session-2", "two", Vec::new());
+    host.settle_until("box gone session-2").await;
+    assert_eq!(host.log()[0], "boot session-2 on tumpel0");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_warm_box_that_dies_at_its_resume_fails_box_boot_failed_then_answers_box_gone() {
+    let mut host = host("exit-resume", 1, Harness::Echo, Boot::DiesAtResume);
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    host.settle_until("complete 1").await;
+    host.turn("turn-2", "session-1", "two", Vec::new());
+    let seen = host.settle_until("box gone session-1").await;
+    assert!(
+        seen.len() == 3
+            && seen[1].starts_with(&format!(
+                "failed {}: resuming the paused box of session session-1 failed",
+                TurnFailureReason::BoxBootFailed
+            )),
+        "{seen:?}"
+    );
+    host.log();
+    host.turn("turn-3", "session-2", "three", Vec::new());
+    host.settle_until("complete 1").await;
+    assert_eq!(host.log()[0], "boot session-2 on tumpel0");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_adopted_idle_box_whose_process_exits_answers_box_gone_and_frees_its_tap() {
+    let mut old = host("exit-adopted", 1, Harness::Echo, Boot::Works);
+    old.turn("turn-1", "session-1", "one", Vec::new());
+    old.settle_until("complete 1").await;
+    let mut new = old.hand_over().await;
+    new.log();
+    new.vmm.end("session-1");
+    assert_eq!(new.settle(SETTLE).await, ["box gone session-1"]);
+    new.turn("turn-2", "session-2", "two", Vec::new());
+    new.settle_until("complete 1").await;
+    assert_eq!(
+        new.log(),
+        [
+            "stop session-1",
+            "boot session-2 on tumpel0",
+            "reconnect session-2",
+            "pause session-2"
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_exit_while_a_turn_holds_the_box_answers_box_gone_once() {
+    let mut host = host("exit-in-turn", 1, Harness::SlowClone, Boot::Works);
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    host.settle_until("claim turn-1").await;
+    host.vmm.end("session-1");
+    let seen = host.settle(SLOW_CLONE * 2).await;
+    assert_eq!(
+        seen.iter().filter(|seen| *seen == "box gone session-1").count(),
+        1,
+        "{seen:?}"
+    );
+    host.log();
+    host.turn("turn-2", "session-2", "two", Vec::new());
+    host.settle_until("claim turn-2").await;
+    assert_eq!(host.log()[0], "boot session-2 on tumpel0");
 }

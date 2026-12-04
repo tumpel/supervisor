@@ -136,6 +136,7 @@ pub trait Guest: Send + 'static {
 
 pub trait Machine: Send + 'static {
     type Guest: Guest;
+    type Exit: Future<Output = Result<(), String>> + Send + 'static;
     fn start(
         &mut self,
         boot: &Boot,
@@ -150,6 +151,7 @@ pub trait Machine: Send + 'static {
     fn hand_over(self, guest: Self::Guest) -> Result<SupervisorHandoverMachine, String>;
     fn record(&self) -> Result<SupervisorHandoverMachine, String>;
     fn reconnect(&mut self, guest: &mut Self::Guest) -> impl Future<Output = Result<(), String>> + Send;
+    fn exit(&self) -> Self::Exit;
 }
 
 pub struct Stopped {
@@ -174,6 +176,7 @@ pub(crate) enum BoxEnd {
     SetupBootFailed,
     SetupNotHanded,
     SetupEnded,
+    Exited,
 }
 
 pub(crate) async fn end_box<M: Machine>(
@@ -620,6 +623,11 @@ enum Event<M: Machine> {
         tap: Tap,
     },
     HandoverExpired,
+    Exited {
+        session: String,
+        wait: u64,
+        exited: Result<(), String>,
+    },
     IdleExpired {
         session: String,
         box_id: EntityId,
@@ -644,6 +652,7 @@ struct Slot<M: Machine> {
     snapshot: Option<Awaited>,
     snapshots: Vec<EntityId>,
     not_stored: bool,
+    exit: Option<(u64, AbortHandle)>,
 }
 
 enum Awaited {
@@ -652,6 +661,13 @@ enum Awaited {
 }
 
 impl<M: Machine> Slot<M> {
+    fn take_live(&mut self) -> Option<LiveBox<M>> {
+        if let Some((_, wait)) = self.exit.take() {
+            wait.abort();
+        }
+        self.live.take()
+    }
+
     fn turns(&self) -> Vec<EntityId> {
         let running = self.task.iter().filter_map(|(running, _)| match running {
             Running::Turn(turn_id) => Some(turn_id.clone()),
@@ -693,6 +709,7 @@ impl<M: Machine> Default for Slot<M> {
             snapshot: None,
             snapshots: Vec::new(),
             not_stored: false,
+            exit: None,
         }
     }
 }
@@ -869,6 +886,24 @@ async fn cancel<M: Machine>(live: &mut LiveBox<M>, turn_id: &EntityId, state: &m
             format!("handing the cancel of turn {} to the guest failed: {error}.", **turn_id),
         )
     })
+}
+
+fn gone_order<M: Machine>(live: &LiveBox<M>) -> TeardownOrder {
+    TeardownOrder {
+        session_id: live.session_id.clone(),
+        box_id: live.box_id.clone(),
+    }
+}
+
+fn box_gone(out: &UnboundedSender<ChannelHostMessage>, order: TeardownOrder) {
+    emit(
+        out,
+        ChannelBoxGone {
+            box_id: order.box_id,
+            session_id: order.session_id,
+            type_: ChannelBoxGoneType::BoxGone,
+        },
+    );
 }
 
 async fn stop_box<M: Machine>(standing: &Standing, live: LiveBox<M>, end: BoxEnd) -> (Tap, String, Result<(), String>) {
@@ -1130,6 +1165,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
                 ),
             },
         };
+        let gone = gone_order(&live);
         let (tap, tail, stopped) = stop_box(&self.standing, live, BoxEnd::ResumeFailed).await;
         turn_failed(
             &self.out,
@@ -1137,6 +1173,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             TurnFailureReason::BoxBootFailed,
             format!("{failed}. Console: {tail}"),
         );
+        box_gone(&self.out, gone);
         Outcome::Gone(tap, stopped)
     }
 
@@ -1915,7 +1952,9 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             ),
         };
         let session = live.session_id.to_string();
+        let gone = gone_order(&live);
         let (tap, tail, stopped) = stop_box(&self.standing, live, BoxEnd::RecoverFailed).await;
+        box_gone(&self.out, gone);
         eprintln!(
             "tumpel-supervisor: the box of session {session} did not take a new guest connection and was stopped: {failed}. Console: {tail}"
         );
@@ -1934,7 +1973,9 @@ impl<V: Vmm, S: Store> Runner<V, S> {
                 self.settings.budgets.boot.as_secs()
             ),
         };
+        let gone = gone_order(&live);
         let (tap, tail, stopped) = stop_box(&self.standing, live, BoxEnd::PauseFailed).await;
+        box_gone(&self.out, gone);
         eprintln!(
             "tumpel-supervisor: a box could not be paused after its turn and was stopped: {failed}. Console: {tail}"
         );
@@ -2450,6 +2491,7 @@ pub struct Lifecycle<V: Vmm, S: Store> {
     handing: Option<(oneshot::Sender<SupervisorHandover>, AbortHandle)>,
     session_protocol: Option<u16>,
     adopted: Vec<String>,
+    exit_waits: u64,
 }
 
 impl<V: Vmm, S: Store> Lifecycle<V, S> {
@@ -2506,6 +2548,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             handing: None,
             session_protocol: None,
             adopted: Vec::new(),
+            exit_waits: 0,
         }
     }
 
@@ -2820,7 +2863,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             };
             slot.paused = false;
             let queue = std::mem::take(&mut slot.queue);
-            let Some(live) = slot.live.take() else {
+            let Some(live) = slot.take_live() else {
                 self.answer_lost(&session, queue);
                 continue;
             };
@@ -2916,7 +2959,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         let Some(parked) = slot.parked.take() else {
             return;
         };
-        let Some(live) = slot.live.take() else {
+        let Some(live) = slot.take_live() else {
             return;
         };
         slot.busy = true;
@@ -2995,6 +3038,10 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                         format!("{detail}; send the turn again"),
                     );
                 }
+                self.box_gone(TeardownOrder {
+                    session_id: handed.session_id,
+                    box_id: handed.box_id,
+                });
                 return None;
             }
         };
@@ -3024,6 +3071,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 slot.paused = true;
                 slot.idle_end = Some(Instant::now() + duration(handed.idle_milliseconds));
                 self.runner.standing.idle_until(&session, slot.idle_end);
+                self.watch_exit(&session);
             }
             (SupervisorHandoverBoxState::Turn(turn), Taken::Crashed) => {
                 turn_failed(
@@ -3035,7 +3083,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                         *turn.turn_id
                     ),
                 );
-                let live = slot.live.take()?;
+                let live = slot.take_live()?;
                 slot.busy = true;
                 let runner = self.runner.clone();
                 self.spawn(session, Work::Turn, Running::Turn(turn.turn_id), async move {
@@ -3212,7 +3260,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             }
             slot.idle_end = None;
             slot.snapshot = None;
-            let live = slot.live.take()?;
+            let live = slot.take_live()?;
             slot.paused = false;
             slot.busy = true;
             Some(live)
@@ -3320,7 +3368,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             return;
         }
         let live = self.slots.get_mut(&session).and_then(|slot| {
-            let live = slot.live.take()?;
+            let live = slot.take_live()?;
             slot.busy = true;
             slot.snapshot = Some(Awaited::Pending(order.snapshot_id.clone()));
             slot.snapshots.push(order.snapshot_id.clone());
@@ -3356,14 +3404,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
     }
 
     fn box_gone(&self, order: TeardownOrder) {
-        emit(
-            &self.runner.out,
-            ChannelBoxGone {
-                box_id: order.box_id,
-                session_id: order.session_id,
-                type_: ChannelBoxGoneType::BoxGone,
-            },
-        );
+        box_gone(&self.runner.out, order);
     }
 
     async fn start_discard(&mut self, session: String, order: TeardownOrder) -> Result<(), String> {
@@ -3463,7 +3504,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             return Ok(());
         };
         slot.paused = false;
-        let Some(live) = slot.live.take() else {
+        let Some(live) = slot.take_live() else {
             return Ok(());
         };
         slot.snapshots.clear();
@@ -3500,6 +3541,17 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 self.free_disk(&claude_setup_id)
             }
             Event::HandoverExpired => self.handover_expired().await,
+            Event::Exited { session, wait, exited } => {
+                let Some(slot) = self
+                    .slots
+                    .get_mut(&session)
+                    .filter(|slot| matches!(slot.exit, Some((held, _)) if held == wait))
+                else {
+                    return Ok(());
+                };
+                slot.exit = None;
+                self.lose(session, exited).await
+            }
             Event::IdleExpired { session, box_id } => self.idle_expired(&session, box_id).await,
         }
     }
@@ -3559,6 +3611,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             Outcome::Parked(live, parked) => {
                 slot.live = Some(live);
                 slot.parked = Some(parked);
+                self.watch_exit(&session);
                 return Ok(());
             }
             Outcome::Kept(live) => {
@@ -3581,7 +3634,62 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             stopped?;
             self.free_disk(&session)?;
         }
+        self.watch_exit(&session);
         self.clean(&session).await?;
+        self.drain(session).await
+    }
+
+    fn watch_exit(&mut self, session: &str) {
+        let Some(slot) = self.slots.get_mut(session) else {
+            return;
+        };
+        let Some(live) = slot.live.as_ref().filter(|_| slot.exit.is_none()) else {
+            return;
+        };
+        self.exit_waits += 1;
+        let (wait, exit, events, session) = (
+            self.exit_waits,
+            live.machine.exit(),
+            self.events.clone(),
+            session.to_string(),
+        );
+        let handle = tokio::spawn(async move {
+            let exited = exit.await;
+            let _ = events.send(Event::Exited { session, wait, exited });
+        });
+        slot.exit = Some((wait, handle.abort_handle()));
+    }
+
+    async fn lose(&mut self, session: String, exited: Result<(), String>) -> Result<(), String> {
+        let Some(slot) = self.slots.get_mut(&session) else {
+            return Ok(());
+        };
+        if let Err(error) = exited {
+            eprintln!(
+                "tumpel-supervisor: {error}; the box of session {session} keeps running unwatched and keeps its reservation until it is stopped"
+            );
+            return Ok(());
+        }
+        let Some(box_id) = slot.live.as_ref().map(|live| live.box_id.clone()) else {
+            return Ok(());
+        };
+        if let Some(parked) = slot.parked.take() {
+            self.runner.cancels.forget(&parked.turn_id);
+            turn_failed(
+                &self.runner.out,
+                &parked.turn_id,
+                TurnFailureReason::HarnessExited,
+                format!(
+                    "the Firecracker process of box {} ended during turn {}, so the turn ended; send the turn again",
+                    *box_id, *parked.turn_id
+                ),
+            );
+        }
+        self.box_gone(TeardownOrder {
+            session_id: held_session(&session),
+            box_id,
+        });
+        self.teardown(&session, BoxEnd::Exited).await?;
         self.drain(session).await
     }
 
