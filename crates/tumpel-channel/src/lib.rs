@@ -3,8 +3,10 @@ use std::num::{NonZeroU32, NonZeroU64};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, FixedOffset, Utc};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tumpel_api::frozen::v43;
 use tumpel_api::types::{
     ChannelControlEnvelope, ChannelControlFrame, ChannelControlMessage, ChannelFrameRateLimited, ChannelFrameRefused,
     ChannelHello, ChannelHelloType, ChannelHostHeartbeat, ChannelHostHeartbeatType, ChannelHostMessage,
@@ -389,17 +391,18 @@ fn encode(report: &impl Serialize, kind: &str) -> Result<String, ChannelError> {
     serde_json::to_string(report).map_err(|error| protocol(format!("encoding a {kind}: {error}")))
 }
 
-fn encode_spoken(report: &impl Serialize, kind: &str, version: u16) -> Result<String, ChannelError> {
-    let mut fields = match serde_json::to_value(report) {
-        Ok(Value::Object(fields)) => fields,
-        Ok(other) => return Err(protocol(format!("a {kind} encodes as {other}, not an object"))),
-        Err(error) => return Err(protocol(format!("encoding a {kind}: {error}"))),
-    };
-    if version < DISK_ROOM_PROTOCOL {
-        fields.remove("diskAvailableMib");
-        fields.remove("diskFloorMib");
+fn encode_spoken<Older: Serialize + DeserializeOwned>(
+    report: &impl Serialize,
+    kind: &str,
+    version: u16,
+) -> Result<String, ChannelError> {
+    if version >= DISK_ROOM_PROTOCOL {
+        return encode(report, kind);
     }
-    encode(&fields, kind)
+    let older: Older = serde_json::to_value(report)
+        .and_then(serde_json::from_value)
+        .map_err(|error| protocol(format!("shaping a {kind} for protocol {version}: {error}")))?;
+    encode(&older, kind)
 }
 
 fn protocol(reason: impl Into<String>) -> ChannelError {
@@ -653,7 +656,11 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
             type_: ChannelHostHeartbeatType::Heartbeat,
             usage: usage.host,
         };
-        port.send(encode_spoken(&heartbeat, "Heartbeat", self.version)?)
+        port.send(encode_spoken::<v43::types::ChannelHostHeartbeat>(
+            &heartbeat,
+            "Heartbeat",
+            self.version,
+        )?)
     }
 
     /// # Errors
@@ -697,7 +704,11 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
             type_: ChannelHelloType::Hello,
             usage: usage.host,
         };
-        port.send(encode_spoken(&hello, "Hello", self.offering)?)?;
+        port.send(encode_spoken::<v43::types::ChannelHello>(
+            &hello,
+            "Hello",
+            self.offering,
+        )?)?;
         self.phase = Phase::AwaitingWelcome;
         Ok(())
     }

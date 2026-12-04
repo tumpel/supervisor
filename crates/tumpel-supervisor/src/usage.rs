@@ -152,7 +152,7 @@ fn stats(boxes_warm: u32, disk: Disk, staging_mib: u64, held: &Held, procs: [&st
         },
         disk_room: HostDiskRoom {
             disk_available_mib: i64::try_from(disk.free_mib.saturating_sub(staging_mib)).unwrap_or(i64::MAX),
-            disk_floor_mib: NonZeroU64::new(disk.floor_mib()).ok_or_else(|| anyhow!("the disk floor came to 0 MiB"))?,
+            disk_floor_mib: disk.floor_mib(),
         },
         memory_total_mib: meminfo_kib(meminfo, "MemTotal")? / 1024,
         loads,

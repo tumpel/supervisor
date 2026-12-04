@@ -669,14 +669,7 @@ fn a_channel_that_negotiates_down_to_43_sends_its_hello_and_heartbeat_without_th
     let sent_at = chrono::DateTime::parse_from_rfc3339("2026-11-18T10:00:00+01:00").expect("time");
     let usage_json = json!({"loadAverage": 0.5, "memoryAvailableMib": 4096, "diskBudgetMib": 70_000, "diskHeldMib": 2000, "memoryBudgetMib": 30_000, "memoryHeldMib": 6144});
     let telemetry = json!({"instruments": [], "samples": [], "turns": []});
-    channel.send(done("snap-1"), &mut wire).expect("send");
-    wire.sent();
-
-    let welcome_43 = json!({"type": "Welcome", "hostId": "host-1", "protocolVersion": 43});
-    let Ok(Event::Welcomed) = welcome(&mut channel, &mut wire, &welcome_43) else {
-        panic!("a control plane on 43 welcomes a Hello that offers 44");
-    };
-    channel.release(usize::MAX, &mut wire).expect("release");
+    open_at(&mut channel, &mut wire, 43);
     channel
         .heartbeat(
             sent_at,
@@ -690,7 +683,6 @@ fn a_channel_that_negotiates_down_to_43_sends_its_hello_and_heartbeat_without_th
     assert_eq!(
         wire.sent(),
         [
-            json!({"type": "Frame", "seq": 1, "ack": 0, "message": {"type": "SnapshotDone", "snapshotId": "snap-1", "uploadedBytes": 10, "chunkCount": 3}}),
             json!({"type": "Heartbeat", "sentAt": "2026-11-18T10:00:00+01:00", "usage": usage_json, "heldSessionIds": [], "heldClaudeSetupIds": [], "heldTurnIds": [], "health": "Healthy", "ack": 0, "telemetry": telemetry}),
         ]
     );
@@ -1075,6 +1067,8 @@ fn a_socket_closed_mid_turn_keeps_the_turn_held_and_resends_its_unacked_output_a
     channel.send(claim("turn-1"), &mut wire).expect("send");
     control.read(&mut wire);
     control.ack(&mut channel).expect("ack");
+    channel.send(done("snap-1"), &mut wire).expect("send");
+    let [original] = sent_frames(&mut wire).try_into().expect("one frame on 44");
     channel.send(line("turn-1", 1), &mut wire).expect("send");
     channel
         .transmit_due(Instant::now() + TURN_LINES_WAIT, &mut wire)
@@ -1084,7 +1078,7 @@ fn a_socket_closed_mid_turn_keeps_the_turn_held_and_resends_its_unacked_output_a
     channel.send(line("turn-1", 2), &mut wire).expect("send");
     channel.send(line("turn-1", 3), &mut wire).expect("send");
     assert!(wire.sent().is_empty(), "nothing goes out on a closed socket");
-    assert_eq!(unacked_seqs(&disk), [2, 3]);
+    assert_eq!(unacked_seqs(&disk), [2, 3, 4]);
 
     channel.connect();
     let challenge = json!({"type": "Challenge", "nonce": NONCE}).to_string();
@@ -1096,20 +1090,26 @@ fn a_socket_closed_mid_turn_keeps_the_turn_held_and_resends_its_unacked_output_a
         .expect("hello");
     let [hello] = wire.sent().try_into().expect("one hello");
     assert_eq!(hello["heldTurnIds"], json!(["turn-1"]));
-    let Ok(Event::Welcomed) = channel.receive(&ControlPlane::welcome().to_string()) else {
+    let welcome_43 = json!({"type": "Welcome", "hostId": "host-1", "protocolVersion": 43});
+    let Ok(Event::Welcomed) = channel.receive(&welcome_43.to_string()) else {
         panic!("the welcome opens the channel");
     };
     assert_eq!(wire.sent(), Vec::<Value>::new(), "the welcome sends nothing by itself");
     channel.release(usize::MAX, &mut wire).expect("release");
-    let resent: Vec<(i64, Value)> = sent_frames(&mut wire)
-        .into_iter()
+    let mut resent = sent_frames(&mut wire).into_iter();
+    assert_eq!(
+        resent.next(),
+        Some(original),
+        "a frame first sent on 44 replays unchanged on 43"
+    );
+    let lines: Vec<(i64, Value)> = resent
         .map(|(seq, message)| (seq, json!([message["firstLineSeq"], message["lines"]])))
         .collect();
     assert_eq!(
-        resent,
-        [(2, json!([1, ["line 1"]])), (3, json!([2, ["line 2", "line 3"]]))]
+        lines,
+        [(3, json!([1, ["line 1"]])), (4, json!([2, ["line 2", "line 3"]]))]
     );
-    assert_eq!(unacked_seqs(&disk), [2, 3]);
+    assert_eq!(unacked_seqs(&disk), [2, 3, 4]);
 }
 
 #[test]

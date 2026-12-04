@@ -2158,7 +2158,7 @@ async fn a_restore_missing_a_chunk_fails_the_turn_snapshot_unreadable() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_refused_claim_stops_a_cold_turn_while_its_restore_pack_is_held() {
+async fn a_refused_claim_stops_a_cold_turn_while_its_restore_root_is_held() {
     let mut first = host("refused-claim-source", 1, Harness::Echo, Boot::Works);
     first.turn("turn-1", "session-1", "one", Vec::new());
     first.settle_until("complete 1").await;
@@ -2180,7 +2180,9 @@ async fn a_refused_claim_stops_a_cold_turn_while_its_restore_pack_is_held() {
     second.turn("refused-claim", "session-1", "two", vec![snapshot]);
     let claim = second.received.recv().await.expect("claim");
     assert!(matches!(&claim, ChannelHostMessage::TurnClaim(claim) if claim.turn_id.as_str() == "refused-claim"));
-    hold.0.notified().await;
+    tokio::time::timeout(Duration::from_secs(5), hold.0.notified())
+        .await
+        .expect("the restore downloads its root");
 
     let refused_at = tokio::time::Instant::now();
     second.answers.deliver(Answer::Refused(
@@ -2189,7 +2191,7 @@ async fn a_refused_claim_stops_a_cold_turn_while_its_restore_pack_is_held() {
     ));
     let handover = tokio::time::timeout(SETTLE, second.ask_handover())
         .await
-        .expect("handover before the pack is released")
+        .expect("handover before the root is released")
         .expect("handover settles");
     assert_eq!(tokio::time::Instant::now(), refused_at);
     assert_eq!(handover.boxes, []);
