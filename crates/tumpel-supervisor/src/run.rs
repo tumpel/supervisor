@@ -1462,7 +1462,7 @@ mod tests {
             socket.close(None).await.expect("close");
         };
         let mut limit = RateLimit::default();
-        let serving = session(
+        let serving = Box::pin(session(
             &mut host.channel,
             &url,
             Duration::from_secs(30),
@@ -1471,7 +1471,7 @@ mod tests {
             &mut from_box,
             &host.updates,
             &mut limit,
-        );
+        ));
         let (connection, ()) =
             tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(serving, control_plane) })
                 .await
