@@ -339,18 +339,15 @@ fn scope_args(scope: &str) -> [&str; 8] {
     ]
 }
 
-fn user_manager(cgroups: &Path, uid: u32) -> PathBuf {
-    cgroups.join(format!("user.slice/user-{uid}.slice/user@{uid}.service"))
+pub fn memory_delegated(uid: u32) -> Result<&'static str, String> {
+    let path = format!("/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/cgroup.controllers");
+    let controllers = std::fs::read_to_string(&path).map_err(|error| {
+        format!("reading {path} failed: {error}; log in as this user so systemd starts its user manager")
+    })?;
+    memory_controller(uid, &controllers)
 }
 
-pub fn memory_delegated(cgroups: &Path, uid: u32) -> Result<&'static str, String> {
-    let path = user_manager(cgroups, uid).join("cgroup.controllers");
-    let controllers = std::fs::read_to_string(&path).map_err(|error| {
-        format!(
-            "reading {} failed: {error}; log in as this user so systemd starts its user manager",
-            path.display()
-        )
-    })?;
+fn memory_controller(uid: u32, controllers: &str) -> Result<&'static str, String> {
     if controllers.split_whitespace().any(|controller| controller == "memory") {
         return Ok("the user manager runs with the memory controller");
     }
@@ -360,7 +357,7 @@ pub fn memory_delegated(cgroups: &Path, uid: u32) -> Result<&'static str, String
 }
 
 pub fn own_uid() -> u32 {
-    unsafe { libc::getuid() }
+    rustix::process::getuid().as_raw()
 }
 
 fn stop_scopes(scopes: &[String]) -> Result<(), String> {

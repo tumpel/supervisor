@@ -13,7 +13,7 @@ use serde_json::json;
 use tumpel_api::types::{EntityId, GuestMessage, SupervisorHandoverMachine};
 use tumpel_guest::encode;
 
-use super::{adopt, alive, booted_memory, end_child, pin, take, Firecracker, Owner, Taken};
+use super::{adopt, alive, booted_memory, end_child, memory_controller, own_uid, pin, take, Firecracker, Owner, Taken};
 use crate::lifecycle::{Guest, Machine, Vmm};
 use crate::pool::{Disk, Size, TapPool};
 
@@ -743,4 +743,20 @@ async fn a_child_killed_after_its_pin_is_refused_reaped_and_its_descriptors_clos
     assert!(reaped(pid), "the refused child is reaped through its pin");
     drop(pidfd);
     assert!(closed(&mut handed), "every handed descriptor is closed");
+}
+
+#[test]
+fn the_report_refuses_a_user_manager_without_the_memory_controller() {
+    let uid = own_uid();
+
+    let refused = memory_controller(uid, "cpu pids\n").expect_err("no memory controller");
+
+    assert!(
+        refused.starts_with(&format!("user@{uid}.service runs without the memory controller")),
+        "{refused}"
+    );
+    assert_eq!(
+        memory_controller(uid, "cpu memory pids\n"),
+        Ok("the user manager runs with the memory controller")
+    );
 }

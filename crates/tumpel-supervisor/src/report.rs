@@ -38,7 +38,7 @@ fn write_report(mut out: impl Write) -> io::Result<bool> {
         ),
         (
             "memory controller",
-            firecracker::memory_delegated(&dir::cgroup_root(), firecracker::own_uid()),
+            firecracker::memory_delegated(firecracker::own_uid()),
         ),
         (BOXES_FILE, read_boxes(&state.join(BOXES_FILE))),
         (HANDOVER_FILE, read_boxes(&state.join(HANDOVER_FILE))),
