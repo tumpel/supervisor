@@ -1461,22 +1461,22 @@ mod tests {
             assert!(claimed);
             socket.close(None).await.expect("close");
         };
-        let serving = serve(
+        let mut limit = RateLimit::default();
+        let serving = session(
             &mut host.channel,
             &url,
             Duration::from_secs(30),
             &host.usage,
             &commands,
             &mut from_box,
-            &host.config,
-            &host.dir,
             &host.updates,
+            &mut limit,
         );
         let (connection, ()) =
             tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(serving, control_plane) })
                 .await
                 .expect("the turn completes");
-        assert!(connection.is_ok());
+        assert!(matches!(connection, Ok(Ended::Dropped { progressed: true, .. })));
         drop(commands);
         router.await.expect("the router stops");
         boxes.await.expect("the lifecycle stops").expect("the lifecycle runs");

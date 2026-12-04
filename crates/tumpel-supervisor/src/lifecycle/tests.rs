@@ -1093,7 +1093,7 @@ pub(crate) fn quota_lifecycle(
     dir: &Path,
     image_digest: &str,
     out: UnboundedSender<ChannelHostMessage>,
-) -> Lifecycle<impl Vmm, HttpStore> {
+) -> Lifecycle<impl Vmm<Machine: Machine<Guest: Sync> + Sync>, HttpStore> {
     let vmm = memory_vmm(dir.to_path_buf(), Harness::Quota, Boot::Works);
     let cache = vmm.image_cache();
     std::fs::create_dir_all(&cache).expect("the image cache is created");
