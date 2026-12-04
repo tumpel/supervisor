@@ -4093,7 +4093,7 @@ fn host_in_slice(name: &str, boot: Boot, slice: &Path) -> Host {
         log: Arc::default(),
         hands: Arc::default(),
         ended: Arc::new(tokio::sync::watch::Sender::new(BTreeSet::new())),
-        free_disk_mib: Arc::new(AtomicU64::new(1 << 30)),
+        free_disk: Arc::new(Mutex::new(Ok(1 << 30))),
     };
     start_host(
         vmm,
