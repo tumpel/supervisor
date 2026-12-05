@@ -4,8 +4,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use tokio::sync::{oneshot, watch};
 use tumpel_api::types::{
-    ChannelRestoreDownloads, ChannelSnapshotChunkCheckHeld, ChannelSnapshotPackUploads, ChannelTurnClaimed,
-    ChannelTurnWithdrawn, ChunkExchange, EntityId,
+    ChannelRestoreDownloads, ChannelSnapshotChunkCheckHeld, ChannelSnapshotIndexUpload, ChannelSnapshotPackUploads,
+    ChannelTurnClaimed, ChannelTurnWithdrawn, ChunkExchange, EntityId,
 };
 
 use tumpel_channel::{Ask, Key};
@@ -13,6 +13,7 @@ use tumpel_channel::{Ask, Key};
 pub enum Answer {
     ChunkCheckHeld(ChannelSnapshotChunkCheckHeld),
     PackUploads(ChannelSnapshotPackUploads),
+    IndexUpload(ChannelSnapshotIndexUpload),
     Downloads(ChannelRestoreDownloads),
     Claimed(ChannelTurnClaimed),
     Withdrawn(ChannelTurnWithdrawn),
@@ -32,6 +33,7 @@ impl Answer {
                 id: answer.snapshot_id.clone(),
                 part: answer.part,
             },
+            Self::IndexUpload(answer) => Key::index(&answer.snapshot_id),
             Self::Downloads(answer) => Key {
                 ask: Ask::RestoreChunks,
                 id: answer.turn_id.clone(),

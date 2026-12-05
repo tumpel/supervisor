@@ -20,19 +20,19 @@ use tumpel_api::types::{
     ChannelHostMessage, ChannelPack, ChannelPersonaFileDownload, ChannelRestoreChunks, ChannelRestoreChunksType,
     ChannelRestoreDownloads, ChannelSnapshotChunkCheck, ChannelSnapshotChunkCheckType, ChannelSnapshotDone,
     ChannelSnapshotDoneType, ChannelSnapshotDownload, ChannelSnapshotFailed, ChannelSnapshotFailedType,
-    ChannelSnapshotFailureReason, ChannelSnapshotPacks, ChannelSnapshotPacksType, ChannelSnapshotRequest,
-    ChannelTurnClaim, ChannelTurnClaimType, ChannelTurnComplete, ChannelTurnCompleteType, ChannelTurnCompleteWarning,
-    ChannelTurnFailed, ChannelTurnFailedType, ChannelTurnImageFetching, ChannelTurnImageFetchingType, ChannelTurnLines,
-    ChannelTurnLinesType, ChannelTurnRepositoryCloneFailed, ChannelTurnRepositoryCloneFailedType,
-    ChannelTurnRepositoryReady, ChannelTurnRepositoryReadyType, CredentialText, DisplayName, EmailAddress, EntityId,
-    GuestHarnessProtocol, GuestHello, GuestInput, GuestMessage, GuestPersonaFile, GuestProtocol, GuestTurnCancel,
-    GuestTurnCancelType, GuestTurnLine, GuestTurnStart, GuestTurnStartPrebuildCommitSha, GuestTurnStartType, ModelName,
-    Prompt, RepositoryCloneFailureCause, RepositoryUrl, Sequence, Sha256Digest, SupervisorHandover,
-    SupervisorHandoverBox, SupervisorHandoverBoxState, SupervisorHandoverCommand, SupervisorHandoverDiscard,
-    SupervisorHandoverDiscardKind, SupervisorHandoverMachine, SupervisorHandoverSnapshot,
-    SupervisorHandoverSnapshotKind, SupervisorHandoverTeardown, SupervisorHandoverTeardownKind, SupervisorHandoverTurn,
-    SupervisorHandoverTurnError, SupervisorHandoverTurnKind, SupervisorHandoverWarm, SupervisorHandoverWarmKind,
-    TurnFailureReason,
+    ChannelSnapshotFailureReason, ChannelSnapshotIndexAsk, ChannelSnapshotIndexAskType, ChannelSnapshotPacks,
+    ChannelSnapshotPacksType, ChannelSnapshotRequest, ChannelTurnClaim, ChannelTurnClaimType, ChannelTurnComplete,
+    ChannelTurnCompleteType, ChannelTurnCompleteWarning, ChannelTurnFailed, ChannelTurnFailedType,
+    ChannelTurnImageFetching, ChannelTurnImageFetchingType, ChannelTurnLines, ChannelTurnLinesType,
+    ChannelTurnRepositoryCloneFailed, ChannelTurnRepositoryCloneFailedType, ChannelTurnRepositoryReady,
+    ChannelTurnRepositoryReadyType, CredentialText, DisplayName, EmailAddress, EntityId, GuestHarnessProtocol,
+    GuestHello, GuestInput, GuestMessage, GuestPersonaFile, GuestProtocol, GuestTurnCancel, GuestTurnCancelType,
+    GuestTurnLine, GuestTurnStart, GuestTurnStartPrebuildCommitSha, GuestTurnStartType, ModelName, Prompt,
+    RepositoryCloneFailureCause, RepositoryUrl, Sequence, Sha256Digest, SupervisorHandover, SupervisorHandoverBox,
+    SupervisorHandoverBoxState, SupervisorHandoverCommand, SupervisorHandoverDiscard, SupervisorHandoverDiscardKind,
+    SupervisorHandoverMachine, SupervisorHandoverSnapshot, SupervisorHandoverSnapshotKind, SupervisorHandoverTeardown,
+    SupervisorHandoverTeardownKind, SupervisorHandoverTurn, SupervisorHandoverTurnError, SupervisorHandoverTurnKind,
+    SupervisorHandoverWarm, SupervisorHandoverWarmKind, TurnFailureReason,
 };
 use tumpel_channel::{Ask, Key};
 
@@ -46,8 +46,8 @@ use crate::layers::LayerCache;
 use crate::pool::{mib, restore_charge_mib, Charge, Disk, Held, PoolExhausted, Size, Tally, Tap, TapPool};
 use crate::snapshot::{
     assemble, cut, decode_layout, decode_root, draft_digests, fetches, fresh, lacking, pack_parts, restore_parts,
-    stage, unpack, write_restore, write_stream, Base, Births, ChunkCache, Cut, Fetch, Kind, Layout, Manifest, PackFile,
-    Place, Places, Span,
+    stage, unpack, write_restore, write_stream, Base, Births, ChunkCache, Cut, Fetch, IndexFile, Kind, Layout,
+    Manifest, PackFile, Place, Places, Span,
 };
 use crate::store::{counted, transfer, GaveUp, Store, TransferError, Unrenewable};
 use crate::telemetry::{self, Phase};
@@ -1565,6 +1565,39 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             Answer::ChunkCheckHeld(answer) => Ok(Some(answer.held)),
             Answer::Refused(..) => Ok(None),
             _ => Err(unexpected(&key)),
+        }
+    }
+
+    #[expect(dead_code, reason = "the format 2 writer uploads its index before SnapshotDone")]
+    async fn upload_index(&self, snapshot_id: &EntityId, index: &IndexFile, deadline: Instant) -> Result<u64, String> {
+        let key = Key::index(snapshot_id);
+        let message = ChannelSnapshotIndexAsk {
+            digest: sha256_digest(&index.digest)?,
+            size_bytes: i64::try_from(index.size)
+                .map_err(|_| format!("the index of snapshot {} is larger than an int64 counts", **snapshot_id))?,
+            snapshot_id: snapshot_id.clone(),
+            type_: ChannelSnapshotIndexAskType::SnapshotIndexAsk,
+        };
+        let url = match self.ask(key.clone(), message, deadline).await? {
+            Answer::IndexUpload(answer) => String::from(answer.url),
+            Answer::Refused(_, reason) => {
+                eprintln!(
+                    "tumpel-supervisor: the control plane refused the index of snapshot {}: {reason}; the snapshot is stored without one",
+                    **snapshot_id
+                );
+                return Ok(0);
+            }
+            _ => return Err(unexpected(&key)),
+        };
+        let upload = transfer::<GaveUp, _, Unrenewable>(
+            url,
+            |url| async move { self.store.upload_checked(&url, &index.path, &index.digest).await },
+            None,
+        );
+        match timeout_at(deadline, upload).await {
+            Ok(Ok(_)) => Ok(index.size),
+            Ok(Err(gave)) => Err(gave.to_string()),
+            Err(_) => Err(format!("the index of snapshot {} was still uploading", **snapshot_id)),
         }
     }
 

@@ -20,10 +20,10 @@ use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::Message;
 use tumpel_api::types::{
     BoxDiskLimit, BoxMemoryLimit, ChannelBoxDiscard, ChannelBoxTeardown, ChannelClaudeSetupBoxOffer, ChannelCloseCode,
-    ChannelControlMessage, ChannelHostMessage, ChannelSnapshotIndexUpload, ChannelSnapshotRequest,
-    ChannelSupervisorUpdateStepReleaseVersion, ChannelTurnOffer, ClaudeSetupHarness, EntityId, HostReportedHealth,
-    Sha256Digest, SupervisorChannelState, SupervisorConfig, SupervisorFailure, SupervisorHandover,
-    SupervisorHandoverBoxState, SupervisorHostKey, SupervisorRuntime, TurnFailureReason,
+    ChannelControlMessage, ChannelHostMessage, ChannelSnapshotRequest, ChannelSupervisorUpdateStepReleaseVersion,
+    ChannelTurnOffer, ClaudeSetupHarness, EntityId, HostReportedHealth, Sha256Digest, SupervisorChannelState,
+    SupervisorConfig, SupervisorFailure, SupervisorHandover, SupervisorHandoverBoxState, SupervisorHostKey,
+    SupervisorRuntime, TurnFailureReason,
 };
 use tumpel_channel::{
     Backoff, ChannelError, Event, HeldIds, HostChannel, Phase, Port, RateBackoff, RateLimit, Signer, Store,
@@ -1124,13 +1124,7 @@ fn box_command(message: ChannelControlMessage) -> Result<Option<BoxCommand>, Str
         }
         ChannelControlMessage::SnapshotNotStored(not_stored) => BoxCommand::SnapshotNotStored(not_stored.snapshot_id),
         ChannelControlMessage::SnapshotChunkCheckHeld(held) => BoxCommand::Answer(Answer::ChunkCheckHeld(held)),
-        ChannelControlMessage::SnapshotIndexUpload(ChannelSnapshotIndexUpload { snapshot_id, .. }) => {
-            eprintln!(
-                "tumpel-supervisor: an answer for snapshot {} that this host never asks for arrived; dropped it",
-                *snapshot_id
-            );
-            return Ok(None);
-        }
+        ChannelControlMessage::SnapshotIndexUpload(upload) => BoxCommand::Answer(Answer::IndexUpload(upload)),
         ChannelControlMessage::SnapshotPackUploads(uploads) => BoxCommand::Answer(Answer::PackUploads(uploads)),
         ChannelControlMessage::RestoreDownloads(downloads) => BoxCommand::Answer(Answer::Downloads(downloads)),
         ChannelControlMessage::TurnWithdrawn(withdrawn) => BoxCommand::Answer(Answer::Withdrawn(withdrawn)),

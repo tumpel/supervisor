@@ -31,6 +31,7 @@ const STREAM_MAX_CHUNK_BYTES: usize = 8 * 1024 * 1024;
 const STREAM_PACK_BYTES: u64 = 16 * 1024 * 1024;
 
 const CHUNK_LIST_MAGIC: &[u8] = b"TPCL";
+const INDEX_MAGIC: &[u8] = b"TPIX";
 const CHUNK_LIST_VERSION: u32 = 1;
 const LIST_PACK_BYTES: usize = 32;
 const LIST_RECORD_BYTES: usize = 44;
@@ -454,12 +455,24 @@ fn unhex(digest: &str) -> Result<Vec<u8>, String> {
 }
 
 fn encode_chunk_list(chunks: &[Place]) -> Result<Vec<u8>, String> {
+    encode_records(CHUNK_LIST_MAGIC, chunks)
+}
+
+fn encode_index(chunks: &[Place]) -> Result<Vec<u8>, String> {
+    let sorted: Places = chunks
+        .iter()
+        .map(|place| (place.digest.clone(), place.clone()))
+        .collect();
+    encode_records(INDEX_MAGIC, &sorted.into_values().collect::<Vec<_>>())
+}
+
+fn encode_records(magic: &[u8], chunks: &[Place]) -> Result<Vec<u8>, String> {
     let packs: BTreeSet<&str> = chunks.iter().map(|place| place.pack.as_str()).collect();
     let index: BTreeMap<&str, usize> = packs.iter().enumerate().map(|(at, pack)| (*pack, at)).collect();
     let count = |what: &str, count: usize| {
         u32::try_from(count).map_err(|_| format!("the chunk list names {count} {what}, more than a u32 counts"))
     };
-    let mut list = CHUNK_LIST_MAGIC.to_vec();
+    let mut list = magic.to_vec();
     list.extend_from_slice(&CHUNK_LIST_VERSION.to_le_bytes());
     list.extend_from_slice(&count("packs", packs.len())?.to_le_bytes());
     list.extend_from_slice(&count("chunks", chunks.len())?.to_le_bytes());
@@ -486,6 +499,24 @@ pub struct StagedStream {
     pub root_places: Vec<Place>,
     pub packs: Vec<PackFile>,
     pub root: PathBuf,
+    pub index: IndexFile,
+}
+
+pub struct IndexFile {
+    pub path: PathBuf,
+    pub digest: String,
+    pub size: u64,
+}
+
+fn write_index(chunks: &[Place], dir: &Path) -> Result<IndexFile, String> {
+    let index = encode_index(chunks)?;
+    let path = dir.join("root.idx");
+    std::fs::write(&path, &index).map_err(|error| format!("writing {}: {error}", path.display()))?;
+    Ok(IndexFile {
+        path,
+        digest: sha256(&index),
+        size: index.len() as u64,
+    })
 }
 
 #[cfg_attr(
@@ -509,11 +540,13 @@ pub fn stage_stream(
         &mut packs,
         STREAM_PACK_BYTES,
     )?;
+    let index = write_index(&chunks, dir)?;
     Ok(StagedStream {
         chunks,
         root_places,
         packs,
         root,
+        index,
     })
 }
 
