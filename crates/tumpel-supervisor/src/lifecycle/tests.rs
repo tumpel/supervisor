@@ -589,8 +589,8 @@ impl Vmm for MemoryVmm {
         Ok(Vec::new())
     }
 
-    fn remove_leftovers(&self, _: &[u8], _: &[EntityId]) -> Result<(), String> {
-        Ok(())
+    fn remove_leftovers(&self, boxes: &[u8], sessions: &[EntityId]) -> Result<(), String> {
+        crate::firecracker::remove_leftovers(&self.staging, boxes, sessions)
     }
 
     fn open_upper(&self, drive: &Path) -> Result<Mounted, String> {
@@ -3415,6 +3415,23 @@ async fn a_supervisor_started_after_a_crash_keeps_every_box_and_fails_only_the_c
         ["resume session-2", "reconnect session-2", "pause session-2"],
         "the kept box takes the next turn without a boot"
     );
+}
+
+#[test]
+fn a_refused_host_stops_every_box_scope_and_deletes_every_box_and_session_directory() {
+    let data = staging("refused-host");
+    let vmm = memory_vmm(data.clone(), Harness::Echo, Boot::Works);
+    for dir in ["box0", "box1", "sessions/a", "sessions/b"] {
+        std::fs::create_dir_all(data.join(dir)).expect("a box or session directory");
+    }
+    std::fs::write(data.join("sessions/a/overlay.ext4"), "").expect("an overlay");
+
+    crate::run::stop_refused(&vmm).expect("the refused host is cleaned up");
+
+    assert_eq!(*vmm.log.lock().expect("log"), ["keep boxes [] and stop the rest"]);
+    for gone in ["box0", "box1", "sessions/a/overlay.ext4", "sessions/a", "sessions/b"] {
+        assert!(!data.join(gone).exists(), "{gone} is removed");
+    }
 }
 
 #[tokio::test(start_paused = true)]

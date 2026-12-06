@@ -46,7 +46,7 @@ async fn challenge(url: &str) -> Result<(), String> {
 mod tests;
 
 pub async fn check() -> Result<SupervisorCheckReport, String> {
-    let started = start().map_err(|failure| format!("{}: {}", failure.kind, failure.detail))?;
+    let started = start().map_err(|failure| failure.to_string())?;
     eprintln!(
         "supervisor {} starts as host {}",
         *started.running, *started.config.host_id

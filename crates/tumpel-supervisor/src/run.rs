@@ -58,6 +58,16 @@ pub struct Failure {
 pub enum RunFailure {
     Startup(String),
     Supervisor(Failure),
+    Refused(Failure),
+}
+
+impl std::fmt::Display for RunFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Startup(detail) => f.write_str(detail),
+            Self::Supervisor(failure) | Self::Refused(failure) => write!(f, "{}: {}", failure.kind, failure.detail),
+        }
+    }
 }
 
 impl From<Failure> for RunFailure {
@@ -599,6 +609,24 @@ fn restarts(kind: &SupervisorFailure) -> bool {
     !matches!(kind, SupervisorFailure::NotEnrolled | SupervisorFailure::HostRevoked)
 }
 
+pub(crate) fn stop_refused<V: Vmm>(vmm: &V) -> Result<(), String> {
+    vmm.end_unclaimed(&[])?;
+    vmm.remove_leftovers(&[], &[])
+}
+
+fn stop_if_refused(failure: RunFailure) -> RunFailure {
+    if !matches!(failure, RunFailure::Refused(_)) {
+        return failure;
+    }
+    let Ok(runtime) = load_runtime(&dir::supervisor_dir()) else {
+        return failure;
+    };
+    if let Err(error) = stop_refused(&Firecracker::new(&runtime)) {
+        eprintln!("tumpel-supervisor: {error}; stop the tumpel-box scopes by hand");
+    }
+    failure
+}
+
 fn abandoned() -> Abandoned {
     Abandoned {
         reason: TurnFailureReason::HarnessExited,
@@ -734,32 +762,58 @@ pub(crate) fn load_runtime(dir: &Path) -> Result<SupervisorRuntime, Failure> {
         .and_then(|current| dir::runtime_with_defaults(&path, &current).map_err(unreadable))
 }
 
-pub(crate) fn load() -> Result<(SupervisorConfig, Ed25519KeyPair, SupervisorChannelState), Failure> {
-    let dir = dir::supervisor_dir();
+fn absent(path: &Path) -> Result<bool, Failure> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(fail(
+            SupervisorFailure::NotEnrolled,
+            format!("reading {}: {error}", path.display()),
+        )),
+    }
+}
+
+pub(crate) fn load(dir: &Path) -> Result<(SupervisorConfig, Ed25519KeyPair, SupervisorChannelState), RunFailure> {
     let unreadable = |error: anyhow::Error| fail(SupervisorFailure::NotEnrolled, format!("{error:#}"));
-    let config: SupervisorConfig = dir::read_json(&dir.join(CONFIG_FILE), "SupervisorConfig")
-        .map_err(unreadable)?
-        .ok_or_else(|| {
-            fail(
+    let dangling = |path: &Path| {
+        format!(
+            "{} exists but its target cannot be read; restore the file it points to or enrol again",
+            path.display()
+        )
+    };
+    let config_path = dir.join(CONFIG_FILE);
+    let Some(config) = dir::read_json::<SupervisorConfig>(&config_path, "SupervisorConfig").map_err(unreadable)? else {
+        if !absent(&config_path)? {
+            return Err(RunFailure::Supervisor(fail(
                 SupervisorFailure::NotEnrolled,
-                format!(
-                    "{} holds no enrolment; enrol with tumpel-supervisor enrol",
-                    dir.display()
-                ),
-            )
-        })?;
-    let key: SupervisorHostKey = dir::read_json(&dir.join(KEY_FILE), "SupervisorHostKey")
-        .map_err(unreadable)?
-        .ok_or_else(|| {
-            fail(
+                dangling(&config_path),
+            )));
+        }
+        return Err(RunFailure::Refused(fail(
+            SupervisorFailure::NotEnrolled,
+            format!(
+                "{} holds no enrolment; enrol with tumpel-supervisor enrol",
+                dir.display()
+            ),
+        )));
+    };
+    let key_path = dir.join(KEY_FILE);
+    let Some(key) = dir::read_json::<SupervisorHostKey>(&key_path, "SupervisorHostKey").map_err(unreadable)? else {
+        if !absent(&key_path)? {
+            return Err(RunFailure::Supervisor(fail(
                 SupervisorFailure::HostRevoked,
-                format!(
-                    "{} has no host key, so host {} was revoked or its key deleted; mint a token and enrol again",
-                    dir.join(KEY_FILE).display(),
-                    *config.host_id
-                ),
-            )
-        })?;
+                dangling(&key_path),
+            )));
+        }
+        return Err(RunFailure::Refused(fail(
+            SupervisorFailure::HostRevoked,
+            format!(
+                "{} has no host key, so host {} was revoked or its key deleted; mint a token and enrol again",
+                key_path.display(),
+                *config.host_id
+            ),
+        )));
+    };
     let state: SupervisorChannelState = dir::read_json(&dir.join(CHANNEL_FILE), "SupervisorChannelState")
         .map_err(unreadable)?
         .ok_or_else(|| {
@@ -801,7 +855,7 @@ pub(crate) struct Started {
     store: HttpStore,
 }
 
-pub(crate) fn start() -> Result<Started, Failure> {
+pub(crate) fn start() -> Result<Started, RunFailure> {
     let unusable = |detail: String| fail(SupervisorFailure::NotEnrolled, detail);
     let dir = dir::supervisor_dir();
     let binary = std::env::current_exe()
@@ -811,7 +865,7 @@ pub(crate) fn start() -> Result<Started, Failure> {
         .parse()
         .map_err(|error| unusable(format!("the supervisor version does not fit the contract: {error}")))?;
     let layout = Layout::new(binary, dir.clone(), dir::supervisor_unit_path());
-    let (config, pair, state) = load()?;
+    let (config, pair, state) = load(&dir)?;
     let runtime = load_runtime(&dir)?;
     let url = channel_url(&config.endpoint, &config.host_id)?;
     let source = HttpSource::new(&config.endpoint).map_err(unusable)?;
@@ -900,7 +954,7 @@ pub async fn run(
         )
     })?;
     let (out, mut from_box) = unbounded_channel();
-    let started = start()?;
+    let started = start().map_err(stop_if_refused)?;
     started.layout.clear_candidate().map_err(RunFailure::Startup)?;
     let pool = box_pool(&started.layout, started.box_size).await?;
     let taken = taken(&started.layout, &out, handed, received)?;
@@ -974,7 +1028,7 @@ pub async fn run(
         abandon(&commands, abandoned()).await;
     }
     if !keeps_boxes(&exit) {
-        if let Err(error) = Firecracker::new(&started.runtime).end_unclaimed(&[]) {
+        if let Err(error) = stop_refused(&Firecracker::new(&started.runtime)) {
             if matches!(exit, Ok(Stopped::Revoked)) {
                 exit = Err(fail(
                     SupervisorFailure::HostRevoked,
@@ -1933,6 +1987,52 @@ mod tests {
         assert_eq!(
             hello_version(&mut channel),
             serde_json::json!(tumpel_channel::CHANNEL_VERSION)
+        );
+    }
+
+    #[test]
+    fn load_refuses_only_a_missing_enrolment_or_host_key_and_keeps_unreadable_files_a_plain_failure() {
+        let dir = std::env::temp_dir().join(format!("tumpel-run-load-{}", std::process::id()));
+        let config = r#"{"endpoint": "http://127.0.0.1:1", "hostId": "host-1", "tenantId": "tenant-1"}"#;
+        let outcome = |config: Option<&str>, key: Option<&str>| {
+            if dir.exists() {
+                std::fs::remove_dir_all(&dir).expect("clearing the last case");
+            }
+            std::fs::create_dir_all(&dir).expect("the supervisor directory");
+            if let Some(config) = config {
+                std::fs::write(dir.join(CONFIG_FILE), config).expect("config.json");
+            }
+            if let Some(key) = key {
+                std::fs::write(dir.join(KEY_FILE), key).expect("the host key");
+            }
+            match load(&dir) {
+                Ok(_) => "loaded".to_string(),
+                Err(RunFailure::Refused(failure)) => format!("refused {}", failure.kind),
+                Err(RunFailure::Supervisor(failure)) => format!("failed {}", failure.kind),
+                Err(RunFailure::Startup(detail)) => format!("startup {detail}"),
+            }
+        };
+
+        assert_eq!(outcome(None, None), "refused NotEnrolled");
+        assert_eq!(outcome(Some(config), None), "refused HostRevoked");
+        assert_eq!(outcome(Some("{"), None), "failed NotEnrolled");
+        assert_eq!(outcome(Some(config), Some("{")), "failed NotEnrolled");
+        let dangling = |link: &str| {
+            std::os::unix::fs::symlink(dir.join("missing.json"), dir.join(link)).expect("a dangling link");
+        };
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir).expect("clearing the last case");
+        }
+        std::fs::create_dir_all(&dir).expect("the supervisor directory");
+        dangling(CONFIG_FILE);
+        assert!(
+            matches!(load(&dir), Err(RunFailure::Supervisor(failure)) if failure.kind == SupervisorFailure::NotEnrolled)
+        );
+        std::fs::remove_file(dir.join(CONFIG_FILE)).expect("removing the link");
+        std::fs::write(dir.join(CONFIG_FILE), config).expect("config.json");
+        dangling(KEY_FILE);
+        assert!(
+            matches!(load(&dir), Err(RunFailure::Supervisor(failure)) if failure.kind == SupervisorFailure::HostRevoked)
         );
     }
 }
