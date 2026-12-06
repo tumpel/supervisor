@@ -900,6 +900,22 @@ impl Firecracker {
             size,
         })
     }
+
+    fn booted_disk(&self, session_id: &EntityId) -> Result<NonZeroU32, String> {
+        let drive = session_dir(&self.data, session_id)?.join(OVERLAY_DRIVE);
+        let bytes = std::fs::metadata(&drive)
+            .map_err(|error| format!("reading the size of the box disk {}: {error}", drive.display()))?
+            .len();
+        u32::try_from(bytes / (1024 * 1024))
+            .ok()
+            .and_then(NonZeroU32::new)
+            .ok_or_else(|| {
+                format!(
+                    "the box disk {} holds {bytes} bytes, not a size in whole MiB a box boots with",
+                    drive.display()
+                )
+            })
+    }
 }
 
 fn held(pid: libc::pid_t, sessions: &Path, layers: &LayerCache) -> Result<Held, String> {
@@ -979,26 +995,6 @@ impl Vmm for Firecracker {
         }
         drop(taken);
         attached
-    }
-
-    fn booted_memory(&self, handed: &SupervisorHandoverMachine) -> Result<NonZeroU32, String> {
-        booted_memory(Path::new(&handed.api_socket))
-    }
-
-    fn booted_disk(&self, session_id: &EntityId) -> Result<NonZeroU32, String> {
-        let drive = session_dir(&self.data, session_id)?.join(OVERLAY_DRIVE);
-        let bytes = std::fs::metadata(&drive)
-            .map_err(|error| format!("reading the size of the box disk {}: {error}", drive.display()))?
-            .len();
-        u32::try_from(bytes / (1024 * 1024))
-            .ok()
-            .and_then(NonZeroU32::new)
-            .ok_or_else(|| {
-                format!(
-                    "the box disk {} holds {bytes} bytes, not a size in whole MiB a box boots with",
-                    drive.display()
-                )
-            })
     }
 
     fn disk(&self, drives: &[String]) -> Result<Disk, String> {

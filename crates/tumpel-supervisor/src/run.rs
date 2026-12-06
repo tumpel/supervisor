@@ -974,14 +974,18 @@ pub async fn run(
         abandon(&commands, abandoned()).await;
     }
     if !keeps_boxes(&exit) {
-        if let Err(error) = Firecracker::new(&started.runtime).end_unclaimed(&[]) {
+        let firecracker = Firecracker::new(&started.runtime);
+        if let Err(error) = firecracker
+            .end_unclaimed(&[])
+            .and_then(|()| firecracker.remove_leftovers(&[], &[]))
+        {
             if matches!(exit, Ok(Stopped::Revoked)) {
                 exit = Err(fail(
                     SupervisorFailure::HostRevoked,
-                    format!("{error}; the tumpel-box scopes of the revoked host are still running"),
+                    format!("{error}; stop the tumpel-box scopes of the revoked host and delete their files by hand"),
                 ));
             } else {
-                eprintln!("tumpel-supervisor: {error}; stop the tumpel-box scopes by hand");
+                eprintln!("tumpel-supervisor: {error}; stop the tumpel-box scopes and delete their files by hand");
             }
         }
     }

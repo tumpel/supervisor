@@ -17,13 +17,13 @@ use tumpel_api::types::{
     ChannelSnapshotPackUploads, ChannelSnapshotPackUploadsType, ChannelSnapshotPacks, ChannelTurnClaimed,
     ChannelTurnClaimedType, ChannelTurnWithdrawn, ChannelTurnWithdrawnType, EntityId, GuestHarnessProtocol, GuestHello,
     GuestInput, GuestMessage, Sequence, SupervisorHandover, SupervisorHandoverBox, SupervisorHandoverBoxState,
-    SupervisorHandoverCommand, SupervisorHandoverMachine, SupervisorHandoverSnapshot, SupervisorHandoverSnapshotKind,
-    SupervisorHandoverTeardown, SupervisorHandoverTeardownKind, TurnFailureReason,
+    SupervisorHandoverCommand, SupervisorHandoverImage, SupervisorHandoverMachine, SupervisorHandoverSnapshot,
+    SupervisorHandoverSnapshotKind, SupervisorHandoverTeardown, SupervisorHandoverTeardownKind, TurnFailureReason,
 };
 use tumpel_channel::{Ask, Key};
 
 use super::{
-    instant_at, oom_sentence, restore_budget, BoxTurn, Budgets, Command, Guest, Input, Lifecycle, Machine,
+    instant_at, oom_sentence, restore_budget, BoxTurn, Budgets, Command, Guest, Input, Lifecycle, Machine, Scanned,
     ScannedBoxes, Settings, SetupCommand, SliceSample, SnapshotOrder, Stopped, Taken, TeardownOrder, Vmm,
 };
 use crate::boot::BootOrder;
@@ -89,7 +89,16 @@ impl Upper for Tree {
 
 type Drives = Arc<Mutex<HashMap<PathBuf, Files>>>;
 type Log = Arc<Mutex<Vec<String>>>;
-type Hands = Arc<Mutex<HashMap<i32, (MemoryGuest, NonZeroU32)>>>;
+struct Hand {
+    guest: MemoryGuest,
+    index: u8,
+    session: String,
+    memory_mib: NonZeroU32,
+    image: SupervisorHandoverImage,
+}
+
+type Hands = Arc<Mutex<HashMap<i32, Hand>>>;
+type Leftovers = Arc<Mutex<Option<(Vec<u8>, Vec<String>)>>>;
 type Sizes = Arc<Mutex<HashMap<String, Size>>>;
 type Ended = Arc<tokio::sync::watch::Sender<BTreeSet<String>>>;
 
@@ -268,7 +277,9 @@ struct MemoryMachine {
     harness: Harness,
     boot: Boot,
     session: String,
+    index: u8,
     tap: String,
+    image: Option<SupervisorHandoverImage>,
     drive: PathBuf,
     drives: Drives,
     log: Log,
@@ -314,9 +325,10 @@ impl Machine for MemoryMachine {
 
     async fn start(
         &mut self,
-        _image: &crate::boot::Boot,
+        image: &crate::boot::Boot,
         restore: Option<&Path>,
     ) -> Result<(MemoryGuest, GuestHello), String> {
+        self.image = Some(image.record()?);
         let files = match restore {
             Some(path) => {
                 let archive = std::fs::read(path).expect("restore drive");
@@ -423,7 +435,16 @@ impl Machine for MemoryMachine {
         }
         let mut hands = self.hands.lock().expect("hands");
         let guest_fd = i32::try_from(hands.len()).expect("a descriptor") + 3;
-        hands.insert(guest_fd, (guest, self.memory_mib));
+        hands.insert(
+            guest_fd,
+            Hand {
+                guest,
+                index: self.index,
+                session: self.session.clone(),
+                memory_mib: self.memory_mib,
+                image: self.image.expect("a handed box was booted from an image"),
+            },
+        );
         note(&self.log, format!("hand over {}", self.session));
         let machine = serde_json::from_value(json!({
             "processId": 100 + guest_fd, "apiSocket": "api.sock", "vsock": "v.sock", "guestFd": guest_fd,
@@ -469,6 +490,7 @@ struct MemoryVmm {
     ended: Ended,
     free_disk: Arc<Mutex<Result<u64, String>>>,
     sizes: Sizes,
+    leftovers: Leftovers,
 }
 
 impl MemoryVmm {
@@ -493,7 +515,9 @@ impl Vmm for MemoryVmm {
             harness: self.harness,
             boot: self.boot,
             session: session_id.to_string(),
+            index: tap.index(),
             tap: tap.device(),
+            image: None,
             drive: self.staging.join(&**session_id).join("overlay"),
             drives: Arc::clone(&self.drives),
             log: Arc::clone(&self.log),
@@ -511,7 +535,7 @@ impl Vmm for MemoryVmm {
         tap: &Tap,
         handed: &SupervisorHandoverMachine,
     ) -> Result<(MemoryMachine, MemoryGuest), String> {
-        let (guest, _) = self
+        let hand = self
             .hands
             .lock()
             .expect("hands")
@@ -523,25 +547,11 @@ impl Vmm for MemoryVmm {
                 )
             })?;
         note(&self.log, format!("reattach {} on {}", **session_id, tap.device()));
-        Ok((self.machine(session_id, tap)?, guest))
-    }
-
-    fn booted_memory(&self, handed: &SupervisorHandoverMachine) -> Result<NonZeroU32, String> {
-        self.hands
-            .lock()
-            .expect("hands")
-            .get(&handed.guest_fd)
-            .map(|(_, memory_mib)| *memory_mib)
-            .ok_or_else(|| {
-                format!(
-                    "its Firecracker process {} ended during the handover",
-                    handed.process_id
-                )
-            })
-    }
-
-    fn booted_disk(&self, _: &EntityId) -> Result<NonZeroU32, String> {
-        Ok(BOX.disk_mib)
+        let machine = MemoryMachine {
+            image: Some(hand.image),
+            ..self.machine(session_id, tap)?
+        };
+        Ok((machine, hand.guest))
     }
 
     fn disk(&self, _: &[String]) -> Result<Disk, String> {
@@ -563,10 +573,29 @@ impl Vmm for MemoryVmm {
     }
 
     fn scan(&self) -> Result<ScannedBoxes, String> {
-        Ok(Vec::new())
+        Ok(self
+            .hands
+            .lock()
+            .expect("hands")
+            .iter()
+            .map(|(fd, hand)| {
+                let scanned = crate::boot::Boot::from_record(hand.image.clone()).map(|image| Scanned {
+                    pid: 100 + fd,
+                    session_id: hand.session.as_str().try_into().expect("session id"),
+                    image,
+                    size: Size {
+                        memory_mib: hand.memory_mib,
+                        disk_mib: BOX.disk_mib,
+                    },
+                });
+                (hand.index, scanned)
+            })
+            .collect())
     }
 
-    fn remove_leftovers(&self, _: &[u8], _: &[EntityId]) -> Result<(), String> {
+    fn remove_leftovers(&self, boxes: &[u8], sessions: &[EntityId]) -> Result<(), String> {
+        let sessions = sessions.iter().map(ToString::to_string).collect();
+        *self.leftovers.lock().expect("leftovers") = Some((boxes.to_vec(), sessions));
         Ok(())
     }
 
@@ -1112,6 +1141,7 @@ fn memory_vmm(staging: PathBuf, harness: Harness, boot: Boot) -> MemoryVmm {
         ended: Arc::new(tokio::sync::watch::Sender::new(BTreeSet::new())),
         free_disk: Arc::new(Mutex::new(Ok(1 << 30))),
         sizes: Arc::default(),
+        leftovers: Arc::default(),
     }
 }
 
@@ -1280,7 +1310,16 @@ impl Host {
             .claim_device(handed.tap_index, size)
             .expect("tap");
         let guest = self.vmm.machine(&handed.session_id, &tap).expect("machine").guest();
-        self.vmm.hands.lock().expect("hands").insert(fd, (guest, memory_mib));
+        self.vmm.hands.lock().expect("hands").insert(
+            fd,
+            Hand {
+                guest,
+                index: tap.index(),
+                session: handed.session_id.to_string(),
+                memory_mib,
+                image: handed.image.clone(),
+            },
+        );
         handed.machine.guest_fd = fd;
     }
 
@@ -3187,6 +3226,30 @@ async fn a_supervisor_started_after_a_crash_keeps_every_box_and_fails_only_the_c
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_recorded_box_with_a_retention_this_supervisor_cannot_read_keeps_its_box_and_session_files() {
+    let mut old = host("crash-unknown-retention", 2, Harness::Echo, Boot::Works);
+    old.turn("turn-1", "session-1", "one", Vec::new());
+    old.settle_until("complete 1").await;
+    let mut standing = old.standing();
+    standing.boxes[0].box_retention = BoxRetention::Unrecognised("hibernate".to_string());
+    old.keep_guest(&mut standing.boxes[0], 40);
+    let mut new = old.after_crash(standing);
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    assert_eq!(
+        new.log(),
+        ["reattach session-1 on tumpel0", "keep boxes [0] and stop the rest"]
+    );
+    assert_eq!(
+        *new.vmm.leftovers.lock().expect("leftovers"),
+        Some((vec![0], vec!["session-1".to_string()])),
+        "cleanup keeps box0 and sessions/session-1 of the kept box"
+    );
+    new.turn("turn-2", "session-2", "two", Vec::new());
+    new.settle_until("complete 1").await;
+    assert_eq!(new.log()[0], "boot session-2 on tumpel1");
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_host_with_no_record_of_boxes_starts_without_the_systemd_user_manager_and_the_next_start_sweeps() {
     let first = host("start-without-record", 1, Harness::SlowClone, Boot::Works);
     tokio::time::sleep(Duration::from_millis(1)).await;
@@ -4502,6 +4565,7 @@ fn host_in_slice(name: &str, boot: Boot, slice: &Path) -> Host {
         ended: Arc::new(tokio::sync::watch::Sender::new(BTreeSet::new())),
         free_disk: Arc::new(Mutex::new(Ok(1 << 30))),
         sizes: Arc::default(),
+        leftovers: Arc::default(),
     };
     start_host(
         vmm,
