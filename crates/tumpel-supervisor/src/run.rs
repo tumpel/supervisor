@@ -37,8 +37,8 @@ use crate::fd_store;
 use crate::firecracker::{Firecracker, BOX_SLICE};
 use crate::guest_drive;
 use crate::lifecycle::{
-    turn_failed, Abandoned, BoxTurn, Budgets, Command, IdleGate, Input, Lifecycle, Settings, SetupCommand, SetupOrder,
-    Taken, TeardownOrder, Vmm,
+    turn_failed, Abandoned, BoxTurn, Budgets, Command, IdleGate, Input, Lifecycle, ScannedBoxes, Settings,
+    SetupCommand, SetupOrder, Taken, TeardownOrder, Vmm,
 };
 use crate::pool::{memory_budget_mib, mib, Held, Size, Tally, TapPool};
 use crate::store::{jitter, HttpStore};
@@ -465,7 +465,7 @@ fn start_boxes(
     received: UnboundedReceiver<BoxCommand>,
     out: UnboundedSender<ChannelHostMessage>,
     telemetry: Telemetry,
-    taken: Option<(SupervisorHandover, Taken)>,
+    (scanned, taken): (ScannedBoxes, Option<(SupervisorHandover, Taken)>),
     standing: PathBuf,
 ) -> Result<(Usage, IdleGate, BoxRunner), Failure> {
     let unreadable = |error: anyhow::Error| fail(SupervisorFailure::UsageUnreadable, format!("{error:#}"));
@@ -477,7 +477,7 @@ fn start_boxes(
     let box_capacity = pool.capacity();
     let mut lifecycle = Lifecycle::new(Firecracker::new(runtime), store, settings, pool, out, standing);
     lifecycle
-        .start(taken)
+        .start(taken, scanned)
         .map_err(|error| fail(SupervisorFailure::NotEnrolled, error))?;
     let usage = Usage {
         box_capacity,
@@ -857,11 +857,15 @@ fn read_standing(layout: &Layout) -> Option<SupervisorHandover> {
 }
 
 fn taken(
+    runtime: &SupervisorRuntime,
     layout: &Layout,
     out: &UnboundedSender<ChannelHostMessage>,
     handed: bool,
     mut received: BTreeMap<String, OwnedFd>,
-) -> Result<Option<(SupervisorHandover, Taken)>, Failure> {
+) -> Result<(ScannedBoxes, Option<(SupervisorHandover, Taken)>), RunFailure> {
+    let scanned = Firecracker::new(runtime)
+        .scan()
+        .map_err(|error| RunFailure::Startup(format!("listing the running boxes failed: {error}")))?;
     let taken = match read_handover(layout, out, handed || !received.is_empty()) {
         Some(handover) if received.is_empty() => Some((handover, Taken::Handed)),
         Some(handover) => Some((fd_store::restored(handover, &mut received), Taken::Handed)),
@@ -870,7 +874,7 @@ fn taken(
     if taken.is_some() {
         update::forget_handover(layout).map_err(|error| fail(SupervisorFailure::NotEnrolled, error))?;
     }
-    Ok(taken)
+    Ok((scanned, taken))
 }
 
 pub(crate) async fn box_pool(layout: &Layout, box_size: Size) -> Result<TapPool, RunFailure> {
@@ -903,7 +907,7 @@ pub async fn run(
     let started = start()?;
     started.layout.clear_candidate().map_err(RunFailure::Startup)?;
     let pool = box_pool(&started.layout, started.box_size).await?;
-    let taken = taken(&started.layout, &out, handed, received)?;
+    let taken = taken(&started.runtime, &started.layout, &out, handed, received)?;
     let dir = dir::supervisor_dir();
     guest_drive::write(Path::new(&*started.runtime.image_cache_dir))
         .await

@@ -219,7 +219,6 @@ pub trait Vmm: Send + Sync + 'static {
     fn discard(&self, handed: &SupervisorHandoverMachine);
     fn end_unclaimed(&self, claimed: &[u8]) -> Result<(), String>;
     /// Lists the running box scopes, each with its process, session, image and size, or the step that failed for it.
-    fn scan(&self) -> Result<ScannedBoxes, String>;
     fn remove_leftovers(&self, boxes: &[u8], sessions: &[EntityId]) -> Result<(), String>;
     fn open_upper(&self, drive: &Path) -> Result<Self::Upper, String>;
     fn staging(&self, session_id: &EntityId) -> Result<PathBuf, String>;
@@ -229,7 +228,7 @@ pub trait Vmm: Send + Sync + 'static {
 pub struct Scanned {
     pub pid: libc::pid_t,
     pub session_id: EntityId,
-    pub image: Boot,
+    pub image: Result<Boot, String>,
     pub size: Size,
 }
 
@@ -3458,13 +3457,16 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
 
     /// # Errors
     /// Fails when the record of running boxes cannot be written, a box this supervisor did not take over cannot be stopped or the files of an ended box cannot be deleted.
-    pub fn start(&mut self, taken: Option<(SupervisorHandover, Taken)>) -> Result<(), String> {
+    pub fn start(
+        &mut self,
+        taken: Option<(SupervisorHandover, Taken)>,
+        mut scanned: ScannedBoxes,
+    ) -> Result<(), String> {
         let Some((handover, taken)) = taken else {
             self.runner.standing.write(BTreeMap::clear)?;
             self.publish();
             return Ok(());
         };
-        let mut scanned = self.runner.vmm.scan()?;
         let mut standing = BTreeMap::new();
         let mut kept = Vec::new();
         let age = milliseconds((now() - handover.handed_at).to_std().unwrap_or(Duration::ZERO));
@@ -3494,25 +3496,41 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         found: Option<(u8, Result<Scanned, String>)>,
         kept: &mut Vec<(u8, Scanned)>,
     ) -> Result<Adopted<V::Machine>, String> {
-        let claimed = found
+        let found = found
             .ok_or_else(|| {
                 format!(
                     "its Firecracker process {} ended during the handover",
                     handed.machine.process_id
                 )
             })
-            .and_then(|(index, scanned)| scanned.map(|scanned| (index, scanned)))
-            .and_then(|(index, scanned)| {
-                let tap = self.pool.claim_device(handed.tap_index, scanned.size)?;
-                Ok((tap, (index, scanned)))
-            });
-        let (tap, scanned) = match claimed {
-            Ok(claimed) => claimed,
+            .and_then(|(index, scanned)| scanned.map(|scanned| (index, scanned)));
+        let (index, scanned) = match found {
+            Ok(found) => found,
             Err(error) => {
                 self.runner.vmm.discard(&handed.machine);
                 return Err(error);
             }
         };
+        if i64::from(scanned.pid) != i64::from(handed.machine.process_id.get())
+            || scanned.session_id != handed.session_id
+        {
+            let detail = format!(
+                "box {index} runs Firecracker process {} of session {}, not process {} of the record, so it is kept untouched",
+                scanned.pid, *scanned.session_id, handed.machine.process_id
+            );
+            let size = scanned.size;
+            kept.push((index, scanned));
+            self.pool.claim_device(handed.tap_index, size)?;
+            return Err(detail);
+        }
+        let tap = match self.pool.claim_device(handed.tap_index, scanned.size) {
+            Ok(tap) => tap,
+            Err(error) => {
+                self.runner.vmm.discard(&handed.machine);
+                return Err(error);
+            }
+        };
+        let scanned = (index, scanned);
         match self.runner.vmm.reattach(&handed.session_id, &tap, &handed.machine) {
             Ok((machine, guest)) => {
                 kept.push(scanned);

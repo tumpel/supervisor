@@ -17,8 +17,8 @@ use tumpel_api::types::{
     ChannelSnapshotPackUploads, ChannelSnapshotPackUploadsType, ChannelSnapshotPacks, ChannelTurnClaimed,
     ChannelTurnClaimedType, ChannelTurnWithdrawn, ChannelTurnWithdrawnType, EntityId, GuestHarnessProtocol, GuestHello,
     GuestInput, GuestMessage, Sequence, SupervisorHandover, SupervisorHandoverBox, SupervisorHandoverBoxState,
-    SupervisorHandoverCommand, SupervisorHandoverImage, SupervisorHandoverMachine, SupervisorHandoverSnapshot,
-    SupervisorHandoverSnapshotKind, SupervisorHandoverTeardown, SupervisorHandoverTeardownKind, TurnFailureReason,
+    SupervisorHandoverCommand, SupervisorHandoverMachine, SupervisorHandoverSnapshot, SupervisorHandoverSnapshotKind,
+    SupervisorHandoverTeardown, SupervisorHandoverTeardownKind, TurnFailureReason,
 };
 use tumpel_channel::{Ask, Key};
 
@@ -94,11 +94,10 @@ struct Hand {
     index: u8,
     session: String,
     memory_mib: NonZeroU32,
-    image: SupervisorHandoverImage,
+    pid: i32,
 }
 
 type Hands = Arc<Mutex<HashMap<i32, Hand>>>;
-type Leftovers = Arc<Mutex<Option<(Vec<u8>, Vec<String>)>>>;
 type Sizes = Arc<Mutex<HashMap<String, Size>>>;
 type Ended = Arc<tokio::sync::watch::Sender<BTreeSet<String>>>;
 
@@ -273,7 +272,6 @@ struct MemoryMachine {
     session: String,
     index: u8,
     tap: String,
-    image: Option<SupervisorHandoverImage>,
     drive: PathBuf,
     drives: Drives,
     log: Log,
@@ -319,10 +317,9 @@ impl Machine for MemoryMachine {
 
     async fn start(
         &mut self,
-        image: &crate::boot::Boot,
+        _image: &crate::boot::Boot,
         restore: Option<&Path>,
     ) -> Result<(MemoryGuest, GuestHello), String> {
-        self.image = Some(image.record()?);
         let files = match restore {
             Some(path) => {
                 let archive = std::fs::read(path).expect("restore drive");
@@ -436,7 +433,7 @@ impl Machine for MemoryMachine {
                 index: self.index,
                 session: self.session.clone(),
                 memory_mib: self.memory_mib,
-                image: self.image.expect("a handed box was booted from an image"),
+                pid: 100 + guest_fd,
             },
         );
         note(&self.log, format!("hand over {}", self.session));
@@ -484,7 +481,6 @@ struct MemoryVmm {
     ended: Ended,
     free_disk: Arc<Mutex<Result<u64, String>>>,
     sizes: Sizes,
-    leftovers: Leftovers,
     ext4: Arc<Mutex<Option<PathBuf>>>,
     upper_gate: Arc<Mutex<Option<UpperGate>>>,
 }
@@ -517,6 +513,26 @@ impl Upper for Mounted {
 }
 
 impl MemoryVmm {
+    fn scanned(&self) -> ScannedBoxes {
+        self.hands
+            .lock()
+            .expect("hands")
+            .values()
+            .map(|hand| {
+                let scanned = Scanned {
+                    pid: hand.pid,
+                    session_id: hand.session.as_str().try_into().expect("session id"),
+                    image: Err("the memory VMM reads no image cache".to_string()),
+                    size: Size {
+                        memory_mib: hand.memory_mib,
+                        disk_mib: BOX.disk_mib,
+                    },
+                };
+                (hand.index, Ok(scanned))
+            })
+            .collect()
+    }
+
     fn end(&self, session: &str) {
         self.ended.send_modify(|ended| {
             ended.insert(session.to_string());
@@ -540,7 +556,6 @@ impl Vmm for MemoryVmm {
             session: session_id.to_string(),
             index: tap.index(),
             tap: tap.device(),
-            image: None,
             drive: self.staging.join(&**session_id).join("overlay"),
             drives: Arc::clone(&self.drives),
             log: Arc::clone(&self.log),
@@ -570,11 +585,7 @@ impl Vmm for MemoryVmm {
                 )
             })?;
         note(&self.log, format!("reattach {} on {}", **session_id, tap.device()));
-        let machine = MemoryMachine {
-            image: Some(hand.image),
-            ..self.machine(session_id, tap)?
-        };
-        Ok((machine, hand.guest))
+        Ok((self.machine(session_id, tap)?, hand.guest))
     }
 
     fn disk(&self, _: &[String]) -> Result<Disk, String> {
@@ -595,31 +606,8 @@ impl Vmm for MemoryVmm {
         Ok(())
     }
 
-    fn scan(&self) -> Result<ScannedBoxes, String> {
-        Ok(self
-            .hands
-            .lock()
-            .expect("hands")
-            .iter()
-            .map(|(fd, hand)| {
-                let scanned = crate::boot::Boot::from_record(hand.image.clone()).map(|image| Scanned {
-                    pid: 100 + fd,
-                    session_id: hand.session.as_str().try_into().expect("session id"),
-                    image,
-                    size: Size {
-                        memory_mib: hand.memory_mib,
-                        disk_mib: BOX.disk_mib,
-                    },
-                });
-                (hand.index, scanned)
-            })
-            .collect())
-    }
-
     fn remove_leftovers(&self, boxes: &[u8], sessions: &[EntityId]) -> Result<(), String> {
-        let sessions = sessions.iter().map(ToString::to_string).collect();
-        *self.leftovers.lock().expect("leftovers") = Some((boxes.to_vec(), sessions));
-        Ok(())
+        crate::firecracker::remove_leftovers(&self.staging, boxes, sessions)
     }
 
     fn open_upper(&self, drive: &Path) -> Result<Mounted, String> {
@@ -1207,7 +1195,6 @@ fn memory_vmm(staging: PathBuf, harness: Harness, boot: Boot) -> MemoryVmm {
         ext4: Arc::default(),
         upper_gate: Arc::default(),
         sizes: Arc::default(),
-        leftovers: Arc::default(),
     }
 }
 
@@ -1246,7 +1233,7 @@ fn start_host(
     );
     let received = acking(received, Arc::clone(&accepting), commands.clone());
     lifecycle.runner.slice = slice;
-    lifecycle.start(taken).expect("the lifecycle starts");
+    lifecycle.start(taken, vmm.scanned()).expect("the lifecycle starts");
     let sessions = lifecycle.sessions();
     let holdings = lifecycle.holdings();
     let cancels = lifecycle.cancels();
@@ -1318,7 +1305,7 @@ pub(crate) fn quota_lifecycle(
         out,
         dir.join("boxes.json"),
     );
-    lifecycle.start(None).expect("the lifecycle starts");
+    lifecycle.start(None, Vec::new()).expect("the lifecycle starts");
     lifecycle
 }
 
@@ -1383,7 +1370,7 @@ impl Host {
                 index: tap.index(),
                 session: handed.session_id.to_string(),
                 memory_mib,
-                image: handed.image.clone(),
+                pid: i32::try_from(handed.machine.process_id.get()).expect("a process id"),
             },
         );
         handed.machine.guest_fd = fd;
@@ -3464,17 +3451,53 @@ async fn a_recorded_box_with_a_retention_this_supervisor_cannot_read_keeps_its_b
     let mut standing = old.standing();
     standing.boxes[0].box_retention = BoxRetention::Unrecognised("hibernate".to_string());
     old.keep_guest(&mut standing.boxes[0], 40);
+    let data = old.vmm.staging.clone();
+    for dir in ["box0", "box1", "sessions/session-1", "sessions/session-gone"] {
+        std::fs::create_dir_all(data.join(dir)).expect("a box or session directory");
+    }
+    std::fs::write(data.join("box0/v.sock"), "").expect("the live socket");
+    std::fs::write(data.join("sessions/session-1/overlay.ext4"), "").expect("the live overlay");
     let mut new = old.after_crash(standing);
     tokio::time::sleep(Duration::from_millis(1)).await;
     assert_eq!(
         new.log(),
         ["reattach session-1 on tumpel0", "keep boxes [0] and stop the rest"]
     );
+    assert!(data.join("box0/v.sock").exists() && data.join("sessions/session-1/overlay.ext4").exists());
+    assert!(!data.join("box1").exists() && !data.join("sessions/session-gone").exists());
+    new.turn("turn-2", "session-2", "two", Vec::new());
+    new.settle_until("complete 1").await;
+    assert_eq!(new.log()[0], "boot session-2 on tumpel1");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_recorded_box_whose_index_runs_another_session_keeps_that_box_untouched_and_reports_its_own_box_gone() {
+    let mut old = host("crash-index-reused", 2, Harness::Echo, Boot::Works);
+    old.turn("turn-1", "session-1", "one", Vec::new());
+    old.settle_until("complete 1").await;
+    let mut standing = old.standing();
+    old.keep_guest(&mut standing.boxes[0], 40);
+    old.vmm
+        .hands
+        .lock()
+        .expect("hands")
+        .get_mut(&40)
+        .expect("box 0")
+        .session = "session-9".to_string();
+    let data = old.vmm.staging.clone();
+    for dir in ["box0", "sessions/session-1", "sessions/session-9"] {
+        std::fs::create_dir_all(data.join(dir)).expect("a box or session directory");
+    }
+    std::fs::write(data.join("box0/v.sock"), "").expect("the live socket");
+    std::fs::write(data.join("sessions/session-9/overlay.ext4"), "").expect("the live overlay");
+    let mut new = old.after_crash(standing);
     assert_eq!(
-        *new.vmm.leftovers.lock().expect("leftovers"),
-        Some((vec![0], vec!["session-1".to_string()])),
-        "cleanup keeps box0 and sessions/session-1 of the kept box"
+        new.settle_until("box gone session-1 box-session-1").await,
+        ["box gone session-1 box-session-1"]
     );
+    assert_eq!(new.log(), ["keep boxes [0] and stop the rest"]);
+    assert!(data.join("box0/v.sock").exists() && data.join("sessions/session-9/overlay.ext4").exists());
+    assert!(!data.join("sessions/session-1").exists());
     new.turn("turn-2", "session-2", "two", Vec::new());
     new.settle_until("complete 1").await;
     assert_eq!(new.log()[0], "boot session-2 on tumpel1");
@@ -4895,7 +4918,6 @@ fn host_in_slice(name: &str, boot: Boot, slice: &Path) -> Host {
         ext4: Arc::default(),
         upper_gate: Arc::default(),
         sizes: Arc::default(),
-        leftovers: Arc::default(),
     };
     start_host(
         vmm,

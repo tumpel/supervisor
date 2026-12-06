@@ -595,7 +595,13 @@ fn a_scan_tells_each_running_box_its_index_process_session_image_and_size() {
         .into_iter()
         .map(|(index, vm)| {
             let vm = vm.expect("the box scans");
-            (index, vm.pid, vm.session_id.to_string(), vm.image.named(), vm.size)
+            (
+                index,
+                vm.pid,
+                vm.session_id.to_string(),
+                vm.image.expect("the image resolves").named(),
+                vm.size,
+            )
         })
         .collect();
     assert_eq!(
@@ -650,6 +656,10 @@ fn a_scan_reports_the_step_that_fails_for_each_box_and_scans_the_rest() {
         std::fs::create_dir_all(cgroups.join(group)).expect("the scope cgroup");
         std::fs::write(cgroups.join(group).join("cgroup.procs"), procs).expect("cgroup.procs");
     }
+    let servers = [
+        answer_machine_config(&data.join("box8/api.sock"), 2048),
+        answer_machine_config(&data.join("box6/api.sock"), 2048),
+    ];
     let vmm = Firecracker {
         binary: PathBuf::from("firecracker"),
         images,
@@ -664,7 +674,10 @@ fn a_scan_reports_the_step_that_fails_for_each_box_and_scans_the_rest() {
 
     let failed: Vec<(u8, String)> = scanned
         .into_iter()
-        .map(|(index, vm)| (index, vm.err().expect("the scan step fails")))
+        .map(|(index, vm)| {
+            let image = vm.and_then(|vm| vm.image.map(drop));
+            (index, image.expect_err("the scan step or the image lookup fails"))
+        })
         .collect();
     assert_eq!(
         failed.iter().map(|(index, _)| *index).collect::<Vec<_>>(),
@@ -688,6 +701,9 @@ fn a_scan_reports_the_step_that_fails_for_each_box_and_scans_the_rest() {
         failed[4].1,
         "tumpel-box4.scope runs 2 processes, and a box scope runs its Firecracker process alone"
     );
+    for server in servers {
+        server.join().expect("the API answers");
+    }
 }
 
 #[tokio::test]

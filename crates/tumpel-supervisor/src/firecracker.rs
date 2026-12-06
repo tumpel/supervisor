@@ -840,6 +840,13 @@ struct Held {
 }
 
 impl Firecracker {
+    /// # Errors
+    /// Fails when systemd cannot list the box scopes or the data or image directory cannot be resolved.
+    pub fn scan(&self) -> Result<ScannedBoxes, String> {
+        let listed = box_scopes(&["show", "--property=Id,ControlGroup"])?;
+        self.scanned(&listed, Path::new("/sys/fs/cgroup"))
+    }
+
     fn scanned(&self, listing: &str, cgroups: &Path) -> Result<ScannedBoxes, String> {
         let canonical = |dir: &Path| {
             dir.canonicalize()
@@ -870,24 +877,26 @@ impl Firecracker {
             .map_err(|error| format!("Firecracker process {pid} holds the disk of session {session:?}: {error}"))?;
         let digest = held
             .image
-            .ok_or_else(|| format!("Firecracker process {pid} holds no image from the image cache open"))?;
+            .ok_or_else(|| format!("Firecracker process {pid} holds no image from the image cache open"));
         let missing = |named: &str| {
             format!("Firecracker process {pid} runs {named}, and its manifest is gone from the image cache")
         };
-        let image = match held.layer {
-            None => Boot::Full(
-                images::cached(&self.images, &digest)
-                    .map_err(|refusal| refusal.detail)?
-                    .ok_or_else(|| missing(&format!("image {digest}")))?,
-            ),
-            Some(layer) => Boot::Layered(Layered {
-                base: images::cached_base(&self.images, &digest)
-                    .map_err(|refusal| refusal.detail)?
-                    .ok_or_else(|| missing(&format!("base {digest}")))?,
-                layer: layers::cached(layers, &layer)
-                    .map_err(|refusal| refusal.detail)?
-                    .ok_or_else(|| missing(&format!("harness layer {layer}")))?,
-            }),
+        let image = |digest: String| -> Result<Boot, String> {
+            Ok(match held.layer {
+                None => Boot::Full(
+                    images::cached(&self.images, &digest)
+                        .map_err(|refusal| refusal.detail)?
+                        .ok_or_else(|| missing(&format!("image {digest}")))?,
+                ),
+                Some(layer) => Boot::Layered(Layered {
+                    base: images::cached_base(&self.images, &digest)
+                        .map_err(|refusal| refusal.detail)?
+                        .ok_or_else(|| missing(&format!("base {digest}")))?,
+                    layer: layers::cached(layers, &layer)
+                        .map_err(|refusal| refusal.detail)?
+                        .ok_or_else(|| missing(&format!("harness layer {layer}")))?,
+                }),
+            })
         };
         let size = Size {
             memory_mib: booted_memory(&self.data.join(format!("box{index}")).join("api.sock"))?,
@@ -896,7 +905,7 @@ impl Firecracker {
         Ok(Scanned {
             pid,
             session_id,
-            image,
+            image: digest.and_then(image),
             size,
         })
     }
@@ -1007,11 +1016,6 @@ impl Vmm for Firecracker {
             end_child(pid);
         }
         drop(taken);
-    }
-
-    fn scan(&self) -> Result<ScannedBoxes, String> {
-        let listed = box_scopes(&["show", "--property=Id,ControlGroup"])?;
-        self.scanned(&listed, Path::new("/sys/fs/cgroup"))
     }
 
     fn end_unclaimed(&self, claimed: &[u8]) -> Result<(), String> {
