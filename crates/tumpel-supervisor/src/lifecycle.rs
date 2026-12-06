@@ -35,7 +35,7 @@ use tumpel_api::types::{
     SupervisorHandoverTeardownKind, SupervisorHandoverTurn, SupervisorHandoverTurnError, SupervisorHandoverTurnKind,
     SupervisorHandoverWarm, SupervisorHandoverWarmKind, TurnFailureReason,
 };
-use tumpel_channel::{Ask, Key};
+use tumpel_channel::{Ask, Key, SnapshotAnswer};
 
 use crate::boot::{self, Boot, BootOrder, Caches, Hold, Holds};
 use crate::bounded::{bounded, reported};
@@ -267,7 +267,7 @@ pub struct SnapshotOrder {
     pub snapshot_seq: Sequence,
     pub upload_url: String,
     pub upload_expires_at: DateTime<FixedOffset>,
-    pub answered: bool,
+    pub answered: Option<SnapshotAnswer>,
 }
 
 pub struct TeardownOrder {
@@ -283,7 +283,7 @@ pub enum Command {
 }
 
 impl SnapshotOrder {
-    pub(crate) fn new(request: ChannelSnapshotRequest, answered: bool) -> Self {
+    pub(crate) fn new(request: ChannelSnapshotRequest, answered: Option<SnapshotAnswer>) -> Self {
         Self {
             snapshot_id: request.snapshot_id,
             session_id: request.session_id,
@@ -341,7 +341,7 @@ impl Command {
                 snapshot_seq: snapshot.snapshot_seq,
                 upload_url: snapshot.upload_url.into(),
                 upload_expires_at: snapshot.upload_expires_at,
-                answered: false,
+                answered: None,
             }),
             SupervisorHandoverCommand::Teardown(_) => Self::Teardown(order()),
             SupervisorHandoverCommand::Discard(_) => Self::Discard(order()),
@@ -3617,13 +3617,13 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             self.refuse_turn(&turn.turn_id, why);
             return Ok(());
         }
-        let command = match command {
-            Command::Snapshot(order) if order.answered || self.taken(&order.snapshot_id) => {
-                self.repeated(&order);
+        if let Command::Snapshot(order) = &command {
+            let taken = self.taken(&order.snapshot_id);
+            if taken || order.answered.is_some() {
+                self.repeated(order, taken);
                 return Ok(());
             }
-            command => command,
-        };
+        }
         let session = command.session();
         let slot = self.slots.entry(session.clone()).or_default();
         let command = match command {
@@ -3652,10 +3652,10 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         })
     }
 
-    fn repeated(&mut self, order: &SnapshotOrder) {
-        let unassociated = order.answered && !self.taken(&order.snapshot_id);
+    fn repeated(&mut self, order: &SnapshotOrder, taken: bool) {
         let slot = self.slots.get_mut(order.session_id.as_str()).filter(|slot| {
-            unassociated
+            !taken
+                && order.answered == Some(SnapshotAnswer::Done)
                 && slot.live.as_ref().is_some_and(|live| live.box_id == order.box_id)
                 && !matches!(slot.snapshot, Some(Awaited::Pending(_)))
         });

@@ -288,6 +288,12 @@ impl RateLimit {
 
 pub const CHANNEL_VERSION: u16 = 45;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SnapshotAnswer {
+    Done,
+    Failed,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Ask {
     SnapshotChunkCheck,
@@ -643,15 +649,19 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
     }
 
     #[must_use]
-    pub fn answered(&self, snapshot_id: &EntityId) -> bool {
+    pub fn answered(&self, snapshot_id: &EntityId) -> Option<SnapshotAnswer> {
         self.state
             .unacked
             .iter()
             .filter_map(|frame| ChannelHostMessage::deserialize(&frame.message).ok())
-            .any(|message| match message {
-                ChannelHostMessage::SnapshotDone(done) => done.snapshot_id == *snapshot_id,
-                ChannelHostMessage::SnapshotFailed(failed) => failed.snapshot_id == *snapshot_id,
-                _ => false,
+            .find_map(|message| match message {
+                ChannelHostMessage::SnapshotDone(done) if done.snapshot_id == *snapshot_id => {
+                    Some(SnapshotAnswer::Done)
+                }
+                ChannelHostMessage::SnapshotFailed(failed) if failed.snapshot_id == *snapshot_id => {
+                    Some(SnapshotAnswer::Failed)
+                }
+                _ => None,
             })
     }
 

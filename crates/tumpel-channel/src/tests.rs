@@ -11,7 +11,7 @@ use tumpel_api::types::{
 
 use super::{
     empty_state, hello_bytes, Ask, Backoff, ChannelError, Event, HeldIds, HostChannel, Key, Phase, Port, RateBackoff,
-    RateLimit, Signer, Store, Usage, TURN_LINES_WAIT,
+    RateLimit, Signer, SnapshotAnswer, Store, Usage, TURN_LINES_WAIT,
 };
 
 #[derive(Default)]
@@ -651,7 +651,7 @@ fn a_hello_after_a_restart_names_the_last_control_frame_received() {
 }
 
 #[test]
-fn a_snapshot_is_answered_while_its_done_or_failure_is_unacked_and_after_a_restart() {
+fn a_snapshot_is_answered_by_its_unacked_done_or_failure_and_after_a_restart() {
     let disk = Disk::default();
     let mut channel = channel(&disk, &Recorder::default());
     let mut wire = Wire::default();
@@ -674,16 +674,16 @@ fn a_snapshot_is_answered_while_its_done_or_failure_is_unacked_and_after_a_resta
     let answered = |channel: &HostChannel<Disk, Recorder>, snapshot: &str| {
         channel.answered(&snapshot.try_into().expect("snapshot id"))
     };
-    assert!(answered(&restarted, "snap-1"));
-    assert!(answered(&restarted, "snap-2"));
-    assert!(!answered(&restarted, "snap-3"));
+    assert_eq!(answered(&restarted, "snap-1"), Some(SnapshotAnswer::Done));
+    assert_eq!(answered(&restarted, "snap-2"), Some(SnapshotAnswer::Failed));
+    assert_eq!(answered(&restarted, "snap-3"), None);
 
     open(&mut restarted, &mut wire);
     restarted
         .receive(&json!({"type": "Ack", "seq": 1}).to_string())
         .expect("the ack retires the first completion");
-    assert!(!answered(&restarted, "snap-1"));
-    assert!(answered(&restarted, "snap-2"));
+    assert_eq!(answered(&restarted, "snap-1"), None);
+    assert_eq!(answered(&restarted, "snap-2"), Some(SnapshotAnswer::Failed));
 }
 
 #[test]
