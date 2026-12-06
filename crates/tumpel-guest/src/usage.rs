@@ -104,9 +104,11 @@ struct CodexHookInput {
 }
 
 #[derive(Deserialize)]
-#[serde(tag = "type", content = "payload", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case")]
 enum RolloutLine {
-    EventMsg(RolloutEvent),
+    EventMsg {
+        payload: RolloutEvent,
+    },
     #[serde(other)]
     Other,
 }
@@ -168,12 +170,16 @@ pub fn codex_session_end(input: impl Read, path: &Path) -> Result<(), String> {
         let event: RolloutLine = serde_json::from_str(&line)
             .map_err(|error| format!("decoding Codex rollout line {}: {error}", index + 1))?;
         match event {
-            RolloutLine::EventMsg(RolloutEvent::TokenCount {
-                rate_limits: Some(read),
-            }) => {
+            RolloutLine::EventMsg {
+                payload: RolloutEvent::TokenCount {
+                    rate_limits: Some(read),
+                },
+            } => {
                 limits.rate_limits = Some(read);
             }
-            RolloutLine::EventMsg(RolloutEvent::TaskComplete { error }) => {
+            RolloutLine::EventMsg {
+                payload: RolloutEvent::TaskComplete { error },
+            } => {
                 limits.codex_error_info = error.and_then(|error| error.codex_error_info);
             }
             _ => {}
