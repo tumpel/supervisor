@@ -687,13 +687,17 @@ fn disk_full(mut ending: Ending, disk: Space) -> Ending {
 
 fn with_spend(
     mut ending: Ending,
-    spend: &Spend,
+    spend: &mut Spend,
     protocol: &GuestHarnessProtocol,
     priced: bool,
+    codex_limits: &Path,
 ) -> Result<Ending, String> {
     let Ending::Turn { metrics, warning, .. } = &mut ending else {
         return Ok(ending);
     };
+    if *protocol == GuestHarnessProtocol::CodexExecJson {
+        spend.read_codex_limits(codex_limits);
+    }
     if let Some(read) = spend.usage() {
         let used = if *protocol == GuestHarnessProtocol::CodexExecJson {
             codex_turn_usage(read)?
@@ -795,6 +799,14 @@ impl GuestState {
             Path::new(STARTED_FILE).exists(),
             read_codex_thread()?.as_deref(),
         )?);
+        if self.config.protocol == GuestHarnessProtocol::CodexExecJson {
+            match std::fs::remove_file(usage::CODEX_LIMITS_FILE) {
+                Ok(()) => {}
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => return Err(format!("removing {}: {error}", usage::CODEX_LIMITS_FILE)),
+            }
+            usage::install_codex_hook()?;
+        }
         let harness = self.start_process(command, environment(&self.config, start), per_turn, start)?;
         std::fs::create_dir_all(STATE_DIR).map_err(|error| format!("creating {STATE_DIR}: {error}"))?;
         std::fs::write(STARTED_FILE, b"").map_err(|error| format!("writing {STARTED_FILE}: {error}"))?;
@@ -1084,7 +1096,14 @@ impl GuestState {
             }
         };
         self.last_line_seq = last_line_seq;
-        with_spend(self.box_ending(ending, killed)?, &spend, &protocol, priced)
+        let ending = self.box_ending(ending, killed)?;
+        with_spend(
+            ending,
+            &mut spend,
+            &protocol,
+            priced,
+            Path::new(usage::CODEX_LIMITS_FILE),
+        )
     }
 
     fn box_ending(&mut self, ending: Ending, killed: Option<(u32, String)>) -> Result<Ending, String> {

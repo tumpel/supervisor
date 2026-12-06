@@ -1,4 +1,7 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, ErrorKind, Read};
+use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -15,48 +18,185 @@ const COST: (&str, &str, &str) = (
     "uUSD",
     "What the harness reported a turn cost, in micro-US-dollars",
 );
-const QUOTA: (&str, &str, &str) = (
+const CLAUDE_QUOTA: (&str, &str, &str) = (
     "claude.quota.used",
     "%",
     "Percentage of the Claude plan window used at the turn's last reading",
 );
-const WINDOWS: [(&str, QuotaWindow); 2] = [
+const CODEX_QUOTA: (&str, &str, &str) = (
+    "codex.quota.used",
+    "%",
+    "Percentage of the Codex plan window used at the turn's last reading",
+);
+const WINDOWS: [(&str, QuotaWindow); 6] = [
     ("five_hour", QuotaWindow::FiveHour),
     ("seven_day", QuotaWindow::SevenDay),
+    ("seven_day_opus", QuotaWindow::SevenDayOpus),
+    ("seven_day_sonnet", QuotaWindow::SevenDaySonnet),
+    ("seven_day_overage_included", QuotaWindow::SevenDayOverageIncluded),
+    ("overage", QuotaWindow::Overage),
 ];
 
+pub const CODEX_LIMITS_FILE: &str = "/var/lib/tumpel/codex-limits.json";
+
 struct QuotaReading {
-    utilization: f64,
+    percent: f64,
     resets_at: DateTime<Utc>,
 }
 
-fn quota_readings(event: &Value) -> Result<[Option<QuotaReading>; 2], String> {
-    let windows = event
-        .pointer("/rate_limit_info/unifiedWindows")
-        .and_then(Value::as_object)
-        .ok_or("rate_limit_event field rate_limit_info.unifiedWindows must be an object to report Claude plan quota")?;
-    let read = |(name, _): (&str, QuotaWindow)| -> Result<Option<QuotaReading>, String> {
-        let Some(window) = windows.get(name) else {
-            return Ok(None);
-        };
-        let utilization = window
+fn claude_reading(window: &Value, field: &str, refused: bool) -> Result<QuotaReading, String> {
+    let percent = if refused {
+        100.0
+    } else {
+        window
             .get("utilization")
             .and_then(Value::as_f64)
             .filter(|value| (0.0..=1.0).contains(value))
             .ok_or_else(|| {
-                format!("rate_limit_event field unifiedWindows.{name}.utilization must be a number from 0 to 1 to report Claude plan quota")
-            })?;
-        let resets_at = window
-            .get("resetsAt")
-            .and_then(Value::as_i64)
-            .and_then(|seconds| DateTime::from_timestamp(seconds, 0))
-            .ok_or_else(|| {
-                format!("rate_limit_event field unifiedWindows.{name}.resetsAt must be whole Unix seconds convertible to ISO 8601 to report Claude plan quota")
-            })?;
-        Ok(Some(QuotaReading { utilization, resets_at }))
+                format!("rate_limit_event field {field}.utilization must be a number from 0 to 1 to report Claude plan quota")
+            })? * 100.0
     };
-    let [five_hour, seven_day] = WINDOWS;
-    Ok([read(five_hour)?, read(seven_day)?])
+    let resets_at = window
+        .get("resetsAt")
+        .and_then(Value::as_i64)
+        .and_then(|seconds| DateTime::from_timestamp(seconds, 0))
+        .ok_or_else(|| {
+            format!("rate_limit_event field {field}.resetsAt must be whole Unix seconds convertible to ISO 8601 to report Claude plan quota")
+        })?;
+    Ok(QuotaReading { percent, resets_at })
+}
+
+fn claude_quota(
+    info: &Value,
+    refused: bool,
+    warning: &mut Option<String>,
+) -> Result<BTreeMap<QuotaWindow, QuotaReading>, String> {
+    let mut readings = BTreeMap::new();
+    let unknown = || "Claude Code reported an unknown plan window".to_owned();
+    let top_level = info.get("rateLimitType").and_then(Value::as_str);
+    if !refused && (info.get("unifiedWindows").is_some() || top_level.is_none()) {
+        let windows = info.get("unifiedWindows").and_then(Value::as_object).ok_or(
+            "rate_limit_event field rate_limit_info.unifiedWindows must be an object to report Claude plan quota",
+        )?;
+        for (name, value) in windows {
+            if let Some((_, window)) = WINDOWS.into_iter().find(|(key, _)| key == name) {
+                readings.insert(window, claude_reading(value, &format!("unifiedWindows.{name}"), false)?);
+            } else {
+                warning.get_or_insert_with(unknown);
+            }
+        }
+    }
+    if let Some(name) = top_level {
+        if let Some((_, window)) = WINDOWS.into_iter().find(|(key, _)| *key == name) {
+            if refused || info.get("utilization").is_some_and(|value| !value.is_null()) {
+                readings.insert(window, claude_reading(info, "rate_limit_info", refused)?);
+            }
+        } else {
+            warning.get_or_insert_with(unknown);
+        }
+    }
+    Ok(readings)
+}
+
+#[derive(Deserialize)]
+struct CodexHookInput {
+    transcript_path: PathBuf,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum RolloutLine {
+    EventMsg {
+        payload: RolloutEvent,
+    },
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum RolloutEvent {
+    TaskStarted {
+        turn_id: String,
+    },
+    TokenCount {
+        rate_limits: Option<CodexRateLimits>,
+    },
+    TaskComplete {
+        turn_id: String,
+        error: Option<CodexTurnError>,
+    },
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Deserialize)]
+struct CodexTurnError {
+    codex_error_info: Option<Value>,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+struct CodexLimits {
+    rate_limits: Option<CodexRateLimits>,
+    #[serde(skip_deserializing)]
+    codex_error_info: Option<Value>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct CodexRateLimits {
+    primary: Option<CodexWindow>,
+    secondary: Option<CodexWindow>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct CodexWindow {
+    used_percent: f64,
+    window_minutes: Option<u64>,
+    resets_at: Option<i64>,
+}
+
+pub fn install_codex_hook() -> Result<(), String> {
+    let dir = "/etc/codex";
+    let path = "/etc/codex/hooks.json";
+    let hooks = r#"{"hooks":{"SessionEnd":[{"hooks":[{"type":"command","command":"/opt/tumpel/guest/tumpel-guest codex-session-end"}]}]}}"#;
+    fs::create_dir_all(dir).map_err(|error| format!("creating {dir}: {error}"))?;
+    fs::write(path, hooks).map_err(|error| format!("writing {path}: {error}"))
+}
+
+pub fn codex_session_end(input: impl Read, path: &Path) -> Result<(), String> {
+    let input: CodexHookInput =
+        serde_json::from_reader(input).map_err(|error| format!("reading Codex SessionEnd input: {error}"))?;
+    let rollout = File::open(&input.transcript_path)
+        .map_err(|error| format!("opening Codex rollout {}: {error}", input.transcript_path.display()))?;
+    let mut limits = CodexLimits::default();
+    let mut current_turn = None;
+    for (index, line) in BufReader::new(rollout).lines().enumerate() {
+        let line = line.map_err(|error| format!("reading Codex rollout line {}: {error}", index + 1))?;
+        let event = serde_json::from_str(&line)
+            .map_err(|error| format!("decoding Codex rollout line {}: {error}", index + 1))?;
+        let RolloutLine::EventMsg { payload } = event else {
+            continue;
+        };
+        match payload {
+            RolloutEvent::TaskStarted { turn_id } => {
+                current_turn = Some(turn_id);
+                limits = CodexLimits::default();
+            }
+            RolloutEvent::TokenCount {
+                rate_limits: Some(read),
+            } => {
+                limits.rate_limits = Some(read);
+            }
+            RolloutEvent::TaskComplete { turn_id, error } if current_turn.as_ref() == Some(&turn_id) => {
+                limits.codex_error_info = error.and_then(|error| error.codex_error_info);
+            }
+            _ => {}
+        }
+    }
+    let temp = path.with_extension("tmp");
+    let bytes = serde_json::to_vec(&limits).map_err(|error| format!("encoding Codex plan limits: {error}"))?;
+    fs::write(&temp, bytes).map_err(|error| format!("writing {}: {error}", temp.display()))?;
+    fs::rename(&temp, path).map_err(|error| format!("saving {}: {error}", path.display()))
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
@@ -305,7 +445,7 @@ fn gemini(value: Value) -> Option<Usage> {
 pub struct Spend {
     protocol: GuestHarnessProtocol,
     usage: Option<Usage>,
-    quota: [Option<QuotaReading>; 2],
+    quota: BTreeMap<QuotaWindow, QuotaReading>,
     warning: Option<String>,
 }
 
@@ -315,7 +455,7 @@ impl Spend {
         Self {
             protocol: protocol.clone(),
             usage: None,
-            quota: [None, None],
+            quota: BTreeMap::new(),
             warning: None,
         }
     }
@@ -327,15 +467,20 @@ impl Spend {
         let Some(kind) = value.get("type").and_then(Value::as_str) else {
             return;
         };
-        if self.protocol == GuestHarnessProtocol::ClaudeStreamJson && kind == "rate_limit_event" {
-            match quota_readings(&value) {
-                Ok(readings) => {
-                    for (latest, reading) in self.quota.iter_mut().zip(readings) {
-                        if reading.is_some() {
-                            *latest = reading;
-                        }
-                    }
-                }
+        let claude_info = match (&self.protocol, kind) {
+            (GuestHarnessProtocol::ClaudeStreamJson, "rate_limit_event") => Some((&value["rate_limit_info"], false)),
+            (GuestHarnessProtocol::ClaudeStreamJson, "assistant")
+                if value.get("api_error").and_then(Value::as_str) == Some("usage_limit_reached") =>
+            {
+                value
+                    .pointer("/api_error_params/rate_limit_info")
+                    .map(|info| (info, true))
+            }
+            _ => None,
+        };
+        if let Some((info, refused)) = claude_info {
+            match claude_quota(info, refused, &mut self.warning) {
+                Ok(readings) => self.quota.extend(readings),
                 Err(warning) => {
                     self.warning.get_or_insert(warning);
                 }
@@ -364,20 +509,69 @@ impl Spend {
         self.usage
     }
 
+    pub fn read_codex_limits(&mut self, path: &Path) {
+        let limits =
+            match fs::read(path).and_then(|bytes| serde_json::from_slice::<CodexLimits>(&bytes).map_err(Into::into)) {
+                Ok(CodexLimits {
+                    rate_limits: Some(limits),
+                    ..
+                }) => limits,
+                Ok(_) => return,
+                Err(error) => {
+                    let warning = if error.kind() == ErrorKind::NotFound {
+                        "Codex did not report plan windows at session end"
+                    } else {
+                        "Could not read the Codex plan windows reported at session end"
+                    };
+                    self.warning.get_or_insert_with(|| warning.to_owned());
+                    return;
+                }
+            };
+        for window in [limits.primary, limits.secondary].into_iter().flatten() {
+            let key = match window.window_minutes {
+                Some(300) => QuotaWindow::FiveHour,
+                Some(10_080) => QuotaWindow::SevenDay,
+                _ => {
+                    self.warning
+                        .get_or_insert_with(|| "Codex reported an unknown plan window".to_owned());
+                    continue;
+                }
+            };
+            let Some(resets_at) = window
+                .resets_at
+                .and_then(|seconds| DateTime::from_timestamp(seconds, 0))
+            else {
+                self.warning
+                    .get_or_insert_with(|| "Codex reported a plan window without a valid reset time".to_owned());
+                continue;
+            };
+            self.quota.insert(
+                key,
+                QuotaReading {
+                    percent: window.used_percent,
+                    resets_at,
+                },
+            );
+        }
+    }
+
     pub fn quota_metrics(&self) -> Result<Vec<GuestMetric>, String> {
-        WINDOWS
-            .into_iter()
-            .zip(&self.quota)
-            .filter_map(|((_, window), reading)| {
-                let reading = reading.as_ref()?;
-                Some(metric(
-                    QUOTA,
-                    reading.utilization * 100.0,
+        let quota = if self.protocol == GuestHarnessProtocol::CodexExecJson {
+            CODEX_QUOTA
+        } else {
+            CLAUDE_QUOTA
+        };
+        self.quota
+            .iter()
+            .map(|(window, reading)| {
+                metric(
+                    quota,
+                    reading.percent,
                     &[
                         ("window", window.to_string()),
                         ("resetsAt", reading.resets_at.to_rfc3339()),
                     ],
-                ))
+                )
             })
             .collect()
     }
