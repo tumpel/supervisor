@@ -20,10 +20,10 @@ use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::Message;
 use tumpel_api::types::{
     BoxDiskLimit, BoxMemoryLimit, ChannelBoxDiscard, ChannelBoxTeardown, ChannelClaudeSetupBoxOffer, ChannelCloseCode,
-    ChannelControlMessage, ChannelHostMessage, ChannelSnapshotRequest, ChannelSupervisorUpdateStepReleaseVersion,
-    ChannelTurnOffer, ClaudeSetupHarness, EntityId, HostReportedHealth, Sha256Digest, SupervisorChannelState,
-    SupervisorConfig, SupervisorFailure, SupervisorHandover, SupervisorHandoverBoxState, SupervisorHostKey,
-    SupervisorRuntime, TurnFailureReason,
+    ChannelControlMessage, ChannelHostMessage, ChannelSupervisorUpdateStepReleaseVersion, ChannelTurnOffer,
+    ClaudeSetupHarness, EntityId, HostReportedHealth, Sha256Digest, SupervisorChannelState, SupervisorConfig,
+    SupervisorFailure, SupervisorHandover, SupervisorHandoverBoxState, SupervisorHostKey, SupervisorRuntime,
+    TurnFailureReason,
 };
 use tumpel_channel::{
     Backoff, ChannelError, Event, HeldIds, HostChannel, Phase, Port, RateBackoff, RateLimit, Signer, Store,
@@ -38,7 +38,7 @@ use crate::firecracker::{Firecracker, BOX_SLICE};
 use crate::guest_drive;
 use crate::lifecycle::{
     turn_failed, Abandoned, BoxTurn, Budgets, Command, IdleGate, Input, Lifecycle, Settings, SetupCommand, SetupOrder,
-    Taken, TeardownOrder, Vmm,
+    SnapshotOrder, Taken, TeardownOrder, Vmm,
 };
 use crate::pool::{memory_budget_mib, mib, Held, Size, Tally, TapPool};
 use crate::store::{jitter, HttpStore};
@@ -306,7 +306,7 @@ fn beat(
 
 enum BoxCommand {
     Turn(Box<(ChannelTurnOffer, BootOrder)>),
-    Snapshot(ChannelSnapshotRequest),
+    Snapshot(SnapshotOrder),
     Teardown(ChannelBoxTeardown),
     Discard(ChannelBoxDiscard),
     Answer(Answer),
@@ -389,7 +389,7 @@ async fn boxes(
                 let (offer, image) = *turn;
                 self::command(&files_dir, offer, image)
             }
-            BoxCommand::Snapshot(request) => Command::Snapshot(request.into()),
+            BoxCommand::Snapshot(order) => Command::Snapshot(order),
             BoxCommand::Teardown(teardown) => Command::Teardown(TeardownOrder {
                 session_id: teardown.session_id,
                 box_id: teardown.box_id,
@@ -1161,14 +1161,17 @@ fn closed_by_peer(frame: Option<&CloseFrame>, progressed: bool) -> Result<Ended,
     }
 }
 
-fn box_command(message: ChannelControlMessage) -> Result<Option<BoxCommand>, String> {
+fn box_command(message: ChannelControlMessage, channel: &Channel) -> Result<Option<BoxCommand>, String> {
     Ok(Some(match message {
         ChannelControlMessage::Unrecognised(_) => {
             tumpel_channel::update_required();
             return Ok(None);
         }
         ChannelControlMessage::TurnOffer(offer) => turn(offer)?,
-        ChannelControlMessage::SnapshotRequest(request) => BoxCommand::Snapshot(request),
+        ChannelControlMessage::SnapshotRequest(request) => {
+            let answered = channel.answered(&request.snapshot_id);
+            BoxCommand::Snapshot(SnapshotOrder::new(request, answered))
+        }
         ChannelControlMessage::BoxTeardown(teardown) => BoxCommand::Teardown(teardown),
         ChannelControlMessage::BoxDiscard(discard) => BoxCommand::Discard(discard),
         ChannelControlMessage::SnapshotChunksHeld(held) => {
@@ -1274,7 +1277,7 @@ async fn session(
                                     .inspect(|()| updates.welcomed())
                                     .err().map(|_| Err(fail(SupervisorFailure::ProtocolError, "the box task stopped; restart the supervisor")))
                             }
-                            Ok(Event::Message(message)) => match box_command(*message) {
+                            Ok(Event::Message(message)) => match box_command(*message, channel) {
                                 Ok(Some(command)) => commands.send(command).err().map(|_| Err(fail(SupervisorFailure::ProtocolError, "the box task stopped; restart the supervisor"))),
                                 Ok(None) => None,
                                 Err(error) => Some(Err(fail(SupervisorFailure::ProtocolError, error))),

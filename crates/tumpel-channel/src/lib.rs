@@ -642,6 +642,19 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
             .collect()
     }
 
+    #[must_use]
+    pub fn answered(&self, snapshot_id: &EntityId) -> bool {
+        self.state
+            .unacked
+            .iter()
+            .filter_map(|frame| ChannelHostMessage::deserialize(&frame.message).ok())
+            .any(|message| match message {
+                ChannelHostMessage::SnapshotDone(done) => done.snapshot_id == *snapshot_id,
+                ChannelHostMessage::SnapshotFailed(failed) => failed.snapshot_id == *snapshot_id,
+                _ => false,
+            })
+    }
+
     fn held_turns(&mut self, mut held: Vec<EntityId>) -> Vec<EntityId> {
         self.offered.retain(|offered| !held.contains(offered));
         for turn_id in self.unacked_turns().into_iter().chain(self.offered.iter().cloned()) {
@@ -711,6 +724,7 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
             host_id: self.host_id.clone(),
             protocol_version: NonZeroU32::new(u32::from(self.offering))
                 .ok_or_else(|| protocol("protocol version 0"))?,
+            received: Some(Sequence(self.state.received.0)),
             resend_from: resend_from(&self.state)?,
             signature: self
                 .signer

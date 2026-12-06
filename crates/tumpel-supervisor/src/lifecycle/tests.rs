@@ -1599,6 +1599,18 @@ impl Host {
         self.send(Command::Teardown(order));
     }
 
+    fn snapshot_order(&self, seq: i64, session_id: &str, box_id: &str, answered: bool) -> SnapshotOrder {
+        SnapshotOrder {
+            snapshot_id: format!("snapshot-{seq}").try_into().expect("snapshot id"),
+            session_id: session_id.try_into().expect("session id"),
+            box_id: box_id.try_into().expect("box id"),
+            snapshot_seq: Sequence(seq),
+            upload_url: self.store.signed(format!("https://store.example/{session_id}/{seq}")),
+            upload_expires_at: in_seconds(60),
+            answered,
+        }
+    }
+
     pub(crate) fn snapshot(&mut self, session_id: &str) -> ChannelSnapshotDownload {
         self.snapshot_expiring(session_id, 60)
     }
@@ -1607,12 +1619,8 @@ impl Host {
         self.seq += 1;
         let url = format!("https://store.example/{session_id}/{}", self.seq);
         let order = SnapshotOrder {
-            snapshot_id: format!("snapshot-{}", self.seq).try_into().expect("snapshot id"),
-            session_id: session_id.try_into().expect("session id"),
-            box_id: format!("box-{session_id}").try_into().expect("box id"),
-            snapshot_seq: Sequence(self.seq),
-            upload_url: self.store.signed(url.clone()),
             upload_expires_at: in_seconds(expires_in),
+            ..self.snapshot_order(self.seq, session_id, &format!("box-{session_id}"), false)
         };
         self.store.2.lock().expect("index").root = Some(url.clone());
         self.send(Command::Snapshot(order));
@@ -2529,6 +2537,208 @@ async fn assert_dirty(host: &mut Host) {
         ))),
         "{seen:?}"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_snapshot_request_repeated_while_it_runs_runs_once_and_the_next_snapshot_builds_on_it() {
+    let mut host = host("repeat-while-running", 1, Harness::Echo, Boot::Works);
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    host.settle(SETTLE).await;
+    drive(&host)
+        .values_mut()
+        .next()
+        .expect("the box's drive")
+        .insert(b"root/0-stable".to_vec(), file(noise(4 * 1024 * 1024, 7)));
+    let order = host.snapshot("session-1");
+    host.send(Command::Snapshot(host.snapshot_order(
+        1,
+        "session-1",
+        "box-session-1",
+        false,
+    )));
+    let first = sent_by_snapshot(&mut host, order.snapshot_id).await;
+    tokio::time::sleep(settings().budgets.snapshot).await;
+    assert!(host.received.try_recv().is_err(), "the repeat sent nothing");
+    let next = snapshot_after_turn(&mut host, "turn-2", "two").await;
+
+    assert!(!first.written.is_empty());
+    assert!(next.checked.is_disjoint(&first.checked), "{:?}", next.checked);
+    assert!(!next.reused.is_empty());
+    assert!(next.reused.is_subset(&first.written));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_snapshot_request_repeated_while_its_done_is_unacked_runs_nothing_and_answers_nothing() {
+    let mut host = host("repeat-while-unacked", 1, Harness::Echo, Boot::Works);
+    host.accepting.store(false, Ordering::SeqCst);
+    let first = snapshot_after_turn(&mut host, "turn-1", "one").await;
+    host.send(Command::Snapshot(host.snapshot_order(
+        1,
+        "session-1",
+        "box-session-1",
+        true,
+    )));
+
+    assert_eq!(host.settle(settings().budgets.snapshot).await, Vec::<String>::new());
+    host.commands
+        .send(Input::SnapshotAccepted(first.snapshot_id))
+        .expect("send");
+    host.teardown("session-1");
+    assert_eq!(host.settle(SETTLE).await, ["box gone session-1 box-session-1"]);
+}
+
+struct ChannelFile;
+
+impl tumpel_channel::Store for ChannelFile {
+    fn save(&mut self, _: &tumpel_api::types::SupervisorChannelState) -> Result<(), tumpel_channel::ChannelError> {
+        Ok(())
+    }
+}
+
+struct HostKey;
+
+impl tumpel_channel::Signer for HostKey {
+    fn sign(&self, _: &[u8]) -> String {
+        "c2lnbmF0dXJl".to_string()
+    }
+}
+
+fn restarted_channel(unacked: &ChannelHostMessage) -> tumpel_channel::HostChannel<ChannelFile, HostKey> {
+    let state = serde_json::from_value(json!({
+        "received": 1,
+        "sent": 1,
+        "unacked": [{"type": "Frame", "seq": 1, "ack": 1, "message": unacked}]
+    }))
+    .expect("channel.json");
+    tumpel_channel::HostChannel::new(
+        state,
+        ChannelFile,
+        HostKey,
+        "host-1".try_into().expect("host id"),
+        "0.1.0".to_string(),
+    )
+}
+
+async fn unacked_done(host: &mut Host) -> ChannelHostMessage {
+    loop {
+        let message = tokio::time::timeout(settings().budgets.snapshot, host.received.recv())
+            .await
+            .expect("the snapshot ends within its budget")
+            .expect("the lifecycle is running");
+        if matches!(message, ChannelHostMessage::SnapshotDone(_)) {
+            return message;
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_repeated_after_a_restart_with_its_done_unacked_marks_the_box_clean_on_the_ack() {
+    let mut old = host("repeat-after-restart", 1, Harness::Echo, Boot::Works);
+    let mut turn = old.box_turn("turn-1", "session-1", "one", Vec::new(), 300);
+    turn.box_retention = BoxRetention::Off;
+    old.send(Command::Turn(Box::new(turn)));
+    old.settle_until("complete 1").await;
+    old.accepting.store(false, Ordering::SeqCst);
+    let snapshot_id = old.snapshot("session-1").snapshot_id;
+    let channel = restarted_channel(&unacked_done(&mut old).await);
+    let mut standing = old.standing();
+    old.keep_guest(&mut standing.boxes[0], 40);
+    let mut new = old.after_crash(standing);
+    drop(old);
+    new.settle(SETTLE).await;
+    new.log();
+
+    let answered = channel.answered(&snapshot_id);
+    new.send(Command::Snapshot(new.snapshot_order(
+        1,
+        "session-1",
+        "box-session-1",
+        answered,
+    )));
+    assert_eq!(new.settle(settings().budgets.snapshot).await, Vec::<String>::new());
+    new.commands.send(Input::SnapshotAccepted(snapshot_id)).expect("send");
+    new.teardown("session-1");
+    assert_eq!(new.settle(SETTLE).await, ["box gone session-1 box-session-1"]);
+    new.turn("turn-2", "session-2", "two", Vec::new());
+    new.settle_until("complete 1").await;
+
+    assert!(answered);
+    assert_eq!(
+        new.log(),
+        [
+            "stop session-1",
+            "boot session-2 on tumpel0",
+            "reconnect session-2",
+            "pause session-2"
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_repeated_after_a_restart_for_a_box_the_slot_does_not_run_associates_nothing() {
+    let mut old = host("repeat-other-box", 1, Harness::Echo, Boot::Works);
+    old.turn("turn-1", "session-1", "one", Vec::new());
+    old.settle_until("complete 1").await;
+    old.accepting.store(false, Ordering::SeqCst);
+    let snapshot_id = old.snapshot("session-1").snapshot_id;
+    let channel = restarted_channel(&unacked_done(&mut old).await);
+    let mut standing = old.standing();
+    old.keep_guest(&mut standing.boxes[0], 40);
+    let mut new = old.after_crash(standing);
+    drop(old);
+    new.settle(SETTLE).await;
+
+    let answered = channel.answered(&snapshot_id);
+    new.send(Command::Snapshot(new.snapshot_order(
+        1,
+        "session-1",
+        "box-other",
+        answered,
+    )));
+    assert_eq!(new.settle(settings().budgets.snapshot).await, Vec::<String>::new());
+    new.commands.send(Input::SnapshotAccepted(snapshot_id)).expect("send");
+    new.settle(SETTLE).await;
+    assert_dirty(&mut new).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_sent_again_after_a_restart_with_no_answer_on_record_runs_and_is_answered() {
+    let mut old = host("resent-after-restart", 1, Harness::Echo, Boot::Works);
+    old.turn("turn-1", "session-1", "one", Vec::new());
+    old.settle_until("complete 1").await;
+    let mut standing = old.standing();
+    old.keep_guest(&mut standing.boxes[0], 40);
+    let mut new = old.after_crash(standing);
+    drop(old);
+    new.settle(SETTLE).await;
+
+    new.send(Command::Snapshot(new.snapshot_order(
+        1,
+        "session-1",
+        "box-session-1",
+        false,
+    )));
+    assert_eq!(new.settle_until("snapshot done").await, ["snapshot done"]);
+    new.teardown("session-1");
+    assert_eq!(new.settle(SETTLE).await, ["box gone session-1 box-session-1"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_repeated_teardown_stops_one_box_and_answers_box_gone_twice() {
+    let mut host = host("repeat-teardown", 1, Harness::Echo, Boot::Works);
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    host.settle(SETTLE).await;
+    host.snapshot("session-1");
+    assert_eq!(host.settle_until("snapshot done").await, ["snapshot done"]);
+    host.log();
+    host.teardown("session-1");
+    host.teardown("session-1");
+
+    assert_eq!(
+        host.settle(SETTLE).await,
+        ["box gone session-1 box-session-1", "box gone session-1 box-session-1"]
+    );
+    assert_eq!(host.log(), ["stop session-1"]);
 }
 
 #[tokio::test(start_paused = true)]

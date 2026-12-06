@@ -267,6 +267,7 @@ pub struct SnapshotOrder {
     pub snapshot_seq: Sequence,
     pub upload_url: String,
     pub upload_expires_at: DateTime<FixedOffset>,
+    pub answered: bool,
 }
 
 pub struct TeardownOrder {
@@ -281,8 +282,8 @@ pub enum Command {
     Discard(TeardownOrder),
 }
 
-impl From<ChannelSnapshotRequest> for SnapshotOrder {
-    fn from(request: ChannelSnapshotRequest) -> Self {
+impl SnapshotOrder {
+    pub fn new(request: ChannelSnapshotRequest, answered: bool) -> Self {
         Self {
             snapshot_id: request.snapshot_id,
             session_id: request.session_id,
@@ -290,6 +291,7 @@ impl From<ChannelSnapshotRequest> for SnapshotOrder {
             snapshot_seq: request.snapshot_seq,
             upload_url: request.upload_url.into(),
             upload_expires_at: request.upload_expires_at,
+            answered,
         }
     }
 }
@@ -339,6 +341,7 @@ impl Command {
                 snapshot_seq: snapshot.snapshot_seq,
                 upload_url: snapshot.upload_url.into(),
                 upload_expires_at: snapshot.upload_expires_at,
+                answered: false,
             }),
             SupervisorHandoverCommand::Teardown(_) => Self::Teardown(order()),
             SupervisorHandoverCommand::Discard(_) => Self::Discard(order()),
@@ -3614,6 +3617,13 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             self.refuse_turn(&turn.turn_id, why);
             return Ok(());
         }
+        let command = match command {
+            Command::Snapshot(order) if order.answered || self.taken(&order.snapshot_id) => {
+                self.repeated(&order);
+                return Ok(());
+            }
+            command => command,
+        };
         let session = command.session();
         let slot = self.slots.entry(session.clone()).or_default();
         let command = match command {
@@ -3630,6 +3640,38 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             return self.record_queue(&session);
         }
         self.dispatch(session, command).await
+    }
+
+    fn taken(&self, snapshot_id: &EntityId) -> bool {
+        self.slots.values().any(|slot| {
+            slot.snapshots.contains(snapshot_id)
+                || slot
+                    .queue
+                    .iter()
+                    .any(|queued| matches!(queued, Command::Snapshot(queued) if queued.snapshot_id == *snapshot_id))
+        })
+    }
+
+    fn repeated(&mut self, order: &SnapshotOrder) {
+        let unassociated = order.answered && !self.taken(&order.snapshot_id);
+        let slot = self.slots.get_mut(order.session_id.as_str()).filter(|slot| {
+            unassociated
+                && slot.live.as_ref().is_some_and(|live| live.box_id == order.box_id)
+                && !matches!(slot.snapshot, Some(Awaited::Pending(_)))
+        });
+        let Some(slot) = slot else {
+            eprintln!(
+                "tumpel-supervisor: snapshot {} of session {} arrived again; this host already took it, so it dropped the repeat",
+                *order.snapshot_id, *order.session_id
+            );
+            return;
+        };
+        slot.snapshot = Some(Awaited::Pending(order.snapshot_id.clone()));
+        slot.snapshots.push(order.snapshot_id.clone());
+        eprintln!(
+            "tumpel-supervisor: snapshot {} of session {} arrived again after a restart while its answer waits for the control plane's ack; box {} waits on that ack to be marked clean",
+            *order.snapshot_id, *order.session_id, *order.box_id
+        );
     }
 
     async fn dispatch(&mut self, session: String, command: Command) -> Result<(), String> {
