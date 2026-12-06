@@ -66,6 +66,7 @@ const DISK_CHECK: Duration = Duration::from_secs(1);
 const RESTORE_BYTES_PER_SECOND: u64 = 32 * 1024 * 1024;
 const RESTORE_ENTRIES_PER_SECOND: u64 = 2_000;
 const OVERLAY_BYTES_PER_INODE: u64 = 16 * 1024;
+const STAGING_BLOCK: u64 = 4096;
 pub(crate) const RESTORE_RECORD_BYTES: u64 = 10 * 1024;
 pub type RestoreRecord = (u64, Instant);
 
@@ -1910,15 +1911,14 @@ impl<V: Vmm, S: Store> Runner<V, S> {
     }
 
     fn charge_snapshot(&self, hashed: &[(String, u64)], wanted: &BTreeSet<String>) -> Result<Charge, String> {
-        let bytes: u64 = hashed
+        let lengths = hashed
             .iter()
             .filter(|(digest, _)| wanted.contains(digest))
             .map(|(digest, length)| (digest, *length))
-            .collect::<BTreeMap<_, _>>()
-            .values()
-            .sum();
+            .collect::<BTreeMap<_, _>>();
+        let bytes: u64 = lengths.values().sum();
         let chunk_list = 16 + 76 * hashed.len() as u64;
-        let charge_mib = (2 * bytes + 4 * chunk_list).div_ceil(1024 * 1024);
+        let charge_mib = staging_bytes(lengths.into_values(), chunk_list).div_ceil(1024 * 1024);
         let disk = self.vmm.disk(&[]).map_err(|error| {
             format!(
                 "reading the host's free disk failed: {error}; check the disk under the supervisor's data directory"
@@ -2480,7 +2480,9 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             () = self.cancels.cancelled(&order.snapshot_id) => Ok(None),
             staged = self.stage_snapshot(drive, base, order, &scratch) => staged.map(Some),
         };
-        let removed = Arc::into_inner(scratch).map_or(Ok(()), |scratch| remove_dir(&scratch.dir).map_err(unreadable));
+        let removed = Arc::into_inner(scratch)
+            .map_or(Ok(()), Scratch::remove)
+            .map_err(unreadable);
         let stored = staged?;
         removed?;
         Ok(stored)
@@ -2694,10 +2696,26 @@ struct Scratch {
     charge: OnceLock<Charge>,
 }
 
+impl Scratch {
+    fn remove(mut self) -> Result<(), String> {
+        remove_dir(&std::mem::take(&mut self.dir))
+    }
+}
+
 impl Drop for Scratch {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
+        if !self.dir.as_os_str().is_empty() {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
     }
+}
+
+fn staging_bytes(wanted: impl IntoIterator<Item = u64>, chunk_list: u64) -> u64 {
+    let chunks: u64 = wanted
+        .into_iter()
+        .map(|length| 2 * (length.div_ceil(STAGING_BLOCK) + 1) * STAGING_BLOCK)
+        .sum();
+    chunks + 4 * (chunk_list.div_ceil(STAGING_BLOCK) + 1) * STAGING_BLOCK
 }
 
 fn unreadable(detail: String) -> (ChannelSnapshotFailureReason, String) {

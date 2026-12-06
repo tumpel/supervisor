@@ -1930,10 +1930,22 @@ async fn a_snapshot_of_10000_small_files_lists_about_one_chunk_a_mib_and_restore
         streamed > 50 * mib && listed * 10 * mib >= streamed * 8 && listed * 10 * mib <= streamed * 12,
         "{listed} chunks for {streamed} bytes"
     );
-    let packs: BTreeSet<&str> = chunks.iter().map(|place| place.pack.as_str()).collect();
-    assert!(packs
+    let written: BTreeMap<String, usize> = host
+        .store
+        .0
+        .lock()
+        .expect("store")
         .iter()
-        .all(|pack| host.store.get(&pack_url(pack)).expect("a pack").len() <= 16 * 1024 * 1024));
+        .filter_map(|(url, bytes)| {
+            url.strip_prefix(&pack_url(""))
+                .map(|pack| (pack.to_string(), bytes.len()))
+        })
+        .collect();
+    assert!(written.values().all(|size| *size <= 16 * 1024 * 1024), "{written:?}");
+    assert!(
+        first_root.iter().all(|place| written.contains_key(&place.pack)),
+        "{first_root:?}"
+    );
     *host.vmm.ext4.lock().expect("ext4") = None;
     drive(&host).clear();
 
@@ -4121,6 +4133,14 @@ fn a_snapshot_larger_than_the_box_disk_names_both_sizes_and_the_persona_setting(
     );
 }
 
+#[test]
+fn a_snapshot_of_small_chunks_reserves_whole_blocks_for_its_cache_files_and_packs() {
+    let cache_files = 1_000 * 4096;
+    let packs = (1_000u64 * 2048).div_ceil(4096) * 4096;
+    let charged = super::staging_bytes(std::iter::repeat_n(2048, 1_000), 16 + 76 * 1_000);
+    assert!(charged >= cache_files + packs, "{charged}");
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_turn_on_a_host_disk_under_its_headroom_fails_box_disk_full_naming_the_host_disk() {
     let mut host = host("disk-full", 3, Harness::Echo, Boot::Works);
@@ -4211,7 +4231,16 @@ async fn a_snapshot_cancelled_while_opening_the_upper_holds_its_disk_charge_unti
 
     release.send(()).expect("the worker waits");
     let scratch = host.vmm.staging.join("session-1/snapshot-00000001");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while scratch.exists() {
+        if tokio::time::Instant::now() >= deadline {
+            let left: Vec<_> = std::fs::read_dir(&scratch)
+                .expect("the scratch directory lists")
+                .flatten()
+                .map(|entry| entry.file_name())
+                .collect();
+            panic!("{} is still there after 5 s, holding {left:?}", scratch.display());
+        }
         host.settle(SETTLE).await;
     }
     host.snapshot("session-2");
