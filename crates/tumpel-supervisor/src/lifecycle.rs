@@ -20,19 +20,19 @@ use tumpel_api::types::{
     ChannelHostMessage, ChannelPack, ChannelPersonaFileDownload, ChannelRestoreChunks, ChannelRestoreChunksType,
     ChannelRestoreDownloads, ChannelSnapshotChunkCheck, ChannelSnapshotChunkCheckType, ChannelSnapshotDone,
     ChannelSnapshotDoneType, ChannelSnapshotDownload, ChannelSnapshotFailed, ChannelSnapshotFailedType,
-    ChannelSnapshotFailureReason, ChannelSnapshotPacks, ChannelSnapshotPacksType, ChannelSnapshotRequest,
-    ChannelTurnClaim, ChannelTurnClaimType, ChannelTurnComplete, ChannelTurnCompleteType, ChannelTurnCompleteWarning,
-    ChannelTurnFailed, ChannelTurnFailedType, ChannelTurnImageFetching, ChannelTurnImageFetchingType, ChannelTurnLines,
-    ChannelTurnLinesType, ChannelTurnRepositoryCloneFailed, ChannelTurnRepositoryCloneFailedType,
-    ChannelTurnRepositoryReady, ChannelTurnRepositoryReadyType, CredentialText, DisplayName, EmailAddress, EntityId,
-    GuestHarnessProtocol, GuestHello, GuestInput, GuestMessage, GuestPersonaFile, GuestProtocol, GuestTurnCancel,
-    GuestTurnCancelType, GuestTurnLine, GuestTurnStart, GuestTurnStartPrebuildCommitSha, GuestTurnStartType, ModelName,
-    Prompt, RepositoryCloneFailureCause, RepositoryUrl, Sequence, Sha256Digest, SupervisorHandover,
-    SupervisorHandoverBox, SupervisorHandoverBoxState, SupervisorHandoverCommand, SupervisorHandoverDiscard,
-    SupervisorHandoverDiscardKind, SupervisorHandoverMachine, SupervisorHandoverSnapshot,
-    SupervisorHandoverSnapshotKind, SupervisorHandoverTeardown, SupervisorHandoverTeardownKind, SupervisorHandoverTurn,
-    SupervisorHandoverTurnError, SupervisorHandoverTurnKind, SupervisorHandoverWarm, SupervisorHandoverWarmKind,
-    TurnFailureReason,
+    ChannelSnapshotFailureReason, ChannelSnapshotIndexAsk, ChannelSnapshotIndexAskType, ChannelSnapshotPacks,
+    ChannelSnapshotPacksType, ChannelSnapshotRequest, ChannelTurnClaim, ChannelTurnClaimType, ChannelTurnComplete,
+    ChannelTurnCompleteType, ChannelTurnCompleteWarning, ChannelTurnFailed, ChannelTurnFailedType,
+    ChannelTurnImageFetching, ChannelTurnImageFetchingType, ChannelTurnLines, ChannelTurnLinesType,
+    ChannelTurnRepositoryCloneFailed, ChannelTurnRepositoryCloneFailedType, ChannelTurnRepositoryReady,
+    ChannelTurnRepositoryReadyType, CredentialText, DisplayName, EmailAddress, EntityId, GuestHarnessProtocol,
+    GuestHello, GuestInput, GuestMessage, GuestPersonaFile, GuestProtocol, GuestTurnCancel, GuestTurnCancelType,
+    GuestTurnLine, GuestTurnStart, GuestTurnStartPrebuildCommitSha, GuestTurnStartType, ModelName, Prompt,
+    RepositoryCloneFailureCause, RepositoryUrl, Sequence, Sha256Digest, SupervisorHandover, SupervisorHandoverBox,
+    SupervisorHandoverBoxState, SupervisorHandoverCommand, SupervisorHandoverDiscard, SupervisorHandoverDiscardKind,
+    SupervisorHandoverMachine, SupervisorHandoverSnapshot, SupervisorHandoverSnapshotKind, SupervisorHandoverTeardown,
+    SupervisorHandoverTeardownKind, SupervisorHandoverTurn, SupervisorHandoverTurnError, SupervisorHandoverTurnKind,
+    SupervisorHandoverWarm, SupervisorHandoverWarmKind, TurnFailureReason,
 };
 use tumpel_channel::{Ask, Key};
 
@@ -46,8 +46,8 @@ use crate::layers::LayerCache;
 use crate::pool::{mib, restore_charge_mib, Charge, Disk, Held, PoolExhausted, Size, Tally, Tap, TapPool};
 use crate::snapshot::{
     assemble, cut, decode_layout, decode_root, draft_digests, fetches, fresh, lacking, pack_parts, restore_parts,
-    stage, unpack, write_restore, write_stream, Base, Births, ChunkCache, Cut, Fetch, Kind, Layout, Manifest, PackFile,
-    Place, Places, Span,
+    stage, unpack, write_restore, write_stream, Base, Births, ChunkCache, Cut, Fetch, IndexFile, Kind, Layout,
+    Manifest, PackFile, Place, Places, Span,
 };
 use crate::store::{counted, transfer, GaveUp, Store, TransferError, Unrenewable};
 use crate::telemetry::{self, Phase};
@@ -2484,33 +2484,9 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         order: &SnapshotOrder,
         dir: &Path,
     ) -> Result<(i64, i32, Base), (ChannelSnapshotFailureReason, String)> {
-        let unreadable = |detail: String| (ChannelSnapshotFailureReason::UpperDirectoryUnreadable, detail);
-        let expired = |detail: String| {
-            (
-                ChannelSnapshotFailureReason::UploadExpired,
-                format!(
-                    "the upload URLs of snapshot {} expired at {} before it was stored: {detail}; raise snapshotDeadlineSeconds on the control plane or check the host's bandwidth",
-                    *order.snapshot_id,
-                    order.upload_expires_at.to_rfc3339()
-                ),
-            )
-        };
-        let rejected = |detail: String| {
-            (
-                ChannelSnapshotFailureReason::UploadRejected,
-                format!(
-                    "object storage refused snapshot {}: {detail}; check the control plane's storage signing",
-                    *order.snapshot_id
-                ),
-            )
-        };
-        let not_stored = |gave: GaveUp| match gave.error {
-            TransferError::Unreadable(_) => unreadable(gave.to_string()),
-            _ => rejected(gave.to_string()),
-        };
         let deadline = instant_at(order.upload_expires_at);
         if deadline <= Instant::now() {
-            return Err(expired("the request reached the box too late".to_string()));
+            return Err(upload_expired(order, "the request reached the box too late"));
         }
         let known = base.places();
         let cache = Arc::new(ChunkCache::new(dir.join(CHUNKS)));
@@ -2518,19 +2494,22 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             .cut_files(drive, Arc::clone(base), Arc::clone(&cache), order)
             .await?;
         let new = fresh(draft_digests(&cut.draft), &known);
-        let held = self.held(&order.snapshot_id, &new, deadline).await.map_err(expired)?;
+        let held = self
+            .held(&order.snapshot_id, &new, deadline)
+            .await
+            .map_err(|detail| upload_expired(order, &detail))?;
         let staging = dir.to_path_buf();
         let packing = tokio::task::spawn_blocking(move || stage(cut, known, held, &new, &cache, &staging));
         let staged = match timeout_at(deadline, packing).await {
             Ok(Ok(Ok(staged))) => staged,
             Ok(Ok(Err(error))) => return Err(unreadable(format!("packing the snapshot's chunks failed: {error}"))),
             Ok(Err(error)) => return Err(unreadable(format!("packing the snapshot's chunks stopped: {error}"))),
-            Err(_) => return Err(expired("its chunks were still being packed".to_string())),
+            Err(_) => return Err(upload_expired(order, "its chunks were still being packed")),
         };
         let urls = self
             .pack_uploads(&order.snapshot_id, &staged.packs, &staged.reused, deadline)
             .await
-            .map_err(expired)?;
+            .map_err(|detail| upload_expired(order, &detail))?;
         let uploads: Vec<(&String, &PackFile)> = staged
             .packs
             .iter()
@@ -2551,26 +2530,16 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         .await;
         match sent {
             Ok(Ok(())) => {}
-            Ok(Err(gave)) => return Err(not_stored(gave)),
-            Err(_) => return Err(expired(format!("{} packs were still uploading", uploads.len()))),
+            Ok(Err(gave)) => return Err(not_stored(order, &gave)),
+            Err(_) => {
+                return Err(upload_expired(
+                    order,
+                    &format!("{} packs were still uploading", uploads.len()),
+                ))
+            }
         }
-        let root_bytes = std::fs::metadata(&staged.root)
-            .map_err(|error| unreadable(format!("sizing {}: {error}", staged.root.display())))?
-            .len();
-        let upload = transfer::<GaveUp, _, Unrenewable>(
-            order.upload_url.clone(),
-            |url| {
-                let root = &staged.root;
-                async move { self.store.upload(&url, root).await }
-            },
-            None,
-        );
-        match timeout_at(deadline, upload).await {
-            Ok(Ok(_)) => {}
-            Ok(Err(gave)) => return Err(not_stored(gave)),
-            Err(_) => return Err(expired("the root was still uploading".to_string())),
-        }
-        let uploaded = uploads.iter().map(|(_, pack)| pack.size).sum::<u64>() + root_bytes;
+        let finished = self.finish_snapshot(order, &staged.root, None, deadline).await?;
+        let uploaded = uploads.iter().map(|(_, pack)| pack.size).sum::<u64>() + finished;
         let uploaded = i64::try_from(uploaded).map_err(|_| {
             unreadable(format!(
                 "snapshot {} uploaded {uploaded} bytes, more than an int64 counts",
@@ -2578,6 +2547,54 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             ))
         })?;
         Ok((uploaded, staged.chunk_count, staged.base))
+    }
+
+    async fn finish_snapshot(
+        &self,
+        order: &SnapshotOrder,
+        root: &Path,
+        index: Option<&IndexFile>,
+        deadline: Instant,
+    ) -> Result<u64, (ChannelSnapshotFailureReason, String)> {
+        let root_bytes = std::fs::metadata(root)
+            .map_err(|error| unreadable(format!("sizing {}: {error}", root.display())))?
+            .len();
+        let upload = transfer::<GaveUp, _, Unrenewable>(
+            order.upload_url.clone(),
+            |url| async move { self.store.upload(&url, root).await },
+            None,
+        );
+        match timeout_at(deadline, upload).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(gave)) => return Err(not_stored(order, &gave)),
+            Err(_) => return Err(upload_expired(order, "the root was still uploading")),
+        }
+        let Some(index) = index else {
+            return Ok(root_bytes);
+        };
+        let key = Key::index(&order.snapshot_id);
+        let message = ChannelSnapshotIndexAsk {
+            digest: sha256_digest(&index.digest).map_err(unreadable)?,
+            size_bytes: i64::try_from(index.size).map_err(|_| {
+                unreadable(format!(
+                    "the index of snapshot {} is larger than an int64 counts",
+                    *order.snapshot_id
+                ))
+            })?,
+            snapshot_id: order.snapshot_id.clone(),
+            type_: ChannelSnapshotIndexAskType::SnapshotIndexAsk,
+        };
+        let url = match self.ask(key.clone(), message, deadline).await {
+            Ok(Answer::IndexUpload(answer)) => String::from(answer.url),
+            Ok(Answer::Refused(..)) => return Ok(root_bytes),
+            Ok(_) => return Err(upload_expired(order, &unexpected(&key))),
+            Err(detail) => return Err(upload_expired(order, &detail)),
+        };
+        match timeout_at(deadline, self.store.upload_checked(&url, &index.path, &index.digest)).await {
+            Ok(Ok(())) => Ok(root_bytes + index.size),
+            Ok(Err(error)) => Err(not_stored(order, &GaveUp { error, attempts: 1 })),
+            Err(_) => Err(upload_expired(order, "the index was still uploading")),
+        }
     }
 }
 
@@ -2598,6 +2615,34 @@ fn pack_urls(answer: ChannelRestoreDownloads) -> BTreeMap<String, String> {
 
 fn url_of(urls: &BTreeMap<String, String>, pack: &str) -> Result<String, String> {
     urls.get(pack).cloned().ok_or_else(|| format!("pack {pack} has no URL"))
+}
+
+fn unreadable(detail: String) -> (ChannelSnapshotFailureReason, String) {
+    (ChannelSnapshotFailureReason::UpperDirectoryUnreadable, detail)
+}
+
+fn upload_expired(order: &SnapshotOrder, detail: &str) -> (ChannelSnapshotFailureReason, String) {
+    (
+        ChannelSnapshotFailureReason::UploadExpired,
+        format!(
+            "the upload URLs of snapshot {} expired at {} before it was stored: {detail}; raise snapshotDeadlineSeconds on the control plane or check the host's bandwidth",
+            *order.snapshot_id,
+            order.upload_expires_at.to_rfc3339()
+        ),
+    )
+}
+
+fn not_stored(order: &SnapshotOrder, gave: &GaveUp) -> (ChannelSnapshotFailureReason, String) {
+    match gave.error {
+        TransferError::Unreadable(_) => unreadable(gave.to_string()),
+        _ => (
+            ChannelSnapshotFailureReason::UploadRejected,
+            format!(
+                "object storage refused snapshot {}: {gave}; check the control plane's storage signing",
+                *order.snapshot_id
+            ),
+        ),
+    }
 }
 
 fn sha256_digest(digest: &str) -> Result<Sha256Digest, String> {

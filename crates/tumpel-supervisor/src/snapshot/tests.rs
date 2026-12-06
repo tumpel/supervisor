@@ -571,3 +571,61 @@ fn a_restore_stream_is_written_byte_for_byte_and_counts_an_entry_with_a_pax_reco
     );
     assert_eq!(written, stream);
 }
+
+#[test]
+fn a_staged_streams_idx_holds_its_chunks_sorted_by_digest_and_resolves_them_to_their_placements() {
+    let host = host("stream-index");
+    let mut digests: Vec<String> = (0..40u64)
+        .map(|seed| host.cache.put(&noise(1_000, seed + 1)).expect("cached"))
+        .collect();
+    digests.push(digests[3].clone());
+    let held: Places = digests[..15]
+        .iter()
+        .enumerate()
+        .map(|(at, digest)| {
+            let place = super::Place {
+                digest: digest.clone(),
+                pack: "b".repeat(64),
+                offset: at as u64 * 1_000,
+                length: 1_000,
+            };
+            (digest.clone(), place)
+        })
+        .collect();
+
+    let staged = stage_stream(&digests, Places::new(), held, &host.cache, &host.packs).expect("stage");
+
+    let index = std::fs::read(&staged.index.path).expect("the index");
+    assert_eq!(staged.index.digest, sha256(&index));
+    assert_eq!(staged.index.size, index.len() as u64);
+    let word = |at: usize| u32::from_le_bytes(index[at..at + 4].try_into().expect("a u32")) as usize;
+    assert_eq!(&index[..4], b"TPIX");
+    assert_eq!(word(4), 1);
+    let (packs, entries) = (word(8), word(12));
+    assert_eq!((packs, entries), (2, 41));
+    assert_eq!(index.len(), 16 + 32 * packs + 44 * entries);
+    let pack_table: Vec<String> = index[16..16 + 32 * packs].chunks(32).map(super::hex).collect();
+    assert!(pack_table.windows(2).all(|pair| pair[0] < pair[1]));
+    let records = &index[16 + 32 * packs..];
+    let keys: Vec<&[u8]> = records.chunks(44).map(|record| &record[..32]).collect();
+    assert!(keys.windows(2).all(|pair| pair[0] <= pair[1]));
+    for digest in [0, 3, 7, 14, 15, 21, 28, 33, 38, 39].map(|at| &digests[at]) {
+        let at = keys
+            .binary_search(&super::unhex(digest).expect("hex").as_slice())
+            .expect("the index names the chunk");
+        let record = &records[at * 44..at * 44 + 44];
+        let field = |from: usize| u32::from_le_bytes(record[from..from + 4].try_into().expect("a u32"));
+        let found = super::Place {
+            digest: digest.clone(),
+            pack: pack_table[field(32) as usize].clone(),
+            offset: u64::from(field(36)),
+            length: field(40),
+        };
+        let placed = staged
+            .chunks
+            .iter()
+            .find(|place| &place.digest == digest)
+            .expect("a placement");
+        assert_eq!(&found, placed);
+    }
+}

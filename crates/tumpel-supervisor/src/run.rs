@@ -20,10 +20,10 @@ use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::Message;
 use tumpel_api::types::{
     BoxDiskLimit, BoxMemoryLimit, ChannelBoxDiscard, ChannelBoxTeardown, ChannelClaudeSetupBoxOffer, ChannelCloseCode,
-    ChannelControlMessage, ChannelHostMessage, ChannelSnapshotIndexUpload, ChannelSnapshotRequest,
-    ChannelSupervisorUpdateStepReleaseVersion, ChannelTurnOffer, ClaudeSetupHarness, EntityId, HostReportedHealth,
-    Sha256Digest, SupervisorChannelState, SupervisorConfig, SupervisorFailure, SupervisorHandover,
-    SupervisorHandoverBoxState, SupervisorHostKey, SupervisorRuntime, TurnFailureReason,
+    ChannelControlMessage, ChannelHostMessage, ChannelSnapshotRequest, ChannelSupervisorUpdateStepReleaseVersion,
+    ChannelTurnOffer, ClaudeSetupHarness, EntityId, HostReportedHealth, Sha256Digest, SupervisorChannelState,
+    SupervisorConfig, SupervisorFailure, SupervisorHandover, SupervisorHandoverBoxState, SupervisorHostKey,
+    SupervisorRuntime, TurnFailureReason,
 };
 use tumpel_channel::{
     Backoff, ChannelError, Event, HeldIds, HostChannel, Phase, Port, RateBackoff, RateLimit, Signer, Store,
@@ -1124,13 +1124,7 @@ fn box_command(message: ChannelControlMessage) -> Result<Option<BoxCommand>, Str
         }
         ChannelControlMessage::SnapshotNotStored(not_stored) => BoxCommand::SnapshotNotStored(not_stored.snapshot_id),
         ChannelControlMessage::SnapshotChunkCheckHeld(held) => BoxCommand::Answer(Answer::ChunkCheckHeld(held)),
-        ChannelControlMessage::SnapshotIndexUpload(ChannelSnapshotIndexUpload { snapshot_id, .. }) => {
-            eprintln!(
-                "tumpel-supervisor: an answer for snapshot {} that this host never asks for arrived; dropped it",
-                *snapshot_id
-            );
-            return Ok(None);
-        }
+        ChannelControlMessage::SnapshotIndexUpload(upload) => BoxCommand::Answer(Answer::IndexUpload(upload)),
         ChannelControlMessage::SnapshotPackUploads(uploads) => BoxCommand::Answer(Answer::PackUploads(uploads)),
         ChannelControlMessage::RestoreDownloads(downloads) => BoxCommand::Answer(Answer::Downloads(downloads)),
         ChannelControlMessage::TurnWithdrawn(withdrawn) => BoxCommand::Answer(Answer::Withdrawn(withdrawn)),
@@ -1503,6 +1497,84 @@ mod tests {
             .find(|point| point.metric.as_str() == "turn.end")
             .expect("supervisor turn metric");
         assert!(!end.dimensions.contains_key("secretSetId"));
+    }
+
+    #[tokio::test]
+    async fn a_refused_index_ask_returns_to_its_snapshot_and_fails_nothing() {
+        let mut host = host("index-refused");
+        let (out, mut from_box) = unbounded_channel();
+        let (commands, mut boxes) = unbounded_channel();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("listener");
+        let url = format!("ws://{}", listener.local_addr().expect("address"));
+        let control_plane = async {
+            let mut socket = greeted(&listener).await;
+            socket
+                .send(Message::text(
+                    json!({"type": "Welcome", "hostId": "host-1", "protocolVersion": ChannelProtocol::VERSION})
+                        .to_string(),
+                ))
+                .await
+                .expect("welcome");
+            out.send(
+                serde_json::from_value(json!({
+                    "type": "SnapshotIndexAsk", "snapshotId": "snapshot-1", "sizeBytes": 60, "digest": "a".repeat(64)
+                }))
+                .expect("an index ask"),
+            )
+            .expect("the channel reads the box's messages");
+            let seq = loop {
+                let message = socket.next().await.expect("the host stays connected").expect("a frame");
+                let wire: serde_json::Value =
+                    serde_json::from_str(message.to_text().expect("a text frame")).expect("a JSON frame");
+                if wire["message"]["type"] == "SnapshotIndexAsk" {
+                    break wire["seq"].clone();
+                }
+            };
+            socket
+                .send(Message::text(
+                    json!({"type": "FrameRefused", "seq": seq, "reason": "message.type: Invalid option"}).to_string(),
+                ))
+                .await
+                .expect("the refusal");
+            let refused = loop {
+                match boxes.recv().await.expect("the refusal reaches the box") {
+                    BoxCommand::Answer(Answer::Refused(key, _)) => break key,
+                    BoxCommand::Welcomed(_) => {}
+                    _ => panic!("only the refusal reaches the box"),
+                }
+            };
+            socket.close(None).await.expect("close");
+            while let Some(Ok(message)) = socket.next().await {
+                assert!(
+                    !message.to_text().is_ok_and(|text| text.contains("Failed")),
+                    "{message}"
+                );
+            }
+            refused
+        };
+        let mut limit = RateLimit::default();
+        let serving = Box::pin(session(
+            &mut host.channel,
+            &url,
+            Duration::from_secs(30),
+            &host.usage,
+            &commands,
+            &mut from_box,
+            &host.updates,
+            &mut limit,
+        ));
+        let (_, refused) =
+            tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(serving, control_plane) })
+                .await
+                .expect("the refusal is answered");
+        assert_eq!(
+            refused,
+            tumpel_channel::Key::index(&"snapshot-1".try_into().expect("snapshot id"))
+        );
+        let saved = std::fs::read_to_string(host.dir.join(CHANNEL_FILE)).expect("channel.json");
+        assert!(!saved.contains("SnapshotIndexAsk"), "{saved}");
+        assert!(!saved.contains("Failed"), "{saved}");
+        assert!(boxes.try_recv().is_err());
     }
 
     #[tokio::test]
