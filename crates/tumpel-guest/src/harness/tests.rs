@@ -468,9 +468,9 @@ fn a_cancel_kills_a_persistent_harness_and_every_process_it_started() {
         );
         std::thread::sleep(Duration::from_millis(20));
     }
-    let status = harness.child.try_wait().expect("the harness is reaped");
+    let status = harness.child.wait().expect("the harness is reaped");
     assert_eq!(
-        status.and_then(|status| std::os::unix::process::ExitStatusExt::signal(&status)),
+        std::os::unix::process::ExitStatusExt::signal(&status),
         Some(libc::SIGKILL)
     );
 }
