@@ -45,9 +45,8 @@ use crate::images;
 use crate::layers::LayerCache;
 use crate::pool::{mib, restore_charge_mib, Charge, Disk, Held, PoolExhausted, Size, Tally, Tap, TapPool};
 use crate::snapshot::{
-    assemble, cut, decode_layout, decode_root, draft_digests, fetches, fresh, lacking, pack_parts, restore_parts,
-    stage, unpack, write_restore, write_stream, Base, Births, ChunkCache, Cut, Fetch, Kind, Layout, Manifest, PackFile,
-    Place, Places, Span,
+    assemble, cut_stream, decode_layout, decode_root, fetches, fresh, lacking, pack_parts, restore_parts, stage_stream,
+    unpack, write_restore, write_stream, Base, ChunkCache, Fetch, Kind, Layout, PackFile, Place, Places, Span,
 };
 use crate::store::{counted, transfer, GaveUp, Store, TransferError, Unrenewable};
 use crate::telemetry::{self, Phase};
@@ -951,7 +950,7 @@ fn rebuild_archive(
     cache: &ChunkCache,
     output: &Path,
     cancelled: &AtomicBool,
-) -> Result<(Manifest, u64, Option<Totals>), String> {
+) -> Result<(Vec<Place>, u64, Option<Totals>), String> {
     let out = std::fs::OpenOptions::new()
         .write(true)
         .open(output)
@@ -959,21 +958,21 @@ fn rebuild_archive(
     if cancelled.load(Ordering::Relaxed) {
         return Err(crate::snapshot::CANCELLED.to_string());
     }
-    let (manifest, extracted) = match layout {
+    let (chunks, extracted) = match layout {
         Layout::Files(manifest) => {
             write_restore(&manifest, cache, BufWriter::new(&out), cancelled)?;
-            (manifest, None)
+            (manifest.into_values().flat_map(|stored| stored.chunks).collect(), None)
         }
-        Layout::Stream(chunks) => (
-            Manifest::new(),
-            Some(write_stream(&chunks, cache, BufWriter::new(&out), cancelled)?),
-        ),
+        Layout::Stream(chunks) => {
+            let extracted = write_stream(&chunks, cache, BufWriter::new(&out), cancelled)?;
+            (chunks, Some(extracted))
+        }
     };
     let archived = out
         .metadata()
         .map_err(|error| format!("reading the size of {}: {error}", output.display()))?
         .len();
-    Ok((manifest, archived, extracted))
+    Ok((chunks, archived, extracted))
 }
 
 fn console_during_turn(tail: &str) -> String {
@@ -1917,18 +1916,14 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             remove_file(&target).map_err(unreadable)?;
         }
         match outcome {
-            Ok(Ok((manifest, archived, extracted))) => {
+            Ok(Ok((placed, archived, extracted))) => {
                 remove_dir(&chunks).map_err(unreadable)?;
                 let (_, entries) = extracted
                     .map_or(Ok((bytes, entries)), |parsed| fits(&named, parsed, overlay))
                     .map_err(unreadable)?;
                 Ok(Some((
                     target,
-                    Base {
-                        manifest,
-                        root,
-                        births: Births::new(),
-                    },
+                    Base { chunks: placed, root },
                     archived,
                     entries,
                     charge,
@@ -2385,19 +2380,18 @@ impl<V: Vmm, S: Store> Runner<V, S> {
     async fn cut_files(
         &self,
         drive: PathBuf,
-        base: Arc<Base>,
         cache: Arc<ChunkCache>,
         order: &SnapshotOrder,
-    ) -> Result<Cut, (ChannelSnapshotFailureReason, String)> {
+    ) -> Result<Vec<String>, (ChannelSnapshotFailureReason, String)> {
         let vmm = Arc::clone(&self.vmm);
         let shown = drive.display().to_string();
-        let cutting = tokio::task::spawn_blocking(move || -> Result<Cut, String> {
+        let cutting = tokio::task::spawn_blocking(move || -> Result<Vec<String>, String> {
             let upper = vmm.open_upper(&drive)?;
             cache.create()?;
-            cut(&upper, &base, &cache)
+            cut_stream(&upper, &cache)
         });
         match timeout_at(instant_at(order.upload_expires_at), cutting).await {
-            Ok(Ok(Ok(cut))) => Ok(cut),
+            Ok(Ok(Ok(digests))) => Ok(digests),
             Ok(Ok(Err(error))) => Err((
                 ChannelSnapshotFailureReason::UpperDirectoryUnreadable,
                 format!("reading the upper directory of the box's drive {shown} failed: {error}; the next turn's snapshot tries again"),
@@ -2454,13 +2448,11 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         }
         let known = base.places();
         let cache = Arc::new(ChunkCache::new(dir.join(CHUNKS)));
-        let cut = self
-            .cut_files(drive, Arc::clone(base), Arc::clone(&cache), order)
-            .await?;
-        let new = fresh(draft_digests(&cut.draft), &known);
+        let digests = self.cut_files(drive, Arc::clone(&cache), order).await?;
+        let new = fresh(&digests, &known);
         let held = self.held(&order.snapshot_id, &new, deadline).await.map_err(expired)?;
         let staging = dir.to_path_buf();
-        let packing = tokio::task::spawn_blocking(move || stage(cut, known, held, &new, &cache, &staging));
+        let packing = tokio::task::spawn_blocking(move || stage_stream(&digests, known, held, &cache, &staging));
         let staged = match timeout_at(deadline, packing).await {
             Ok(Ok(Ok(staged))) => staged,
             Ok(Ok(Err(error))) => return Err(unreadable(format!("packing the snapshot's chunks failed: {error}"))),

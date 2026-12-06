@@ -10,11 +10,7 @@ use ext4_view::{Ext4, FileType};
 use fastcdc::v2020::{Normalization, StreamCDC};
 use ring::digest::{Context, SHA256};
 use tar::{Builder, EntryType, Header};
-use tumpel_api::types::{
-    ChannelChunkPlacement, SnapshotDirectoryEntry, SnapshotDirectoryEntryKind, SnapshotEntry, SnapshotFileEntry,
-    SnapshotFileEntryKind, SnapshotManifest, SnapshotOpaqueDirectoryEntry, SnapshotOpaqueDirectoryEntryKind,
-    SnapshotRoot, SnapshotSymlinkEntry, SnapshotSymlinkEntryKind, SnapshotWhiteoutEntry, SnapshotWhiteoutEntryKind,
-};
+use tumpel_api::types::{ChannelChunkPlacement, SnapshotEntry, SnapshotManifest, SnapshotRoot};
 
 use cache::sha256;
 pub use cache::{hex, ChunkCache};
@@ -23,7 +19,6 @@ use opaque::open_drive;
 pub const MIN_CHUNK_BYTES: usize = 16 * 1024;
 pub const AVERAGE_CHUNK_BYTES: usize = 64 * 1024;
 pub const MAX_CHUNK_BYTES: usize = 256 * 1024;
-pub const PACK_BYTES: u64 = 8 * 1024 * 1024;
 
 const STREAM_MIN_CHUNK_BYTES: usize = 512 * 1024;
 const STREAM_AVERAGE_CHUNK_BYTES: usize = 1024 * 1024;
@@ -57,19 +52,7 @@ pub struct Entry {
     pub mtime_nanos: u32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Born {
-    pub seconds: i64,
-    pub nanos: u32,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Found {
-    pub entry: Entry,
-    pub born: Born,
-}
-
-pub type Scan = BTreeMap<Vec<u8>, Found>;
+pub type Scan = BTreeMap<Vec<u8>, Entry>;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Place {
@@ -89,32 +72,21 @@ pub struct Stored {
 
 pub type Manifest = BTreeMap<Vec<u8>, Stored>;
 
-pub type Births = BTreeMap<Vec<u8>, Born>;
-
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Base {
-    pub manifest: Manifest,
+    pub chunks: Vec<Place>,
     pub root: Vec<Place>,
-    pub births: Births,
 }
 
 impl Base {
     #[must_use]
     pub fn places(&self) -> Places {
-        self.manifest
-            .values()
-            .flat_map(|stored| stored.chunks.iter())
+        self.chunks
+            .iter()
             .chain(self.root.iter())
             .map(|place| (place.digest.clone(), place.clone()))
             .collect()
     }
-}
-
-pub type Draft = BTreeMap<Vec<u8>, (Entry, Vec<String>)>;
-
-pub struct Cut {
-    pub draft: Draft,
-    pub births: Births,
 }
 
 pub struct PackFile {
@@ -141,44 +113,6 @@ pub fn chunks<R: Read>(reader: R) -> impl Iterator<Item = Result<Vec<u8>, String
     })
 }
 
-fn store_file(path: &[u8], size: u64, content: &mut dyn Read, cache: &ChunkCache) -> Result<Vec<String>, String> {
-    let mut digests = Vec::new();
-    let mut read = 0u64;
-    for chunk in chunks(content) {
-        let chunk = chunk.map_err(|error| format!("reading {}: {error}", shown(path)))?;
-        read += chunk.len() as u64;
-        digests.push(cache.put(&chunk)?);
-    }
-    if read != size {
-        return Err(format!(
-            "read {read} bytes of {}, and its inode says {size}; the drive changed while the box was paused",
-            shown(path)
-        ));
-    }
-    Ok(digests)
-}
-
-fn reusable(found: &Found, path: &[u8], base: &Base) -> Option<Vec<String>> {
-    let stored = base.manifest.get(path)?;
-    let unchanged = stored.entry == found.entry && base.births.get(path) == Some(&found.born);
-    unchanged.then(|| stored.chunks.iter().map(|place| place.digest.clone()).collect())
-}
-
-pub fn cut(upper: &dyn Upper, base: &Base, cache: &ChunkCache) -> Result<Cut, String> {
-    let mut draft = Draft::new();
-    let mut births = Births::new();
-    for (path, found) in upper.scan()? {
-        let digests = match (&found.entry.kind, reusable(&found, &path, base)) {
-            (Kind::File { .. }, Some(digests)) => digests,
-            (Kind::File { size }, None) => store_file(&path, *size, &mut upper.open(&path)?, cache)?,
-            _ => Vec::new(),
-        };
-        births.insert(path.clone(), found.born);
-        draft.insert(path, (found.entry, digests));
-    }
-    Ok(Cut { draft, births })
-}
-
 pub fn fresh<'a>(digests: impl IntoIterator<Item = &'a String>, known: &Places) -> Vec<String> {
     let mut seen = BTreeSet::new();
     digests
@@ -186,10 +120,6 @@ pub fn fresh<'a>(digests: impl IntoIterator<Item = &'a String>, known: &Places) 
         .filter(|digest| !known.contains_key(*digest) && seen.insert((*digest).clone()))
         .cloned()
         .collect()
-}
-
-pub fn draft_digests(draft: &Draft) -> impl Iterator<Item = &String> {
-    draft.values().flat_map(|(_, digests)| digests.iter())
 }
 
 struct OpenPack {
@@ -279,24 +209,6 @@ pub fn pack(
     Ok(())
 }
 
-pub fn seal(draft: Draft, places: &Places) -> Result<Manifest, String> {
-    draft
-        .into_iter()
-        .map(|(path, (entry, digests))| {
-            let chunks = digests
-                .iter()
-                .map(|digest| {
-                    places
-                        .get(digest)
-                        .cloned()
-                        .ok_or_else(|| format!("chunk {digest} of {} lies in no pack", shown(&path)))
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok((path, Stored { entry, chunks }))
-        })
-        .collect()
-}
-
 pub fn cut_bytes(bytes: &[u8], cache: &ChunkCache) -> Result<Vec<String>, String> {
     chunks(Cursor::new(bytes))
         .map(|chunk| chunk.and_then(|chunk| cache.put(&chunk)))
@@ -314,28 +226,6 @@ pub fn assemble(places: &[Place], cache: &ChunkCache) -> Result<Vec<u8>, String>
             .map_err(|error| format!("reading {}: {error}", file.display()))?;
     }
     Ok(bytes)
-}
-
-pub struct Staged {
-    pub base: Base,
-    pub packs: Vec<PackFile>,
-    pub reused: Vec<String>,
-    pub chunk_count: i32,
-    pub root: PathBuf,
-}
-
-fn reused(manifest: &Manifest, root: &[Place], packs: &[PackFile]) -> Vec<String> {
-    let written: BTreeSet<&str> = packs.iter().map(|pack| pack.digest.as_str()).collect();
-    manifest
-        .values()
-        .flat_map(|stored| stored.chunks.iter())
-        .chain(root)
-        .map(|place| place.pack.as_str())
-        .filter(|pack| !written.contains(pack))
-        .collect::<BTreeSet<&str>>()
-        .into_iter()
-        .map(str::to_string)
-        .collect()
 }
 
 pub fn pack_parts<'a, P, R>(placed: &'a [P], reused: &'a [R], per_part: usize) -> Vec<(&'a [P], &'a [R])> {
@@ -404,10 +294,6 @@ fn write_root(
     Ok((root, root_file))
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "snapshots switch to the stream once every host restores it")
-)]
 pub fn cut_stream(upper: &dyn Upper, cache: &ChunkCache) -> Result<Vec<String>, String> {
     let scan = upper.scan()?;
     let (reader, writer) =
@@ -431,7 +317,7 @@ pub fn cut_stream(upper: &dyn Upper, cache: &ChunkCache) -> Result<Vec<String>, 
             })
             .map_err(|error| format!("starting a thread to cut the snapshot stream: {error}"))?;
         let written = write_archive(
-            scan.iter().map(|(path, found)| (path.as_slice(), &found.entry, ())),
+            scan.iter().map(|(path, entry)| (path.as_slice(), entry, ())),
             |path, _, ()| upper.open(path),
             writer,
             &AtomicBool::new(false),
@@ -477,30 +363,38 @@ fn encode_chunk_list(chunks: &[Place]) -> Result<Vec<u8>, String> {
     Ok(list)
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "snapshots switch to the stream once every host restores it")
-)]
-pub struct StagedStream {
-    pub chunks: Vec<Place>,
-    pub root_places: Vec<Place>,
+pub struct Staged {
+    pub base: Base,
     pub packs: Vec<PackFile>,
+    pub reused: Vec<String>,
+    pub chunk_count: i32,
     pub root: PathBuf,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "snapshots switch to the stream once every host restores it")
-)]
+fn reused(base: &Base, packs: &[PackFile]) -> Vec<String> {
+    let written: BTreeSet<&str> = packs.iter().map(|pack| pack.digest.as_str()).collect();
+    base.chunks
+        .iter()
+        .chain(&base.root)
+        .map(|place| place.pack.as_str())
+        .filter(|pack| !written.contains(pack))
+        .collect::<BTreeSet<&str>>()
+        .into_iter()
+        .map(str::to_string)
+        .collect()
+}
+
 pub fn stage_stream(
     digests: &[String],
     known: Places,
     held: Places,
     cache: &ChunkCache,
     dir: &Path,
-) -> Result<StagedStream, String> {
+) -> Result<Staged, String> {
     let (mut places, mut packs) = pack_missing(digests, known, held, cache, dir, STREAM_PACK_BYTES)?;
     let chunks = placements(digests, &places, "stream")?;
+    let chunk_count = i32::try_from(chunks.len())
+        .map_err(|_| format!("the snapshot places {} chunks, more than an int32 counts", chunks.len()))?;
     let (root_places, root) = write_root(
         &encode_chunk_list(&chunks)?,
         &mut places,
@@ -509,38 +403,16 @@ pub fn stage_stream(
         &mut packs,
         STREAM_PACK_BYTES,
     )?;
-    Ok(StagedStream {
+    let base = Base {
         chunks,
-        root_places,
+        root: root_places,
+    };
+    Ok(Staged {
+        reused: reused(&base, &packs),
+        chunk_count,
+        base,
         packs,
         root,
-    })
-}
-
-pub fn stage(
-    cut: Cut,
-    known: Places,
-    held: Places,
-    new: &[String],
-    cache: &ChunkCache,
-    dir: &Path,
-) -> Result<Staged, String> {
-    let (mut places, mut packs) = pack_missing(new, known, held, cache, dir, PACK_BYTES)?;
-    let manifest = seal(cut.draft, &places)?;
-    let placements: usize = manifest.values().map(|stored| stored.chunks.len()).sum();
-    let chunk_count = i32::try_from(placements)
-        .map_err(|_| format!("the snapshot places {placements} chunks, more than an int32 counts"))?;
-    let (root, root_file) = write_root(&encode(&manifest)?, &mut places, cache, dir, &mut packs, PACK_BYTES)?;
-    Ok(Staged {
-        reused: reused(&manifest, &root, &packs),
-        chunk_count,
-        base: Base {
-            manifest,
-            root,
-            births: cut.births,
-        },
-        packs,
-        root: root_file,
     })
 }
 
@@ -677,21 +549,8 @@ pub fn unpack(fetch: &Fetch, bytes: &[u8], cache: &ChunkCache) -> Result<(), Str
     Ok(())
 }
 
-fn text(what: &str, bytes: &[u8]) -> Result<String, String> {
-    String::from_utf8(bytes.to_vec()).map_err(|_| {
-        format!(
-            "the box's upper directory holds the {what} {}, which is not UTF-8; a snapshot stores UTF-8 names, so rename it in the box",
-            shown(bytes)
-        )
-    })
-}
-
 fn number<T: TryFrom<U>, U: Copy + std::fmt::Display>(path: &[u8], what: &str, value: U) -> Result<T, String> {
     T::try_from(value).map_err(|_| format!("{} has the {what} {value}, which a snapshot cannot hold", shown(path)))
-}
-
-fn wire(what: &str, path: &[u8], error: impl std::fmt::Display) -> String {
-    format!("{} does not fit SnapshotManifest's {what}: {error}", shown(path))
 }
 
 impl Place {
@@ -728,85 +587,6 @@ impl Place {
             length: placement.length.get(),
         })
     }
-}
-
-fn encode_entry(path: &[u8], stored: &Stored) -> Result<SnapshotEntry, String> {
-    let entry = &stored.entry;
-    let name = text("path", path)?;
-    let mode: i32 = number(path, "mode", entry.mode)?;
-    let uid: i64 = number(path, "uid", entry.uid)?;
-    let gid: i64 = number(path, "gid", entry.gid)?;
-    let mtime_seconds: i64 = number(path, "modification time", entry.mtime)?;
-    let mtime_nanos: i32 = number(path, "modification nanoseconds", entry.mtime_nanos)?;
-    Ok(match &entry.kind {
-        Kind::File { size } => SnapshotFileEntry {
-            chunks: stored
-                .chunks
-                .iter()
-                .map(|place| place.to_wire().map_err(|error| wire("chunk placement", path, error)))
-                .collect::<Result<_, _>>()?,
-            gid,
-            kind: SnapshotFileEntryKind::File,
-            mode,
-            mtime_nanos,
-            mtime_seconds,
-            path: name.try_into().map_err(|error| wire("path", path, error))?,
-            size_bytes: number(path, "size", *size)?,
-            uid,
-        }
-        .into(),
-        Kind::Dir => SnapshotDirectoryEntry {
-            gid,
-            kind: SnapshotDirectoryEntryKind::Directory,
-            mode,
-            mtime_nanos,
-            mtime_seconds,
-            path: name.try_into().map_err(|error| wire("path", path, error))?,
-            uid,
-        }
-        .into(),
-        Kind::OpaqueDir => SnapshotOpaqueDirectoryEntry {
-            gid,
-            kind: SnapshotOpaqueDirectoryEntryKind::OpaqueDirectory,
-            mode,
-            mtime_nanos,
-            mtime_seconds,
-            path: name.try_into().map_err(|error| wire("path", path, error))?,
-            uid,
-        }
-        .into(),
-        Kind::Symlink { target } => SnapshotSymlinkEntry {
-            gid,
-            kind: SnapshotSymlinkEntryKind::Symlink,
-            mode,
-            mtime_nanos,
-            mtime_seconds,
-            path: name.try_into().map_err(|error| wire("path", path, error))?,
-            target: text("link target", target)?
-                .try_into()
-                .map_err(|error| wire("link target", path, error))?,
-            uid,
-        }
-        .into(),
-        Kind::Whiteout => SnapshotWhiteoutEntry {
-            gid,
-            kind: SnapshotWhiteoutEntryKind::Whiteout,
-            mode,
-            mtime_nanos,
-            mtime_seconds,
-            path: name.try_into().map_err(|error| wire("path", path, error))?,
-            uid,
-        }
-        .into(),
-    })
-}
-
-pub fn encode(manifest: &Manifest) -> Result<Vec<u8>, String> {
-    let entries = manifest
-        .iter()
-        .map(|(path, stored)| encode_entry(path, stored))
-        .collect::<Result<Vec<_>, _>>()?;
-    serde_json::to_vec(&SnapshotManifest { entries }).map_err(|error| format!("writing the manifest as JSON: {error}"))
 }
 
 struct Common<'a> {
@@ -1269,28 +1049,15 @@ impl Ext4Upper {
                 _ => continue,
             };
             let is_dir = matches!(kind, Kind::Dir | Kind::OpaqueDir);
-            let created = metadata.created().ok_or_else(|| {
-                format!(
-                    "{} carries no birth time; rebuild the guest image so its drive is formatted with 256-byte inodes",
-                    shown(&path)
-                )
-            })?;
-            let born = Born {
-                seconds: created.seconds(),
-                nanos: created.nanoseconds(),
-            };
             scan.insert(
                 path.clone(),
-                Found {
-                    entry: Entry {
-                        kind,
-                        mode: u32::from(metadata.mode()),
-                        uid: u64::from(metadata.uid()),
-                        gid: u64::from(metadata.gid()),
-                        mtime: u64::try_from(metadata.modified().seconds()).unwrap_or(0),
-                        mtime_nanos: metadata.modified().nanoseconds(),
-                    },
-                    born,
+                Entry {
+                    kind,
+                    mode: u32::from(metadata.mode()),
+                    uid: u64::from(metadata.uid()),
+                    gid: u64::from(metadata.gid()),
+                    mtime: u64::try_from(metadata.modified().seconds()).unwrap_or(0),
+                    mtime_nanos: metadata.modified().nanoseconds(),
                 },
             );
             if is_dir {

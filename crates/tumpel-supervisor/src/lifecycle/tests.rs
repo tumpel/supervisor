@@ -30,7 +30,7 @@ use crate::boot::BootOrder;
 use crate::exchange::{Answer, Answers, Cancels};
 use crate::images::ImageOrder;
 use crate::pool::{Disk, Held, Size, Tally, Tap, TapPool};
-use crate::snapshot::{decode, decode_root, Born, Entry, Found, Kind, Layout, Scan, Stored, Upper};
+use crate::snapshot::{decode_layout, decode_root, Entry, Kind, Layout, Scan, Stored, Upper};
 use crate::store::{HttpStore, Store, TransferError};
 use crate::test_http::{backed_off, Fault, ObjectServer, Seen, BUCKET};
 
@@ -61,7 +61,7 @@ pub(crate) enum Boot {
     FailsBind,
 }
 
-type Files = BTreeMap<Vec<u8>, (Found, Vec<u8>)>;
+type Files = BTreeMap<Vec<u8>, (Entry, Vec<u8>)>;
 
 #[derive(Clone)]
 struct Tree(Files);
@@ -157,18 +157,15 @@ impl MemoryGuest {
         }
         if matches!(self.harness, Harness::Echo | Harness::SlowClone) {
             let file = format!("root/{}", *start.turn_id).into_bytes();
-            let found = Found {
-                entry: Entry {
-                    kind: Kind::File {
-                        size: start.prompt.len() as u64,
-                    },
-                    mode: 0o644,
-                    uid: 0,
-                    gid: 0,
-                    mtime: 1,
-                    mtime_nanos: 0,
+            let found = Entry {
+                kind: Kind::File {
+                    size: start.prompt.len() as u64,
                 },
-                born: Born { seconds: 1, nanos: 0 },
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                mtime: 1,
+                mtime_nanos: 0,
             };
             self.drives
                 .lock()
@@ -244,16 +241,13 @@ fn restored(archive: &[u8]) -> Files {
                 size: text.len() as u64,
             }
         };
-        let found = Found {
-            entry: Entry {
-                kind,
-                mode: header.mode().expect("mode"),
-                uid: header.uid().expect("uid"),
-                gid: header.gid().expect("gid"),
-                mtime: header.mtime().expect("mtime"),
-                mtime_nanos: 0,
-            },
-            born: Born { seconds: 2, nanos: 0 },
+        let found = Entry {
+            kind,
+            mode: header.mode().expect("mode"),
+            uid: header.uid().expect("uid"),
+            gid: header.gid().expect("gid"),
+            mtime: header.mtime().expect("mtime"),
+            mtime_nanos: 0,
         };
         files.insert(path, (found, text));
     }
@@ -1547,6 +1541,11 @@ async fn a_snapshot_over_a_base_names_each_reused_pack_once_and_counts_every_pla
     for (turn_id, prompt) in [("turn-1", "one"), ("turn-2", "one")] {
         host.turn(turn_id, "session-1", prompt, Vec::new());
         host.settle(SETTLE).await;
+        drive(&host)
+            .values_mut()
+            .next()
+            .expect("the box's drive")
+            .insert(b"root/0-stable".to_vec(), file(noise(4 * 1024 * 1024, 7)));
         let order = host.snapshot("session-1");
         let mut parts = Vec::new();
         let done = loop {
@@ -1572,8 +1571,7 @@ async fn a_snapshot_over_a_base_names_each_reused_pack_once_and_counts_every_pla
 
     assert_eq!(first_parts[0].part.get(), 1);
     assert!(first_parts.iter().all(|part| part.reused_pack_digests.is_empty()));
-    assert_eq!(first_done.chunk_count, 1);
-    assert_eq!(done.chunk_count, 2);
+    assert!(first_done.chunk_count > 1);
     let first_packs = packs_of(&first_parts);
     let written = packs_of(&parts);
     let reused: Vec<String> = parts
@@ -1596,13 +1594,11 @@ async fn a_snapshot_over_a_base_names_each_reused_pack_once_and_counts_every_pla
         let from = usize::try_from(place.offset).expect("an offset");
         bytes.extend_from_slice(&pack[from..from + place.length as usize]);
     }
-    let manifest = decode(&bytes).expect("the manifest");
-    let referenced: BTreeSet<String> = manifest
-        .values()
-        .flat_map(|stored| stored.chunks.iter())
-        .chain(&root)
-        .map(|place| place.pack.clone())
-        .collect();
+    let Layout::Stream(chunks) = decode_layout(&bytes).expect("the manifest") else {
+        panic!("the manifest is not a chunk list");
+    };
+    assert_eq!(usize::try_from(done.chunk_count).expect("a count"), chunks.len());
+    let referenced: BTreeSet<String> = chunks.iter().chain(&root).map(|place| place.pack.clone()).collect();
     assert_eq!(referenced, written.union(&once).cloned().collect::<BTreeSet<_>>());
 }
 
@@ -1615,41 +1611,17 @@ async fn a_snapshot_checks_its_new_chunks_in_batches_of_100_and_packs_none_the_c
     let mut host = host("checked", 1, Harness::Echo, Boot::Works);
     host.turn("turn-1", "session-1", "one", Vec::new());
     host.settle(SETTLE).await;
-    let contents: Vec<String> = (0..250).map(|file| format!("file {file:03}")).collect();
-    let digests: Vec<String> = contents
-        .iter()
-        .map(|text| crate::snapshot::hex(ring::digest::digest(&ring::digest::SHA256, text.as_bytes()).as_ref()))
-        .collect();
-    *host
-        .vmm
-        .drives
-        .lock()
-        .expect("drives")
-        .values_mut()
-        .next()
-        .expect("the box's drive") = contents
-        .iter()
-        .enumerate()
-        .map(|(file, text)| {
-            let found = Found {
-                entry: Entry {
-                    kind: Kind::File {
-                        size: text.len() as u64,
-                    },
-                    mode: 0o644,
-                    uid: 0,
-                    gid: 0,
-                    mtime: 1,
-                    mtime_nanos: 0,
-                },
-                born: Born { seconds: 1, nanos: 0 },
-            };
+    let files: Files = (0..120u64)
+        .map(|at| {
             (
-                format!("root/file-{file:03}").into_bytes(),
-                (found, text.clone().into_bytes()),
+                format!("root/file-{at:03}").into_bytes(),
+                file(noise(1024 * 1024, at + 1)),
             )
         })
         .collect();
+    let digests = stream_digests("checked-digests", &files);
+    assert!(digests.len() > 100, "{}", digests.len());
+    *drive(&host).values_mut().next().expect("the box's drive") = files;
     host.store.2.lock().expect("index").chunks = digests[..60]
         .iter()
         .enumerate()
@@ -1683,7 +1655,10 @@ async fn a_snapshot_checks_its_new_chunks_in_batches_of_100_and_packs_none_the_c
         }
     }
 
-    assert_eq!(checks.into_iter().collect::<Vec<_>>(), [(1, 100), (2, 100), (3, 50)]);
+    assert_eq!(
+        checks.into_iter().collect::<Vec<_>>(),
+        [(1, 100), (2, digests.len() - 100)]
+    );
     assert!(digests[..60].iter().all(|digest| !packed.contains(digest)));
     assert!(digests[60..].iter().all(|digest| packed.contains(digest)));
 }
@@ -1693,41 +1668,17 @@ async fn a_refused_chunk_check_still_stores_the_snapshot_with_every_chunk_packed
     let mut host = host("check-refused", 1, Harness::Echo, Boot::Works);
     host.turn("turn-1", "session-1", "one", Vec::new());
     host.settle(SETTLE).await;
-    let contents: Vec<String> = (0..250).map(|file| format!("file {file:03}")).collect();
-    let digests: Vec<String> = contents
-        .iter()
-        .map(|text| crate::snapshot::hex(ring::digest::digest(&ring::digest::SHA256, text.as_bytes()).as_ref()))
-        .collect();
-    *host
-        .vmm
-        .drives
-        .lock()
-        .expect("drives")
-        .values_mut()
-        .next()
-        .expect("the box's drive") = contents
-        .iter()
-        .enumerate()
-        .map(|(file, text)| {
-            let found = Found {
-                entry: Entry {
-                    kind: Kind::File {
-                        size: text.len() as u64,
-                    },
-                    mode: 0o644,
-                    uid: 0,
-                    gid: 0,
-                    mtime: 1,
-                    mtime_nanos: 0,
-                },
-                born: Born { seconds: 1, nanos: 0 },
-            };
+    let files: Files = (0..120u64)
+        .map(|at| {
             (
-                format!("root/file-{file:03}").into_bytes(),
-                (found, text.clone().into_bytes()),
+                format!("root/file-{at:03}").into_bytes(),
+                file(noise(1024 * 1024, at + 1)),
             )
         })
         .collect();
+    let digests = stream_digests("check-refused-digests", &files);
+    assert!(digests.len() > 100, "{}", digests.len());
+    *drive(&host).values_mut().next().expect("the box's drive") = files;
     {
         let mut index = host.store.2.lock().expect("index");
         index.refuse_checks = true;
@@ -1803,6 +1754,57 @@ async fn a_torn_down_box_restores_its_next_turn_from_the_latest_snapshot() {
             "pause session-1"
         ]
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_snapshot_of_10000_small_files_lists_about_one_chunk_a_mib_and_restores_the_same_files() {
+    let mut host = host_with("stream-10000", 2, Harness::Echo, Boot::Works, settings(), 120);
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    host.settle(SETTLE).await;
+    let files: Files = (0..10_000u64)
+        .map(|at| {
+            let path = format!("root/d{:02}/f{at:05}", at % 100).into_bytes();
+            (
+                path,
+                file(noise(2_000 + usize::try_from(at % 7_000).expect("a size"), at + 1)),
+            )
+        })
+        .collect();
+    drive(&host)
+        .values_mut()
+        .next()
+        .expect("the box's drive")
+        .extend(files.clone());
+    let snapshot = host.snapshot("session-1");
+    host.teardown("session-1");
+    assert_eq!(
+        host.settle_until("box gone session-1 box-session-1").await,
+        ["snapshot done", "box gone session-1 box-session-1"]
+    );
+    let root = decode_root(&host.store.get(snapshot.download_url.as_str()).expect("the root")).expect("the root json");
+    let mut bytes = Vec::new();
+    for place in &root {
+        let pack = host.store.get(&pack_url(&place.pack)).expect("a pack");
+        let from = usize::try_from(place.offset).expect("an offset");
+        bytes.extend_from_slice(&pack[from..from + place.length as usize]);
+    }
+    let Layout::Stream(chunks) = decode_layout(&bytes).expect("the manifest") else {
+        panic!("the manifest is not a chunk list");
+    };
+    let streamed: u64 = chunks.iter().map(|place| u64::from(place.length)).sum();
+    let listed = chunks.len() as u64;
+    let mib = 1024 * 1024;
+    assert!(
+        streamed > 50 * mib && listed * 10 * mib >= streamed * 8 && listed * 10 * mib <= streamed * 12,
+        "{listed} chunks for {streamed} bytes"
+    );
+    drive(&host).clear();
+
+    host.turn("turn-2", "session-1", "two", vec![snapshot]);
+    assert_eq!(host.settle(SETTLE).await, ["claim turn-2", "line 1 two", "complete 1"]);
+
+    let restored = drive(&host).values().next().expect("the restored drive").clone();
+    assert!(files.iter().all(|(path, file)| restored.get(path) == Some(file)));
 }
 
 #[tokio::test(start_paused = true)]
@@ -2056,13 +2058,10 @@ async fn a_snapshot_asks_for_no_held_chunks_and_uploads_every_chunk_its_base_doe
             let from = usize::try_from(place.offset).expect("an offset");
             bytes.extend_from_slice(&pack[from..from + place.length as usize]);
         }
-        let placed: BTreeSet<String> = decode(&bytes)
-            .expect("the manifest")
-            .values()
-            .flat_map(|stored| stored.chunks.iter())
-            .chain(&root)
-            .map(|place| place.digest.clone())
-            .collect();
+        let Layout::Stream(chunks) = decode_layout(&bytes).expect("the manifest") else {
+            panic!("the manifest is not a chunk list");
+        };
+        let placed: BTreeSet<String> = chunks.iter().chain(&root).map(|place| place.digest.clone()).collect();
         snapshots.push((sent, placed));
     }
     let [(first_sent, first_placed), (second_sent, second_placed)] =
@@ -2119,19 +2118,56 @@ async fn sent_by_snapshot(host: &mut Host, snapshot_id: EntityId) -> Sent {
     }
 }
 
+fn noise(length: usize, seed: u64) -> Vec<u8> {
+    let mut state = seed;
+    (0..length)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state.to_le_bytes()[0]
+        })
+        .collect()
+}
+
+fn file(bytes: Vec<u8>) -> (Entry, Vec<u8>) {
+    let entry = Entry {
+        kind: Kind::File {
+            size: bytes.len() as u64,
+        },
+        mode: 0o644,
+        uid: 0,
+        gid: 0,
+        mtime: 1,
+        mtime_nanos: 0,
+    };
+    (entry, bytes)
+}
+
+fn drive(host: &Host) -> std::sync::MutexGuard<'_, HashMap<PathBuf, Files>> {
+    host.vmm.drives.lock().expect("drives")
+}
+
+fn stream_digests(name: &str, files: &Files) -> Vec<String> {
+    let cache = crate::snapshot::ChunkCache::new(crate::snapshot::tests::scratch(name));
+    cache.create().expect("a cache");
+    crate::snapshot::cut_stream(&Tree(files.clone()), &cache).expect("cut")
+}
+
 async fn snapshot_after_turn(host: &mut Host, turn_id: &str, prompt: &str) -> Sent {
     host.turn(turn_id, "session-1", prompt, Vec::new());
     host.settle(SETTLE).await;
+    drive(host)
+        .values_mut()
+        .next()
+        .expect("the box's drive")
+        .insert(b"root/0-stable".to_vec(), file(noise(4 * 1024 * 1024, 7)));
     let order = host.snapshot("session-1");
     sent_by_snapshot(host, order.snapshot_id).await
 }
 
 fn stored(host: &Host, sent: &Sent) -> bool {
     sent.written.iter().all(|pack| host.store.holds(&pack_url(pack)))
-}
-
-fn chunk_digest(text: &str) -> String {
-    crate::snapshot::hex(ring::digest::digest(&ring::digest::SHA256, text.as_bytes()).as_ref())
 }
 
 async fn assert_dirty(host: &mut Host) {
@@ -2149,7 +2185,7 @@ async fn assert_dirty(host: &mut Host) {
 #[tokio::test(start_paused = true)]
 async fn a_refused_snapshot_done_leaves_an_empty_base_and_a_dirty_box_and_the_next_snapshot_stores() {
     let mut host = host("snapshot-done-refused", 1, Harness::Echo, Boot::Works);
-    snapshot_after_turn(&mut host, "turn-1", "one").await;
+    let first = snapshot_after_turn(&mut host, "turn-1", "one").await;
     host.accepting.store(false, Ordering::SeqCst);
     let refused = snapshot_after_turn(&mut host, "turn-2", "two").await;
     host.commands
@@ -2162,7 +2198,7 @@ async fn a_refused_snapshot_done_leaves_an_empty_base_and_a_dirty_box_and_the_ne
 
     assert_eq!(next.reused, BTreeSet::new());
     assert!(next.reused.is_disjoint(&refused.written));
-    assert!(next.checked.contains(&chunk_digest("two")), "{:?}", next.checked);
+    assert!(!next.checked.is_disjoint(&first.checked), "{:?}", next.checked);
     assert!(stored(&host, &next), "{:?}", next.written);
 }
 
@@ -2195,7 +2231,7 @@ async fn a_snapshot_not_stored_cancels_the_later_snapshot_on_its_base_and_the_ne
         next.reused,
         first.written
     );
-    assert!(next.checked.contains(&chunk_digest("one")), "{:?}", next.checked);
+    assert!(!next.checked.is_disjoint(&first.checked), "{:?}", next.checked);
     assert!(stored(&host, &next), "{:?}", next.written);
 }
 
@@ -2218,9 +2254,9 @@ async fn a_stored_snapshot_keeps_its_base_and_the_next_snapshot_checks_only_new_
     let first = snapshot_after_turn(&mut host, "turn-1", "one").await;
     let next = snapshot_after_turn(&mut host, "turn-2", "two").await;
 
-    assert!(first.checked.contains(&chunk_digest("one")), "{:?}", first.checked);
-    assert!(!next.checked.contains(&chunk_digest("one")), "{:?}", next.checked);
-    assert!(next.checked.contains(&chunk_digest("two")), "{:?}", next.checked);
+    assert!(first.checked.len() > 1, "{:?}", first.checked);
+    assert!(next.checked.is_disjoint(&first.checked), "{:?}", next.checked);
+    assert!(!next.checked.is_empty());
     assert!(!next.reused.is_empty());
     assert!(next.reused.is_subset(&first.written));
 }
@@ -4015,7 +4051,7 @@ async fn a_stuck_reassembly_outlasts_the_boot_budget_then_fails_with_its_size() 
     assert!(
         seen.len() == 1
             && seen[0].starts_with(&format!("failed {}", TurnFailureReason::SnapshotUnreadable))
-            && seen[0].contains("took longer than 2 s for")
+            && seen[0].contains("took longer than 1 s for")
             && seen[0].contains("bytes in"),
         "{seen:?}"
     );
