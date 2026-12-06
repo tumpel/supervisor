@@ -66,6 +66,8 @@ const DISK_CHECK: Duration = Duration::from_secs(1);
 const RESTORE_BYTES_PER_SECOND: u64 = 32 * 1024 * 1024;
 const RESTORE_ENTRIES_PER_SECOND: u64 = 2_000;
 const OVERLAY_BYTES_PER_INODE: u64 = 16 * 1024;
+pub(crate) const RESTORE_RECORD_BYTES: u64 = 10 * 1024;
+pub type RestoreRecord = (u64, Instant);
 
 fn restore_budget(floor: Duration, bytes: u64, entries: u64) -> Duration {
     floor
@@ -153,6 +155,7 @@ pub trait Machine: Send + 'static {
     fn stop(self) -> impl Future<Output = Stopped> + Send;
     fn console_tail(&self) -> String;
     fn clear_console(&mut self);
+    fn restore_records(&self) -> watch::Receiver<Vec<RestoreRecord>>;
     fn hand_over(self, guest: Self::Guest) -> Result<SupervisorHandoverMachine, String>;
     fn record(&self) -> Result<SupervisorHandoverMachine, String>;
     fn reconnect(&mut self, guest: &mut Self::Guest) -> impl Future<Output = Result<(), String>> + Send;
@@ -414,6 +417,89 @@ enum Resume {
 enum Booted<G> {
     Started(Result<(G, GuestHello), String>),
     Exited,
+}
+
+fn boot_deadline<M: Machine>(
+    floor: Duration,
+    image: &Boot,
+    machine: &M,
+    sizes: Option<(u64, u64)>,
+) -> (Duration, Option<watch::Receiver<Vec<RestoreRecord>>>) {
+    match (image, sizes) {
+        (Boot::Full(_), Some((archived, entries))) => (restore_budget(floor, archived, entries), None),
+        _ => (floor, Some(machine.restore_records())),
+    }
+}
+
+fn stalled(box_id: &EntityId, budget: Duration, image: &Boot, record: u64, sizes: Option<(u64, u64)>) -> String {
+    let seconds = budget.as_secs();
+    match (image, sizes) {
+        (_, None) => format!("box {} did not say GuestHello within {seconds} s of booting; send the turn again", **box_id),
+        (Boot::Full(_), Some((archived, entries))) => format!(
+            "box {} did not say GuestHello within {seconds} s of booting with a restore archive of {archived} bytes in {entries} entries; send the turn again",
+            **box_id
+        ),
+        (Boot::Layered(_), Some((archived, entries))) => format!(
+            "box {} did not say GuestHello within {seconds} s after it extracted {} of {archived} bytes of its restore archive ({entries} entries); send the turn again",
+            **box_id,
+            record.saturating_sub(1).saturating_mul(RESTORE_RECORD_BYTES)
+        ),
+    }
+}
+
+async fn booted_or_stalled<G>(
+    booting: impl Future<Output = Booted<G>>,
+    mut records: Option<watch::Receiver<Vec<RestoreRecord>>>,
+    budget: Duration,
+) -> Result<Booted<G>, u64> {
+    let mut booting = std::pin::pin!(booting);
+    let deadline = tokio::time::sleep(budget);
+    let mut deadline = std::pin::pin!(deadline);
+    let mut record = 0;
+    loop {
+        let changed = async {
+            match records.as_mut() {
+                Some(records) => records.changed().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            biased;
+            booted = &mut booting => return Ok(booted),
+            () = &mut deadline => {
+                if !records.as_mut().is_some_and(|seen| extended(seen, &mut record, deadline.as_mut(), budget)) {
+                    return Err(record);
+                }
+            }
+            changed = changed => {
+                if let Some(seen) = records.as_mut() {
+                    extended(seen, &mut record, deadline.as_mut(), budget);
+                }
+                if changed.is_err() {
+                    records = None;
+                }
+            }
+        }
+    }
+}
+
+fn extended(
+    seen: &mut watch::Receiver<Vec<RestoreRecord>>,
+    record: &mut u64,
+    mut deadline: std::pin::Pin<&mut tokio::time::Sleep>,
+    budget: Duration,
+) -> bool {
+    let mut moved = false;
+    let applied = *record;
+    for &(next, at) in seen.borrow_and_update().iter().filter(|(next, _)| *next > applied) {
+        if at >= deadline.deadline() {
+            break;
+        }
+        *record = next;
+        deadline.as_mut().reset(at + budget);
+        moved = true;
+    }
+    moved
 }
 
 async fn boot_or_exit<M: Machine>(machine: &mut M, image: &Boot, restore: Option<&Path>) -> Booted<M::Guest> {
@@ -1414,10 +1500,11 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             (None, Base::default(), 0, 0, None),
             |(path, base, archived, entries, charge)| (Some(path), base, archived, entries, Some(charge)),
         );
-        let budget = restore_budget(self.settings.budgets.boot, archived, entries);
+        let sizes = restore.as_ref().map(|_| (archived, entries));
+        let (budget, records) = boot_deadline(self.settings.budgets.boot, &image, &machine, sizes);
         let oom_kills = self.oom_baseline();
         let booting = boot_or_exit(&mut machine, &image, restore.as_deref());
-        let started = claiming.during(timeout(budget, booting)).await;
+        let started = claiming.during(booted_or_stalled(booting, records, budget)).await;
         let counted = match &started {
             Ok(Ok(Booted::Exited)) => self.oom_counted(oom_kills),
             _ => None,
@@ -1450,11 +1537,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
                 "the Firecracker process of box {} ended while it booted; send the turn again",
                 *turn.box_id
             ),
-            (Err(_), _) => format!(
-                "box {} did not say GuestHello within {} s of booting with a restore archive of {archived} bytes in {entries} entries; send the turn again",
-                *turn.box_id,
-                budget.as_secs()
-            ),
+            (Err(record), _) => stalled(&turn.box_id, budget, &image, record, sizes),
         };
         self.boot_failed(machine, tap, turn, failed, counted).await
     }
@@ -1901,9 +1984,9 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         let cancel = CancelOnDrop(Arc::new(AtomicBool::new(false)));
         let cancelled = Arc::clone(&cancel.0);
 
-        let budget = restore_budget(self.settings.budgets.boot, bytes, entries);
-        let seconds = budget.as_secs();
-        let outcome = timeout(budget, async {
+        let reassembly = restore_budget(self.settings.budgets.boot, bytes, entries);
+        let seconds = reassembly.as_secs();
+        let outcome = timeout(reassembly, async {
             tokio::fs::File::create(&target)
                 .await
                 .map_err(|error| format!("creating {}: {error}", target.display()))?;
