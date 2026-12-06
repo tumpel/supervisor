@@ -18,6 +18,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufRead
 use tokio::net::unix::pipe;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::process::{Child, Command};
+use tokio::time::Instant;
 use tumpel_api::types::{EntityId, GuestHello, GuestInput, GuestMessage, SupervisorHandoverMachine, SupervisorRuntime};
 use tumpel_guest::setup_output::{redacted, strip_ansi};
 use tumpel_guest::{encode, Decoder, GUEST_CID, GUEST_PORT, READY_PORT};
@@ -28,7 +29,9 @@ use crate::fd_store;
 use crate::guest_drive;
 use crate::images;
 use crate::layers::{self, LayerCache};
-use crate::lifecycle::{remove_dir, Guest, Machine, Scanned, ScannedBoxes, Stopped, Vmm, RESTORE_RECORD_BYTES};
+use crate::lifecycle::{
+    remove_dir, Guest, Machine, RestoreRecord, Scanned, ScannedBoxes, Stopped, Vmm, RESTORE_RECORD_BYTES,
+};
 use crate::pool::{Disk, Size, Tap};
 use crate::snapshot::Ext4Upper;
 
@@ -183,36 +186,45 @@ fn console_text(tail: &[u8]) -> String {
     redacted(&lines.join("\n"))
 }
 
-const RESTORE_RECORD: &str = "tumpel-init: restore record ";
+const RESTORE_RECORD: &[u8] = b"tumpel-init: restore record ";
 
 struct Records {
     limit: AtomicU64,
-    seen: tokio::sync::watch::Sender<u64>,
+    seen: tokio::sync::watch::Sender<RestoreRecord>,
 }
 
 impl Records {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             limit: AtomicU64::new(0),
-            seen: tokio::sync::watch::Sender::new(0),
+            seen: tokio::sync::watch::Sender::new((0, Instant::now())),
         })
     }
 
     fn expect(&self, restore: u64) {
         self.limit
             .store(restore.div_ceil(RESTORE_RECORD_BYTES), Ordering::Relaxed);
-        self.seen.send_if_modified(|seen| std::mem::take(seen) != 0);
+        self.seen.send_if_modified(|seen| {
+            *seen = (0, Instant::now());
+            false
+        });
     }
 
-    fn note(&self, line: &str) {
-        let Some(Ok(record)) = line.trim_end().strip_prefix(RESTORE_RECORD).map(str::parse::<u64>) else {
+    fn note(&self, line: &[u8]) {
+        let Some(record) = line
+            .trim_ascii_end()
+            .strip_prefix(RESTORE_RECORD)
+            .and_then(|digits| std::str::from_utf8(digits).ok())
+            .and_then(|digits| digits.parse::<u64>().ok())
+        else {
             return;
         };
         let limit = self.limit.load(Ordering::Relaxed);
+        let at = Instant::now();
         self.seen.send_if_modified(|seen| {
-            let counted = record > *seen && record <= limit;
+            let counted = record > seen.0 && record <= limit;
             if counted {
-                *seen = record;
+                *seen = (record, at);
             }
             counted
         });
@@ -221,14 +233,20 @@ impl Records {
 
 fn keep_tail(stream: impl AsyncRead + Unpin + Send + 'static, tail: Arc<Mutex<VecDeque<u8>>>, records: Arc<Records>) {
     tokio::spawn(async move {
-        let mut lines = BufReader::new(stream).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
+        let mut stream = BufReader::new(stream);
+        let mut line = Vec::new();
+        while let Ok(read) = stream.read_until(b'\n', &mut line).await {
+            if read == 0 {
+                return;
+            }
             records.note(&line);
             let Ok(mut tail) = tail.lock() else { return };
-            tail.extend(line.as_bytes());
+            tail.extend(line.trim_ascii_end());
             tail.push_back(b'\n');
             let excess = tail.len().saturating_sub(CONSOLE_TAIL);
             tail.drain(..excess);
+            drop(tail);
+            line.clear();
         }
     });
 }
@@ -1409,7 +1427,7 @@ impl Machine for FirecrackerBox {
         console_text(&tail_bytes(&self.console))
     }
 
-    fn restore_records(&self) -> tokio::sync::watch::Receiver<u64> {
+    fn restore_records(&self) -> tokio::sync::watch::Receiver<RestoreRecord> {
         self.records.seen.subscribe()
     }
 
