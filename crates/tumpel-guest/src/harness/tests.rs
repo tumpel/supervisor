@@ -587,12 +587,6 @@ fn codex_session_end_preserves_the_refusal_and_turn_end_uses_the_latest_plan_win
     assert_eq!(saved["rate_limits"]["primary"]["used_percent"].as_f64(), Some(100.0));
     assert_eq!(saved["rate_limits"]["primary"]["resets_at"], 1_796_597_900);
 
-    let started = success.lines().next().expect("the next turn starts");
-    std::fs::write(&rollout, format!("{refused}{started}\n")).expect("the interrupted resumed rollout");
-    super::usage::codex_session_end(input.as_bytes(), &limits).expect("SessionEnd saves the interrupted turn");
-    let saved: Value = serde_json::from_slice(&std::fs::read(&limits).expect("the limits file")).expect("limits JSON");
-    assert_eq!(saved, json!({"rate_limits":null,"codex_error_info":null}));
-
     std::fs::write(
         &rollout,
         format!("{refused}{success}{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"rate_limits\":null}}}}\n"),
@@ -635,6 +629,25 @@ fn codex_session_end_preserves_the_refusal_and_turn_end_uses_the_latest_plan_win
             ("SevenDay", 41.0, "2026-12-11T19:58:20+00:00")
         ]
     );
+    std::fs::remove_dir_all(dir).expect("remove the scratch directory");
+}
+
+#[test]
+fn an_interrupted_codex_resume_does_not_inherit_the_previous_refusal() {
+    let dir = std::env::temp_dir().join(format!("tumpel-codex-interrupted-{}", std::process::id()));
+    std::fs::create_dir(&dir).expect("a scratch directory for the rollout");
+    let limits = dir.join("codex-limits.json");
+    let rollout = dir.join("rollout.jsonl");
+    let refused = include_str!("../usage/fixtures/codex-rollout-refused.jsonl");
+    let started = include_str!("../usage/fixtures/codex-rollout-success.jsonl")
+        .lines()
+        .next()
+        .expect("the next turn starts");
+    std::fs::write(&rollout, format!("{refused}{started}\n")).expect("the interrupted resumed rollout");
+    let input = json!({"session_id":"session-1","transcript_path":rollout}).to_string();
+    super::usage::codex_session_end(input.as_bytes(), &limits).expect("SessionEnd saves the interrupted turn");
+    let saved: Value = serde_json::from_slice(&std::fs::read(&limits).expect("the limits file")).expect("limits JSON");
+    assert_eq!(saved, json!({"rate_limits":null,"codex_error_info":null}));
     std::fs::remove_dir_all(dir).expect("remove the scratch directory");
 }
 

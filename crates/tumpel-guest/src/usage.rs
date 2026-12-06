@@ -184,7 +184,7 @@ pub fn codex_session_end(input: impl Read, path: &Path) -> Result<(), String> {
             }
             RolloutEvent::TokenCount {
                 rate_limits: Some(read),
-            } if current_turn.is_some() => {
+            } => {
                 limits.rate_limits = Some(read);
             }
             RolloutEvent::TaskComplete { turn_id, error } if current_turn.as_ref() == Some(&turn_id) => {
