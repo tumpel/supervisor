@@ -23,8 +23,8 @@ use tumpel_api::types::{
 use tumpel_channel::{Ask, Key};
 
 use super::{
-    oom_sentence, restore_budget, BoxTurn, Budgets, Command, Guest, Input, Lifecycle, Machine, Scanned, ScannedBoxes,
-    Settings, SetupCommand, SliceSample, SnapshotOrder, Stopped, Taken, TeardownOrder, Vmm,
+    oom_sentence, restore_budget, BoxTurn, Budgets, Command, Guest, Input, Lifecycle, Machine, ScannedBoxes, Settings,
+    SetupCommand, SliceSample, SnapshotOrder, Stopped, Taken, TeardownOrder, Vmm,
 };
 use crate::boot::BootOrder;
 use crate::exchange::{Answer, Answers, Cancels};
@@ -89,15 +89,7 @@ impl Upper for Tree {
 
 type Drives = Arc<Mutex<HashMap<PathBuf, Files>>>;
 type Log = Arc<Mutex<Vec<String>>>;
-struct Hand {
-    guest: MemoryGuest,
-    index: u8,
-    session: String,
-    memory_mib: NonZeroU32,
-    pid: i32,
-}
-
-type Hands = Arc<Mutex<HashMap<i32, Hand>>>;
+type Hands = Arc<Mutex<HashMap<i32, (MemoryGuest, NonZeroU32)>>>;
 type Sizes = Arc<Mutex<HashMap<String, Size>>>;
 type Ended = Arc<tokio::sync::watch::Sender<BTreeSet<String>>>;
 
@@ -270,7 +262,6 @@ struct MemoryMachine {
     harness: Harness,
     boot: Boot,
     session: String,
-    index: u8,
     tap: String,
     drive: PathBuf,
     drives: Drives,
@@ -426,16 +417,7 @@ impl Machine for MemoryMachine {
         }
         let mut hands = self.hands.lock().expect("hands");
         let guest_fd = i32::try_from(hands.len()).expect("a descriptor") + 3;
-        hands.insert(
-            guest_fd,
-            Hand {
-                guest,
-                index: self.index,
-                session: self.session.clone(),
-                memory_mib: self.memory_mib,
-                pid: 100 + guest_fd,
-            },
-        );
+        hands.insert(guest_fd, (guest, self.memory_mib));
         note(&self.log, format!("hand over {}", self.session));
         let machine = serde_json::from_value(json!({
             "processId": 100 + guest_fd, "apiSocket": "api.sock", "vsock": "v.sock", "guestFd": guest_fd,
@@ -513,26 +495,6 @@ impl Upper for Mounted {
 }
 
 impl MemoryVmm {
-    fn scanned(&self) -> ScannedBoxes {
-        self.hands
-            .lock()
-            .expect("hands")
-            .values()
-            .map(|hand| {
-                let scanned = Scanned {
-                    pid: hand.pid,
-                    session_id: hand.session.as_str().try_into().expect("session id"),
-                    image: Err("the memory VMM reads no image cache".to_string()),
-                    size: Size {
-                        memory_mib: hand.memory_mib,
-                        disk_mib: BOX.disk_mib,
-                    },
-                };
-                (hand.index, Ok(scanned))
-            })
-            .collect()
-    }
-
     fn end(&self, session: &str) {
         self.ended.send_modify(|ended| {
             ended.insert(session.to_string());
@@ -554,7 +516,6 @@ impl Vmm for MemoryVmm {
             harness: self.harness,
             boot: self.boot,
             session: session_id.to_string(),
-            index: tap.index(),
             tap: tap.device(),
             drive: self.staging.join(&**session_id).join("overlay"),
             drives: Arc::clone(&self.drives),
@@ -573,7 +534,7 @@ impl Vmm for MemoryVmm {
         tap: &Tap,
         handed: &SupervisorHandoverMachine,
     ) -> Result<(MemoryMachine, MemoryGuest), String> {
-        let hand = self
+        let (guest, _) = self
             .hands
             .lock()
             .expect("hands")
@@ -585,7 +546,25 @@ impl Vmm for MemoryVmm {
                 )
             })?;
         note(&self.log, format!("reattach {} on {}", **session_id, tap.device()));
-        Ok((self.machine(session_id, tap)?, hand.guest))
+        Ok((self.machine(session_id, tap)?, guest))
+    }
+
+    fn booted_memory(&self, handed: &SupervisorHandoverMachine) -> Result<NonZeroU32, String> {
+        self.hands
+            .lock()
+            .expect("hands")
+            .get(&handed.guest_fd)
+            .map(|(_, memory_mib)| *memory_mib)
+            .ok_or_else(|| {
+                format!(
+                    "its Firecracker process {} ended during the handover",
+                    handed.process_id
+                )
+            })
+    }
+
+    fn booted_disk(&self, _: &EntityId) -> Result<NonZeroU32, String> {
+        Ok(BOX.disk_mib)
     }
 
     fn disk(&self, _: &[String]) -> Result<Disk, String> {
@@ -604,6 +583,10 @@ impl Vmm for MemoryVmm {
     fn end_unclaimed(&self, claimed: &[u8]) -> Result<(), String> {
         note(&self.log, format!("keep boxes {claimed:?} and stop the rest"));
         Ok(())
+    }
+
+    fn scan(&self) -> Result<ScannedBoxes, String> {
+        Ok(Vec::new())
     }
 
     fn remove_leftovers(&self, boxes: &[u8], sessions: &[EntityId]) -> Result<(), String> {
@@ -1233,7 +1216,7 @@ fn start_host(
     );
     let received = acking(received, Arc::clone(&accepting), commands.clone());
     lifecycle.runner.slice = slice;
-    lifecycle.start(taken, vmm.scanned()).expect("the lifecycle starts");
+    lifecycle.start(taken).expect("the lifecycle starts");
     let sessions = lifecycle.sessions();
     let holdings = lifecycle.holdings();
     let cancels = lifecycle.cancels();
@@ -1305,7 +1288,7 @@ pub(crate) fn quota_lifecycle(
         out,
         dir.join("boxes.json"),
     );
-    lifecycle.start(None, Vec::new()).expect("the lifecycle starts");
+    lifecycle.start(None).expect("the lifecycle starts");
     lifecycle
 }
 
@@ -1363,16 +1346,7 @@ impl Host {
             .claim_device(handed.tap_index, size)
             .expect("tap");
         let guest = self.vmm.machine(&handed.session_id, &tap).expect("machine").guest();
-        self.vmm.hands.lock().expect("hands").insert(
-            fd,
-            Hand {
-                guest,
-                index: tap.index(),
-                session: handed.session_id.to_string(),
-                memory_mib,
-                pid: i32::try_from(handed.machine.process_id.get()).expect("a process id"),
-            },
-        );
+        self.vmm.hands.lock().expect("hands").insert(fd, (guest, memory_mib));
         handed.machine.guest_fd = fd;
     }
 
@@ -3443,64 +3417,21 @@ async fn a_supervisor_started_after_a_crash_keeps_every_box_and_fails_only_the_c
     );
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_recorded_box_with_a_retention_this_supervisor_cannot_read_keeps_its_box_and_session_files() {
-    let mut old = host("crash-unknown-retention", 2, Harness::Echo, Boot::Works);
-    old.turn("turn-1", "session-1", "one", Vec::new());
-    old.settle_until("complete 1").await;
-    let mut standing = old.standing();
-    standing.boxes[0].box_retention = BoxRetention::Unrecognised("hibernate".to_string());
-    old.keep_guest(&mut standing.boxes[0], 40);
-    let data = old.vmm.staging.clone();
-    for dir in ["box0", "box1", "sessions/session-1", "sessions/session-gone"] {
+#[test]
+fn a_refused_host_stops_every_box_scope_and_deletes_every_box_and_session_directory() {
+    let data = staging("refused-host");
+    let vmm = memory_vmm(data.clone(), Harness::Echo, Boot::Works);
+    for dir in ["box0", "box1", "sessions/a", "sessions/b"] {
         std::fs::create_dir_all(data.join(dir)).expect("a box or session directory");
     }
-    std::fs::write(data.join("box0/v.sock"), "").expect("the live socket");
-    std::fs::write(data.join("sessions/session-1/overlay.ext4"), "").expect("the live overlay");
-    let mut new = old.after_crash(standing);
-    tokio::time::sleep(Duration::from_millis(1)).await;
-    assert_eq!(
-        new.log(),
-        ["reattach session-1 on tumpel0", "keep boxes [0] and stop the rest"]
-    );
-    assert!(data.join("box0/v.sock").exists() && data.join("sessions/session-1/overlay.ext4").exists());
-    assert!(!data.join("box1").exists() && !data.join("sessions/session-gone").exists());
-    new.turn("turn-2", "session-2", "two", Vec::new());
-    new.settle_until("complete 1").await;
-    assert_eq!(new.log()[0], "boot session-2 on tumpel1");
-}
+    std::fs::write(data.join("sessions/a/overlay.ext4"), "").expect("an overlay");
 
-#[tokio::test(start_paused = true)]
-async fn a_recorded_box_whose_index_runs_another_session_keeps_that_box_untouched_and_reports_its_own_box_gone() {
-    let mut old = host("crash-index-reused", 2, Harness::Echo, Boot::Works);
-    old.turn("turn-1", "session-1", "one", Vec::new());
-    old.settle_until("complete 1").await;
-    let mut standing = old.standing();
-    old.keep_guest(&mut standing.boxes[0], 40);
-    old.vmm
-        .hands
-        .lock()
-        .expect("hands")
-        .get_mut(&40)
-        .expect("box 0")
-        .session = "session-9".to_string();
-    let data = old.vmm.staging.clone();
-    for dir in ["box0", "sessions/session-1", "sessions/session-9"] {
-        std::fs::create_dir_all(data.join(dir)).expect("a box or session directory");
+    crate::run::stop_refused(&vmm).expect("the refused host is cleaned up");
+
+    assert_eq!(*vmm.log.lock().expect("log"), ["keep boxes [] and stop the rest"]);
+    for gone in ["box0", "box1", "sessions/a/overlay.ext4", "sessions/a", "sessions/b"] {
+        assert!(!data.join(gone).exists(), "{gone} is removed");
     }
-    std::fs::write(data.join("box0/v.sock"), "").expect("the live socket");
-    std::fs::write(data.join("sessions/session-9/overlay.ext4"), "").expect("the live overlay");
-    let mut new = old.after_crash(standing);
-    assert_eq!(
-        new.settle_until("box gone session-1 box-session-1").await,
-        ["box gone session-1 box-session-1"]
-    );
-    assert_eq!(new.log(), ["keep boxes [0] and stop the rest"]);
-    assert!(data.join("box0/v.sock").exists() && data.join("sessions/session-9/overlay.ext4").exists());
-    assert!(!data.join("sessions/session-1").exists());
-    new.turn("turn-2", "session-2", "two", Vec::new());
-    new.settle_until("complete 1").await;
-    assert_eq!(new.log()[0], "boot session-2 on tumpel1");
 }
 
 #[tokio::test(start_paused = true)]

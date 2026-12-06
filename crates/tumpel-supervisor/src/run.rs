@@ -37,8 +37,8 @@ use crate::fd_store;
 use crate::firecracker::{Firecracker, BOX_SLICE};
 use crate::guest_drive;
 use crate::lifecycle::{
-    turn_failed, Abandoned, BoxTurn, Budgets, Command, IdleGate, Input, Lifecycle, ScannedBoxes, Settings,
-    SetupCommand, SetupOrder, Taken, TeardownOrder, Vmm,
+    turn_failed, Abandoned, BoxTurn, Budgets, Command, IdleGate, Input, Lifecycle, Settings, SetupCommand, SetupOrder,
+    Taken, TeardownOrder, Vmm,
 };
 use crate::pool::{memory_budget_mib, mib, Held, Size, Tally, TapPool};
 use crate::store::{jitter, HttpStore};
@@ -58,6 +58,16 @@ pub struct Failure {
 pub enum RunFailure {
     Startup(String),
     Supervisor(Failure),
+    Refused(Failure),
+}
+
+impl std::fmt::Display for RunFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Startup(detail) => f.write_str(detail),
+            Self::Supervisor(failure) | Self::Refused(failure) => write!(f, "{}: {}", failure.kind, failure.detail),
+        }
+    }
 }
 
 impl From<Failure> for RunFailure {
@@ -465,7 +475,7 @@ fn start_boxes(
     received: UnboundedReceiver<BoxCommand>,
     out: UnboundedSender<ChannelHostMessage>,
     telemetry: Telemetry,
-    (scanned, taken): (ScannedBoxes, Option<(SupervisorHandover, Taken)>),
+    taken: Option<(SupervisorHandover, Taken)>,
     standing: PathBuf,
 ) -> Result<(Usage, IdleGate, BoxRunner), Failure> {
     let unreadable = |error: anyhow::Error| fail(SupervisorFailure::UsageUnreadable, format!("{error:#}"));
@@ -477,7 +487,7 @@ fn start_boxes(
     let box_capacity = pool.capacity();
     let mut lifecycle = Lifecycle::new(Firecracker::new(runtime), store, settings, pool, out, standing);
     lifecycle
-        .start(taken, scanned)
+        .start(taken)
         .map_err(|error| fail(SupervisorFailure::NotEnrolled, error))?;
     let usage = Usage {
         box_capacity,
@@ -597,6 +607,24 @@ fn keeps_boxes(exit: &Result<Stopped, Failure>) -> bool {
 
 fn restarts(kind: &SupervisorFailure) -> bool {
     !matches!(kind, SupervisorFailure::NotEnrolled | SupervisorFailure::HostRevoked)
+}
+
+pub(crate) fn stop_refused<V: Vmm>(vmm: &V) -> Result<(), String> {
+    vmm.end_unclaimed(&[])?;
+    vmm.remove_leftovers(&[], &[])
+}
+
+fn stop_if_refused(failure: RunFailure) -> RunFailure {
+    if !matches!(failure, RunFailure::Refused(_)) {
+        return failure;
+    }
+    let Ok(runtime) = load_runtime(&dir::supervisor_dir()) else {
+        return failure;
+    };
+    if let Err(error) = stop_refused(&Firecracker::new(&runtime)) {
+        eprintln!("tumpel-supervisor: {error}; stop the tumpel-box scopes by hand");
+    }
+    failure
 }
 
 fn abandoned() -> Abandoned {
@@ -734,31 +762,30 @@ pub(crate) fn load_runtime(dir: &Path) -> Result<SupervisorRuntime, Failure> {
         .and_then(|current| dir::runtime_with_defaults(&path, &current).map_err(unreadable))
 }
 
-pub(crate) fn load() -> Result<(SupervisorConfig, Ed25519KeyPair, SupervisorChannelState), Failure> {
-    let dir = dir::supervisor_dir();
+pub(crate) fn load(dir: &Path) -> Result<(SupervisorConfig, Ed25519KeyPair, SupervisorChannelState), RunFailure> {
     let unreadable = |error: anyhow::Error| fail(SupervisorFailure::NotEnrolled, format!("{error:#}"));
     let config: SupervisorConfig = dir::read_json(&dir.join(CONFIG_FILE), "SupervisorConfig")
         .map_err(unreadable)?
         .ok_or_else(|| {
-            fail(
+            RunFailure::Refused(fail(
                 SupervisorFailure::NotEnrolled,
                 format!(
                     "{} holds no enrolment; enrol with tumpel-supervisor enrol",
                     dir.display()
                 ),
-            )
+            ))
         })?;
     let key: SupervisorHostKey = dir::read_json(&dir.join(KEY_FILE), "SupervisorHostKey")
         .map_err(unreadable)?
         .ok_or_else(|| {
-            fail(
+            RunFailure::Refused(fail(
                 SupervisorFailure::HostRevoked,
                 format!(
                     "{} has no host key, so host {} was revoked or its key deleted; mint a token and enrol again",
                     dir.join(KEY_FILE).display(),
                     *config.host_id
                 ),
-            )
+            ))
         })?;
     let state: SupervisorChannelState = dir::read_json(&dir.join(CHANNEL_FILE), "SupervisorChannelState")
         .map_err(unreadable)?
@@ -801,7 +828,7 @@ pub(crate) struct Started {
     store: HttpStore,
 }
 
-pub(crate) fn start() -> Result<Started, Failure> {
+pub(crate) fn start() -> Result<Started, RunFailure> {
     let unusable = |detail: String| fail(SupervisorFailure::NotEnrolled, detail);
     let dir = dir::supervisor_dir();
     let binary = std::env::current_exe()
@@ -811,7 +838,7 @@ pub(crate) fn start() -> Result<Started, Failure> {
         .parse()
         .map_err(|error| unusable(format!("the supervisor version does not fit the contract: {error}")))?;
     let layout = Layout::new(binary, dir.clone(), dir::supervisor_unit_path());
-    let (config, pair, state) = load()?;
+    let (config, pair, state) = load(&dir)?;
     let runtime = load_runtime(&dir)?;
     let url = channel_url(&config.endpoint, &config.host_id)?;
     let source = HttpSource::new(&config.endpoint).map_err(unusable)?;
@@ -857,15 +884,11 @@ fn read_standing(layout: &Layout) -> Option<SupervisorHandover> {
 }
 
 fn taken(
-    runtime: &SupervisorRuntime,
     layout: &Layout,
     out: &UnboundedSender<ChannelHostMessage>,
     handed: bool,
     mut received: BTreeMap<String, OwnedFd>,
-) -> Result<(ScannedBoxes, Option<(SupervisorHandover, Taken)>), RunFailure> {
-    let scanned = Firecracker::new(runtime)
-        .scan()
-        .map_err(|error| RunFailure::Startup(format!("listing the running boxes failed: {error}")))?;
+) -> Result<Option<(SupervisorHandover, Taken)>, Failure> {
     let taken = match read_handover(layout, out, handed || !received.is_empty()) {
         Some(handover) if received.is_empty() => Some((handover, Taken::Handed)),
         Some(handover) => Some((fd_store::restored(handover, &mut received), Taken::Handed)),
@@ -874,7 +897,7 @@ fn taken(
     if taken.is_some() {
         update::forget_handover(layout).map_err(|error| fail(SupervisorFailure::NotEnrolled, error))?;
     }
-    Ok((scanned, taken))
+    Ok(taken)
 }
 
 pub(crate) async fn box_pool(layout: &Layout, box_size: Size) -> Result<TapPool, RunFailure> {
@@ -904,10 +927,10 @@ pub async fn run(
         )
     })?;
     let (out, mut from_box) = unbounded_channel();
-    let started = start()?;
+    let started = start().map_err(stop_if_refused)?;
     started.layout.clear_candidate().map_err(RunFailure::Startup)?;
     let pool = box_pool(&started.layout, started.box_size).await?;
-    let taken = taken(&started.runtime, &started.layout, &out, handed, received)?;
+    let taken = taken(&started.layout, &out, handed, received)?;
     let dir = dir::supervisor_dir();
     guest_drive::write(Path::new(&*started.runtime.image_cache_dir))
         .await
@@ -978,18 +1001,14 @@ pub async fn run(
         abandon(&commands, abandoned()).await;
     }
     if !keeps_boxes(&exit) {
-        let firecracker = Firecracker::new(&started.runtime);
-        if let Err(error) = firecracker
-            .end_unclaimed(&[])
-            .and_then(|()| firecracker.remove_leftovers(&[], &[]))
-        {
+        if let Err(error) = stop_refused(&Firecracker::new(&started.runtime)) {
             if matches!(exit, Ok(Stopped::Revoked)) {
                 exit = Err(fail(
                     SupervisorFailure::HostRevoked,
-                    format!("{error}; stop the tumpel-box scopes of the revoked host and delete their files by hand"),
+                    format!("{error}; the tumpel-box scopes of the revoked host are still running"),
                 ));
             } else {
-                eprintln!("tumpel-supervisor: {error}; stop the tumpel-box scopes and delete their files by hand");
+                eprintln!("tumpel-supervisor: {error}; stop the tumpel-box scopes by hand");
             }
         }
     }
@@ -1942,5 +1961,34 @@ mod tests {
             hello_version(&mut channel),
             serde_json::json!(tumpel_channel::CHANNEL_VERSION)
         );
+    }
+
+    #[test]
+    fn load_refuses_only_a_missing_enrolment_or_host_key_and_keeps_unreadable_files_a_plain_failure() {
+        let dir = std::env::temp_dir().join(format!("tumpel-run-load-{}", std::process::id()));
+        let config = r#"{"endpoint": "http://127.0.0.1:1", "hostId": "host-1", "tenantId": "tenant-1"}"#;
+        let outcome = |config: Option<&str>, key: Option<&str>| {
+            if dir.exists() {
+                std::fs::remove_dir_all(&dir).expect("clearing the last case");
+            }
+            std::fs::create_dir_all(&dir).expect("the supervisor directory");
+            if let Some(config) = config {
+                std::fs::write(dir.join(CONFIG_FILE), config).expect("config.json");
+            }
+            if let Some(key) = key {
+                std::fs::write(dir.join(KEY_FILE), key).expect("the host key");
+            }
+            match load(&dir) {
+                Ok(_) => "loaded".to_string(),
+                Err(RunFailure::Refused(failure)) => format!("refused {}", failure.kind),
+                Err(RunFailure::Supervisor(failure)) => format!("failed {}", failure.kind),
+                Err(RunFailure::Startup(detail)) => format!("startup {detail}"),
+            }
+        };
+
+        assert_eq!(outcome(None, None), "refused NotEnrolled");
+        assert_eq!(outcome(Some(config), None), "refused HostRevoked");
+        assert_eq!(outcome(Some("{"), None), "failed NotEnrolled");
+        assert_eq!(outcome(Some(config), Some("{")), "failed NotEnrolled");
     }
 }

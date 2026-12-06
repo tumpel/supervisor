@@ -34,7 +34,7 @@ fn write_report(mut out: impl Write) -> io::Result<bool> {
             started
                 .as_ref()
                 .map(|_| "host settings, host key and channel.json loaded")
-                .map_err(|failure| format!("{}: {}", failure.kind, failure.detail)),
+                .map_err(ToString::to_string),
         ),
         (
             "memory controller",

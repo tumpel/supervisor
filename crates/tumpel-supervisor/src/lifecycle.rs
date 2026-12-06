@@ -215,10 +215,13 @@ pub trait Vmm: Send + Sync + 'static {
         tap: &Tap,
         handed: &SupervisorHandoverMachine,
     ) -> Result<(Self::Machine, <Self::Machine as Machine>::Guest), String>;
+    fn booted_memory(&self, handed: &SupervisorHandoverMachine) -> Result<NonZeroU32, String>;
+    fn booted_disk(&self, session_id: &EntityId) -> Result<NonZeroU32, String>;
     fn disk(&self, drives: &[String]) -> Result<Disk, String>;
     fn discard(&self, handed: &SupervisorHandoverMachine);
     fn end_unclaimed(&self, claimed: &[u8]) -> Result<(), String>;
     /// Lists the running box scopes, each with its process, session, image and size, or the step that failed for it.
+    fn scan(&self) -> Result<ScannedBoxes, String>;
     fn remove_leftovers(&self, boxes: &[u8], sessions: &[EntityId]) -> Result<(), String>;
     fn open_upper(&self, drive: &Path) -> Result<Self::Upper, String>;
     fn staging(&self, session_id: &EntityId) -> Result<PathBuf, String>;
@@ -228,7 +231,7 @@ pub trait Vmm: Send + Sync + 'static {
 pub struct Scanned {
     pub pid: libc::pid_t,
     pub session_id: EntityId,
-    pub image: Result<Boot, String>,
+    pub image: Boot,
     pub size: Size,
 }
 
@@ -3457,83 +3460,45 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
 
     /// # Errors
     /// Fails when the record of running boxes cannot be written, a box this supervisor did not take over cannot be stopped or the files of an ended box cannot be deleted.
-    pub fn start(
-        &mut self,
-        taken: Option<(SupervisorHandover, Taken)>,
-        mut scanned: ScannedBoxes,
-    ) -> Result<(), String> {
-        let Some((handover, taken)) = taken else {
-            self.runner.standing.write(BTreeMap::clear)?;
-            self.publish();
-            return Ok(());
-        };
+    pub fn start(&mut self, taken: Option<(SupervisorHandover, Taken)>) -> Result<(), String> {
+        let recorded = taken.is_some();
         let mut standing = BTreeMap::new();
-        let mut kept = Vec::new();
-        let age = milliseconds((now() - handover.handed_at).to_std().unwrap_or(Duration::ZERO));
-        for mut handed in handover.boxes {
-            if matches!(handed.state, SupervisorHandoverBoxState::Warm(_)) {
-                handed.idle_milliseconds = handed.idle_milliseconds.saturating_sub(age).max(0);
-            }
-            let found = scanned
-                .iter()
-                .position(|(index, _)| i32::from(*index) == handed.tap_index)
-                .map(|at| scanned.swap_remove(at));
-            if let Some(record) = self.adopt(handed, found, taken, &mut kept) {
-                standing.insert(record.tap_index, record);
+        if let Some((handover, taken)) = taken {
+            let age = milliseconds((now() - handover.handed_at).to_std().unwrap_or(Duration::ZERO));
+            for mut handed in handover.boxes {
+                if matches!(handed.state, SupervisorHandoverBoxState::Warm(_)) {
+                    handed.idle_milliseconds = handed.idle_milliseconds.saturating_sub(age).max(0);
+                }
+                if let Some(record) = self.adopt(handed, taken) {
+                    standing.insert(record.tap_index, record);
+                }
             }
         }
-        let claimed: Vec<u8> = kept.iter().map(|(index, _)| *index).collect();
-        let sessions: Vec<EntityId> = kept.into_iter().map(|(_, scanned)| scanned.session_id).collect();
+        let claimed: Vec<u8> = standing.keys().filter_map(|index| u8::try_from(*index).ok()).collect();
+        let sessions: Vec<EntityId> = standing.values().map(|record| record.session_id.clone()).collect();
         self.runner.standing.write(|boxes| *boxes = standing)?;
         self.publish();
+        if !recorded {
+            return Ok(());
+        }
         self.runner.vmm.end_unclaimed(&claimed)?;
         self.runner.vmm.remove_leftovers(&claimed, &sessions)
     }
 
-    fn attach(
-        &mut self,
-        handed: &SupervisorHandoverBox,
-        found: Option<(u8, Result<Scanned, String>)>,
-        kept: &mut Vec<(u8, Scanned)>,
-    ) -> Result<Adopted<V::Machine>, String> {
-        let found = found
-            .ok_or_else(|| {
-                format!(
-                    "its Firecracker process {} ended during the handover",
-                    handed.machine.process_id
-                )
-            })
-            .and_then(|(index, scanned)| scanned.map(|scanned| (index, scanned)));
-        let (index, scanned) = match found {
-            Ok(found) => found,
-            Err(error) => {
-                self.runner.vmm.discard(&handed.machine);
-                return Err(error);
-            }
-        };
-        if i64::from(scanned.pid) != i64::from(handed.machine.process_id.get())
-            || scanned.session_id != handed.session_id
-        {
-            let detail = format!(
-                "box {index} runs Firecracker process {} of session {}, not process {} of the record, so it is kept untouched",
-                scanned.pid, *scanned.session_id, handed.machine.process_id
-            );
-            let size = scanned.size;
-            kept.push((index, scanned));
-            self.pool.claim_device(handed.tap_index, size)?;
-            return Err(detail);
-        }
-        let tap = match self.pool.claim_device(handed.tap_index, scanned.size) {
+    fn attach(&mut self, handed: &SupervisorHandoverBox) -> Result<Adopted<V::Machine>, String> {
+        let claimed = self.runner.vmm.booted_memory(&handed.machine).and_then(|memory_mib| {
+            let disk_mib = self.runner.vmm.booted_disk(&handed.session_id)?;
+            self.pool.claim_device(handed.tap_index, Size { memory_mib, disk_mib })
+        });
+        let tap = match claimed {
             Ok(tap) => tap,
             Err(error) => {
                 self.runner.vmm.discard(&handed.machine);
                 return Err(error);
             }
         };
-        let scanned = (index, scanned);
         match self.runner.vmm.reattach(&handed.session_id, &tap, &handed.machine) {
             Ok((machine, guest)) => {
-                kept.push(scanned);
                 let inside = self.pool.slice().is_some_and(|slice| machine.in_slice(slice));
                 if !inside {
                     self.pool.outside_slice(&tap);
@@ -3548,16 +3513,10 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         }
     }
 
-    fn adopt(
-        &mut self,
-        handed: SupervisorHandoverBox,
-        found: Option<(u8, Result<Scanned, String>)>,
-        taken: Taken,
-        kept: &mut Vec<(u8, Scanned)>,
-    ) -> Option<SupervisorHandoverBox> {
+    fn adopt(&mut self, handed: SupervisorHandoverBox, taken: Taken) -> Option<SupervisorHandoverBox> {
         let session = handed.session_id.to_string();
         let read = decode_box(&handed);
-        let attached = read.and_then(|read| self.attach(&handed, found, kept).map(|attached| (attached, read)));
+        let attached = read.and_then(|read| self.attach(&handed).map(|attached| (attached, read)));
         let (((machine, guest, tap), oom_kills), (record, image, queue)) = match attached {
             Ok(attached) => attached,
             Err(error) => {

@@ -140,7 +140,7 @@ fn main() -> ExitCode {
                     eprintln!("tumpel-supervisor: startup failed. {detail}. On failure, systemd restarts the supervisor and it takes over the running boxes.");
                     ExitCode::FAILURE
                 }
-                Err(RunFailure::Supervisor(failure)) => {
+                Err(RunFailure::Supervisor(failure) | RunFailure::Refused(failure)) => {
                     eprintln!("tumpel-supervisor: {}: {}", failure.kind, failure.detail);
                     exit_code(&failure.kind)
                 }
