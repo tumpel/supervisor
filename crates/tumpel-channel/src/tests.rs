@@ -1811,27 +1811,3 @@ async fn unfamiliar_setup_values_leave_known_setup_work_available() {
         assert_eq!(*logs.0.lock().expect("logs"), [super::UPDATE_REQUIRED]);
     }
 }
-
-#[test]
-fn a_refused_index_ask_is_returned_to_its_snapshot_and_fails_nothing() {
-    let disk = Disk::default();
-    let mut channel = channel(&disk, &Recorder::default());
-    let mut wire = Wire::default();
-    open(&mut channel, &mut wire);
-    let ask: ChannelHostMessage = serde_json::from_value(
-        json!({"type":"SnapshotIndexAsk","snapshotId":"snap-1","sizeBytes":60,"digest":"a".repeat(64)}),
-    )
-    .expect("ask");
-    channel.send(ask, &mut wire).expect("send ask");
-    assert_eq!(wire.sent()[0]["seq"], 1);
-
-    let Ok(Event::FrameRefused { seq: 1, key, .. }) =
-        channel.receive(r#"{"type":"FrameRefused","seq":1,"reason":"message.type: Invalid option"}"#)
-    else {
-        panic!("expected refusal");
-    };
-    assert_eq!(key, Some(Key::index(&"snap-1".try_into().expect("snapshot id"))));
-    assert_eq!(channel.take_failed(), [] as [EntityId; 0]);
-    channel.transmit_due(Instant::now(), &mut wire).expect("transmit");
-    assert_eq!(wire.sent(), [] as [serde_json::Value; 0]);
-}

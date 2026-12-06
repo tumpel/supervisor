@@ -459,11 +459,9 @@ fn encode_chunk_list(chunks: &[Place]) -> Result<Vec<u8>, String> {
 }
 
 fn encode_index(chunks: &[Place]) -> Result<Vec<u8>, String> {
-    let sorted: Places = chunks
-        .iter()
-        .map(|place| (place.digest.clone(), place.clone()))
-        .collect();
-    encode_records(INDEX_MAGIC, &sorted.into_values().collect::<Vec<_>>())
+    let mut sorted = chunks.to_vec();
+    sorted.sort_by(|left, right| left.digest.cmp(&right.digest));
+    encode_records(INDEX_MAGIC, &sorted)
 }
 
 fn encode_records(magic: &[u8], chunks: &[Place]) -> Result<Vec<u8>, String> {
