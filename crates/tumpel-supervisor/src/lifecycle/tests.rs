@@ -12,13 +12,13 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::sync::Notify;
 use tumpel_api::types::{
     BoxRetention, ChannelBoxTeardownFailureReason, ChannelChunkPlacement, ChannelHostMessage, ChannelPackUrl,
-    ChannelProtocol, ChannelRestoreDownloads, ChannelRestoreDownloadsType, ChannelSnapshotChunkCheck,
-    ChannelSnapshotChunkCheckHeld, ChannelSnapshotChunkCheckHeldType, ChannelSnapshotDownload,
-    ChannelSnapshotFailureReason, ChannelSnapshotPackUploads, ChannelSnapshotPackUploadsType, ChannelSnapshotPacks,
-    ChannelTurnClaimed, ChannelTurnClaimedType, ChannelTurnWithdrawn, ChannelTurnWithdrawnType, EntityId,
-    GuestHarnessProtocol, GuestHello, GuestInput, GuestMessage, Sequence, SupervisorHandover, SupervisorHandoverBox,
-    SupervisorHandoverBoxState, SupervisorHandoverCommand, SupervisorHandoverMachine, SupervisorHandoverSnapshot,
-    SupervisorHandoverSnapshotKind, SupervisorHandoverTeardown, SupervisorHandoverTeardownKind, TurnFailureReason,
+    ChannelRestoreDownloads, ChannelRestoreDownloadsType, ChannelSnapshotChunkCheck, ChannelSnapshotChunkCheckHeld,
+    ChannelSnapshotChunkCheckHeldType, ChannelSnapshotDownload, ChannelSnapshotFailureReason,
+    ChannelSnapshotPackUploads, ChannelSnapshotPackUploadsType, ChannelSnapshotPacks, ChannelTurnClaimed,
+    ChannelTurnClaimedType, ChannelTurnWithdrawn, ChannelTurnWithdrawnType, EntityId, GuestHarnessProtocol, GuestHello,
+    GuestInput, GuestMessage, Sequence, SupervisorHandover, SupervisorHandoverBox, SupervisorHandoverBoxState,
+    SupervisorHandoverCommand, SupervisorHandoverMachine, SupervisorHandoverSnapshot, SupervisorHandoverSnapshotKind,
+    SupervisorHandoverTeardown, SupervisorHandoverTeardownKind, TurnFailureReason,
 };
 use tumpel_channel::{Ask, Key};
 
@@ -588,6 +588,9 @@ struct Index {
     refuse_checks: bool,
     packs: HashMap<String, std::num::NonZeroU64>,
     restore_asks: u32,
+    renew_asks: u32,
+    refuse_renewals: bool,
+    root: Option<String>,
 }
 
 type Remote = Arc<Mutex<Option<(Arc<HttpStore>, String)>>>;
@@ -755,6 +758,7 @@ fn describe(message: ChannelHostMessage) -> Option<String> {
         | ChannelHostMessage::SnapshotChunkCheck(_)
         | ChannelHostMessage::SnapshotIndexAsk(_)
         | ChannelHostMessage::SnapshotPacks(_)
+        | ChannelHostMessage::SnapshotUploadsRenew(_)
         | ChannelHostMessage::RestoreChunks(_)
         | ChannelHostMessage::SupervisorUpdateStep(_)
         | ChannelHostMessage::SupervisorUpdateFailed(_)
@@ -900,6 +904,42 @@ fn check_answer(index: &Index, check: &ChannelSnapshotChunkCheck) -> Answer {
     })
 }
 
+fn renewal_answer(
+    store: &MemoryStore,
+    index: &mut Index,
+    renew: tumpel_api::types::ChannelSnapshotUploadsRenew,
+) -> Answer {
+    index.renew_asks += 1;
+    if index.refuse_renewals {
+        let key = Key {
+            ask: Ask::SnapshotPacks,
+            id: renew.snapshot_id,
+            part: renew.part,
+        };
+        return Answer::Refused(key, "the upload window closed".to_string());
+    }
+    let renewed = |url: &str| store.signed(format!("{url}?renew={}", index.renew_asks));
+    Answer::PackUploads(ChannelSnapshotPackUploads {
+        part: renew.part,
+        root_upload_url: index
+            .root
+            .as_deref()
+            .map(|root| renewed(root).parse().expect("a root URL")),
+        snapshot_id: renew.snapshot_id,
+        type_: ChannelSnapshotPackUploadsType::SnapshotPackUploads,
+        upload_expires_at: in_seconds(60),
+        uploads: renew
+            .packs
+            .iter()
+            .map(|pack| ChannelPackUrl {
+                pack_digest: pack.pack_digest.clone(),
+                size_bytes: pack.size_bytes,
+                url: renewed(&pack_url(&pack.pack_digest)).parse().expect("a pack URL"),
+            })
+            .collect(),
+    })
+}
+
 fn control_plane(
     store: MemoryStore,
     answers: Answers,
@@ -924,6 +964,7 @@ fn control_plane(
                     }
                     answers.deliver(Answer::PackUploads(ChannelSnapshotPackUploads {
                         part: packs.part,
+                        root_upload_url: None,
                         snapshot_id: packs.snapshot_id.clone(),
                         type_: ChannelSnapshotPackUploadsType::SnapshotPackUploads,
                         upload_expires_at: in_seconds(60),
@@ -939,6 +980,9 @@ fn control_plane(
                             .collect(),
                     }));
                     forward(&sender, ChannelHostMessage::SnapshotPacks(packs));
+                }
+                ChannelHostMessage::SnapshotUploadsRenew(renew) => {
+                    answers.deliver(renewal_answer(&store, &mut index, renew));
                 }
                 ChannelHostMessage::RestoreChunks(chunks) if chunks.turn_id.as_str() != WITHHOLD_RESTORE_ANSWER => {
                     index.restore_asks += 1;
@@ -1038,7 +1082,7 @@ fn host_on(
         settings,
         clone_seconds,
         None,
-        Some(ChannelProtocol::VERSION),
+        Some(tumpel_channel::CHANNEL_VERSION),
         None,
     )
 }
@@ -1181,7 +1225,7 @@ impl Host {
     }
 
     fn successor(self, handover: &SupervisorHandover) -> Host {
-        self.successor_welcomed(handover, Some(ChannelProtocol::VERSION))
+        self.successor_welcomed(handover, Some(tumpel_channel::CHANNEL_VERSION))
     }
 
     fn successor_welcomed(self, handover: &SupervisorHandover, welcome: Option<u16>) -> Host {
@@ -1238,7 +1282,7 @@ impl Host {
             self.settings,
             self.clone_seconds,
             Some((standing, Taken::Crashed)),
-            Some(ChannelProtocol::VERSION),
+            Some(tumpel_channel::CHANNEL_VERSION),
             None,
         )
     }
@@ -1495,9 +1539,10 @@ impl Host {
             session_id: session_id.try_into().expect("session id"),
             box_id: format!("box-{session_id}").try_into().expect("box id"),
             snapshot_seq: Sequence(self.seq),
-            upload_url: url.clone(),
+            upload_url: self.store.signed(url.clone()),
             upload_expires_at: in_seconds(expires_in),
         };
+        self.store.2.lock().expect("index").root = Some(url.clone());
         self.send(Command::Snapshot(order));
         serde_json::from_value(json!({
             "snapshotId": format!("snapshot-{}", self.seq),
@@ -2823,6 +2868,71 @@ async fn a_snapshot_stops_retrying_a_pack_upload_after_ten_attempts_and_fails_up
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_snapshot_renews_its_upload_urls_once_when_a_pack_and_the_root_answer_403_and_is_stored() {
+    let mut host = host("upload-renewal", 1, Harness::Echo, Boot::Works);
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    host.settle(SETTLE).await;
+    let server = host.store.serve().await;
+    server.fail([Fault::Status(403), Fault::Pass, Fault::Pass, Fault::Status(403)]);
+    let snapshot = host.snapshot("session-1");
+    assert_eq!(host.settle_until("snapshot done").await, ["snapshot done"]);
+    assert!(host.store.holds(snapshot.download_url.as_ref()));
+    assert_eq!(host.store.2.lock().expect("index").renew_asks, 1);
+    let puts: Vec<String> = server.seen().into_iter().map(|put| put.target).collect();
+    let renewed: Vec<&String> = puts.iter().filter(|target| target.ends_with("?renew=1")).collect();
+    assert!(
+        puts.len() == 5 && renewed.len() == 2 && renewed[1].starts_with("/session-1/"),
+        "{puts:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_snapshot_whose_upload_renewal_is_refused_fails_upload_rejected_naming_the_403_and_the_refusal() {
+    let mut host = host("upload-renewal-refused", 1, Harness::Echo, Boot::Works);
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    host.settle(SETTLE).await;
+    let server = host.store.serve().await;
+    host.store.2.lock().expect("index").refuse_renewals = true;
+    server.fail([Fault::Status(403)]);
+    let snapshot = host.snapshot("session-1");
+    let seen = host.settle(Duration::from_secs(5)).await;
+    assert!(
+        seen.len() == 1
+            && seen[0].starts_with(&format!(
+                "snapshot failed {}",
+                ChannelSnapshotFailureReason::UploadRejected
+            ))
+            && seen[0].contains("answered 403 Forbidden; the control plane refused to renew")
+            && seen[0].contains("the upload window closed (1 attempt)"),
+        "{seen:?}"
+    );
+    assert!(!host.store.holds(snapshot.download_url.as_ref()));
+    assert_eq!(host.store.2.lock().expect("index").renew_asks, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_snapshot_whose_renewed_upload_answers_403_again_fails_upload_rejected_without_a_second_ask() {
+    let mut host = host("upload-renewal-again", 1, Harness::Echo, Boot::Works);
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    host.settle(SETTLE).await;
+    let server = host.store.serve().await;
+    server.fail((0..4).map(|_| Fault::Status(403)));
+    let snapshot = host.snapshot("session-1");
+    let seen = host.settle(Duration::from_secs(5)).await;
+    assert!(
+        seen.len() == 1
+            && seen[0].starts_with(&format!(
+                "snapshot failed {}",
+                ChannelSnapshotFailureReason::UploadRejected
+            ))
+            && seen[0].contains("answered 403 Forbidden (2 attempts)"),
+        "{seen:?}"
+    );
+    assert!(!host.store.holds(snapshot.download_url.as_ref()));
+    assert_eq!(host.store.2.lock().expect("index").renew_asks, 1);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_full_pool_refuses_a_box_and_tears_down_no_other_box() {
     let mut host = host("pool", 1, Harness::Echo, Boot::Works);
     host.turn("turn-1", "session-1", "one", Vec::new());
@@ -3219,7 +3329,7 @@ async fn a_snapshot_handed_over_in_the_queue_waits_for_the_control_plane_welcome
         }));
     let mut new = old.successor_welcomed(&handover, None);
     assert_eq!(new.settle(SETTLE).await, Vec::<String>::new());
-    new.welcome(ChannelProtocol::VERSION);
+    new.welcome(tumpel_channel::CHANNEL_VERSION);
     assert_eq!(new.settle_until("snapshot done").await, ["snapshot done"]);
 }
 
@@ -4379,7 +4489,7 @@ fn host_in_slice(name: &str, boot: Boot, slice: &Path) -> Host {
         settings(),
         120,
         None,
-        Some(ChannelProtocol::VERSION),
+        Some(tumpel_channel::CHANNEL_VERSION),
         Some(slice.to_path_buf()),
     )
 }
@@ -4678,7 +4788,9 @@ async fn finish_with_index(name: &str, refuse: bool) -> (MemoryStore, Result<u64
     let root = dir.join("root");
     let deadline = instant_at(order.upload_expires_at);
     let (finished, ()) = tokio::join!(
-        lifecycle.runner.finish_snapshot(&order, &root, Some(&index), deadline),
+        lifecycle
+            .runner
+            .finish_snapshot(&order, &root, None, Some(&index), deadline),
         control_plane
     );
     let mut rest = Vec::new();

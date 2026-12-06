@@ -20,8 +20,9 @@ use tumpel_api::types::{
     ChannelHostMessage, ChannelPack, ChannelPersonaFileDownload, ChannelRestoreChunks, ChannelRestoreChunksType,
     ChannelRestoreDownloads, ChannelSnapshotChunkCheck, ChannelSnapshotChunkCheckType, ChannelSnapshotDone,
     ChannelSnapshotDoneType, ChannelSnapshotDownload, ChannelSnapshotFailed, ChannelSnapshotFailedType,
-    ChannelSnapshotFailureReason, ChannelSnapshotIndexAsk, ChannelSnapshotIndexAskType, ChannelSnapshotPacks,
-    ChannelSnapshotPacksType, ChannelSnapshotRequest, ChannelTurnClaim, ChannelTurnClaimType, ChannelTurnComplete,
+    ChannelSnapshotFailureReason, ChannelSnapshotIndexAsk, ChannelSnapshotIndexAskType, ChannelSnapshotPackUploads,
+    ChannelSnapshotPacks, ChannelSnapshotPacksType, ChannelSnapshotRequest, ChannelSnapshotUploadsRenew,
+    ChannelSnapshotUploadsRenewType, ChannelTurnClaim, ChannelTurnClaimType, ChannelTurnComplete,
     ChannelTurnCompleteType, ChannelTurnCompleteWarning, ChannelTurnFailed, ChannelTurnFailedType,
     ChannelTurnImageFetching, ChannelTurnImageFetchingType, ChannelTurnLines, ChannelTurnLinesType,
     ChannelTurnRepositoryCloneFailed, ChannelTurnRepositoryCloneFailedType, ChannelTurnRepositoryReady,
@@ -1657,11 +1658,11 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         packs: &[PackFile],
         reused: &[String],
         deadline: Instant,
-    ) -> Result<BTreeMap<String, String>, String> {
+    ) -> Result<Vec<(Arc<UploadPart>, BTreeMap<String, String>)>, String> {
         let sizes: BTreeMap<&str, u64> = packs.iter().map(|pack| (pack.digest.as_str(), pack.size)).collect();
         let placed: Vec<&Place> = packs.iter().flat_map(|pack| pack.chunks.iter()).collect();
         let parts = pack_parts(&placed, reused, DIGESTS_PER_PART);
-        let mut urls = BTreeMap::new();
+        let mut urls = Vec::new();
         for (index, (part, reused)) in parts.into_iter().enumerate() {
             let key = Key {
                 ask: Ask::SnapshotPacks,
@@ -1696,14 +1697,47 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             let Answer::PackUploads(answer) = self.ask(key.clone(), message, deadline).await? else {
                 return Err(unexpected(&key));
             };
-            urls.extend(
-                answer
+            let renew = ChannelSnapshotUploadsRenew {
+                packs: answer
                     .uploads
-                    .into_iter()
-                    .map(|upload| (upload.pack_digest.as_str().to_string(), upload.url.into())),
-            );
+                    .iter()
+                    .map(|upload| ChannelPack {
+                        pack_digest: upload.pack_digest.clone(),
+                        size_bytes: upload.size_bytes,
+                    })
+                    .collect(),
+                part: key.part,
+                snapshot_id: snapshot_id.clone(),
+                type_: ChannelSnapshotUploadsRenewType::SnapshotUploadsRenew,
+            };
+            let part = Arc::new(UploadPart {
+                key,
+                renew,
+                fresh: OnceCell::new(),
+            });
+            urls.push((part, upload_urls(answer)));
         }
         Ok(urls)
+    }
+
+    async fn renewed_upload<'a>(
+        &self,
+        part: &'a UploadPart,
+        deadline: Instant,
+    ) -> Result<&'a ChannelSnapshotPackUploads, String> {
+        part.fresh
+            .get_or_init(|| async {
+                match self.ask(part.key.clone(), part.renew.clone(), deadline).await? {
+                    Answer::PackUploads(answer) => Ok(answer),
+                    Answer::Refused(_, detail) => {
+                        Err(format!("the control plane refused to renew {}: {detail}", part.key))
+                    }
+                    _ => Err(unexpected(&part.key)),
+                }
+            })
+            .await
+            .as_ref()
+            .map_err(Clone::clone)
     }
 
     async fn fetch(
@@ -1802,7 +1836,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         let attempts = {
             let renewal = self.renewed(&urls, &fetch.pack, deadline);
             let (url, renewal) = match urls.fresh.get() {
-                None => (url_of(&urls.initial, &fetch.pack)?, Some(renewal)),
+                None => (url_of(&urls.initial, &fetch.pack)?, Some(move |_: GaveUp| renewal)),
                 Some(fresh) => (url_of(fresh.as_ref().map_err(Clone::clone)?, &fetch.pack)?, None),
             };
             transfer(
@@ -1874,7 +1908,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
 
     async fn restore_root(&self, snapshot: &ChannelSnapshotDownload, file: &Path, named: &str) -> Result<(), String> {
         let expires = snapshot.download_expires_at;
-        let download = transfer::<GaveUp, _, Unrenewable>(
+        let download = transfer::<GaveUp, _, _, Unrenewable>(
             snapshot.download_url.to_string(),
             |url| async move { self.store.download(&url, file).await },
             None,
@@ -2533,22 +2567,34 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             .pack_uploads(&order.snapshot_id, &staged.packs, &staged.reused, deadline)
             .await
             .map_err(|detail| upload_expired(order, &detail))?;
-        let uploads: Vec<(&String, &PackFile)> = staged
+        let uploads: Vec<(&String, &UploadPart, &PackFile)> = staged
             .packs
             .iter()
-            .filter_map(|pack| urls.get(&pack.digest).map(|url| (url, pack)))
+            .filter_map(|pack| {
+                urls.iter()
+                    .find_map(|(part, urls)| urls.get(&pack.digest).map(|url| (url, &**part, pack)))
+            })
             .collect();
         let store = &*self.store;
         let sent = timeout_at(
             deadline,
-            futures_util::stream::iter(uploads.iter().map(Ok)).try_for_each_concurrent(TRANSFERS, |(url, pack)| {
-                let upload = transfer::<GaveUp, _, Unrenewable>(
-                    String::clone(url),
-                    move |url| async move { store.upload_checked(&url, &pack.path, &pack.digest).await },
-                    None,
-                );
-                async move { upload.await.map(|_| ()) }
-            }),
+            futures_util::stream::iter(uploads.iter().map(Ok)).try_for_each_concurrent(
+                TRANSFERS,
+                |(url, part, pack)| {
+                    let renewal = move |gave: GaveUp| async move {
+                        let fresh = self.renewed_upload(part, deadline).await;
+                        fresh
+                            .and_then(|answer| url_of(&upload_urls(answer.clone()), &pack.digest))
+                            .map_err(|detail| renewal_failed(&gave, &detail))
+                    };
+                    let upload = transfer(
+                        String::clone(url),
+                        move |url| async move { store.upload_checked(&url, &pack.path, &pack.digest).await },
+                        Some(renewal),
+                    );
+                    async move { upload.await.map(|_| ()) }
+                },
+            ),
         )
         .await;
         match sent {
@@ -2561,8 +2607,11 @@ impl<V: Vmm, S: Store> Runner<V, S> {
                 ))
             }
         }
-        let finished = self.finish_snapshot(order, &staged.root, None, deadline).await?;
-        let uploaded = uploads.iter().map(|(_, pack)| pack.size).sum::<u64>() + finished;
+        let root_part = urls.first().map(|(part, _)| &**part);
+        let finished = self
+            .finish_snapshot(order, &staged.root, root_part, None, deadline)
+            .await?;
+        let uploaded = uploads.iter().map(|(_, _, pack)| pack.size).sum::<u64>() + finished;
         let uploaded = i64::try_from(uploaded).map_err(|_| {
             unreadable(format!(
                 "snapshot {} uploaded {uploaded} bytes, more than an int64 counts",
@@ -2576,16 +2625,30 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         &self,
         order: &SnapshotOrder,
         root: &Path,
+        part: Option<&UploadPart>,
         index: Option<&IndexFile>,
         deadline: Instant,
     ) -> Result<u64, (ChannelSnapshotFailureReason, String)> {
         let root_bytes = std::fs::metadata(root)
             .map_err(|error| unreadable(format!("sizing {}: {error}", root.display())))?
             .len();
-        let upload = transfer::<GaveUp, _, Unrenewable>(
+        let renewal =
+            part.map(|part| {
+                move |gave: GaveUp| async move {
+                    let fresh = self.renewed_upload(part, deadline).await;
+                    fresh
+                        .and_then(|answer| {
+                            answer.root_upload_url.clone().map(String::from).ok_or_else(|| {
+                                format!("the control plane renewed {} without a root upload URL", part.key)
+                            })
+                        })
+                        .map_err(|detail| renewal_failed(&gave, &detail))
+                }
+            });
+        let upload = transfer(
             order.upload_url.clone(),
             |url| async move { self.store.upload(&url, root).await },
-            None,
+            renewal,
         );
         match timeout_at(deadline, upload).await {
             Ok(Ok(_)) => {}
@@ -2626,6 +2689,27 @@ struct PartUrls {
     message: ChannelRestoreChunks,
     initial: BTreeMap<String, String>,
     fresh: OnceCell<Result<BTreeMap<String, String>, RestoreFailure>>,
+}
+
+struct UploadPart {
+    key: Key,
+    renew: ChannelSnapshotUploadsRenew,
+    fresh: OnceCell<Result<ChannelSnapshotPackUploads, String>>,
+}
+
+fn upload_urls(answer: ChannelSnapshotPackUploads) -> BTreeMap<String, String> {
+    answer
+        .uploads
+        .into_iter()
+        .map(|upload| (upload.pack_digest.as_str().to_string(), String::from(upload.url)))
+        .collect()
+}
+
+fn renewal_failed(gave: &GaveUp, detail: &str) -> GaveUp {
+    GaveUp {
+        error: TransferError::Expired(format!("{}; {detail}", gave.error)),
+        attempts: gave.attempts,
+    }
 }
 
 fn pack_urls(answer: ChannelRestoreDownloads) -> BTreeMap<String, String> {

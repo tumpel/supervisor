@@ -94,8 +94,7 @@ impl ObjectServer {
             checksum: headers.get("x-amz-checksum-sha256").cloned(),
         });
         let path = target.split('?').next().expect("a path");
-        let fault = path
-            .starts_with("/packs/")
+        let fault = (path.starts_with("/packs/") || method == "PUT")
             .then(|| self.faults.lock().expect("faults").pop_front())
             .flatten();
         let (status, reply) = match &fault {
