@@ -3450,7 +3450,22 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             );
             return;
         }
-        let tap = match self.claim(None, None) {
+        let size = positive_mib(order.box_memory_mib)
+            .and_then(|memory_mib| positive_mib(order.box_disk_mib).map(|disk_mib| (memory_mib, disk_mib)));
+        let (memory_mib, disk_mib) = match size {
+            Ok(size) => size,
+            Err(mib) => {
+                emit(
+                    &self.runner.out,
+                    refused(format!(
+                        "setup box {} asks for {mib} MiB, which is not a positive size; start the Claude setup again",
+                        *order.box_id
+                    )),
+                );
+                return;
+            }
+        };
+        let tap = match self.claim(memory_mib, disk_mib) {
             Ok(Ok(tap)) => tap,
             Err(unread) => {
                 emit(

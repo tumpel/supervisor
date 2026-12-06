@@ -24,7 +24,7 @@ use tumpel_channel::{Ask, Key};
 
 use super::{
     instant_at, oom_sentence, restore_budget, BoxTurn, Budgets, Command, Guest, Input, Lifecycle, Machine,
-    ScannedBoxes, Settings, SliceSample, SnapshotOrder, Stopped, Taken, TeardownOrder, Vmm,
+    ScannedBoxes, Settings, SetupCommand, SetupOrder, SliceSample, SnapshotOrder, Stopped, Taken, TeardownOrder, Vmm,
 };
 use crate::boot::BootOrder;
 use crate::exchange::{Answer, Answers, Cancels};
@@ -770,6 +770,7 @@ fn describe(message: ChannelHostMessage) -> Option<String> {
 
 pub(crate) struct Host {
     pub(crate) commands: UnboundedSender<Input>,
+    setups: UnboundedSender<SetupCommand>,
     pub(crate) cancels: Cancels,
     received: UnboundedReceiver<ChannelHostMessage>,
     store: MemoryStore,
@@ -1073,9 +1074,11 @@ fn start_host(
             .send(Input::Welcomed(protocol))
             .expect("the lifecycle reads its inputs");
     }
-    let runner = tokio::spawn(lifecycle.run(from_host, unbounded_channel().1));
+    let (setups, setup_commands) = unbounded_channel();
+    let runner = tokio::spawn(lifecycle.run(from_host, setup_commands));
     Host {
         commands,
+        setups,
         cancels,
         received,
         store,
@@ -1223,6 +1226,24 @@ impl Host {
 
     fn welcome(&self, protocol: u16) {
         self.commands.send(Input::Welcomed(protocol)).expect("send");
+    }
+
+    fn setup(&self, claude_setup_id: &str, box_memory_mib: Option<i32>, box_disk_mib: Option<i32>) {
+        let order = SetupOrder {
+            claude_setup_id: claude_setup_id.try_into().expect("setup id"),
+            tenant_id: "tenant-1".try_into().expect("tenant id"),
+            box_id: format!("box-{claude_setup_id}").try_into().expect("box id"),
+            image: BootOrder::Full(self.cached_image(&GuestHarnessProtocol::ShellLines)),
+            token_url: "https://api.example.test/token".try_into().expect("token url"),
+            token_credential: "t".repeat(43).try_into().expect("token credential"),
+            url: Duration::from_secs(300),
+            code: Duration::from_secs(600),
+            box_memory_mib,
+            box_disk_mib,
+        };
+        self.setups
+            .send(SetupCommand::Start(Box::new(order)))
+            .expect("the lifecycle reads its setups");
     }
 
     pub(crate) fn turn(&self, turn_id: &str, session_id: &str, prompt: &str, snapshots: Vec<ChannelSnapshotDownload>) {
@@ -4503,4 +4524,22 @@ async fn a_refused_index_ask_stores_the_snapshot_without_an_index() {
     assert_eq!(finished, Ok(8));
     assert_eq!(store.uploads(), [format!("{BUCKET}/root")]);
     assert_eq!(rest, [] as [ChannelHostMessage; 0]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_setup_box_claims_the_size_its_offer_carries_and_the_default_size_without_one() {
+    let mut host = host("setup-size", 2, Harness::Echo, Boot::Works);
+    host.setup("setup-1", Some(2048), Some(4096));
+    host.settle(SETTLE).await;
+    assert_eq!(host.log(), ["boot setup-1 on tumpel0"]);
+    let held = host.holdings.borrow().clone();
+    assert_eq!((held.memory_held_mib, held.disk_reserved_mib), (2048, 4096));
+    host.setup("setup-2", None, None);
+    host.settle(SETTLE).await;
+    assert_eq!(host.log(), ["boot setup-2 on tumpel1"]);
+    let held = host.holdings.borrow().clone();
+    assert_eq!(
+        (held.memory_held_mib, held.disk_reserved_mib),
+        (2048 + 4096, 4096 + 8192)
+    );
 }

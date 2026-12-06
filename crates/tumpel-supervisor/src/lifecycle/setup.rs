@@ -60,6 +60,8 @@ pub struct SetupOrder {
     pub token_credential: ChannelClaudeSetupBoxOfferTokenCredential,
     pub url: Duration,
     pub code: Duration,
+    pub box_memory_mib: Option<i32>,
+    pub box_disk_mib: Option<i32>,
 }
 
 pub enum SetupCommand {
