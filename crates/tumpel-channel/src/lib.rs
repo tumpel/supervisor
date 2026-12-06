@@ -286,6 +286,8 @@ impl RateLimit {
     }
 }
 
+pub const CHANNEL_VERSION: u16 = 45;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Ask {
     SnapshotChunkCheck,
@@ -308,6 +310,14 @@ impl Key {
             ask: Ask::SnapshotChunkCheck,
             id: message["snapshotId"].as_str()?.try_into().ok()?,
             part: serde_json::from_value(message["check"].clone()).ok()?,
+        })
+    }
+
+    fn packs(message: &Value) -> Option<Self> {
+        Some(Self {
+            ask: Ask::SnapshotPacks,
+            id: message["snapshotId"].as_str()?.try_into().ok()?,
+            part: serde_json::from_value(message["part"].clone()).ok()?,
         })
     }
 
@@ -441,9 +451,9 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
             accepted: Vec::new(),
             failed: Vec::new(),
             offered: Vec::new(),
-            hello_version: ChannelProtocol::VERSION,
-            offering: ChannelProtocol::VERSION,
-            version: ChannelProtocol::VERSION,
+            hello_version: CHANNEL_VERSION,
+            offering: CHANNEL_VERSION,
+            version: CHANNEL_VERSION,
             sealed,
             batch_started: None,
         }
@@ -487,7 +497,7 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
     }
 
     pub fn step_up(&mut self) {
-        self.hello_version = ChannelProtocol::VERSION;
+        self.hello_version = CHANNEL_VERSION;
     }
 
     pub fn take_accepted(&mut self) -> Vec<EntityId> {
@@ -821,6 +831,7 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
                 (None, snapshot_id(&message))
             }
             Some("RestoreChunks") => (Key::restore(&message), None),
+            Some("SnapshotUploadsRenew") => (Key::packs(&message), None),
             Some("SnapshotChunkCheck") => (Key::check(&message), None),
             Some("SnapshotIndexAsk") => (snapshot_id(&message).as_ref().map(Key::index), None),
             _ => (None, None),
