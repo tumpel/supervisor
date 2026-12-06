@@ -763,7 +763,7 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
             (Phase::AwaitingChallenge, other) => {
                 Err(protocol(format!("expected Challenge first, got {}", kind(&other))))
             }
-            (Phase::AwaitingWelcome, ChannelControlEnvelope::Welcome(welcome)) => self.welcomed(&welcome),
+            (Phase::AwaitingWelcome, ChannelControlEnvelope::Welcome(welcome)) => self.welcomed(welcome),
             (Phase::Open, ChannelControlEnvelope::ControlFrame(frame)) => self.accept(frame),
             (Phase::AwaitingWelcome | Phase::Open, ChannelControlEnvelope::Heartbeat(_)) => Ok(Event::Heartbeat),
             (Phase::Open, ChannelControlEnvelope::ReleasePublished(_)) => Ok(Event::ReleasePublished),
@@ -778,7 +778,7 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
         }
     }
 
-    fn welcomed(&mut self, welcome: &ChannelWelcome) -> Result<Event, ChannelError> {
+    fn welcomed(&mut self, welcome: ChannelWelcome) -> Result<Event, ChannelError> {
         let named = welcome.protocol_version.get();
         self.version = u16::try_from(named)
             .ok()
@@ -793,7 +793,7 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
         self.store.save(&self.state)?;
         self.withheld = self.state.unacked.first().map(|first| first.seq.0);
         self.phase = Phase::Open;
-        Ok(Event::Welcomed(welcome.holds.clone()))
+        Ok(Event::Welcomed(welcome.holds))
     }
 
     fn drop_acked(&mut self, ack: i64) -> Result<(), ChannelError> {

@@ -777,8 +777,8 @@ const BOX: Size = Size {
 };
 
 const SETTLE: Duration = Duration::from_millis(60);
-const SLOW_CLONE: Duration = Duration::from_millis(300);
-const SLOW_LINE: Duration = Duration::from_millis(300);
+pub(crate) const SLOW_CLONE: Duration = Duration::from_millis(300);
+pub(crate) const SLOW_LINE: Duration = Duration::from_millis(300);
 const SLOW_BOOT: Duration = Duration::from_millis(50);
 const EXTRACT_STEP: Duration = Duration::from_millis(250);
 const LATE_RECORD: Duration = Duration::from_millis(300);
@@ -858,14 +858,14 @@ pub(crate) struct Host {
     log: Log,
     seq: i64,
     clone_seconds: u32,
-    turn_seconds: NonZeroU32,
+    pub(crate) turn_seconds: NonZeroU32,
     idle_seconds: NonZeroU32,
     images: PathBuf,
     vmm: MemoryVmm,
     capacity: u32,
     settings: Settings,
-    sessions: tokio::sync::watch::Receiver<Vec<EntityId>>,
-    turns: tokio::sync::watch::Receiver<Vec<EntityId>>,
+    pub(crate) sessions: tokio::sync::watch::Receiver<Vec<EntityId>>,
+    pub(crate) turns: tokio::sync::watch::Receiver<Vec<EntityId>>,
     holdings: tokio::sync::watch::Receiver<Held>,
     runner: tokio::task::JoinHandle<Result<(), String>>,
     staging: Tally,
@@ -1300,7 +1300,7 @@ fn in_seconds(seconds: i64) -> chrono::DateTime<chrono::FixedOffset> {
 }
 
 impl Host {
-    fn ask_handover(&self) -> tokio::sync::oneshot::Receiver<SupervisorHandover> {
+    pub(crate) fn ask_handover(&self) -> tokio::sync::oneshot::Receiver<SupervisorHandover> {
         let (reply, answer) = tokio::sync::oneshot::channel();
         self.answering.store(false, Ordering::SeqCst);
         self.commands.send(Input::HandOver(reply)).expect("send");
@@ -1311,7 +1311,7 @@ impl Host {
         self.successor_welcomed(handover, Some(tumpel_channel::CHANNEL_VERSION))
     }
 
-    fn successor_welcomed(self, handover: &SupervisorHandover, welcome: Option<u16>) -> Host {
+    pub(crate) fn successor_welcomed(self, handover: &SupervisorHandover, welcome: Option<u16>) -> Host {
         let text = serde_json::to_string(handover).expect("the handover is JSON");
         let record = serde_json::from_str(&text).expect("the handover reads back as a SupervisorHandover");
         let Host {
@@ -3523,7 +3523,10 @@ async fn a_handed_box_whose_process_ended_fails_its_turn_and_frees_its_tap() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn the_first_welcome_answers_box_gone_only_for_a_readable_hold_without_an_adopted_box() {
+async fn a_welcome_with_holds_answers_box_gone_only_for_a_readable_hold_without_a_running_box() {
+    use tracing_subscriber::layer::SubscriberExt;
+    let logs = crate::test_logs::UpdateLogs::default();
+    let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(logs.clone()));
     let mut old = host("welcome-holds", 1, Harness::Echo, Boot::Works);
     old.turn("turn-1", "session-1", "one", Vec::new());
     old.settle_until("complete 1").await;
@@ -3537,6 +3540,7 @@ async fn the_first_welcome_answers_box_gone_only_for_a_readable_hold_without_an_
     .expect("BoxHolds");
     new.commands.send(Input::Welcomed(47, Some(holds))).expect("send");
     assert_eq!(new.settle(SETTLE).await, ["box gone session-2 box-gone"]);
+    assert_eq!(*logs.0.lock().expect("logs"), [tumpel_channel::UPDATE_REQUIRED]);
     new.turn("turn-2", "session-1", "two", Vec::new());
     assert_eq!(
         new.settle_until("complete 1").await,
@@ -3545,36 +3549,31 @@ async fn the_first_welcome_answers_box_gone_only_for_a_readable_hold_without_an_
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_welcome_without_holds_answers_no_box_gone() {
-    let mut old = host("welcome-no-holds", 1, Harness::Echo, Boot::Works);
+async fn a_reconnect_on_47_after_a_welcome_on_45_answers_a_stale_box_id_and_not_a_booting_box() {
+    let mut old = host("welcome-45-then-47", 2, Harness::Echo, Boot::Slow);
     old.turn("turn-1", "session-1", "one", Vec::new());
     old.settle_until("complete 1").await;
     let handover = old.ask_handover().await.expect("the boxes are handed over");
     let mut new = old.successor_welcomed(&handover, None);
-    new.commands.send(Input::Welcomed(47, None)).expect("send");
+    new.commands.send(Input::Welcomed(45, None)).expect("send");
     assert_eq!(new.settle(SETTLE).await, Vec::<String>::new());
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_turn_handed_over_mid_flight_is_named_in_the_first_heartbeat_after_a_welcome_with_holds() {
-    let mut old = host("welcome-holds-turn", 1, Harness::SlowClone, Boot::Works);
-    old.turn("turn-1", "session-1", "one", Vec::new());
-    assert_eq!(old.settle_until("claim turn-1").await, ["claim turn-1"]);
-    tokio::time::sleep(SLOW_CLONE / 2).await;
-    let handover = old.ask_handover().await.expect("the boxes are handed over");
-    let mut new = old.successor_welcomed(&handover, None);
+    new.turn("turn-2", "session-2", "two", Vec::new());
     let holds = serde_json::from_value(json!([
-        {"sessionId": "session-1", "boxId": "box-session-1", "boxRetention": "Warm", "idleSeconds": 600, "snapshotCurrent": true,
-         "turn": {"turnId": "turn-1", "deadline": "2026-12-06T05:00:00Z", "cancelPending": false}}
+        {"sessionId": "session-1", "boxId": "box-session-1", "boxRetention": "Warm", "idleSeconds": 600, "snapshotCurrent": true},
+        {"sessionId": "session-1", "boxId": "box-stale", "boxRetention": "Warm", "idleSeconds": 600, "snapshotCurrent": true},
+        {"sessionId": "session-2", "boxId": "box-session-2", "boxRetention": "Warm", "idleSeconds": 600, "snapshotCurrent": true}
     ]))
     .expect("BoxHolds");
     new.commands.send(Input::Welcomed(47, Some(holds))).expect("send");
-    tokio::time::sleep(Duration::from_millis(1)).await;
     assert_eq!(
-        new.turns.borrow().iter().map(EntityId::as_str).collect::<Vec<_>>(),
-        ["turn-1"]
+        new.settle_until("complete 1").await,
+        [
+            "box gone session-1 box-stale",
+            "claim turn-2",
+            "line 1 two",
+            "complete 1"
+        ]
     );
-    assert_eq!(new.settle_until("complete 1").await, ["line 1 one", "complete 1"]);
 }
 
 #[tokio::test(start_paused = true)]
