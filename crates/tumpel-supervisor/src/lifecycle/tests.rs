@@ -44,6 +44,7 @@ pub(crate) enum Harness {
     SlowClone,
     SlowLine,
     HangsCloning,
+    Gated,
     RefusesClone,
 }
 
@@ -114,6 +115,7 @@ struct MemoryGuest {
     mid_frame: Option<tokio::time::Instant>,
     session: String,
     ended: Ended,
+    line_gate: Arc<tokio::sync::Semaphore>,
 }
 
 fn message(value: serde_json::Value) -> GuestMessage {
@@ -149,7 +151,9 @@ impl MemoryGuest {
             json!({ "type": "TurnRepositoryReady", "turnId": *start.turn_id }),
         ));
         let texts: Vec<&str> = match self.harness {
-            Harness::Echo | Harness::Reader | Harness::SlowClone | Harness::SlowLine => start.prompt.lines().collect(),
+            Harness::Echo | Harness::Reader | Harness::SlowClone | Harness::SlowLine | Harness::Gated => {
+                start.prompt.lines().collect()
+            }
             Harness::StallsAfterFirstLine => start.prompt.lines().take(1).collect(),
             Harness::HangsCloning | Harness::Quota | Harness::RefusesClone | Harness::Silent => Vec::new(),
         };
@@ -189,7 +193,7 @@ impl MemoryGuest {
             })));
         } else if matches!(
             self.harness,
-            Harness::Echo | Harness::Reader | Harness::SlowClone | Harness::SlowLine
+            Harness::Echo | Harness::Reader | Harness::SlowClone | Harness::SlowLine | Harness::Gated
         ) {
             self.pending.push_back(message(json!({
                 "type": "TurnEnd", "turnId": *start.turn_id, "reason": "Completed", "lastLineSeq": self.lines, "detail": ""
@@ -216,6 +220,9 @@ impl Guest for MemoryGuest {
                 .get_or_insert_with(|| tokio::time::Instant::now() + SLOW_LINE);
             tokio::time::sleep_until(complete_at).await;
             self.mid_frame = None;
+        }
+        if let (true, Harness::Gated) = (later_line, self.harness) {
+            self.line_gate.acquire().await.expect("an open line gate").forget();
         }
         if let Some(message) = self.pending.pop_front() {
             return Ok(message);
@@ -271,6 +278,7 @@ struct MemoryMachine {
     console: String,
     ended: Ended,
     records: tokio::sync::watch::Sender<Vec<crate::lifecycle::RestoreRecord>>,
+    line_gate: Arc<tokio::sync::Semaphore>,
 }
 
 impl MemoryMachine {
@@ -286,6 +294,7 @@ impl MemoryMachine {
             mid_frame: None,
             session: self.session.clone(),
             ended: Arc::clone(&self.ended),
+            line_gate: Arc::clone(&self.line_gate),
         }
     }
 
@@ -465,6 +474,7 @@ struct MemoryVmm {
     sizes: Sizes,
     ext4: Arc<Mutex<Option<PathBuf>>>,
     upper_gate: Arc<Mutex<Option<UpperGate>>>,
+    line_gate: Arc<tokio::sync::Semaphore>,
 }
 
 struct UpperGate {
@@ -525,6 +535,7 @@ impl Vmm for MemoryVmm {
             console: String::new(),
             ended: Arc::clone(&self.ended),
             records: tokio::sync::watch::Sender::new(Vec::new()),
+            line_gate: Arc::clone(&self.line_gate),
         })
     }
 
@@ -778,7 +789,7 @@ const BOX: Size = Size {
 
 const SETTLE: Duration = Duration::from_millis(60);
 pub(crate) const SLOW_CLONE: Duration = Duration::from_millis(300);
-pub(crate) const SLOW_LINE: Duration = Duration::from_millis(300);
+const SLOW_LINE: Duration = Duration::from_millis(300);
 const SLOW_BOOT: Duration = Duration::from_millis(50);
 const EXTRACT_STEP: Duration = Duration::from_millis(250);
 const LATE_RECORD: Duration = Duration::from_millis(300);
@@ -853,7 +864,7 @@ pub(crate) struct Host {
     pub(crate) commands: UnboundedSender<Input>,
     setups: UnboundedSender<SetupCommand>,
     pub(crate) cancels: Cancels,
-    received: UnboundedReceiver<ChannelHostMessage>,
+    pub(crate) received: UnboundedReceiver<ChannelHostMessage>,
     store: MemoryStore,
     log: Log,
     seq: i64,
@@ -1178,6 +1189,7 @@ fn memory_vmm(staging: PathBuf, harness: Harness, boot: Boot) -> MemoryVmm {
         free_disk: Arc::new(Mutex::new(Ok(1 << 30))),
         ext4: Arc::default(),
         upper_gate: Arc::default(),
+        line_gate: Arc::new(tokio::sync::Semaphore::new(0)),
         sizes: Arc::default(),
     }
 }
@@ -1664,6 +1676,10 @@ impl Host {
 
     fn log(&self) -> Vec<String> {
         std::mem::take(&mut *self.log.lock().expect("log"))
+    }
+
+    pub(crate) fn line_gate(&self) -> Arc<tokio::sync::Semaphore> {
+        Arc::clone(&self.vmm.line_gate)
     }
 }
 
@@ -4905,6 +4921,7 @@ fn host_in_slice(name: &str, boot: Boot, slice: &Path) -> Host {
         free_disk: Arc::new(Mutex::new(Ok(1 << 30))),
         ext4: Arc::default(),
         upper_gate: Arc::default(),
+        line_gate: Arc::new(tokio::sync::Semaphore::new(0)),
         sizes: Arc::default(),
     };
     start_host(

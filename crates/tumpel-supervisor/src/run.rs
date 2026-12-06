@@ -1732,16 +1732,14 @@ mod tests {
 
     #[tokio::test]
     async fn the_first_heartbeat_after_a_welcome_with_holds_names_the_turn_handed_over_mid_flight() {
-        use crate::lifecycle::tests::{Boot, Harness, SLOW_LINE};
-        let mut old = crate::lifecycle::tests::host("run-welcome-holds", 1, Harness::SlowLine, Boot::Works);
+        use crate::lifecycle::tests::{Boot, Harness};
+        let mut old = crate::lifecycle::tests::host("run-welcome-holds", 1, Harness::Gated, Boot::Works);
         old.turn_seconds = NonZeroU32::new(30).expect("thirty seconds");
-        old.turn("turn-1", "session-1", "one\ntwo\nthree\nfour\nfive\nsix", Vec::new());
+        old.turn("turn-1", "session-1", "one\ntwo", Vec::new());
         old.settle_until("line 1 one").await;
-        tokio::time::sleep(SLOW_LINE / 2).await;
-        let handover = old.ask_handover();
-        old.settle_until("line 2 two").await;
-        let handover = handover.await.expect("the boxes are handed over");
+        let handover = old.ask_handover().await.expect("the boxes are handed over");
         let mut new = old.successor_welcomed(&handover, None);
+        let line_gate = new.line_gate();
         let mut host = host("welcome-holds");
         host.usage.turns = new.turns.clone();
         host.usage.sessions = new.sessions.clone();
@@ -1760,20 +1758,35 @@ mod tests {
             let mut socket = greeted(&listener).await;
             let welcome = json!({
                 "type": "Welcome", "hostId": "host-1", "protocolVersion": 47,
-                "holds": [{"sessionId": "session-1", "boxId": "box-session-1", "boxRetention": "Warm", "idleSeconds": 600,
-                           "snapshotCurrent": true, "turn": {"turnId": "turn-1", "deadline": "2026-12-06T05:00:00Z", "cancelPending": false}}]
+                "holds": [
+                    {"sessionId": "session-1", "boxId": "box-session-1", "boxRetention": "Warm", "idleSeconds": 600,
+                     "snapshotCurrent": true, "turn": {"turnId": "turn-1", "deadline": "2026-12-06T05:00:00Z", "cancelPending": false}},
+                    {"sessionId": "session-2", "boxId": "box-absent", "boxRetention": "Warm", "idleSeconds": 600, "snapshotCurrent": true}
+                ]
             });
             socket.send(Message::text(welcome.to_string())).await.expect("welcome");
+            let mut heartbeat = None;
+            let mut sent = Vec::new();
             loop {
                 let message = socket.next().await.expect("the host stays connected").expect("a frame");
                 let wire: serde_json::Value =
                     serde_json::from_str(message.to_text().expect("a text frame")).expect("a JSON frame");
-                if wire["type"] == "Heartbeat" {
-                    return wire;
+                if wire["type"] == "Heartbeat" && heartbeat.is_none() {
+                    heartbeat = Some(wire);
+                    line_gate.add_permits(1);
+                    continue;
+                }
+                let message = &wire["message"];
+                match message["type"].as_str() {
+                    Some("BoxGone") => sent.push(format!("box gone {} {}", message["sessionId"], message["boxId"])),
+                    Some("TurnLines") => {
+                        sent.push(format!("lines from {}: {}", message["firstLineSeq"], message["lines"]));
+                    }
+                    Some("TurnComplete") => return (heartbeat, sent),
+                    _ => {}
                 }
             }
         };
-        let (_, mut from_box) = unbounded_channel();
         let Wired {
             channel,
             usage,
@@ -1788,20 +1801,21 @@ mod tests {
             Duration::from_millis(10),
             usage,
             &commands,
-            &mut from_box,
+            &mut new.received,
             config,
             dir,
             updates,
         );
-        let heartbeat = tokio::select! {
-            _ = serving => panic!("serving ended before the first heartbeat"),
-            heartbeat = control_plane => heartbeat,
+        let (heartbeat, sent) = tokio::select! {
+            _ = serving => panic!("serving ended before the turn completed"),
+            seen = control_plane => seen,
         };
+        let heartbeat = heartbeat.expect("a heartbeat before the turn completed");
         assert_eq!(heartbeat["heldTurnIds"], json!(["turn-1"]));
         assert_eq!(heartbeat["heldSessionIds"], json!(["session-1"]));
         assert_eq!(
-            new.settle_until("complete 6").await,
-            ["line 3 three", "line 4 four", "line 5 five", "line 6 six", "complete 6"]
+            sent,
+            [r#"box gone "session-2" "box-absent""#, r#"lines from 2: ["two"]"#]
         );
     }
 
