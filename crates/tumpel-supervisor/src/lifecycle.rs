@@ -15,7 +15,7 @@ use tokio::task::{AbortHandle, JoinHandle};
 use tokio::time::{timeout, timeout_at, Instant};
 use tracing::Instrument;
 use tumpel_api::types::{
-    BoxBudgets, BoxRetention, ChannelBoxGone, ChannelBoxGoneType, ChannelBoxTeardownFailed,
+    BoxBudgets, BoxRetention, ChannelBoxGone, ChannelBoxGoneType, ChannelBoxHold, ChannelBoxTeardownFailed,
     ChannelBoxTeardownFailedType, ChannelBoxTeardownFailureReason, ChannelChunkPlacement, ChannelDispatchGrant,
     ChannelHostMessage, ChannelPack, ChannelPersonaFileDownload, ChannelRestoreChunks, ChannelRestoreChunksType,
     ChannelRestoreDownloads, ChannelSnapshotChunkCheck, ChannelSnapshotChunkCheckType, ChannelSnapshotDone,
@@ -2899,7 +2899,7 @@ pub enum Input {
     SnapshotFailed(EntityId),
     SnapshotNotStored(EntityId),
     AnswersLost,
-    Welcomed(u16),
+    Welcomed(u16, Option<Vec<ChannelBoxHold>>),
 }
 
 #[derive(Clone)]
@@ -3144,7 +3144,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                     Some(Input::SnapshotFailed(snapshot_id)) => self.snapshot_failed(&snapshot_id)?,
                     Some(Input::SnapshotNotStored(snapshot_id)) => self.snapshot_not_stored(&snapshot_id)?,
                     Some(Input::AnswersLost) => self.answers_lost()?,
-                    Some(Input::Welcomed(protocol)) => self.welcomed(protocol).await?,
+                    Some(Input::Welcomed(protocol, holds)) => self.welcomed(protocol, holds).await?,
                     None => break,
                 },
                 Some(setup) = setups.recv() => self.setup_command(setup),
@@ -3872,10 +3872,38 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         Ok(())
     }
 
-    async fn welcomed(&mut self, protocol: u16) -> Result<(), String> {
-        self.session_protocol = Some(protocol);
+    async fn welcomed(&mut self, protocol: u16, holds: Option<Vec<ChannelBoxHold>>) -> Result<(), String> {
+        let first = self.session_protocol.replace(protocol).is_none();
+        if let (true, Some(holds)) = (first, holds) {
+            self.answer_holds(holds)?;
+        }
         for session in std::mem::take(&mut self.adopted) {
             self.drain(session).await?;
+        }
+        Ok(())
+    }
+
+    fn answer_holds(&self, holds: Vec<ChannelBoxHold>) -> Result<(), String> {
+        let adopted: Vec<(EntityId, EntityId)> = self
+            .runner
+            .standing
+            .boxes
+            .lock()
+            .map_err(|_| "the record of running boxes was poisoned by a panic".to_string())?
+            .values()
+            .map(|record| (record.session_id.clone(), record.box_id.clone()))
+            .collect();
+        for hold in holds {
+            if matches!(hold.box_retention, BoxRetention::Unrecognised(_)) {
+                tumpel_channel::update_required();
+                continue;
+            }
+            if !adopted.contains(&(hold.session_id.clone(), hold.box_id.clone())) {
+                self.box_gone(TeardownOrder {
+                    session_id: hold.session_id,
+                    box_id: hold.box_id,
+                });
+            }
         }
         Ok(())
     }

@@ -8,11 +8,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tumpel_api::frozen::v43;
 use tumpel_api::types::{
-    ChannelControlEnvelope, ChannelControlFrame, ChannelControlMessage, ChannelFrameRateLimited, ChannelFrameRefused,
-    ChannelHello, ChannelHelloType, ChannelHostHeartbeat, ChannelHostHeartbeatType, ChannelHostMessage,
-    ChannelProtocol, ChannelSnapshotDone, ChannelSnapshotFailed, ChannelStoredHostFrame, ChannelStoredHostFrameType,
-    ChannelTurnFailed, ChannelTurnFailedType, ChannelTurnLines, ChannelWelcome, EntityId, HostDiskRoom,
-    HostReportedHealth, HostUsage, MetricBatch, Sequence, SupervisorChannelState, TurnFailureReason,
+    ChannelBoxHold, ChannelControlEnvelope, ChannelControlFrame, ChannelControlMessage, ChannelFrameRateLimited,
+    ChannelFrameRefused, ChannelHello, ChannelHelloType, ChannelHostHeartbeat, ChannelHostHeartbeatType,
+    ChannelHostMessage, ChannelProtocol, ChannelSnapshotDone, ChannelSnapshotFailed, ChannelStoredHostFrame,
+    ChannelStoredHostFrameType, ChannelTurnFailed, ChannelTurnFailedType, ChannelTurnLines, ChannelWelcome, EntityId,
+    HostDiskRoom, HostReportedHealth, HostUsage, MetricBatch, Sequence, SupervisorChannelState, TurnFailureReason,
 };
 
 pub const HEARTBEAT_DEADLINE: Duration = Duration::from_secs(30);
@@ -286,7 +286,7 @@ impl RateLimit {
     }
 }
 
-pub const CHANNEL_VERSION: u16 = 45;
+pub const CHANNEL_VERSION: u16 = 47;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Ask {
@@ -366,7 +366,7 @@ impl fmt::Display for Key {
 pub enum Event {
     None,
     Challenged(String),
-    Welcomed,
+    Welcomed(Option<Vec<ChannelBoxHold>>),
     Heartbeat,
     ReleasePublished,
     FrameRefused {
@@ -793,7 +793,7 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
         self.store.save(&self.state)?;
         self.withheld = self.state.unacked.first().map(|first| first.seq.0);
         self.phase = Phase::Open;
-        Ok(Event::Welcomed)
+        Ok(Event::Welcomed(welcome.holds.clone()))
     }
 
     fn drop_acked(&mut self, ack: i64) -> Result<(), ChannelError> {

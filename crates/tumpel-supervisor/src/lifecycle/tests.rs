@@ -865,6 +865,7 @@ pub(crate) struct Host {
     capacity: u32,
     settings: Settings,
     sessions: tokio::sync::watch::Receiver<Vec<EntityId>>,
+    turns: tokio::sync::watch::Receiver<Vec<EntityId>>,
     holdings: tokio::sync::watch::Receiver<Held>,
     runner: tokio::task::JoinHandle<Result<(), String>>,
     staging: Tally,
@@ -1218,12 +1219,13 @@ fn start_host(
     lifecycle.runner.slice = slice;
     lifecycle.start(taken).expect("the lifecycle starts");
     let sessions = lifecycle.sessions();
+    let turns = lifecycle.turns();
     let holdings = lifecycle.holdings();
     let cancels = lifecycle.cancels();
     let staging = lifecycle.staging();
     if let Some(protocol) = welcome {
         commands
-            .send(Input::Welcomed(protocol))
+            .send(Input::Welcomed(protocol, None))
             .expect("the lifecycle reads its inputs");
     }
     let (setups, setup_commands) = unbounded_channel();
@@ -1244,6 +1246,7 @@ fn start_host(
         capacity,
         settings,
         sessions,
+        turns,
         holdings,
         runner,
         staging,
@@ -1377,7 +1380,7 @@ impl Host {
     }
 
     fn welcome(&self, protocol: u16) {
-        self.commands.send(Input::Welcomed(protocol)).expect("send");
+        self.commands.send(Input::Welcomed(protocol, None)).expect("send");
     }
 
     fn setup(&self, offer: serde_json::Value) {
@@ -3517,6 +3520,61 @@ async fn a_handed_box_whose_process_ended_fails_its_turn_and_frees_its_tap() {
         "boot session-2 on tumpel0",
         "the only TAP device of the host is free again"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_first_welcome_answers_box_gone_only_for_a_readable_hold_without_an_adopted_box() {
+    let mut old = host("welcome-holds", 1, Harness::Echo, Boot::Works);
+    old.turn("turn-1", "session-1", "one", Vec::new());
+    old.settle_until("complete 1").await;
+    let handover = old.ask_handover().await.expect("the boxes are handed over");
+    let mut new = old.successor_welcomed(&handover, None);
+    let holds = serde_json::from_value(json!([
+        {"sessionId": "session-1", "boxId": "box-session-1", "boxRetention": "Warm", "idleSeconds": 600, "snapshotCurrent": true},
+        {"sessionId": "session-2", "boxId": "box-gone", "boxRetention": "Warm", "idleSeconds": 600, "snapshotCurrent": true},
+        {"sessionId": "session-3", "boxId": "box-unread", "boxRetention": "Hibernate", "idleSeconds": 600, "snapshotCurrent": true}
+    ]))
+    .expect("BoxHolds");
+    new.commands.send(Input::Welcomed(47, Some(holds))).expect("send");
+    assert_eq!(new.settle(SETTLE).await, ["box gone session-2 box-gone"]);
+    new.turn("turn-2", "session-1", "two", Vec::new());
+    assert_eq!(
+        new.settle_until("complete 1").await,
+        ["claim turn-2", "line 1 two", "complete 1"]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_welcome_without_holds_answers_no_box_gone() {
+    let mut old = host("welcome-no-holds", 1, Harness::Echo, Boot::Works);
+    old.turn("turn-1", "session-1", "one", Vec::new());
+    old.settle_until("complete 1").await;
+    let handover = old.ask_handover().await.expect("the boxes are handed over");
+    let mut new = old.successor_welcomed(&handover, None);
+    new.commands.send(Input::Welcomed(47, None)).expect("send");
+    assert_eq!(new.settle(SETTLE).await, Vec::<String>::new());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_turn_handed_over_mid_flight_is_named_in_the_first_heartbeat_after_a_welcome_with_holds() {
+    let mut old = host("welcome-holds-turn", 1, Harness::SlowClone, Boot::Works);
+    old.turn("turn-1", "session-1", "one", Vec::new());
+    assert_eq!(old.settle_until("claim turn-1").await, ["claim turn-1"]);
+    tokio::time::sleep(SLOW_CLONE / 2).await;
+    let handover = old.ask_handover().await.expect("the boxes are handed over");
+    let mut new = old.successor_welcomed(&handover, None);
+    let holds = serde_json::from_value(json!([
+        {"sessionId": "session-1", "boxId": "box-session-1", "boxRetention": "Warm", "idleSeconds": 600, "snapshotCurrent": true,
+         "turn": {"turnId": "turn-1", "deadline": "2026-12-06T05:00:00Z", "cancelPending": false}}
+    ]))
+    .expect("BoxHolds");
+    new.commands.send(Input::Welcomed(47, Some(holds))).expect("send");
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    assert_eq!(
+        new.turns.borrow().iter().map(EntityId::as_str).collect::<Vec<_>>(),
+        ["turn-1"]
+    );
+    assert_eq!(new.settle_until("complete 1").await, ["line 1 one", "complete 1"]);
 }
 
 #[tokio::test(start_paused = true)]
