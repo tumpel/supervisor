@@ -18,7 +18,6 @@ mod report;
 mod run;
 mod snapshot;
 mod store;
-pub mod takeover;
 mod telemetry;
 mod update;
 mod usage;

@@ -28,7 +28,7 @@ async fn a_stalled_get_times_out_reading_and_the_retry_fetches_the_pack() {
     server.fail([Fault::Stall]);
     let file = scratch("get-stalled").join("pack");
     let store = HttpStore::new().expect("a client");
-    let fetched = transfer::<GaveUp, _, Unrenewable>(
+    let fetched = transfer::<GaveUp, _, _, Unrenewable>(
         format!("{}/packs/{DIGEST}", server.base),
         |url| {
             let (store, file) = (&store, &file);
@@ -55,7 +55,7 @@ async fn a_put_answered_by_silence_times_out_and_the_retry_stores_the_pack() {
     let file = scratch("put-stalled").join("pack");
     std::fs::write(&file, "hello world").expect("a pack");
     let store = HttpStore::new().expect("a client");
-    let sent = transfer::<GaveUp, _, Unrenewable>(
+    let sent = transfer::<GaveUp, _, _, Unrenewable>(
         format!("{}/packs/{DIGEST}", server.base),
         |url| {
             let (store, file) = (&store, &file);
@@ -93,7 +93,7 @@ async fn a_get_that_keeps_streaming_past_half_its_deadline_finishes_on_the_first
     let started = Instant::now();
     let fetched = timeout_at(
         started + Duration::from_secs(60),
-        transfer::<GaveUp, _, Unrenewable>(
+        transfer::<GaveUp, _, _, Unrenewable>(
             format!("{}/packs/{DIGEST}", server.base),
             |url| {
                 let (store, file) = (&store, &file);
@@ -112,7 +112,7 @@ async fn a_get_that_keeps_streaming_past_half_its_deadline_finishes_on_the_first
 async fn a_url_that_does_not_parse_fails_on_the_first_attempt() {
     let store = HttpStore::new().expect("a client");
     let file = scratch("get-unparsed").join("pack");
-    let fetched = transfer::<GaveUp, _, Unrenewable>(
+    let fetched = transfer::<GaveUp, _, _, Unrenewable>(
         "not a url".to_string(),
         |url| {
             let (store, file) = (&store, &file);
@@ -133,7 +133,7 @@ async fn a_url_with_an_unsupported_scheme_fails_on_the_first_attempt() {
     let store = HttpStore::new().expect("a client");
     let file = scratch("put-ftp").join("pack");
     std::fs::write(&file, "hello world").expect("a pack");
-    let sent = transfer::<GaveUp, _, Unrenewable>(
+    let sent = transfer::<GaveUp, _, _, Unrenewable>(
         format!("ftp://127.0.0.1/packs/{DIGEST}"),
         |url| {
             let (store, file) = (&store, &file);

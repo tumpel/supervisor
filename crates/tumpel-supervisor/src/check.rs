@@ -57,7 +57,7 @@ pub async fn check() -> Result<SupervisorCheckReport, String> {
         supervisor_version: env!("TUMPEL_RELEASE_VERSION")
             .parse()
             .map_err(|error| format!("the supervisor version is empty: {error}"))?,
-        channel_protocol_version: version(tumpel_channel::CHANNEL_PROTOCOL)?,
+        channel_protocol_version: version(tumpel_channel::CHANNEL_VERSION)?,
         guest_protocol_version: version(GuestProtocol::VERSION)?,
     })
 }

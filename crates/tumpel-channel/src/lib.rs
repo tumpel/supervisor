@@ -37,9 +37,6 @@ pub fn update_required() {
 
 const DISK_ROOM_PROTOCOL: u16 = 44;
 
-pub const CHANNEL_PROTOCOL: u16 = 45;
-const _: () = assert!(CHANNEL_PROTOCOL >= ChannelProtocol::OLDEST && CHANNEL_PROTOCOL <= ChannelProtocol::VERSION);
-
 const HELLO_CONTEXT: &[u8] = b"tumpel-channel-hello-v1";
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -289,6 +286,8 @@ impl RateLimit {
     }
 }
 
+pub const CHANNEL_VERSION: u16 = 45;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Ask {
     SnapshotChunkCheck,
@@ -311,6 +310,14 @@ impl Key {
             ask: Ask::SnapshotChunkCheck,
             id: message["snapshotId"].as_str()?.try_into().ok()?,
             part: serde_json::from_value(message["check"].clone()).ok()?,
+        })
+    }
+
+    fn packs(message: &Value) -> Option<Self> {
+        Some(Self {
+            ask: Ask::SnapshotPacks,
+            id: message["snapshotId"].as_str()?.try_into().ok()?,
+            part: serde_json::from_value(message["part"].clone()).ok()?,
         })
     }
 
@@ -444,9 +451,9 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
             accepted: Vec::new(),
             failed: Vec::new(),
             offered: Vec::new(),
-            hello_version: CHANNEL_PROTOCOL,
-            offering: CHANNEL_PROTOCOL,
-            version: CHANNEL_PROTOCOL,
+            hello_version: CHANNEL_VERSION,
+            offering: CHANNEL_VERSION,
+            version: CHANNEL_VERSION,
             sealed,
             batch_started: None,
         }
@@ -490,7 +497,7 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
     }
 
     pub fn step_up(&mut self) {
-        self.hello_version = CHANNEL_PROTOCOL;
+        self.hello_version = CHANNEL_VERSION;
     }
 
     pub fn take_accepted(&mut self) -> Vec<EntityId> {
@@ -630,22 +637,6 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
         self.state
             .unacked
             .iter()
-            .filter_map(|frame| frame.message.get("turnId").and_then(Value::as_str))
-            .filter_map(|turn_id| EntityId::try_from(turn_id).ok())
-            .collect()
-    }
-
-    #[must_use]
-    pub fn unacked_ended_turns(&self) -> Vec<EntityId> {
-        self.state
-            .unacked
-            .iter()
-            .filter(|frame| {
-                matches!(
-                    frame.message.get("type").and_then(Value::as_str),
-                    Some("TurnComplete" | "TurnFailed")
-                )
-            })
             .filter_map(|frame| frame.message.get("turnId").and_then(Value::as_str))
             .filter_map(|turn_id| EntityId::try_from(turn_id).ok())
             .collect()
@@ -840,6 +831,7 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
                 (None, snapshot_id(&message))
             }
             Some("RestoreChunks") => (Key::restore(&message), None),
+            Some("SnapshotUploadsRenew") => (Key::packs(&message), None),
             Some("SnapshotChunkCheck") => (Key::check(&message), None),
             Some("SnapshotIndexAsk") => (snapshot_id(&message).as_ref().map(Key::index), None),
             _ => (None, None),

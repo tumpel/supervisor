@@ -67,7 +67,7 @@ fn write_report(mut out: impl Write) -> io::Result<bool> {
             }
         }
     }
-    writeln!(out, "{CHANNEL_PROTOCOL_LINE}{}", tumpel_channel::CHANNEL_PROTOCOL)?;
+    writeln!(out, "{CHANNEL_PROTOCOL_LINE}{}", tumpel_channel::CHANNEL_VERSION)?;
     Ok(passed)
 }
 

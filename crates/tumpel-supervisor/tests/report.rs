@@ -130,7 +130,7 @@ fn a_healthy_bare_report_passes_without_writing_or_connecting() {
     for check in CHECKS {
         assert!(report.contains(&format!("PASS {check}: ")), "{report}");
     }
-    assert!(report.ends_with(&format!("PASS channel protocol {}\n", tumpel_channel::CHANNEL_PROTOCOL)));
+    assert!(report.ends_with(&format!("PASS channel protocol {}\n", tumpel_channel::CHANNEL_VERSION)));
     assert_eq!(contents(&host.root).expect("read state after report"), before);
     assert_eq!(
         control_plane.accept().expect_err("no connection").kind(),
@@ -160,7 +160,7 @@ fn a_failed_local_check_still_reports_the_other_checks() {
             let status = if check == failed { "FAIL" } else { "PASS" };
             assert!(report.contains(&format!("{status} {check}: ")), "{report}");
         }
-        assert!(report.ends_with(&format!("PASS channel protocol {}\n", tumpel_channel::CHANNEL_PROTOCOL)));
+        assert!(report.ends_with(&format!("PASS channel protocol {}\n", tumpel_channel::CHANNEL_VERSION)));
         assert_eq!(contents(&host.root).expect("read state after report"), before);
     }
 }
@@ -225,7 +225,7 @@ async fn explicit_check_still_dials_for_a_challenge_and_prints_a_supervisor_chec
     assert_eq!(report.supervisor_version.as_str(), env!("TUMPEL_RELEASE_VERSION"));
     assert_eq!(
         report.channel_protocol_version.get(),
-        u32::from(tumpel_channel::CHANNEL_PROTOCOL)
+        u32::from(tumpel_channel::CHANNEL_VERSION)
     );
     assert_eq!(report.guest_protocol_version.get(), u32::from(GuestProtocol::VERSION));
 }
