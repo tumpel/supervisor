@@ -31,7 +31,7 @@ export const assertProtocolPinsAgree = (schemas, api) => {
     die(`@tumpel/schemas is ${schemas} and tumpel-api is ${api}; pin both to the same protocol release`);
 };
 
-export const implementedChannel = (source, { Oldest, Version }) => {
+const implementedChannel = (source, { Oldest, Version }) => {
   const version = Number(
     source.match(/^pub const CHANNEL_VERSION: u16 = (\d+);$/m)?.[1] ?? die("tumpel-channel names no CHANNEL_VERSION"),
   );
@@ -39,6 +39,16 @@ export const implementedChannel = (source, { Oldest, Version }) => {
     die(`the supervisor implements channel ${version}, outside the pinned protocol's ${Oldest} to ${Version}`);
   return version;
 };
+
+export const releaseManifest = ({ version, api, channelSource, ChannelProtocol, GuestProtocol, supervisor }) => ({
+  supervisorVersion: version,
+  tumpelApiVersion: api,
+  channelProtocolOldest: ChannelProtocol.Oldest,
+  channelProtocolVersion: implementedChannel(channelSource, ChannelProtocol),
+  guestProtocolOldest: GuestProtocol.Oldest,
+  guestProtocolVersion: GuestProtocol.Version,
+  binaries: [{ architecture: "Amd64", ...supervisor }],
+});
 
 const stamp = (version) => {
   if (!VERSION.test(version)) die(`the version is ${version}; pass X.Y.Z or X.Y.Z-rc.N`);
@@ -72,15 +82,14 @@ const assets = async (version, out) => {
     return asset;
   });
   const supervisor = binaries[0];
-  const manifest = {
-    supervisorVersion: version,
-    tumpelApiVersion: api,
-    channelProtocolOldest: ChannelProtocol.Oldest,
-    channelProtocolVersion: implementedChannel(readFileSync(CHANNEL, "utf8"), ChannelProtocol),
-    guestProtocolOldest: GuestProtocol.Oldest,
-    guestProtocolVersion: GuestProtocol.Version,
-    binaries: [{ architecture: "Amd64", sha256: sha256(supervisor), sizeBytes: readFileSync(supervisor).byteLength }],
-  };
+  const manifest = releaseManifest({
+    version,
+    api,
+    channelSource: readFileSync(CHANNEL, "utf8"),
+    ChannelProtocol,
+    GuestProtocol,
+    supervisor: { sha256: sha256(supervisor), sizeBytes: readFileSync(supervisor).byteLength },
+  });
   writeFileSync(join(out, "release.json"), `${JSON.stringify(manifest, null, 2)}\n`);
   for (const asset of [...binaries, join(out, "release.json")]) console.log(`staged ${basename(asset)}`);
 };

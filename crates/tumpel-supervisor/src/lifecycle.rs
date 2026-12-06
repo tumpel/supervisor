@@ -1711,11 +1711,12 @@ impl<V: Vmm, S: Store> Runner<V, S> {
                 snapshot_id: snapshot_id.clone(),
                 type_: ChannelSnapshotUploadsRenewType::SnapshotUploadsRenew,
             };
-            urls.extend(
-                upload_urls(answer)
-                    .into_iter()
-                    .map(|(digest, url)| (digest, (url, index))),
-            );
+            urls.extend(answer.uploads.into_iter().map(|upload| {
+                (
+                    upload.pack_digest.as_str().to_string(),
+                    (String::from(upload.url), index),
+                )
+            }));
             renewals.push(UploadPart {
                 key,
                 renew,
