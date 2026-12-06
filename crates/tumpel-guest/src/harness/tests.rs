@@ -543,7 +543,14 @@ fn a_turn_without_token_usage_keeps_quota_readings_and_both_warnings() {
             metrics,
             warning,
             ..
-        } = super::with_spend(ending, &spend, &protocol, true).expect("turn with quota")
+        } = super::with_spend(
+            ending,
+            &mut spend,
+            &protocol,
+            true,
+            Path::new(super::usage::CODEX_LIMITS_FILE),
+        )
+        .expect("turn with quota")
         else {
             panic!("a turn ending");
         };
@@ -561,6 +568,69 @@ fn a_turn_without_token_usage_keeps_quota_readings_and_both_warnings() {
             assert_eq!(warning.as_deref(), Some(quota));
         }
     }
+}
+
+#[test]
+fn codex_session_end_preserves_the_refusal_and_turn_end_uses_the_latest_plan_windows() {
+    let dir = std::env::temp_dir().join(format!("tumpel-codex-rollout-{}", std::process::id()));
+    std::fs::create_dir(&dir).expect("a scratch directory for the rollout");
+    let limits = dir.join("codex-limits.json");
+    let rollout = dir.join("rollout.jsonl");
+    let refused = include_str!("../usage/fixtures/codex-rollout-refused.jsonl");
+    let success = include_str!("../usage/fixtures/codex-rollout-success.jsonl");
+    let input = json!({"session_id":"session-1","transcript_path":rollout}).to_string();
+
+    std::fs::write(&rollout, refused).expect("the refused rollout");
+    super::usage::codex_session_end(input.as_bytes(), &limits).expect("SessionEnd saves the refused rollout");
+    let saved: Value = serde_json::from_slice(&std::fs::read(&limits).expect("the limits file")).expect("limits JSON");
+    assert_eq!(saved["codex_error_info"], "usage_limit_exceeded");
+    assert_eq!(saved["rate_limits"]["primary"]["used_percent"].as_f64(), Some(100.0));
+    assert_eq!(saved["rate_limits"]["primary"]["resets_at"], 1_796_597_900);
+
+    std::fs::write(
+        &rollout,
+        format!("{refused}{success}{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"rate_limits\":null}}}}\n"),
+    )
+    .expect("the resumed rollout");
+    super::usage::codex_session_end(input.as_bytes(), &limits).expect("SessionEnd saves the resumed rollout");
+    let saved: Value = serde_json::from_slice(&std::fs::read(&limits).expect("the limits file")).expect("limits JSON");
+    assert_eq!(saved["codex_error_info"], Value::Null);
+
+    let protocol = GuestHarnessProtocol::CodexExecJson;
+    let mut spend = super::Spend::new(&protocol);
+    let super::Ending::Turn { metrics, warning, .. } = super::with_spend(
+        super::ended(GuestTurnEndReason::Completed, ""),
+        &mut spend,
+        &protocol,
+        true,
+        &limits,
+    )
+    .expect("turn with quota") else {
+        panic!("a turn ending");
+    };
+    assert!(warning.is_none());
+    assert!(metrics.iter().all(|point| point.metric.as_str() == "codex.quota.used"
+        && point.unit.as_str() == "%"
+        && point.kind == tumpel_api::types::MetricKind::Turn));
+    let readings: Vec<_> = metrics
+        .iter()
+        .map(|point| {
+            (
+                point.dimensions["window"].as_str(),
+                point.value,
+                point.dimensions["resetsAt"].as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        readings,
+        [
+            ("FiveHour", 23.0, "2026-12-06T22:58:20+00:00"),
+            ("SevenDay", 41.0, "2026-12-11T19:58:20+00:00")
+        ]
+    );
+    assert!(!limits.exists());
+    std::fs::remove_dir_all(dir).expect("remove the scratch directory");
 }
 
 #[test]

@@ -182,6 +182,75 @@ fn claude_keeps_the_latest_reading_for_each_window_even_if_the_next_event_omits_
 }
 
 #[test]
+fn claude_records_unified_top_level_and_refused_windows() {
+    let mut spend = Spend::new(&GuestHarnessProtocol::ClaudeStreamJson);
+    spend.read(r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","rateLimitType":"seven_day","utilization":0.25,"resetsAt":1797019100,"unifiedWindows":{"five_hour":{"utilization":0.5,"resetsAt":1796597900},"seven_day":{"utilization":0.25,"resetsAt":1797019100},"seven_day_overage_included":{"utilization":0.125,"resetsAt":1797019100}}}}"#);
+    assert_eq!(spend.quota_metrics().expect("unified windows").len(), 3);
+    spend.read(r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","rateLimitType":"seven_day_opus","utilization":0.75,"resetsAt":1797019100,"unifiedWindows":{"future_window":{"utilization":0.5,"resetsAt":1797019100}}}}"#);
+    spend.read(r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","rateLimitType":"seven_day_sonnet","utilization":0.5,"resetsAt":1797019100}}"#);
+    spend.read(r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","rateLimitType":"overage","utilization":0.125,"resetsAt":1797019100}}"#);
+    spend.read(r#"{"type":"assistant","error":"rate_limit","api_error":"usage_limit_reached","api_error_params":{"rate_limit_info":{"status":"rejected","rateLimitType":"five_hour","resetsAt":1796601500,"isUsingOverage":false}}}"#);
+    let points = spend.quota_metrics().expect("quota metrics");
+    assert!(points.iter().all(|point| point.metric.as_str() == "claude.quota.used"));
+    let readings: Vec<_> = points
+        .iter()
+        .map(|point| {
+            (
+                point.dimensions["window"].as_str(),
+                point.value,
+                point.dimensions["resetsAt"].as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        readings,
+        [
+            ("FiveHour", 100.0, "2026-12-06T23:58:20+00:00"),
+            ("SevenDay", 25.0, "2026-12-11T19:58:20+00:00"),
+            ("SevenDayOpus", 75.0, "2026-12-11T19:58:20+00:00"),
+            ("SevenDaySonnet", 50.0, "2026-12-11T19:58:20+00:00"),
+            ("SevenDayOverageIncluded", 12.5, "2026-12-11T19:58:20+00:00"),
+            ("Overage", 12.5, "2026-12-11T19:58:20+00:00"),
+        ]
+    );
+    assert_eq!(spend.warning(), Some("Claude Code reported an unknown plan window"));
+}
+
+#[test]
+fn codex_warns_when_a_window_is_unknown_or_the_session_end_file_is_missing() {
+    let dir = std::env::temp_dir().join(format!("tumpel-codex-warning-{}", std::process::id()));
+    std::fs::create_dir(&dir).expect("a scratch directory for the limits file");
+    let limits = dir.join("codex-limits.json");
+    std::fs::write(&limits, r#"{"rate_limits":{"primary":{"used_percent":23.0,"window_minutes":60,"resets_at":1796597900},"secondary":{"used_percent":41.0,"window_minutes":10080,"resets_at":1797019100}},"codex_error_info":null}"#)
+        .expect("a limits file with one unknown window");
+    let mut spend = Spend::new(&GuestHarnessProtocol::CodexExecJson);
+    spend
+        .read_codex_limits(&limits)
+        .expect("the unknown window leaves the known one");
+    let [point]: [tumpel_api::types::GuestMetric; 1] = spend
+        .quota_metrics()
+        .expect("quota metrics")
+        .try_into()
+        .expect("one known window");
+    assert_eq!(point.dimensions["window"].as_str(), "SevenDay");
+    assert_eq!(spend.warning(), Some("Codex reported an unknown plan window"));
+
+    let mut spend = Spend::new(&GuestHarnessProtocol::CodexExecJson);
+    spend
+        .read_codex_limits(&limits)
+        .expect("the previous turn consumed the file");
+    assert_eq!(
+        spend.quota_metrics().expect("quota metrics"),
+        [] as [tumpel_api::types::GuestMetric; 0]
+    );
+    assert_eq!(
+        spend.warning(),
+        Some("Codex did not report plan windows at session end")
+    );
+    std::fs::remove_dir(dir).expect("remove the empty scratch directory");
+}
+
+#[test]
 fn claude_rejects_an_unreadable_event_and_keeps_only_the_first_fixed_diagnostic() {
     for (windows, expected) in [
         (

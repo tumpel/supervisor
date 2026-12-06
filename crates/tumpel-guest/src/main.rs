@@ -201,7 +201,12 @@ fn serve() -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
-    match serve() {
+    let result = if std::env::args_os().nth(1).is_some_and(|arg| arg == "codex-session-end") {
+        usage::codex_session_end(std::io::stdin().lock(), Path::new(usage::CODEX_LIMITS_FILE))
+    } else {
+        serve()
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("tumpel-guest: {error}");
