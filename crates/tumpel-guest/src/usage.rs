@@ -70,10 +70,18 @@ fn claude_quota(
     info: &Value,
     refused: bool,
     warning: &mut Option<String>,
+    plan_limit_resets_at: &mut Option<DateTime<Utc>>,
 ) -> Result<BTreeMap<QuotaWindow, QuotaReading>, String> {
     let mut readings = BTreeMap::new();
     let unknown = || "Claude Code reported an unknown plan window".to_owned();
     let top_level = info.get("rateLimitType").and_then(Value::as_str);
+    let refusal = if refused {
+        let reading = claude_reading(info, "rate_limit_info", true)?;
+        *plan_limit_resets_at = Some(reading.resets_at);
+        Some(reading)
+    } else {
+        None
+    };
     if !refused && (info.get("unifiedWindows").is_some() || top_level.is_none()) {
         let windows = info.get("unifiedWindows").and_then(Value::as_object).ok_or(
             "rate_limit_event field rate_limit_info.unifiedWindows must be an object to report Claude plan quota",
@@ -88,8 +96,10 @@ fn claude_quota(
     }
     if let Some(name) = top_level {
         if let Some((_, window)) = WINDOWS.into_iter().find(|(key, _)| *key == name) {
-            if refused || info.get("utilization").is_some_and(|value| !value.is_null()) {
-                readings.insert(window, claude_reading(info, "rate_limit_info", refused)?);
+            if let Some(reading) = refusal {
+                readings.insert(window, reading);
+            } else if info.get("utilization").is_some_and(|value| !value.is_null()) {
+                readings.insert(window, claude_reading(info, "rate_limit_info", false)?);
             }
         } else {
             warning.get_or_insert_with(unknown);
@@ -138,7 +148,6 @@ struct CodexTurnError {
 #[derive(Default, Deserialize, Serialize)]
 struct CodexLimits {
     rate_limits: Option<CodexRateLimits>,
-    #[serde(skip_deserializing)]
     codex_error_info: Option<Value>,
 }
 
@@ -446,6 +455,7 @@ pub struct Spend {
     protocol: GuestHarnessProtocol,
     usage: Option<Usage>,
     quota: BTreeMap<QuotaWindow, QuotaReading>,
+    pub plan_limit_resets_at: Option<DateTime<Utc>>,
     warning: Option<String>,
 }
 
@@ -456,6 +466,7 @@ impl Spend {
             protocol: protocol.clone(),
             usage: None,
             quota: BTreeMap::new(),
+            plan_limit_resets_at: None,
             warning: None,
         }
     }
@@ -479,7 +490,7 @@ impl Spend {
             _ => None,
         };
         if let Some((info, refused)) = claude_info {
-            match claude_quota(info, refused, &mut self.warning) {
+            match claude_quota(info, refused, &mut self.warning, &mut self.plan_limit_resets_at) {
                 Ok(readings) => self.quota.extend(readings),
                 Err(warning) => {
                     self.warning.get_or_insert(warning);
@@ -510,12 +521,15 @@ impl Spend {
     }
 
     pub fn read_codex_limits(&mut self, path: &Path) {
-        let limits =
+        let (limits, plan_limit) =
             match fs::read(path).and_then(|bytes| serde_json::from_slice::<CodexLimits>(&bytes).map_err(Into::into)) {
                 Ok(CodexLimits {
                     rate_limits: Some(limits),
-                    ..
-                }) => limits,
+                    codex_error_info,
+                }) => (
+                    limits,
+                    codex_error_info.as_ref().and_then(Value::as_str) == Some("usage_limit_exceeded"),
+                ),
                 Ok(_) => return,
                 Err(error) => {
                     let warning = if error.kind() == ErrorKind::NotFound {
@@ -528,6 +542,12 @@ impl Spend {
                 }
             };
         for window in [limits.primary, limits.secondary].into_iter().flatten() {
+            let resets_at = window
+                .resets_at
+                .and_then(|seconds| DateTime::from_timestamp(seconds, 0));
+            if plan_limit && window.used_percent >= 100.0 {
+                self.plan_limit_resets_at = self.plan_limit_resets_at.max(resets_at);
+            }
             let key = match window.window_minutes {
                 Some(300) => QuotaWindow::FiveHour,
                 Some(10_080) => QuotaWindow::SevenDay,
@@ -537,10 +557,7 @@ impl Spend {
                     continue;
                 }
             };
-            let Some(resets_at) = window
-                .resets_at
-                .and_then(|seconds| DateTime::from_timestamp(seconds, 0))
-            else {
+            let Some(resets_at) = resets_at else {
                 self.warning
                     .get_or_insert_with(|| "Codex reported a plan window without a valid reset time".to_owned());
                 continue;

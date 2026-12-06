@@ -15,6 +15,7 @@ use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
+use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 use tumpel_api::types::{
     EntityId, GuestHarness, GuestHarnessProtocol, GuestInput, GuestMessage, GuestMetric, GuestPersonaFile,
@@ -621,6 +622,7 @@ enum Ending {
         reason: GuestTurnEndReason,
         detail: String,
         metrics: Vec<GuestMetric>,
+        plan_limit_resets_at: Option<DateTime<Utc>>,
         warning: Option<String>,
     },
     Clone(repository::CloneFailure),
@@ -631,6 +633,7 @@ fn ended(reason: GuestTurnEndReason, detail: impl Into<String>) -> Ending {
         reason,
         detail: detail.into(),
         metrics: Vec::new(),
+        plan_limit_resets_at: None,
         warning: None,
     }
 }
@@ -692,12 +695,19 @@ fn with_spend(
     priced: bool,
     codex_limits: &Path,
 ) -> Result<Ending, String> {
-    let Ending::Turn { metrics, warning, .. } = &mut ending else {
+    let Ending::Turn {
+        metrics,
+        plan_limit_resets_at,
+        warning,
+        ..
+    } = &mut ending
+    else {
         return Ok(ending);
     };
     if *protocol == GuestHarnessProtocol::CodexExecJson {
         spend.read_codex_limits(codex_limits);
     }
+    *plan_limit_resets_at = spend.plan_limit_resets_at;
     if let Some(read) = spend.usage() {
         let used = if *protocol == GuestHarnessProtocol::CodexExecJson {
             codex_turn_usage(read)?
@@ -930,6 +940,7 @@ impl GuestState {
                 reason,
                 detail,
                 metrics,
+                plan_limit_resets_at,
                 warning,
             } => GuestTurnEnd {
                 credential_file: credential_file
@@ -941,6 +952,7 @@ impl GuestState {
                     .map_err(|error| format!("the turn end detail: {error}"))?,
                 last_line_seq: Sequence(self.last_line_seq),
                 metrics,
+                plan_limit_resets_at: plan_limit_resets_at.map(|reset| reset.fixed_offset()),
                 reason,
                 turn_id: start.turn_id.clone(),
                 type_: GuestTurnEndType::TurnEnd,
