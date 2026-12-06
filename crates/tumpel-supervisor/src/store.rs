@@ -52,18 +52,19 @@ pub fn counted(detail: impl fmt::Display, attempts: u32) -> String {
     }
 }
 
-pub type Unrenewable = std::future::Ready<Result<String, GaveUp>>;
+pub type Unrenewable = fn(GaveUp) -> std::future::Ready<Result<String, GaveUp>>;
 
 pub const TRANSFER_ATTEMPTS: u32 = 10;
 const FIRST_WAIT: Duration = Duration::from_millis(250);
 const LAST_WAIT: Duration = Duration::from_secs(8);
 const READ_STALL: Duration = Duration::from_secs(30);
 
-pub async fn transfer<E, F, R>(mut url: String, send: impl Fn(String) -> F, mut renewal: Option<R>) -> Result<u32, E>
+pub async fn transfer<E, F, R, N>(mut url: String, send: impl Fn(String) -> F, mut renewal: Option<N>) -> Result<u32, E>
 where
     E: From<GaveUp>,
     F: Future<Output = Result<(), TransferError>>,
     R: Future<Output = Result<String, E>>,
+    N: FnOnce(GaveUp) -> R,
 {
     let mut attempt = 1;
     loop {
@@ -78,7 +79,7 @@ where
             _ if attempt >= TRANSFER_ATTEMPTS => return Err(gave_up.into()),
             TransferError::Transient(_) => wait(attempt).await,
             TransferError::Expired(_) => match renewal.take() {
-                Some(renewed) => url = renewed.await?,
+                Some(renew) => url = renew(gave_up).await?,
                 None => return Err(gave_up.into()),
             },
             TransferError::Refused(_) | TransferError::Unreadable(_) => return Err(gave_up.into()),

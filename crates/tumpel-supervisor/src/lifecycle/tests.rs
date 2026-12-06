@@ -12,20 +12,19 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::sync::Notify;
 use tumpel_api::types::{
     BoxRetention, ChannelBoxTeardownFailureReason, ChannelChunkPlacement, ChannelHostMessage, ChannelPackUrl,
-    ChannelProtocol, ChannelRestoreDownloads, ChannelRestoreDownloadsType, ChannelSnapshotChunkCheck,
-    ChannelSnapshotChunkCheckHeld, ChannelSnapshotChunkCheckHeldType, ChannelSnapshotDownload,
-    ChannelSnapshotFailureReason, ChannelSnapshotIndexAsk, ChannelSnapshotPackUploads, ChannelSnapshotPackUploadsType,
-    ChannelSnapshotPacks, ChannelTurnClaimed, ChannelTurnClaimedType, ChannelTurnWithdrawn, ChannelTurnWithdrawnType,
-    EntityId, GuestHarnessProtocol, GuestHello, GuestInput, GuestMessage, Sequence, SupervisorHandover,
-    SupervisorHandoverBox, SupervisorHandoverBoxState, SupervisorHandoverCommand, SupervisorHandoverMachine,
-    SupervisorHandoverSnapshot, SupervisorHandoverSnapshotKind, SupervisorHandoverTeardown,
-    SupervisorHandoverTeardownKind, TurnFailureReason,
+    ChannelRestoreDownloads, ChannelRestoreDownloadsType, ChannelSnapshotChunkCheck, ChannelSnapshotChunkCheckHeld,
+    ChannelSnapshotChunkCheckHeldType, ChannelSnapshotDownload, ChannelSnapshotFailureReason, ChannelSnapshotIndexAsk,
+    ChannelSnapshotPackUploads, ChannelSnapshotPackUploadsType, ChannelSnapshotPacks, ChannelTurnClaimed,
+    ChannelTurnClaimedType, ChannelTurnWithdrawn, ChannelTurnWithdrawnType, EntityId, GuestHarnessProtocol, GuestHello,
+    GuestInput, GuestMessage, Sequence, SupervisorHandover, SupervisorHandoverBox, SupervisorHandoverBoxState,
+    SupervisorHandoverCommand, SupervisorHandoverMachine, SupervisorHandoverSnapshot, SupervisorHandoverSnapshotKind,
+    SupervisorHandoverTeardown, SupervisorHandoverTeardownKind, TurnFailureReason,
 };
 use tumpel_channel::{Ask, Key};
 
 use super::{
     oom_sentence, restore_budget, BoxTurn, Budgets, Command, Guest, Input, Lifecycle, Machine, ScannedBoxes, Settings,
-    SetupCommand, SetupOrder, SliceSample, SnapshotOrder, Stopped, Taken, TeardownOrder, Vmm,
+    SetupCommand, SliceSample, SnapshotOrder, Stopped, Taken, TeardownOrder, Vmm,
 };
 use crate::boot::BootOrder;
 use crate::exchange::{Answer, Answers, Cancels};
@@ -91,6 +90,7 @@ impl Upper for Tree {
 type Drives = Arc<Mutex<HashMap<PathBuf, Files>>>;
 type Log = Arc<Mutex<Vec<String>>>;
 type Hands = Arc<Mutex<HashMap<i32, (MemoryGuest, NonZeroU32)>>>;
+type Sizes = Arc<Mutex<HashMap<String, Size>>>;
 type Ended = Arc<tokio::sync::watch::Sender<BTreeSet<String>>>;
 
 async fn ended(mut ended: tokio::sync::watch::Receiver<BTreeSet<String>>, session: String) {
@@ -462,6 +462,7 @@ struct MemoryVmm {
     hands: Hands,
     ended: Ended,
     free_disk: Arc<Mutex<Result<u64, String>>>,
+    sizes: Sizes,
     ext4: Arc<Mutex<Option<PathBuf>>>,
     upper_gate: Arc<Mutex<Option<UpperGate>>>,
 }
@@ -506,6 +507,11 @@ impl Vmm for MemoryVmm {
     type Upper = Mounted;
 
     fn machine(&self, session_id: &EntityId, tap: &Tap) -> Result<MemoryMachine, String> {
+        let size = Size {
+            memory_mib: tap.memory_mib(),
+            disk_mib: tap.disk_mib(),
+        };
+        self.sizes.lock().expect("sizes").insert(session_id.to_string(), size);
         Ok(MemoryMachine {
             harness: self.harness,
             boot: self.boot,
@@ -630,6 +636,9 @@ struct Index {
     refuse_index_asks: bool,
     packs: HashMap<String, std::num::NonZeroU64>,
     restore_asks: u32,
+    renew_asks: u32,
+    refuse_renewals: bool,
+    root: Option<String>,
 }
 
 type Remote = Arc<Mutex<Option<(Arc<HttpStore>, String)>>>;
@@ -775,6 +784,7 @@ const EXTRACT_STEP: Duration = Duration::from_millis(250);
 const LATE_RECORD: Duration = Duration::from_millis(300);
 const SLOW_CUT: Duration = Duration::from_millis(300);
 const LATE_CLAIM: Duration = Duration::from_millis(150);
+const SLOW_RENEWAL: Duration = Duration::from_millis(100);
 const STALLED_CLAIM: Duration = Duration::from_secs(600);
 const WITHHOLD_RESTORE_ANSWER: &str = "refused-restore-chunks";
 
@@ -797,6 +807,7 @@ fn describe(message: ChannelHostMessage) -> Option<String> {
         | ChannelHostMessage::SnapshotChunkCheck(_)
         | ChannelHostMessage::SnapshotIndexAsk(_)
         | ChannelHostMessage::SnapshotPacks(_)
+        | ChannelHostMessage::SnapshotUploadsRenew(_)
         | ChannelHostMessage::RestoreChunks(_)
         | ChannelHostMessage::SupervisorUpdateStep(_)
         | ChannelHostMessage::SupervisorUpdateFailed(_)
@@ -957,6 +968,67 @@ fn index_answer(store: &MemoryStore, index: &Index, ask: &ChannelSnapshotIndexAs
     )
 }
 
+fn packs_answer(store: &MemoryStore, index: &mut Index, packs: &ChannelSnapshotPacks) -> Answer {
+    for pack in &packs.packs {
+        index
+            .packs
+            .insert(pack.pack_digest.as_str().to_string(), pack.size_bytes);
+    }
+    Answer::PackUploads(ChannelSnapshotPackUploads {
+        part: packs.part,
+        root_upload_url: None,
+        snapshot_id: packs.snapshot_id.clone(),
+        type_: ChannelSnapshotPackUploadsType::SnapshotPackUploads,
+        upload_expires_at: in_seconds(60),
+        uploads: packs
+            .packs
+            .iter()
+            .filter(|pack| !store.holds(&pack_url(&pack.pack_digest)))
+            .map(|pack| ChannelPackUrl {
+                pack_digest: pack.pack_digest.clone(),
+                size_bytes: pack.size_bytes,
+                url: store.signed(pack_url(&pack.pack_digest)).parse().expect("a pack URL"),
+            })
+            .collect(),
+    })
+}
+
+fn renewal_answer(
+    store: &MemoryStore,
+    index: &mut Index,
+    renew: tumpel_api::types::ChannelSnapshotUploadsRenew,
+) -> Answer {
+    index.renew_asks += 1;
+    if index.refuse_renewals {
+        let key = Key {
+            ask: Ask::SnapshotPacks,
+            id: renew.snapshot_id,
+            part: renew.part,
+        };
+        return Answer::Refused(key, "the upload window closed".to_string());
+    }
+    let renewed = |url: &str| store.signed(format!("{url}?renew={}", index.renew_asks));
+    Answer::PackUploads(ChannelSnapshotPackUploads {
+        part: renew.part,
+        root_upload_url: index
+            .root
+            .as_deref()
+            .map(|root| renewed(root).parse().expect("a root URL")),
+        snapshot_id: renew.snapshot_id,
+        type_: ChannelSnapshotPackUploadsType::SnapshotPackUploads,
+        upload_expires_at: in_seconds(60),
+        uploads: renew
+            .packs
+            .iter()
+            .map(|pack| ChannelPackUrl {
+                pack_digest: pack.pack_digest.clone(),
+                size_bytes: pack.size_bytes,
+                url: renewed(&pack_url(&pack.pack_digest)).parse().expect("a pack URL"),
+            })
+            .collect(),
+    })
+}
+
 fn control_plane(
     store: MemoryStore,
     answers: Answers,
@@ -978,28 +1050,16 @@ fn control_plane(
                     forward(&sender, ChannelHostMessage::SnapshotIndexAsk(ask));
                 }
                 ChannelHostMessage::SnapshotPacks(packs) => {
-                    for pack in &packs.packs {
-                        index
-                            .packs
-                            .insert(pack.pack_digest.as_str().to_string(), pack.size_bytes);
-                    }
-                    answers.deliver(Answer::PackUploads(ChannelSnapshotPackUploads {
-                        part: packs.part,
-                        snapshot_id: packs.snapshot_id.clone(),
-                        type_: ChannelSnapshotPackUploadsType::SnapshotPackUploads,
-                        upload_expires_at: in_seconds(60),
-                        uploads: packs
-                            .packs
-                            .iter()
-                            .filter(|pack| !store.holds(&pack_url(&pack.pack_digest)))
-                            .map(|pack| ChannelPackUrl {
-                                pack_digest: pack.pack_digest.clone(),
-                                size_bytes: pack.size_bytes,
-                                url: store.signed(pack_url(&pack.pack_digest)).parse().expect("a pack URL"),
-                            })
-                            .collect(),
-                    }));
+                    answers.deliver(packs_answer(&store, &mut index, &packs));
                     forward(&sender, ChannelHostMessage::SnapshotPacks(packs));
+                }
+                ChannelHostMessage::SnapshotUploadsRenew(renew) => {
+                    let answer = renewal_answer(&store, &mut index, renew);
+                    let answers = answers.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(SLOW_RENEWAL).await;
+                        answers.deliver(answer);
+                    });
                 }
                 ChannelHostMessage::RestoreChunks(chunks) if chunks.turn_id.as_str() != WITHHOLD_RESTORE_ANSWER => {
                     index.restore_asks += 1;
@@ -1099,7 +1159,7 @@ fn host_on(
         settings,
         clone_seconds,
         None,
-        Some(ChannelProtocol::VERSION),
+        Some(tumpel_channel::CHANNEL_VERSION),
         None,
     )
 }
@@ -1117,6 +1177,7 @@ fn memory_vmm(staging: PathBuf, harness: Harness, boot: Boot) -> MemoryVmm {
         free_disk: Arc::new(Mutex::new(Ok(1 << 30))),
         ext4: Arc::default(),
         upper_gate: Arc::default(),
+        sizes: Arc::default(),
     }
 }
 
@@ -1244,7 +1305,7 @@ impl Host {
     }
 
     fn successor(self, handover: &SupervisorHandover) -> Host {
-        self.successor_welcomed(handover, Some(ChannelProtocol::VERSION))
+        self.successor_welcomed(handover, Some(tumpel_channel::CHANNEL_VERSION))
     }
 
     fn successor_welcomed(self, handover: &SupervisorHandover, welcome: Option<u16>) -> Host {
@@ -1301,7 +1362,7 @@ impl Host {
             self.settings,
             self.clone_seconds,
             Some((standing, Taken::Crashed)),
-            Some(ChannelProtocol::VERSION),
+            Some(tumpel_channel::CHANNEL_VERSION),
             None,
         )
     }
@@ -1319,22 +1380,14 @@ impl Host {
         self.commands.send(Input::Welcomed(protocol)).expect("send");
     }
 
-    fn setup(&self, claude_setup_id: &str, box_memory_mib: Option<i32>, box_disk_mib: Option<i32>) {
-        let order = SetupOrder {
-            claude_setup_id: claude_setup_id.try_into().expect("setup id"),
-            tenant_id: "tenant-1".try_into().expect("tenant id"),
-            box_id: format!("box-{claude_setup_id}").try_into().expect("box id"),
-            image: BootOrder::Full(self.cached_image(&GuestHarnessProtocol::ShellLines)),
-            token_url: "https://api.example.test/token".try_into().expect("token url"),
-            token_credential: "t".repeat(43).try_into().expect("token credential"),
-            url: Duration::from_secs(300),
-            code: Duration::from_secs(600),
-            box_memory_mib,
-            box_disk_mib,
-        };
-        self.setups
-            .send(SetupCommand::Start(Box::new(order)))
-            .expect("the lifecycle reads its setups");
+    fn setup(&self, offer: serde_json::Value) {
+        let offer = serde_json::from_value(offer).expect("a ClaudeSetupBoxOffer");
+        let order = crate::run::setup_order(offer).expect("a setup offer starts a setup box");
+        self.setups.send(order).expect("the lifecycle reads its setups");
+    }
+
+    fn setup_image(&self) -> serde_json::Value {
+        serde_json::to_value(self.cached_image(&GuestHarnessProtocol::ShellLines).download).expect("an image")
     }
 
     pub(crate) fn turn(&self, turn_id: &str, session_id: &str, prompt: &str, snapshots: Vec<ChannelSnapshotDownload>) {
@@ -1558,9 +1611,10 @@ impl Host {
             session_id: session_id.try_into().expect("session id"),
             box_id: format!("box-{session_id}").try_into().expect("box id"),
             snapshot_seq: Sequence(self.seq),
-            upload_url: url.clone(),
+            upload_url: self.store.signed(url.clone()),
             upload_expires_at: in_seconds(expires_in),
         };
+        self.store.2.lock().expect("index").root = Some(url.clone());
         self.send(Command::Snapshot(order));
         serde_json::from_value(json!({
             "snapshotId": format!("snapshot-{}", self.seq),
@@ -3050,6 +3104,86 @@ async fn a_snapshot_stops_retrying_a_pack_upload_after_ten_attempts_and_fails_up
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_snapshot_renews_its_upload_urls_once_when_two_packs_and_the_root_answer_403_and_is_stored() {
+    let mut host = host("upload-renewal", 1, Harness::Echo, Boot::Works);
+    host.store.2.lock().expect("index").refuse_index_asks = true;
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    host.settle(SETTLE).await;
+    let server = host.store.serve().await;
+    server.fail([
+        Fault::Status(403),
+        Fault::Status(403),
+        Fault::Pass,
+        Fault::Pass,
+        Fault::Status(403),
+    ]);
+    let snapshot = host.snapshot("session-1");
+    assert_eq!(host.settle_until("snapshot done").await, ["snapshot done"]);
+    assert!(host.store.holds(snapshot.download_url.as_ref()));
+    assert_eq!(host.store.2.lock().expect("index").renew_asks, 1);
+    let seen = server.seen();
+    let puts: Vec<&str> = seen.iter().map(|put| put.target.as_str()).collect();
+    assert!(
+        puts.len() == 6
+            && puts[..2]
+                .iter()
+                .all(|put| put.starts_with("/packs/") && !put.contains('?'))
+            && seen[1].at == seen[0].at
+            && seen[2].at - seen[0].at >= SLOW_RENEWAL
+            && [puts[2], puts[3], puts[5]].iter().all(|put| put.ends_with("?renew=1"))
+            && puts[4] == "/session-1/1"
+            && puts[5].starts_with("/session-1/"),
+        "{puts:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_snapshot_whose_upload_renewal_is_refused_fails_upload_rejected_naming_the_403_and_the_refusal() {
+    let mut host = host("upload-renewal-refused", 1, Harness::Echo, Boot::Works);
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    host.settle(SETTLE).await;
+    let server = host.store.serve().await;
+    host.store.2.lock().expect("index").refuse_renewals = true;
+    server.fail([Fault::Status(403)]);
+    let snapshot = host.snapshot("session-1");
+    let seen = host.settle(Duration::from_secs(5)).await;
+    assert!(
+        seen.len() == 1
+            && seen[0].starts_with(&format!(
+                "snapshot failed {}",
+                ChannelSnapshotFailureReason::UploadRejected
+            ))
+            && seen[0].contains("answered 403 Forbidden; the control plane refused to renew")
+            && seen[0].contains("the upload window closed (1 attempt)"),
+        "{seen:?}"
+    );
+    assert!(!host.store.holds(snapshot.download_url.as_ref()));
+    assert_eq!(host.store.2.lock().expect("index").renew_asks, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_snapshot_whose_renewed_upload_answers_403_again_fails_upload_rejected_without_a_second_ask() {
+    let mut host = host("upload-renewal-again", 1, Harness::Echo, Boot::Works);
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    host.settle(SETTLE).await;
+    let server = host.store.serve().await;
+    server.fail((0..4).map(|_| Fault::Status(403)));
+    let snapshot = host.snapshot("session-1");
+    let seen = host.settle(Duration::from_secs(5)).await;
+    assert!(
+        seen.len() == 1
+            && seen[0].starts_with(&format!(
+                "snapshot failed {}",
+                ChannelSnapshotFailureReason::UploadRejected
+            ))
+            && seen[0].contains("answered 403 Forbidden (2 attempts)"),
+        "{seen:?}"
+    );
+    assert!(!host.store.holds(snapshot.download_url.as_ref()));
+    assert_eq!(host.store.2.lock().expect("index").renew_asks, 1);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_full_pool_refuses_a_box_and_tears_down_no_other_box() {
     let mut host = host("pool", 1, Harness::Echo, Boot::Works);
     host.turn("turn-1", "session-1", "one", Vec::new());
@@ -3446,7 +3580,7 @@ async fn a_snapshot_handed_over_in_the_queue_waits_for_the_control_plane_welcome
         }));
     let mut new = old.successor_welcomed(&handover, None);
     assert_eq!(new.settle(SETTLE).await, Vec::<String>::new());
-    new.welcome(ChannelProtocol::VERSION);
+    new.welcome(tumpel_channel::CHANNEL_VERSION);
     assert_eq!(new.settle_until("snapshot done").await, ["snapshot done"]);
 }
 
@@ -4697,6 +4831,7 @@ fn host_in_slice(name: &str, boot: Boot, slice: &Path) -> Host {
         free_disk: Arc::new(Mutex::new(Ok(1 << 30))),
         ext4: Arc::default(),
         upper_gate: Arc::default(),
+        sizes: Arc::default(),
     };
     start_host(
         vmm,
@@ -4705,7 +4840,7 @@ fn host_in_slice(name: &str, boot: Boot, slice: &Path) -> Host {
         settings(),
         120,
         None,
-        Some(ChannelProtocol::VERSION),
+        Some(tumpel_channel::CHANNEL_VERSION),
         Some(slice.to_path_buf()),
     )
 }
@@ -4976,7 +5111,7 @@ async fn a_format_2_snapshot_puts_its_checked_index_after_its_root_before_snapsh
     let mut host = host("index-accepted", 1, Harness::Echo, Boot::Works);
     let server = host.store.serve().await;
 
-    let (asked, uploads) = snapshot_until_done(&mut host).await;
+    let (asked, _) = snapshot_until_done(&mut host).await;
 
     let ask = asked.expect("the index ask");
     let index_path = format!("/index/{}", ask.digest.as_str());
@@ -4987,7 +5122,8 @@ async fn a_format_2_snapshot_puts_its_checked_index_after_its_root_before_snapsh
         put.checksum,
         Some(crate::store::checksum(ask.digest.as_str()).expect("a checksum"))
     );
-    assert_eq!(uploads, ["https://store.example/session-1/1"]);
+    let targets: Vec<&str> = seen.iter().map(|put| put.target.as_str()).collect();
+    assert_eq!(targets[targets.len() - 2..], ["/session-1/1", index_path.as_str()]);
     let index = host.store.get(&format!("{BUCKET}{index_path}")).expect("the index");
     assert!(index.starts_with(b"TPIX"));
     assert_eq!(u64::try_from(ask.size_bytes).expect("a size"), index.len() as u64);
@@ -5015,17 +5151,54 @@ async fn a_refused_index_ask_stores_the_snapshot_without_an_index_and_fails_noth
 #[tokio::test(start_paused = true)]
 async fn a_setup_box_claims_the_size_its_offer_carries_and_the_default_size_without_one() {
     let mut host = host("setup-size", 2, Harness::Echo, Boot::Works);
-    host.setup("setup-1", Some(2048), Some(4096));
+    host.setup(json!({
+        "type": "ClaudeSetupBoxOffer",
+        "claudeSetupId": "setup-1",
+        "tenantId": "tenant-1",
+        "boxId": "box-setup-1",
+        "harnessVersion": "1",
+        "image": host.setup_image(),
+        "tokenUrl": "https://api.example.test/v1/claude-setups/setup-1/token",
+        "tokenCredential": "t".repeat(43),
+        "expiresAt": in_seconds(900).to_rfc3339(),
+        "urlSeconds": 300,
+        "codeSeconds": 600,
+        "boxMemoryMib": 2048,
+        "boxDiskMib": 4096
+    }));
     host.settle(SETTLE).await;
     assert_eq!(host.log(), ["boot setup-1 on tumpel0"]);
     let held = host.holdings.borrow().clone();
     assert_eq!((held.memory_held_mib, held.disk_reserved_mib), (2048, 4096));
-    host.setup("setup-2", None, None);
+    host.setup(json!({
+        "type": "ClaudeSetupBoxOffer",
+        "claudeSetupId": "setup-2",
+        "tenantId": "tenant-1",
+        "boxId": "box-setup-2",
+        "harnessVersion": "1",
+        "image": host.setup_image(),
+        "tokenUrl": "https://api.example.test/v1/claude-setups/setup-2/token",
+        "tokenCredential": "t".repeat(43),
+        "expiresAt": in_seconds(900).to_rfc3339(),
+        "urlSeconds": 300,
+        "codeSeconds": 600
+    }));
     host.settle(SETTLE).await;
     assert_eq!(host.log(), ["boot setup-2 on tumpel1"]);
     let held = host.holdings.borrow().clone();
     assert_eq!(
         (held.memory_held_mib, held.disk_reserved_mib),
         (2048 + 4096, 4096 + 8192)
+    );
+    let sizes = host.vmm.sizes.lock().expect("sizes").clone();
+    assert_eq!(
+        (sizes["setup-1"], sizes["setup-2"]),
+        (
+            Size {
+                memory_mib: NonZeroU32::new(2048).expect("2048"),
+                disk_mib: NonZeroU32::new(4096).expect("4096")
+            },
+            BOX
+        )
     );
 }

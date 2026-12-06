@@ -311,7 +311,7 @@ enum BoxCommand {
     Welcomed(u16),
 }
 
-fn setup_order(offer: ChannelClaudeSetupBoxOffer) -> Result<SetupCommand, String> {
+pub(crate) fn setup_order(offer: ChannelClaudeSetupBoxOffer) -> Result<SetupCommand, String> {
     Ok(SetupCommand::Start(Box::new(SetupOrder {
         claude_setup_id: offer.claude_setup_id,
         tenant_id: offer.tenant_id,
@@ -1426,7 +1426,7 @@ mod tests {
             socket
                 .send(Message::text(
                     json!({
-                        "type": "Welcome", "hostId": "host-1", "protocolVersion": ChannelProtocol::VERSION
+                        "type": "Welcome", "hostId": "host-1", "protocolVersion": tumpel_channel::CHANNEL_VERSION
                     })
                     .to_string(),
                 ))
@@ -1512,7 +1512,7 @@ mod tests {
             let mut socket = greeted(&listener).await;
             socket
                 .send(Message::text(
-                    json!({"type": "Welcome", "hostId": "host-1", "protocolVersion": ChannelProtocol::VERSION})
+                    json!({"type": "Welcome", "hostId": "host-1", "protocolVersion": tumpel_channel::CHANNEL_VERSION})
                         .to_string(),
                 ))
                 .await
@@ -1592,7 +1592,7 @@ mod tests {
         let (welcomed, welcome) = oneshot::channel();
         let control_plane = async {
             let mut socket = greeted(&listener).await;
-            let welcome = serde_json::json!({"type": "Welcome", "hostId": "host-1", "protocolVersion": tumpel_api::types::ChannelProtocol::VERSION});
+            let welcome = serde_json::json!({"type": "Welcome", "hostId": "host-1", "protocolVersion": tumpel_channel::CHANNEL_VERSION});
             socket.send(Message::text(welcome.to_string())).await.expect("welcome");
             settle_started.await.expect("the settle starts");
             let packs = serde_json::json!({"type": "SnapshotPackUploads", "snapshotId": "snapshot-1", "part": 1, "uploadExpiresAt": "2026-12-04T12:00:00Z", "uploads": []});
@@ -1731,13 +1731,12 @@ mod tests {
         };
         let control_plane = async {
             let mut socket = greeted(&listener).await;
-            let welcome =
-                serde_json::json!({"type": "Welcome", "hostId": "host-1", "protocolVersion": ChannelProtocol::VERSION});
+            let welcome = serde_json::json!({"type": "Welcome", "hostId": "host-1", "protocolVersion": tumpel_channel::CHANNEL_VERSION});
             socket.send(Message::text(welcome.to_string())).await.expect("welcome");
             settle_started.await.expect("the settle starts");
             socket.send(refusal()).await.expect("refusal");
             while let Some(Ok(_)) = socket.next().await {}
-            for _ in ChannelProtocol::OLDEST..ChannelProtocol::VERSION {
+            for _ in ChannelProtocol::OLDEST..tumpel_channel::CHANNEL_VERSION {
                 let mut socket = greeted(&listener).await;
                 socket.send(refusal()).await.expect("refusal");
                 while let Some(Ok(_)) = socket.next().await {}
@@ -1893,13 +1892,16 @@ mod tests {
         );
         let mut backoff = Backoff::default();
         let url = "wss://control.example.test/v1/channel";
-        assert_eq!(hello_version(&mut channel), serde_json::json!(ChannelProtocol::VERSION));
+        assert_eq!(
+            hello_version(&mut channel),
+            serde_json::json!(tumpel_channel::CHANNEL_VERSION)
+        );
 
         let refusal = CloseFrame {
             code: CloseCode::from(4426),
             reason: "this control plane speaks 34 to 34, update the supervisor".into(),
         };
-        for version in (ChannelProtocol::OLDEST..ChannelProtocol::VERSION).rev() {
+        for version in (ChannelProtocol::OLDEST..tumpel_channel::CHANNEL_VERSION).rev() {
             let Ok(ended) = closed_by_peer(Some(&refusal), false) else {
                 panic!("a refusal ends the session");
             };
@@ -1928,6 +1930,9 @@ mod tests {
             panic!("a dropped connection reconnects");
         };
         assert_eq!(wait, Duration::from_secs(1));
-        assert_eq!(hello_version(&mut channel), serde_json::json!(ChannelProtocol::VERSION));
+        assert_eq!(
+            hello_version(&mut channel),
+            serde_json::json!(tumpel_channel::CHANNEL_VERSION)
+        );
     }
 }
