@@ -696,7 +696,7 @@ fn with_spend(
         return Ok(ending);
     };
     if *protocol == GuestHarnessProtocol::CodexExecJson {
-        spend.read_codex_limits(codex_limits)?;
+        spend.read_codex_limits(codex_limits);
     }
     if let Some(read) = spend.usage() {
         let used = if *protocol == GuestHarnessProtocol::CodexExecJson {
@@ -800,6 +800,11 @@ impl GuestState {
             read_codex_thread()?.as_deref(),
         )?);
         if self.config.protocol == GuestHarnessProtocol::CodexExecJson {
+            match std::fs::remove_file(usage::CODEX_LIMITS_FILE) {
+                Ok(()) => {}
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => return Err(format!("removing {}: {error}", usage::CODEX_LIMITS_FILE)),
+            }
             usage::install_codex_hook()?;
         }
         let harness = self.start_process(command, environment(&self.config, start), per_turn, start)?;
@@ -887,19 +892,8 @@ impl GuestState {
     pub fn run(&mut self, start: &GuestTurnStart, host: &mut (impl Write + AsFd)) -> Result<(), String> {
         self.last_line_seq = start.last_line_seq.0;
         let first = self.last_line_seq;
-        let protocol = if start.prebuild_commit_sha.is_some() {
-            GuestHarnessProtocol::PromptOnStdin
-        } else {
-            self.config.protocol.clone()
-        };
-        let priced = protocol != GuestHarnessProtocol::ClaudeStreamJson || priced_by_anthropic(start);
-        let codex_limits = Path::new(usage::CODEX_LIMITS_FILE);
-        if protocol == GuestHarnessProtocol::CodexExecJson {
-            usage::clear_codex_limits(codex_limits)?;
-        }
-        let mut spend = Spend::new(&protocol);
         let ending = match self.forwarder.begin(&start.credential.connectors) {
-            Ok(()) => self.turn(start, host, &protocol, priced, &mut spend),
+            Ok(()) => self.turn(start, host),
             Err(error) => Ok(ended(GuestTurnEndReason::HarnessStartFailed, error)),
         };
         self.forwarder.end()?;
@@ -925,7 +919,6 @@ impl GuestState {
                 harness.stop();
             }
         }
-        let ending = with_spend(ending, &mut spend, &protocol, priced, codex_limits)?;
         if self.last_line_seq != first {
             std::fs::create_dir_all(STATE_DIR).map_err(|error| format!("creating {STATE_DIR}: {error}"))?;
             std::fs::write(LINE_SEQ_FILE, self.last_line_seq.to_string())
@@ -1010,18 +1003,17 @@ impl GuestState {
         self.harness_for(start)
     }
 
-    fn turn(
-        &mut self,
-        start: &GuestTurnStart,
-        host: &mut (impl Write + AsFd),
-        protocol: &GuestHarnessProtocol,
-        priced: bool,
-        spend: &mut Spend,
-    ) -> Result<Ending, String> {
+    fn turn(&mut self, start: &GuestTurnStart, host: &mut (impl Write + AsFd)) -> Result<Ending, String> {
         self.markers += 1;
         let turn = self.markers;
         let marker = format!("tumpel-turn-end-{}-{}", std::process::id(), self.markers);
         let setup = start.prebuild_commit_sha.is_some();
+        let protocol = if setup {
+            GuestHarnessProtocol::PromptOnStdin
+        } else {
+            self.config.protocol.clone()
+        };
+        let priced = protocol != GuestHarnessProtocol::ClaudeStreamJson || priced_by_anthropic(start);
         let mut last_line_seq = self.last_line_seq;
         if let Err(failure) = self.prepare(start, host)? {
             return Ok(Ending::Clone(failure));
@@ -1033,12 +1025,12 @@ impl GuestState {
         };
         harness.discard_leftovers(&start.turn_id);
         let _host = HostWatch::watch(host.as_fd(), harness.sender.clone(), turn, start.turn_id.clone())?;
-        let input = prompt_input(protocol, setup, &start.prompt, &marker);
+        let input = prompt_input(&protocol, setup, &start.prompt, &marker);
         let written = harness
             .stdin
             .write_all(input.as_bytes())
             .and_then(|()| harness.stdin.flush());
-        if per_turn(protocol) {
+        if per_turn(&protocol) {
             harness.stdin = Box::new(std::io::sink());
         }
         if let Err(error) = written {
@@ -1048,8 +1040,9 @@ impl GuestState {
             ));
         }
         let mut killed = None;
+        let mut spend = Spend::new(&protocol);
         let ending = loop {
-            let text = match harness.receive(protocol, turn) {
+            let text = match harness.receive(&protocol, turn) {
                 Ok(Output::Line(text)) => text,
                 Ok(Output::Exited(pid)) => {
                     unsafe { libc::kill(-pid, libc::SIGKILL) };
@@ -1065,12 +1058,12 @@ impl GuestState {
                 }
                 Ok(Output::Closed) | Err(_) => {
                     let waited = harness.child.wait();
-                    if per_turn(protocol) && waited.as_ref().is_ok_and(std::process::ExitStatus::success) {
+                    if per_turn(&protocol) && waited.as_ref().is_ok_and(std::process::ExitStatus::success) {
                         break ended(GuestTurnEndReason::Completed, "");
                     }
                     killed = (waited.as_ref().ok().and_then(ExitStatusExt::signal) == Some(libc::SIGKILL))
                         .then(|| (harness.child.id(), harness.stderr_tail()));
-                    let reason = exit_reason(protocol, &waited);
+                    let reason = exit_reason(&protocol, &waited);
                     let status = waited.map_or_else(|error| error.to_string(), |status| status.to_string());
                     break ended(
                         reason,
@@ -1078,13 +1071,13 @@ impl GuestState {
                     );
                 }
             };
-            if *protocol == GuestHarnessProtocol::ShellLines && text == marker {
+            if protocol == GuestHarnessProtocol::ShellLines && text == marker {
                 break ended(GuestTurnEndReason::Completed, "");
             }
-            if skips(protocol, &text) {
+            if skips(&protocol, &text) {
                 continue;
             }
-            if let Err(error) = record_codex_thread(protocol, &text) {
+            if let Err(error) = record_codex_thread(&protocol, &text) {
                 self.last_line_seq = last_line_seq;
                 return Err(error);
             }
@@ -1092,7 +1085,7 @@ impl GuestState {
             if !setup {
                 spend.read(&text);
             }
-            let finished = ends_turn(protocol, &text);
+            let finished = ends_turn(&protocol, &text);
             let text = if priced { text } else { without_list_price(text) };
             if let Err(error) = send_line(host, &start.turn_id, last_line_seq, text) {
                 self.last_line_seq = last_line_seq;
@@ -1103,7 +1096,14 @@ impl GuestState {
             }
         };
         self.last_line_seq = last_line_seq;
-        self.box_ending(ending, killed)
+        let ending = self.box_ending(ending, killed)?;
+        with_spend(
+            ending,
+            &mut spend,
+            &protocol,
+            priced,
+            Path::new(usage::CODEX_LIMITS_FILE),
+        )
     }
 
     fn box_ending(&mut self, ending: Ending, killed: Option<(u32, String)>) -> Result<Ending, String> {

@@ -217,40 +217,6 @@ fn claude_records_unified_top_level_and_refused_windows() {
 }
 
 #[test]
-fn codex_warns_when_a_window_is_unknown_or_the_session_end_file_is_missing() {
-    let dir = std::env::temp_dir().join(format!("tumpel-codex-warning-{}", std::process::id()));
-    std::fs::create_dir(&dir).expect("a scratch directory for the limits file");
-    let limits = dir.join("codex-limits.json");
-    std::fs::write(&limits, r#"{"rate_limits":{"primary":{"used_percent":23.0,"window_minutes":60,"resets_at":1796597900},"secondary":{"used_percent":41.0,"window_minutes":10080,"resets_at":1797019100}},"codex_error_info":null}"#)
-        .expect("a limits file with one unknown window");
-    let mut spend = Spend::new(&GuestHarnessProtocol::CodexExecJson);
-    spend
-        .read_codex_limits(&limits)
-        .expect("the unknown window leaves the known one");
-    let [point]: [tumpel_api::types::GuestMetric; 1] = spend
-        .quota_metrics()
-        .expect("quota metrics")
-        .try_into()
-        .expect("one known window");
-    assert_eq!(point.dimensions["window"].as_str(), "SevenDay");
-    assert_eq!(spend.warning(), Some("Codex reported an unknown plan window"));
-
-    let mut spend = Spend::new(&GuestHarnessProtocol::CodexExecJson);
-    spend
-        .read_codex_limits(&limits)
-        .expect("the previous turn consumed the file");
-    assert_eq!(
-        spend.quota_metrics().expect("quota metrics"),
-        [] as [tumpel_api::types::GuestMetric; 0]
-    );
-    assert_eq!(
-        spend.warning(),
-        Some("Codex did not report plan windows at session end")
-    );
-    std::fs::remove_dir(dir).expect("remove the empty scratch directory");
-}
-
-#[test]
 fn claude_rejects_an_unreadable_event_and_keeps_only_the_first_fixed_diagnostic() {
     for (windows, expected) in [
         (

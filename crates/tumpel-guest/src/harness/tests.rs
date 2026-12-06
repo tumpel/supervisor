@@ -587,6 +587,12 @@ fn codex_session_end_preserves_the_refusal_and_turn_end_uses_the_latest_plan_win
     assert_eq!(saved["rate_limits"]["primary"]["used_percent"].as_f64(), Some(100.0));
     assert_eq!(saved["rate_limits"]["primary"]["resets_at"], 1_796_597_900);
 
+    let started = success.lines().next().expect("the next turn starts");
+    std::fs::write(&rollout, format!("{refused}{started}\n")).expect("the interrupted resumed rollout");
+    super::usage::codex_session_end(input.as_bytes(), &limits).expect("SessionEnd saves the interrupted turn");
+    let saved: Value = serde_json::from_slice(&std::fs::read(&limits).expect("the limits file")).expect("limits JSON");
+    assert_eq!(saved, json!({"rate_limits":null,"codex_error_info":null}));
+
     std::fs::write(
         &rollout,
         format!("{refused}{success}{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"rate_limits\":null}}}}\n"),
@@ -629,7 +635,60 @@ fn codex_session_end_preserves_the_refusal_and_turn_end_uses_the_latest_plan_win
             ("SevenDay", 41.0, "2026-12-11T19:58:20+00:00")
         ]
     );
-    assert!(!limits.exists());
+    std::fs::remove_dir_all(dir).expect("remove the scratch directory");
+}
+
+#[test]
+fn codex_turn_end_warns_about_bad_or_missing_plan_readings_and_keeps_good_windows() {
+    let dir = std::env::temp_dir().join(format!("tumpel-codex-warning-{}", std::process::id()));
+    std::fs::create_dir(&dir).expect("a scratch directory for the limits file");
+    let limits = dir.join("codex-limits.json");
+    let missing = "Codex did not report plan windows at session end";
+    let unreadable = "Could not read the Codex plan windows reported at session end";
+    let unknown = "Codex reported an unknown plan window";
+    let invalid_reset = "Codex reported a plan window without a valid reset time";
+    let partial = |minutes, reset| {
+        format!(
+            r#"{{"rate_limits":{{"primary":{{"used_percent":23.0,"window_minutes":{minutes},"resets_at":{reset}}},"secondary":{{"used_percent":41.0,"window_minutes":10080,"resets_at":1797019100}}}}}}"#
+        )
+    };
+    let protocol = GuestHarnessProtocol::CodexExecJson;
+    for (path, contents, expected, windows) in [
+        (&limits, None, missing, &[][..]),
+        (&dir, None, unreadable, &[][..]),
+        (&limits, Some("{".to_owned()), unreadable, &[][..]),
+        (&limits, Some(partial(60, "1796597900")), unknown, &["SevenDay"][..]),
+        (&limits, Some(partial(300, "null")), invalid_reset, &["SevenDay"][..]),
+    ] {
+        if let Some(contents) = contents {
+            std::fs::write(path, contents).expect("the limits file");
+        }
+        let super::Ending::Turn {
+            reason,
+            metrics,
+            warning,
+            ..
+        } = super::with_spend(
+            super::ended(GuestTurnEndReason::Completed, ""),
+            &mut super::Spend::new(&protocol),
+            &protocol,
+            true,
+            path,
+        )
+        .expect("turn with quota")
+        else {
+            panic!("a turn ending");
+        };
+        assert_eq!(reason, GuestTurnEndReason::Completed);
+        assert_eq!(warning.as_deref(), Some(expected));
+        assert_eq!(
+            metrics
+                .iter()
+                .map(|point| point.dimensions["window"].as_str())
+                .collect::<Vec<_>>(),
+            windows
+        );
+    }
     std::fs::remove_dir_all(dir).expect("remove the scratch directory");
 }
 

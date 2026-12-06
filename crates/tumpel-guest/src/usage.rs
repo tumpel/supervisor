@@ -116,10 +116,14 @@ enum RolloutLine {
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum RolloutEvent {
+    TaskStarted {
+        turn_id: String,
+    },
     TokenCount {
         rate_limits: Option<CodexRateLimits>,
     },
     TaskComplete {
+        turn_id: String,
         error: Option<CodexTurnError>,
     },
     #[serde(other)]
@@ -165,21 +169,25 @@ pub fn codex_session_end(input: impl Read, path: &Path) -> Result<(), String> {
     let rollout = File::open(&input.transcript_path)
         .map_err(|error| format!("opening Codex rollout {}: {error}", input.transcript_path.display()))?;
     let mut limits = CodexLimits::default();
+    let mut current_turn = None;
     for (index, line) in BufReader::new(rollout).lines().enumerate() {
         let line = line.map_err(|error| format!("reading Codex rollout line {}: {error}", index + 1))?;
-        let event: RolloutLine = serde_json::from_str(&line)
+        let event = serde_json::from_str(&line)
             .map_err(|error| format!("decoding Codex rollout line {}: {error}", index + 1))?;
-        match event {
-            RolloutLine::EventMsg {
-                payload: RolloutEvent::TokenCount {
-                    rate_limits: Some(read),
-                },
-            } => {
+        let RolloutLine::EventMsg { payload } = event else {
+            continue;
+        };
+        match payload {
+            RolloutEvent::TaskStarted { turn_id } => {
+                current_turn = Some(turn_id);
+                limits = CodexLimits::default();
+            }
+            RolloutEvent::TokenCount {
+                rate_limits: Some(read),
+            } if current_turn.is_some() => {
                 limits.rate_limits = Some(read);
             }
-            RolloutLine::EventMsg {
-                payload: RolloutEvent::TaskComplete { error },
-            } => {
+            RolloutEvent::TaskComplete { turn_id, error } if current_turn.as_ref() == Some(&turn_id) => {
                 limits.codex_error_info = error.and_then(|error| error.codex_error_info);
             }
             _ => {}
@@ -189,14 +197,6 @@ pub fn codex_session_end(input: impl Read, path: &Path) -> Result<(), String> {
     let bytes = serde_json::to_vec(&limits).map_err(|error| format!("encoding Codex plan limits: {error}"))?;
     fs::write(&temp, bytes).map_err(|error| format!("writing {}: {error}", temp.display()))?;
     fs::rename(&temp, path).map_err(|error| format!("saving {}: {error}", path.display()))
-}
-
-pub fn clear_codex_limits(path: &Path) -> Result<(), String> {
-    match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(format!("removing {}: {error}", path.display())),
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
@@ -509,22 +509,24 @@ impl Spend {
         self.usage
     }
 
-    pub fn read_codex_limits(&mut self, path: &Path) -> Result<(), String> {
-        let bytes = match fs::read(path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == ErrorKind::NotFound => {
-                self.warning
-                    .get_or_insert_with(|| "Codex did not report plan windows at session end".to_owned());
-                return Ok(());
-            }
-            Err(error) => return Err(format!("reading {}: {error}", path.display())),
-        };
-        clear_codex_limits(path)?;
-        let limits: CodexLimits =
-            serde_json::from_slice(&bytes).map_err(|error| format!("decoding {}: {error}", path.display()))?;
-        let Some(limits) = limits.rate_limits else {
-            return Ok(());
-        };
+    pub fn read_codex_limits(&mut self, path: &Path) {
+        let limits =
+            match fs::read(path).and_then(|bytes| serde_json::from_slice::<CodexLimits>(&bytes).map_err(Into::into)) {
+                Ok(CodexLimits {
+                    rate_limits: Some(limits),
+                    ..
+                }) => limits,
+                Ok(_) => return,
+                Err(error) => {
+                    let warning = if error.kind() == ErrorKind::NotFound {
+                        "Codex did not report plan windows at session end"
+                    } else {
+                        "Could not read the Codex plan windows reported at session end"
+                    };
+                    self.warning.get_or_insert_with(|| warning.to_owned());
+                    return;
+                }
+            };
         for window in [limits.primary, limits.secondary].into_iter().flatten() {
             let key = match window.window_minutes {
                 Some(300) => QuotaWindow::FiveHour,
@@ -535,10 +537,14 @@ impl Spend {
                     continue;
                 }
             };
-            let resets_at = window
+            let Some(resets_at) = window
                 .resets_at
                 .and_then(|seconds| DateTime::from_timestamp(seconds, 0))
-                .ok_or("Codex plan window resets_at must be whole Unix seconds convertible to ISO 8601")?;
+            else {
+                self.warning
+                    .get_or_insert_with(|| "Codex reported a plan window without a valid reset time".to_owned());
+                continue;
+            };
             self.quota.insert(
                 key,
                 QuotaReading {
@@ -547,7 +553,6 @@ impl Spend {
                 },
             );
         }
-        Ok(())
     }
 
     pub fn quota_metrics(&self) -> Result<Vec<GuestMetric>, String> {
