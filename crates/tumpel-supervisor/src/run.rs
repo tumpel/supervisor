@@ -19,11 +19,11 @@ use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::Message;
 use tumpel_api::types::{
-    BoxDiskLimit, BoxMemoryLimit, ChannelBoxDiscard, ChannelBoxTeardown, ChannelClaudeSetupBoxOffer, ChannelCloseCode,
-    ChannelControlMessage, ChannelHostMessage, ChannelSnapshotRequest, ChannelSupervisorUpdateStepReleaseVersion,
-    ChannelTurnOffer, ClaudeSetupHarness, EntityId, HostReportedHealth, Sha256Digest, SupervisorChannelState,
-    SupervisorConfig, SupervisorFailure, SupervisorHandover, SupervisorHandoverBoxState, SupervisorHostKey,
-    SupervisorRuntime, TurnFailureReason,
+    BoxDiskLimit, BoxMemoryLimit, ChannelBoxDiscard, ChannelBoxHold, ChannelBoxTeardown, ChannelClaudeSetupBoxOffer,
+    ChannelCloseCode, ChannelControlMessage, ChannelHostMessage, ChannelSnapshotRequest,
+    ChannelSupervisorUpdateStepReleaseVersion, ChannelTurnOffer, ClaudeSetupHarness, EntityId, HostReportedHealth,
+    Sha256Digest, SupervisorChannelState, SupervisorConfig, SupervisorFailure, SupervisorHandover,
+    SupervisorHandoverBoxState, SupervisorHostKey, SupervisorRuntime, TurnFailureReason,
 };
 use tumpel_channel::{
     Backoff, ChannelError, Event, HeldIds, HostChannel, Phase, Port, RateBackoff, RateLimit, Signer, Store,
@@ -318,7 +318,7 @@ enum BoxCommand {
     SnapshotFailed(EntityId),
     SnapshotNotStored(EntityId),
     AnswersLost,
-    Welcomed(u16),
+    Welcomed(u16, Option<Vec<ChannelBoxHold>>),
 }
 
 pub(crate) fn setup_order(offer: ChannelClaudeSetupBoxOffer) -> Result<SetupCommand, String> {
@@ -449,8 +449,8 @@ async fn boxes(
                 }
                 continue;
             }
-            BoxCommand::Welcomed(protocol) => {
-                if lifecycle.send(Input::Welcomed(protocol)).is_err() {
+            BoxCommand::Welcomed(protocol, holds) => {
+                if lifecycle.send(Input::Welcomed(protocol, holds)).is_err() {
                     eprintln!("tumpel-supervisor: the box runner stopped; restart the supervisor");
                     return;
                 }
@@ -1267,10 +1267,10 @@ async fn session(
                         Err(failure) => Some(Err(failure)),
                         Ok(()) => match received {
                             Ok(Event::Challenged(nonce)) => hello(channel, &nonce, usage, from_box, &mut outbox).err().map(Err),
-                            Ok(Event::Welcomed) => {
+                            Ok(Event::Welcomed(holds)) => {
                                 eprintln!("connected to {url}");
                                 last_beat = Instant::now();
-                                commands.send(BoxCommand::Welcomed(channel.version()))
+                                commands.send(BoxCommand::Welcomed(channel.version(), holds))
                                     .inspect(|()| updates.welcomed())
                                     .err().map(|_| Err(fail(SupervisorFailure::ProtocolError, "the box task stopped; restart the supervisor")))
                             }
@@ -1595,7 +1595,7 @@ mod tests {
             let refused = loop {
                 match boxes.recv().await.expect("the refusal reaches the box") {
                     BoxCommand::Answer(Answer::Refused(key, _)) => break key,
-                    BoxCommand::Welcomed(_) => {}
+                    BoxCommand::Welcomed(..) => {}
                     _ => panic!("only the refusal reaches the box"),
                 }
             };
@@ -1666,7 +1666,7 @@ mod tests {
             socket
         };
         let box_runner = async {
-            let Some(BoxCommand::Welcomed(_)) = boxes.recv().await else {
+            let Some(BoxCommand::Welcomed(..)) = boxes.recv().await else {
                 panic!("the welcome comes first");
             };
             welcomed.send(()).expect("the settle waits for the welcome");
@@ -1728,6 +1728,95 @@ mod tests {
         assert!(matches!(settled, Ok(Stopped::Updated)));
         assert_eq!(answered, ["snapshot-1", "turn-1"]);
         assert!(layout.handover().exists());
+    }
+
+    #[tokio::test]
+    async fn the_first_heartbeat_after_a_welcome_with_holds_names_the_turn_handed_over_mid_flight() {
+        use crate::lifecycle::tests::{Boot, Harness};
+        let mut old = crate::lifecycle::tests::host("run-welcome-holds", 1, Harness::Gated, Boot::Works);
+        old.turn_seconds = NonZeroU32::new(30).expect("thirty seconds");
+        old.turn("turn-1", "session-1", "one\ntwo", Vec::new());
+        old.settle_until("line 1 one").await;
+        let handover = old.ask_handover().await.expect("the boxes are handed over");
+        let mut new = old.successor_welcomed(&handover, None);
+        let line_gate = new.line_gate();
+        let mut host = host("welcome-holds");
+        host.usage.turns = new.turns.clone();
+        host.usage.sessions = new.sessions.clone();
+        let (commands, from_run) = unbounded_channel();
+        tokio::spawn(boxes(
+            host.dir.clone(),
+            new.answers.clone(),
+            new.cancels.clone(),
+            from_run,
+            new.commands.clone(),
+            unbounded_channel().0,
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("listener");
+        let url = format!("ws://{}", listener.local_addr().expect("address"));
+        let control_plane = async {
+            let mut socket = greeted(&listener).await;
+            let welcome = json!({
+                "type": "Welcome", "hostId": "host-1", "protocolVersion": 47,
+                "holds": [
+                    {"sessionId": "session-1", "boxId": "box-session-1", "boxRetention": "Warm", "idleSeconds": 600,
+                     "snapshotCurrent": true, "turn": {"turnId": "turn-1", "deadline": "2026-12-06T05:00:00Z", "cancelPending": false}},
+                    {"sessionId": "session-2", "boxId": "box-absent", "boxRetention": "Warm", "idleSeconds": 600, "snapshotCurrent": true}
+                ]
+            });
+            socket.send(Message::text(welcome.to_string())).await.expect("welcome");
+            let mut heartbeat = None;
+            let mut sent = Vec::new();
+            loop {
+                let message = socket.next().await.expect("the host stays connected").expect("a frame");
+                let wire: serde_json::Value =
+                    serde_json::from_str(message.to_text().expect("a text frame")).expect("a JSON frame");
+                if wire["type"] == "Heartbeat" && heartbeat.is_none() {
+                    heartbeat = Some(wire);
+                    line_gate.add_permits(1);
+                    continue;
+                }
+                let message = &wire["message"];
+                match message["type"].as_str() {
+                    Some("BoxGone") => sent.push(format!("box gone {} {}", message["sessionId"], message["boxId"])),
+                    Some("TurnLines") => {
+                        sent.push(format!("lines from {}: {}", message["firstLineSeq"], message["lines"]));
+                    }
+                    Some("TurnComplete") => return (heartbeat, sent),
+                    _ => {}
+                }
+            }
+        };
+        let Wired {
+            channel,
+            usage,
+            config,
+            updates,
+            dir,
+            ..
+        } = &mut host;
+        let serving = serve(
+            channel,
+            &url,
+            Duration::from_millis(10),
+            usage,
+            &commands,
+            &mut new.received,
+            config,
+            dir,
+            updates,
+        );
+        let (heartbeat, sent) = tokio::select! {
+            _ = serving => panic!("serving ended before the turn completed"),
+            seen = control_plane => seen,
+        };
+        let heartbeat = heartbeat.expect("a heartbeat before the turn completed");
+        assert_eq!(heartbeat["heldTurnIds"], json!(["turn-1"]));
+        assert_eq!(heartbeat["heldSessionIds"], json!(["session-1"]));
+        assert_eq!(
+            sent,
+            [r#"box gone "session-2" "box-absent""#, r#"lines from 2: ["two"]"#]
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -1798,7 +1887,7 @@ mod tests {
             refused.send(()).expect("the box runner waits for the refusals");
         };
         let box_runner = async {
-            let Some(BoxCommand::Welcomed(_)) = boxes.recv().await else {
+            let Some(BoxCommand::Welcomed(..)) = boxes.recv().await else {
                 panic!("the welcome comes first");
             };
             welcomed.send(()).expect("the settle waits for the welcome");
@@ -1946,10 +2035,7 @@ mod tests {
         );
         let mut backoff = Backoff::default();
         let url = "wss://control.example.test/v1/channel";
-        assert_eq!(
-            hello_version(&mut channel),
-            serde_json::json!(tumpel_channel::CHANNEL_VERSION)
-        );
+        assert_eq!(hello_version(&mut channel), serde_json::json!(47));
 
         let refusal = CloseFrame {
             code: CloseCode::from(4426),
@@ -1984,10 +2070,7 @@ mod tests {
             panic!("a dropped connection reconnects");
         };
         assert_eq!(wait, Duration::from_secs(1));
-        assert_eq!(
-            hello_version(&mut channel),
-            serde_json::json!(tumpel_channel::CHANNEL_VERSION)
-        );
+        assert_eq!(hello_version(&mut channel), serde_json::json!(47));
     }
 
     #[test]

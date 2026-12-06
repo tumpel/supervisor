@@ -189,7 +189,7 @@ fn open(channel: &mut HostChannel<Disk, Recorder>, wire: &mut Wire) {
 
 fn open_at(channel: &mut HostChannel<Disk, Recorder>, wire: &mut Wire, version: u16) {
     let quiet = json!({"type": "Welcome", "hostId": "host-1", "protocolVersion": version});
-    let Ok(Event::Welcomed) = welcome(channel, wire, &quiet) else {
+    let Ok(Event::Welcomed(_)) = welcome(channel, wire, &quiet) else {
         panic!("the welcome opens the channel");
     };
     channel.release(usize::MAX, wire).expect("release");
@@ -719,17 +719,19 @@ fn a_channel_that_negotiates_down_to_43_sends_its_hello_and_heartbeat_without_th
         ]
     );
 
-    channel.disconnect();
-    assert_eq!(channel.step_down(), Some(44));
-    channel.connect();
     let challenge = json!({"type": "Challenge", "nonce": NONCE}).to_string();
-    let Ok(Event::Challenged(nonce)) = channel.receive(&challenge) else {
-        panic!("the challenge asks for a Hello");
-    };
-    channel
-        .hello(&nonce, capacity(), usage(), Vec::new(), &mut wire)
-        .expect("hello");
-    assert_eq!(wire.sent()[0]["protocolVersion"], json!(44));
+    for version in (44..crate::CHANNEL_VERSION).rev() {
+        channel.disconnect();
+        assert_eq!(channel.step_down(), Some(version));
+        channel.connect();
+        let Ok(Event::Challenged(nonce)) = channel.receive(&challenge) else {
+            panic!("the challenge asks for a Hello");
+        };
+        channel
+            .hello(&nonce, capacity(), usage(), Vec::new(), &mut wire)
+            .expect("hello");
+        assert_eq!(wire.sent()[0]["protocolVersion"], json!(version));
+    }
 
     channel.disconnect();
     assert_eq!(channel.step_down(), Some(43));
@@ -795,7 +797,7 @@ fn a_control_plane_that_takes_every_frame_but_sends_nothing_fails_none_over_twel
         control.read(&mut wire);
         assert!(matches!(
             control.reconnect(&mut channel, &mut wire),
-            Ok(Event::Welcomed)
+            Ok(Event::Welcomed(_))
         ));
         assert_eq!(
             wire.sent(),
@@ -823,7 +825,7 @@ fn a_control_plane_that_closes_after_every_welcome_is_reconnected_with_growing_g
         gaps.push(wait.as_secs());
         assert!(matches!(
             control.reconnect(&mut channel, &mut wire),
-            Ok(Event::Welcomed)
+            Ok(Event::Welcomed(_))
         ));
         control.read(&mut wire);
     }
@@ -844,7 +846,7 @@ fn a_frame_the_control_plane_never_acks_is_resent_unchanged_after_every_welcome_
     for _ in 0..15 {
         assert!(matches!(
             control.reconnect(&mut channel, &mut wire),
-            Ok(Event::Welcomed)
+            Ok(Event::Welcomed(_))
         ));
         let frame = first_unacked(&mut wire);
         resent.push((frame["seq"].clone(), frame["message"]["type"].clone()));
@@ -861,7 +863,7 @@ fn a_frame_the_control_plane_never_acks_is_resent_unchanged_after_every_welcome_
     for _ in 0..15 {
         assert!(matches!(
             control.reconnect(&mut channel, &mut wire),
-            Ok(Event::Welcomed)
+            Ok(Event::Welcomed(_))
         ));
         let frame = first_unacked(&mut wire);
         resent.push((frame["seq"].clone(), frame["message"]["type"].clone()));
@@ -872,12 +874,12 @@ fn a_frame_the_control_plane_never_acks_is_resent_unchanged_after_every_welcome_
     control.taking = true;
     assert!(matches!(
         control.reconnect(&mut channel, &mut wire),
-        Ok(Event::Welcomed)
+        Ok(Event::Welcomed(_))
     ));
     control.read(&mut wire);
     assert!(matches!(
         control.reconnect(&mut channel, &mut wire),
-        Ok(Event::Welcomed)
+        Ok(Event::Welcomed(_))
     ));
     assert_eq!(control.taken, [(1, "SnapshotDone".to_string())]);
     let saved = disk.0.borrow().clone().expect("saved state");
@@ -1035,7 +1037,7 @@ fn a_backlog_saved_before_a_restart_is_held_at_the_welcome_and_goes_out_paced() 
     );
     let mut wire = Wire::default();
     let quiet = json!({"type": "Welcome", "hostId": "host-1", "protocolVersion": crate::CHANNEL_VERSION});
-    let Ok(Event::Welcomed) = welcome(&mut channel, &mut wire, &quiet) else {
+    let Ok(Event::Welcomed(_)) = welcome(&mut channel, &mut wire, &quiet) else {
         panic!("the welcome opens the channel");
     };
     assert!(
@@ -1132,7 +1134,7 @@ fn a_socket_closed_mid_turn_keeps_the_turn_held_and_resends_its_unacked_output_a
     let [hello] = wire.sent().try_into().expect("one hello");
     assert_eq!(hello["heldTurnIds"], json!(["turn-1"]));
     let welcome_43 = json!({"type": "Welcome", "hostId": "host-1", "protocolVersion": 43});
-    let Ok(Event::Welcomed) = channel.receive(&welcome_43.to_string()) else {
+    let Ok(Event::Welcomed(_)) = channel.receive(&welcome_43.to_string()) else {
         panic!("the welcome opens the channel");
     };
     assert_eq!(wire.sent(), Vec::<Value>::new(), "the welcome sends nothing by itself");
@@ -1173,7 +1175,7 @@ fn twenty_failed_reconnects_wait_thirty_seconds_apart_and_keep_every_unacked_fra
     assert_eq!(wire.sent(), Vec::<Value>::new());
     assert_eq!(unacked_seqs(&disk), [1, 2]);
 
-    let Ok(Event::Welcomed) = control.reconnect(&mut channel, &mut wire) else {
+    let Ok(Event::Welcomed(_)) = control.reconnect(&mut channel, &mut wire) else {
         panic!("the twenty-first reconnect is welcomed");
     };
     let resent: Vec<Value> = sent_frames(&mut wire)
@@ -1404,7 +1406,7 @@ fn a_cumulative_ack_drops_every_frame_up_to_its_seq_and_a_welcome_on_the_oldest_
     assert_eq!(say_hello(&mut channel, &mut wire)["resendFrom"], json!(3));
     let acked = json!({"type": "Welcome", "hostId": "host-1", "protocolVersion": ChannelProtocol::OLDEST, "ack": 3})
         .to_string();
-    let Ok(Event::Welcomed) = channel.receive(&acked) else {
+    let Ok(Event::Welcomed(_)) = channel.receive(&acked) else {
         panic!("the welcome opens the channel");
     };
     channel.release(usize::MAX, &mut wire).expect("release");
@@ -1691,7 +1693,7 @@ async fn unfamiliar_envelopes_leave_the_handshake_and_known_notifications_workin
             &json!({"type":"Welcome","hostId":"host-1","protocolVersion":crate::CHANNEL_VERSION,"extra":true})
                 .to_string()
         ),
-        Ok(Event::Welcomed)
+        Ok(Event::Welcomed(_))
     ));
     for known in [
         json!({"type":"Heartbeat","sentAt":"2026-11-23T12:00:00Z","extra":true}),

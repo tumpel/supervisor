@@ -8,11 +8,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tumpel_api::frozen::v43;
 use tumpel_api::types::{
-    ChannelControlEnvelope, ChannelControlFrame, ChannelControlMessage, ChannelFrameRateLimited, ChannelFrameRefused,
-    ChannelHello, ChannelHelloType, ChannelHostHeartbeat, ChannelHostHeartbeatType, ChannelHostMessage,
-    ChannelProtocol, ChannelSnapshotDone, ChannelSnapshotFailed, ChannelStoredHostFrame, ChannelStoredHostFrameType,
-    ChannelTurnFailed, ChannelTurnFailedType, ChannelTurnLines, ChannelWelcome, EntityId, HostDiskRoom,
-    HostReportedHealth, HostUsage, MetricBatch, Sequence, SupervisorChannelState, TurnFailureReason,
+    ChannelBoxHold, ChannelControlEnvelope, ChannelControlFrame, ChannelControlMessage, ChannelFrameRateLimited,
+    ChannelFrameRefused, ChannelHello, ChannelHelloType, ChannelHostHeartbeat, ChannelHostHeartbeatType,
+    ChannelHostMessage, ChannelProtocol, ChannelSnapshotDone, ChannelSnapshotFailed, ChannelStoredHostFrame,
+    ChannelStoredHostFrameType, ChannelTurnFailed, ChannelTurnFailedType, ChannelTurnLines, ChannelWelcome, EntityId,
+    HostDiskRoom, HostReportedHealth, HostUsage, MetricBatch, Sequence, SupervisorChannelState, TurnFailureReason,
 };
 
 pub const HEARTBEAT_DEADLINE: Duration = Duration::from_secs(30);
@@ -286,7 +286,7 @@ impl RateLimit {
     }
 }
 
-pub const CHANNEL_VERSION: u16 = 45;
+pub const CHANNEL_VERSION: u16 = 47;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Ask {
@@ -366,7 +366,7 @@ impl fmt::Display for Key {
 pub enum Event {
     None,
     Challenged(String),
-    Welcomed,
+    Welcomed(Option<Vec<ChannelBoxHold>>),
     Heartbeat,
     ReleasePublished,
     FrameRefused {
@@ -763,7 +763,7 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
             (Phase::AwaitingChallenge, other) => {
                 Err(protocol(format!("expected Challenge first, got {}", kind(&other))))
             }
-            (Phase::AwaitingWelcome, ChannelControlEnvelope::Welcome(welcome)) => self.welcomed(&welcome),
+            (Phase::AwaitingWelcome, ChannelControlEnvelope::Welcome(welcome)) => self.welcomed(welcome),
             (Phase::Open, ChannelControlEnvelope::ControlFrame(frame)) => self.accept(frame),
             (Phase::AwaitingWelcome | Phase::Open, ChannelControlEnvelope::Heartbeat(_)) => Ok(Event::Heartbeat),
             (Phase::Open, ChannelControlEnvelope::ReleasePublished(_)) => Ok(Event::ReleasePublished),
@@ -778,7 +778,7 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
         }
     }
 
-    fn welcomed(&mut self, welcome: &ChannelWelcome) -> Result<Event, ChannelError> {
+    fn welcomed(&mut self, welcome: ChannelWelcome) -> Result<Event, ChannelError> {
         let named = welcome.protocol_version.get();
         self.version = u16::try_from(named)
             .ok()
@@ -793,7 +793,7 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
         self.store.save(&self.state)?;
         self.withheld = self.state.unacked.first().map(|first| first.seq.0);
         self.phase = Phase::Open;
-        Ok(Event::Welcomed)
+        Ok(Event::Welcomed(welcome.holds))
     }
 
     fn drop_acked(&mut self, ack: i64) -> Result<(), ChannelError> {
