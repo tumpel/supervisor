@@ -311,7 +311,7 @@ enum BoxCommand {
     Welcomed(u16),
 }
 
-fn setup_order(offer: ChannelClaudeSetupBoxOffer) -> Result<SetupCommand, String> {
+pub(crate) fn setup_order(offer: ChannelClaudeSetupBoxOffer) -> Result<SetupCommand, String> {
     Ok(SetupCommand::Start(Box::new(SetupOrder {
         claude_setup_id: offer.claude_setup_id,
         tenant_id: offer.tenant_id,

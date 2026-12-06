@@ -24,7 +24,7 @@ use tumpel_channel::{Ask, Key};
 
 use super::{
     instant_at, oom_sentence, restore_budget, BoxTurn, Budgets, Command, Guest, Input, Lifecycle, Machine,
-    ScannedBoxes, Settings, SetupCommand, SetupOrder, SliceSample, SnapshotOrder, Stopped, Taken, TeardownOrder, Vmm,
+    ScannedBoxes, Settings, SetupCommand, SliceSample, SnapshotOrder, Stopped, Taken, TeardownOrder, Vmm,
 };
 use crate::boot::BootOrder;
 use crate::exchange::{Answer, Answers, Cancels};
@@ -90,6 +90,7 @@ impl Upper for Tree {
 type Drives = Arc<Mutex<HashMap<PathBuf, Files>>>;
 type Log = Arc<Mutex<Vec<String>>>;
 type Hands = Arc<Mutex<HashMap<i32, (MemoryGuest, NonZeroU32)>>>;
+type Sizes = Arc<Mutex<HashMap<String, Size>>>;
 type Ended = Arc<tokio::sync::watch::Sender<BTreeSet<String>>>;
 
 async fn ended(mut ended: tokio::sync::watch::Receiver<BTreeSet<String>>, session: String) {
@@ -467,6 +468,7 @@ struct MemoryVmm {
     hands: Hands,
     ended: Ended,
     free_disk: Arc<Mutex<Result<u64, String>>>,
+    sizes: Sizes,
 }
 
 impl MemoryVmm {
@@ -482,6 +484,11 @@ impl Vmm for MemoryVmm {
     type Upper = Tree;
 
     fn machine(&self, session_id: &EntityId, tap: &Tap) -> Result<MemoryMachine, String> {
+        let size = Size {
+            memory_mib: tap.memory_mib(),
+            disk_mib: tap.disk_mib(),
+        };
+        self.sizes.lock().expect("sizes").insert(session_id.to_string(), size);
         Ok(MemoryMachine {
             harness: self.harness,
             boot: self.boot,
@@ -1054,6 +1061,7 @@ fn memory_vmm(staging: PathBuf, harness: Harness, boot: Boot) -> MemoryVmm {
         hands: Arc::default(),
         ended: Arc::new(tokio::sync::watch::Sender::new(BTreeSet::new())),
         free_disk: Arc::new(Mutex::new(Ok(1 << 30))),
+        sizes: Arc::default(),
     }
 }
 
@@ -1256,22 +1264,14 @@ impl Host {
         self.commands.send(Input::Welcomed(protocol)).expect("send");
     }
 
-    fn setup(&self, claude_setup_id: &str, box_memory_mib: Option<i32>, box_disk_mib: Option<i32>) {
-        let order = SetupOrder {
-            claude_setup_id: claude_setup_id.try_into().expect("setup id"),
-            tenant_id: "tenant-1".try_into().expect("tenant id"),
-            box_id: format!("box-{claude_setup_id}").try_into().expect("box id"),
-            image: BootOrder::Full(self.cached_image(&GuestHarnessProtocol::ShellLines)),
-            token_url: "https://api.example.test/token".try_into().expect("token url"),
-            token_credential: "t".repeat(43).try_into().expect("token credential"),
-            url: Duration::from_secs(300),
-            code: Duration::from_secs(600),
-            box_memory_mib,
-            box_disk_mib,
-        };
-        self.setups
-            .send(SetupCommand::Start(Box::new(order)))
-            .expect("the lifecycle reads its setups");
+    fn setup(&self, offer: serde_json::Value) {
+        let offer = serde_json::from_value(offer).expect("a ClaudeSetupBoxOffer");
+        let order = crate::run::setup_order(offer).expect("a setup offer starts a setup box");
+        self.setups.send(order).expect("the lifecycle reads its setups");
+    }
+
+    fn setup_image(&self) -> serde_json::Value {
+        serde_json::to_value(self.cached_image(&GuestHarnessProtocol::ShellLines).download).expect("an image")
     }
 
     pub(crate) fn turn(&self, turn_id: &str, session_id: &str, prompt: &str, snapshots: Vec<ChannelSnapshotDownload>) {
@@ -4371,6 +4371,7 @@ fn host_in_slice(name: &str, boot: Boot, slice: &Path) -> Host {
         hands: Arc::default(),
         ended: Arc::new(tokio::sync::watch::Sender::new(BTreeSet::new())),
         free_disk: Arc::new(Mutex::new(Ok(1 << 30))),
+        sizes: Arc::default(),
     };
     start_host(
         vmm,
@@ -4717,17 +4718,54 @@ async fn a_refused_index_ask_stores_the_snapshot_without_an_index() {
 #[tokio::test(start_paused = true)]
 async fn a_setup_box_claims_the_size_its_offer_carries_and_the_default_size_without_one() {
     let mut host = host("setup-size", 2, Harness::Echo, Boot::Works);
-    host.setup("setup-1", Some(2048), Some(4096));
+    host.setup(json!({
+        "type": "ClaudeSetupBoxOffer",
+        "claudeSetupId": "setup-1",
+        "tenantId": "tenant-1",
+        "boxId": "box-setup-1",
+        "harnessVersion": "1",
+        "image": host.setup_image(),
+        "tokenUrl": "https://api.example.test/v1/claude-setups/setup-1/token",
+        "tokenCredential": "t".repeat(43),
+        "expiresAt": in_seconds(900).to_rfc3339(),
+        "urlSeconds": 300,
+        "codeSeconds": 600,
+        "boxMemoryMib": 2048,
+        "boxDiskMib": 4096
+    }));
     host.settle(SETTLE).await;
     assert_eq!(host.log(), ["boot setup-1 on tumpel0"]);
     let held = host.holdings.borrow().clone();
     assert_eq!((held.memory_held_mib, held.disk_reserved_mib), (2048, 4096));
-    host.setup("setup-2", None, None);
+    host.setup(json!({
+        "type": "ClaudeSetupBoxOffer",
+        "claudeSetupId": "setup-2",
+        "tenantId": "tenant-1",
+        "boxId": "box-setup-2",
+        "harnessVersion": "1",
+        "image": host.setup_image(),
+        "tokenUrl": "https://api.example.test/v1/claude-setups/setup-2/token",
+        "tokenCredential": "t".repeat(43),
+        "expiresAt": in_seconds(900).to_rfc3339(),
+        "urlSeconds": 300,
+        "codeSeconds": 600
+    }));
     host.settle(SETTLE).await;
     assert_eq!(host.log(), ["boot setup-2 on tumpel1"]);
     let held = host.holdings.borrow().clone();
     assert_eq!(
         (held.memory_held_mib, held.disk_reserved_mib),
         (2048 + 4096, 4096 + 8192)
+    );
+    let sizes = host.vmm.sizes.lock().expect("sizes").clone();
+    assert_eq!(
+        (sizes["setup-1"], sizes["setup-2"]),
+        (
+            Size {
+                memory_mib: NonZeroU32::new(2048).expect("2048"),
+                disk_mib: NonZeroU32::new(4096).expect("4096")
+            },
+            BOX
+        )
     );
 }
