@@ -6,6 +6,7 @@ use std::os::unix::fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -27,7 +28,7 @@ use crate::fd_store;
 use crate::guest_drive;
 use crate::images;
 use crate::layers::{self, LayerCache};
-use crate::lifecycle::{remove_dir, Guest, Machine, Scanned, ScannedBoxes, Stopped, Vmm};
+use crate::lifecycle::{remove_dir, Guest, Machine, Scanned, ScannedBoxes, Stopped, Vmm, RESTORE_RECORD_BYTES};
 use crate::pool::{Disk, Size, Tap};
 use crate::snapshot::Ext4Upper;
 
@@ -182,10 +183,47 @@ fn console_text(tail: &[u8]) -> String {
     redacted(&lines.join("\n"))
 }
 
-fn keep_tail(stream: impl AsyncRead + Unpin + Send + 'static, tail: Arc<Mutex<VecDeque<u8>>>) {
+const RESTORE_RECORD: &str = "tumpel-init: restore record ";
+
+struct Records {
+    limit: AtomicU64,
+    seen: tokio::sync::watch::Sender<u64>,
+}
+
+impl Records {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            limit: AtomicU64::new(0),
+            seen: tokio::sync::watch::Sender::new(0),
+        })
+    }
+
+    fn expect(&self, restore: u64) {
+        self.limit
+            .store(restore.div_ceil(RESTORE_RECORD_BYTES), Ordering::Relaxed);
+        self.seen.send_if_modified(|seen| std::mem::take(seen) != 0);
+    }
+
+    fn note(&self, line: &str) {
+        let Some(Ok(record)) = line.trim_end().strip_prefix(RESTORE_RECORD).map(str::parse::<u64>) else {
+            return;
+        };
+        let limit = self.limit.load(Ordering::Relaxed);
+        self.seen.send_if_modified(|seen| {
+            let counted = record > *seen && record <= limit;
+            if counted {
+                *seen = record;
+            }
+            counted
+        });
+    }
+}
+
+fn keep_tail(stream: impl AsyncRead + Unpin + Send + 'static, tail: Arc<Mutex<VecDeque<u8>>>, records: Arc<Records>) {
     tokio::spawn(async move {
         let mut lines = BufReader::new(stream).lines();
         while let Ok(Some(line)) = lines.next_line().await {
+            records.note(&line);
             let Ok(mut tail) = tail.lock() else { return };
             tail.extend(line.as_bytes());
             tail.push_back(b'\n');
@@ -629,12 +667,17 @@ fn handed_pid(handed: &SupervisorHandoverMachine) -> Option<libc::pid_t> {
     libc::pid_t::try_from(handed.process_id.get()).ok()
 }
 
-fn tail_of(fd: &OwnedFd, console: &Arc<Mutex<VecDeque<u8>>>, named: &str) -> Result<(), String> {
+fn tail_of(
+    fd: &OwnedFd,
+    console: &Arc<Mutex<VecDeque<u8>>>,
+    records: &Arc<Records>,
+    named: &str,
+) -> Result<(), String> {
     let reader = fd
         .try_clone()
         .map_err(|error| format!("duplicating {named}: {error}"))
         .and_then(|copy| pipe::Receiver::from_owned_fd(copy).map_err(|error| format!("reading {named}: {error}")))?;
-    keep_tail(reader, Arc::clone(console));
+    keep_tail(reader, Arc::clone(console), Arc::clone(records));
     Ok(())
 }
 
@@ -693,8 +736,8 @@ impl Firecracker {
                 .decode(handed.guest_buffer.as_bytes())
                 .map_err(|error| format!("guestBuffer is not base64: {error}"))?,
         );
-        tail_of(&stdout, &machine.console, "the box's standard output")?;
-        tail_of(&stderr, &machine.console, "the box's standard error")?;
+        tail_of(&stdout, &machine.console, &machine.records, "the box's standard output")?;
+        tail_of(&stderr, &machine.console, &machine.records, "the box's standard error")?;
         if let Ok(mut tail) = machine.console.lock() {
             tail.extend(STANDARD.decode(handed.console_tail.as_bytes()).unwrap_or_default());
         }
@@ -891,6 +934,7 @@ impl Vmm for Firecracker {
             stdout: None,
             stderr: None,
             console: Arc::new(Mutex::new(VecDeque::with_capacity(CONSOLE_TAIL))),
+            records: Records::new(),
         })
     }
 
@@ -1009,6 +1053,7 @@ pub struct FirecrackerBox {
     stdout: Option<OwnedFd>,
     stderr: Option<OwnedFd>,
     console: Arc<Mutex<VecDeque<u8>>>,
+    records: Arc<Records>,
 }
 
 impl Drop for FirecrackerBox {
@@ -1100,7 +1145,7 @@ impl FirecrackerBox {
             let stdout = stdout
                 .into_owned_fd()
                 .map_err(|error| format!("taking the box's standard output: {error}"))?;
-            tail_of(&stdout, &self.console, "the box's standard output")?;
+            tail_of(&stdout, &self.console, &self.records, "the box's standard output")?;
             fd_store::keep(self.index, fd_store::STDOUT, stdout.as_fd())?;
             self.stdout = Some(stdout);
         }
@@ -1108,7 +1153,7 @@ impl FirecrackerBox {
             let stderr = stderr
                 .into_owned_fd()
                 .map_err(|error| format!("taking the box's standard error: {error}"))?;
-            tail_of(&stderr, &self.console, "the box's standard error")?;
+            tail_of(&stderr, &self.console, &self.records, "the box's standard error")?;
             fd_store::keep(self.index, fd_store::STDERR, stderr.as_fd())?;
             self.stderr = Some(stderr);
         }
@@ -1246,6 +1291,12 @@ impl Machine for FirecrackerBox {
             .and_then(|file| file.set_len(self.overlay_bytes))
             .map_err(|error| format!("creating the overlay drive {}: {error}", overlay.display()))?;
         self.clear_console();
+        self.records.expect(match restore {
+            Some(restore) => std::fs::metadata(restore)
+                .map_err(|error| format!("reading the size of the restore archive {}: {error}", restore.display()))?
+                .len(),
+            None => 0,
+        });
         self.spawn().await?;
         let ready = UnixListener::bind(self.ready_socket())
             .map_err(|error| format!("listening on {}: {error}", self.ready_socket().display()))?;
@@ -1356,6 +1407,10 @@ impl Machine for FirecrackerBox {
 
     fn console_tail(&self) -> String {
         console_text(&tail_bytes(&self.console))
+    }
+
+    fn restore_records(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.records.seen.subscribe()
     }
 
     fn clear_console(&mut self) {

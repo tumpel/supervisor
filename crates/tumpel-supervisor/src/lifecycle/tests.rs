@@ -59,6 +59,8 @@ pub(crate) enum Boot {
     DiesAtResume,
     FailsResume,
     FailsBind,
+    Extracts,
+    StopsExtracting,
 }
 
 type Files = BTreeMap<Vec<u8>, (Found, Vec<u8>)>;
@@ -272,6 +274,7 @@ struct MemoryMachine {
     memory_mib: NonZeroU32,
     console: String,
     ended: Ended,
+    records: tokio::sync::watch::Sender<u64>,
 }
 
 impl MemoryMachine {
@@ -328,9 +331,18 @@ impl Machine for MemoryMachine {
         if self.boot == Boot::Slow {
             tokio::time::sleep(SLOW_BOOT).await;
         }
+        if restore.is_some() && matches!(self.boot, Boot::Extracts | Boot::StopsExtracting) {
+            let records = if self.boot == Boot::Extracts { 20 } else { 3 };
+            for record in 1..=records {
+                tokio::time::sleep(EXTRACT_STEP).await;
+                self.records.send_replace(record);
+                note(&self.log, format!("record {record}"));
+            }
+        }
+
         note(&self.log, format!("boot {} on {}", self.session, self.tap));
         self.console = "[ boot console ]".to_string();
-        if self.boot == Boot::Hangs {
+        if matches!(self.boot, Boot::Hangs | Boot::StopsExtracting) {
             std::future::pending::<()>().await;
         }
         if self.boot == Boot::FailsBind {
@@ -389,6 +401,10 @@ impl Machine for MemoryMachine {
 
     fn clear_console(&mut self) {
         self.console.clear();
+    }
+
+    fn restore_records(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.records.subscribe()
     }
 
     fn hand_over(self, guest: MemoryGuest) -> Result<SupervisorHandoverMachine, String> {
@@ -469,6 +485,7 @@ impl Vmm for MemoryVmm {
             memory_mib: tap.memory_mib(),
             console: String::new(),
             ended: Arc::clone(&self.ended),
+            records: tokio::sync::watch::Sender::new(0),
         })
     }
 
@@ -703,6 +720,7 @@ const SETTLE: Duration = Duration::from_millis(60);
 const SLOW_CLONE: Duration = Duration::from_millis(300);
 const SLOW_LINE: Duration = Duration::from_millis(300);
 const SLOW_BOOT: Duration = Duration::from_millis(50);
+const EXTRACT_STEP: Duration = Duration::from_millis(150);
 const SLOW_CUT: Duration = Duration::from_millis(300);
 const LATE_CLAIM: Duration = Duration::from_millis(150);
 const STALLED_CLAIM: Duration = Duration::from_secs(600);
@@ -4412,5 +4430,98 @@ async fn a_bind_failure_before_the_box_exits_keeps_its_detail() {
     assert_eq!(
         failed,
         "failed BoxBootFailed: booting box box-session-1 failed: listening on box0/ready.sock: Address already in use (os error 98). Console: [ boot console ]"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restore_that_extracts_for_ten_boot_budgets_boots_and_runs_its_turn() {
+    let mut first = host("extracts-first", 1, Harness::Echo, Boot::Works);
+    first.turn("turn-1", "session-1", "one", Vec::new());
+    first.settle(SETTLE).await;
+    let snapshot = first.snapshot("session-1");
+    assert_eq!(first.settle_until("snapshot done").await, ["snapshot done"]);
+    let mut second = host_on(
+        "extracts",
+        first.store.clone(),
+        1,
+        Harness::Echo,
+        Boot::Extracts,
+        settings(),
+        120,
+    );
+    second.seq = first.seq;
+    second.turn("turn-2", "session-1", "two", vec![snapshot]);
+    assert_eq!(
+        second.settle_until("complete 1").await,
+        ["claim turn-2", "line 1 two", "complete 1"]
+    );
+    assert!(second.log().contains(&"record 20".to_string()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restore_that_stops_extracting_fails_box_boot_failed_one_boot_budget_after_its_last_record() {
+    let mut first = host("stops-extracting-first", 1, Harness::Echo, Boot::Works);
+    first.turn("turn-1", "session-1", "one", Vec::new());
+    first.settle(SETTLE).await;
+    let snapshot = first.snapshot("session-1");
+    assert_eq!(first.settle_until("snapshot done").await, ["snapshot done"]);
+    let mut second = host_on(
+        "stops-extracting",
+        first.store.clone(),
+        1,
+        Harness::Echo,
+        Boot::StopsExtracting,
+        settings(),
+        120,
+    );
+    second.seq = first.seq;
+    second.turn("turn-2", "session-1", "two", vec![snapshot]);
+    let mut seen = Vec::new();
+    while !second.log().contains(&"record 3".to_string()) {
+        seen.extend(second.settle(Duration::from_millis(1)).await);
+    }
+    seen.extend(second.settle(Duration::from_millis(298)).await);
+    assert_eq!(seen, ["claim turn-2"]);
+    let seen = second.settle(Duration::from_millis(3)).await;
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    let failed = &seen[0];
+    assert!(
+        failed.starts_with(&format!("failed {}", TurnFailureReason::BoxBootFailed))
+            && failed.contains("did not say GuestHello within 0 s after it extracted ")
+            && failed.contains(" bytes of its restore archive (")
+            && failed.ends_with(" entries); send the turn again. Console: [ boot console ]"),
+        "{failed}"
+    );
+    let numbers: Vec<u64> = failed
+        .split(|c: char| !c.is_ascii_digit())
+        .filter_map(|word| word.parse().ok())
+        .collect();
+    let [.., extracted, archived, entries] = numbers[..] else {
+        panic!("{failed}");
+    };
+    assert!(extracted == archived && archived > 0 && entries > 0, "{failed}");
+    assert_eq!(second.log(), ["stop session-1"]);
+    second.turn("turn-3", "session-2", "three", Vec::new());
+    assert_eq!(second.settle_until_starts("failed").await[0], "claim turn-3");
+    assert_eq!(second.log()[0], "boot session-2 on tumpel0");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_boot_without_a_restore_fails_at_the_plain_boot_budget() {
+    let mut host = host("plain-budget", 1, Harness::Echo, Boot::Hangs);
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    let mut seen = Vec::new();
+    while !host.log().contains(&"boot session-1 on tumpel0".to_string()) {
+        seen.extend(host.settle(Duration::from_millis(1)).await);
+    }
+    seen.extend(host.settle(Duration::from_millis(298)).await);
+    assert_eq!(seen, ["claim turn-1"]);
+    let seen = host.settle(Duration::from_millis(3)).await;
+    assert_eq!(
+        seen,
+        [format!(
+            "failed {}: box box-session-1 did not say GuestHello within 0 s of booting; send the turn again. Console: [ boot console ]",
+            TurnFailureReason::BoxBootFailed
+        )]
     );
 }

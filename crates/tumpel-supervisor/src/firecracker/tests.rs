@@ -13,7 +13,10 @@ use serde_json::json;
 use tumpel_api::types::{EntityId, GuestMessage, SupervisorHandoverMachine};
 use tumpel_guest::encode;
 
-use super::{adopt, alive, booted_memory, end_child, memory_controller, own_uid, pin, take, Firecracker, Owner, Taken};
+use super::{
+    adopt, alive, booted_memory, end_child, keep_tail, memory_controller, own_uid, pin, take, Firecracker, Owner,
+    Records, Taken,
+};
 use crate::lifecycle::{Guest, Machine, Vmm};
 use crate::pool::{Disk, Size, TapPool};
 
@@ -763,4 +766,40 @@ fn the_report_refuses_a_user_manager_without_the_memory_controller() {
         memory_controller(uid, "cpu memory pids\n"),
         Ok("the user manager runs with the memory controller")
     );
+}
+
+#[tokio::test]
+async fn the_console_reader_keeps_the_highest_restore_record_within_the_archive() {
+    let records = Records::new();
+    records.expect(5 * 10_240 + 1);
+    let tail = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+    let (mut console, reader) = tokio::io::duplex(64);
+    keep_tail(reader, std::sync::Arc::clone(&tail), std::sync::Arc::clone(&records));
+    let mut seen = records.seen.subscribe();
+    for part in [
+        "[    1.2] EXT4-fs (vdb): mounted filesystem r/w\n",
+        "tumpel-init: restore record 2\r\n",
+        "tumpel-init: rest",
+        "ore record 4\n[   30.1] clocksource: Long readout interval\n",
+        "tumpel-init: restore record 3\n",
+        "[ 31.0] tumpel-init: restore record 5\n",
+        "tumpel-init: restore record 7\n",
+        "tumpel-init: restore record x\n",
+        "tumpel-init: restore record 6\n",
+        "the end\n",
+    ] {
+        tokio::io::AsyncWriteExt::write_all(&mut console, part.as_bytes())
+            .await
+            .expect("a console write");
+    }
+    drop(console);
+    seen.wait_for(|record| *record == 6).await.expect("a record");
+    while !String::from_utf8_lossy(&tail.lock().expect("tail").iter().copied().collect::<Vec<u8>>())
+        .ends_with("the end\n")
+    {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(*seen.borrow(), 6);
+    records.expect(0);
+    assert_eq!(*seen.borrow(), 0);
 }
