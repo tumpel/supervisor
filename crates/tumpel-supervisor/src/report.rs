@@ -2,7 +2,7 @@ use std::io::{self, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::ExitCode;
-use tumpel_api::types::{ChannelProtocol, SupervisorHandover};
+use tumpel_api::types::SupervisorHandover;
 use tumpel_guest::setup_output::{redacted, strip_ansi};
 
 use crate::run::start;
@@ -67,7 +67,7 @@ fn write_report(mut out: impl Write) -> io::Result<bool> {
             }
         }
     }
-    writeln!(out, "{CHANNEL_PROTOCOL_LINE}{}", ChannelProtocol::VERSION)?;
+    writeln!(out, "{CHANNEL_PROTOCOL_LINE}{}", tumpel_channel::CHANNEL_PROTOCOL)?;
     Ok(passed)
 }
 

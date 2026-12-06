@@ -12,13 +12,13 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::sync::Notify;
 use tumpel_api::types::{
     BoxRetention, ChannelBoxTeardownFailureReason, ChannelChunkPlacement, ChannelHostMessage, ChannelPackUrl,
-    ChannelProtocol, ChannelRestoreDownloads, ChannelRestoreDownloadsType, ChannelSnapshotChunkCheck,
-    ChannelSnapshotChunkCheckHeld, ChannelSnapshotChunkCheckHeldType, ChannelSnapshotDownload,
-    ChannelSnapshotFailureReason, ChannelSnapshotPackUploads, ChannelSnapshotPackUploadsType, ChannelSnapshotPacks,
-    ChannelTurnClaimed, ChannelTurnClaimedType, ChannelTurnWithdrawn, ChannelTurnWithdrawnType, EntityId,
-    GuestHarnessProtocol, GuestHello, GuestInput, GuestMessage, Sequence, SupervisorHandover, SupervisorHandoverBox,
-    SupervisorHandoverBoxState, SupervisorHandoverCommand, SupervisorHandoverMachine, SupervisorHandoverSnapshot,
-    SupervisorHandoverSnapshotKind, SupervisorHandoverTeardown, SupervisorHandoverTeardownKind, TurnFailureReason,
+    ChannelRestoreDownloads, ChannelRestoreDownloadsType, ChannelSnapshotChunkCheck, ChannelSnapshotChunkCheckHeld,
+    ChannelSnapshotChunkCheckHeldType, ChannelSnapshotDownload, ChannelSnapshotFailureReason,
+    ChannelSnapshotPackUploads, ChannelSnapshotPackUploadsType, ChannelSnapshotPacks, ChannelTurnClaimed,
+    ChannelTurnClaimedType, ChannelTurnWithdrawn, ChannelTurnWithdrawnType, EntityId, GuestHarnessProtocol, GuestHello,
+    GuestInput, GuestMessage, Sequence, SupervisorHandover, SupervisorHandoverBox, SupervisorHandoverBoxState,
+    SupervisorHandoverCommand, SupervisorHandoverMachine, SupervisorHandoverSnapshot, SupervisorHandoverSnapshotKind,
+    SupervisorHandoverTeardown, SupervisorHandoverTeardownKind, TurnFailureReason,
 };
 use tumpel_channel::{Ask, Key};
 
@@ -756,6 +756,7 @@ fn describe(message: ChannelHostMessage) -> Option<String> {
         | ChannelHostMessage::SnapshotIndexAsk(_)
         | ChannelHostMessage::SnapshotPacks(_)
         | ChannelHostMessage::RestoreChunks(_)
+        | ChannelHostMessage::SnapshotUploadsRenew(_)
         | ChannelHostMessage::SupervisorUpdateStep(_)
         | ChannelHostMessage::SupervisorUpdateFailed(_)
         | ChannelHostMessage::Unrecognised(_) => return None,
@@ -924,6 +925,7 @@ fn control_plane(
                     }
                     answers.deliver(Answer::PackUploads(ChannelSnapshotPackUploads {
                         part: packs.part,
+                        root_upload_url: None,
                         snapshot_id: packs.snapshot_id.clone(),
                         type_: ChannelSnapshotPackUploadsType::SnapshotPackUploads,
                         upload_expires_at: in_seconds(60),
@@ -1038,7 +1040,7 @@ fn host_on(
         settings,
         clone_seconds,
         None,
-        Some(ChannelProtocol::VERSION),
+        Some(tumpel_channel::CHANNEL_PROTOCOL),
         None,
     )
 }
@@ -1181,7 +1183,7 @@ impl Host {
     }
 
     fn successor(self, handover: &SupervisorHandover) -> Host {
-        self.successor_welcomed(handover, Some(ChannelProtocol::VERSION))
+        self.successor_welcomed(handover, Some(tumpel_channel::CHANNEL_PROTOCOL))
     }
 
     fn successor_welcomed(self, handover: &SupervisorHandover, welcome: Option<u16>) -> Host {
@@ -1238,7 +1240,7 @@ impl Host {
             self.settings,
             self.clone_seconds,
             Some((standing, Taken::Crashed)),
-            Some(ChannelProtocol::VERSION),
+            Some(tumpel_channel::CHANNEL_PROTOCOL),
             None,
         )
     }
@@ -3219,7 +3221,7 @@ async fn a_snapshot_handed_over_in_the_queue_waits_for_the_control_plane_welcome
         }));
     let mut new = old.successor_welcomed(&handover, None);
     assert_eq!(new.settle(SETTLE).await, Vec::<String>::new());
-    new.welcome(ChannelProtocol::VERSION);
+    new.welcome(tumpel_channel::CHANNEL_PROTOCOL);
     assert_eq!(new.settle_until("snapshot done").await, ["snapshot done"]);
 }
 
@@ -4379,7 +4381,7 @@ fn host_in_slice(name: &str, boot: Boot, slice: &Path) -> Host {
         settings(),
         120,
         None,
-        Some(ChannelProtocol::VERSION),
+        Some(tumpel_channel::CHANNEL_PROTOCOL),
         Some(slice.to_path_buf()),
     )
 }

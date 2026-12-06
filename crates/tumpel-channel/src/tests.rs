@@ -184,7 +184,7 @@ fn welcome(channel: &mut HostChannel<Disk, Recorder>, wire: &mut Wire, welcome: 
 }
 
 fn open(channel: &mut HostChannel<Disk, Recorder>, wire: &mut Wire) {
-    open_at(channel, wire, ChannelProtocol::VERSION);
+    open_at(channel, wire, crate::CHANNEL_PROTOCOL);
 }
 
 fn open_at(channel: &mut HostChannel<Disk, Recorder>, wire: &mut Wire, version: u16) {
@@ -211,7 +211,7 @@ impl ControlPlane {
     }
 
     fn welcome() -> Value {
-        json!({"type": "Welcome", "hostId": "host-1", "protocolVersion": ChannelProtocol::VERSION})
+        json!({"type": "Welcome", "hostId": "host-1", "protocolVersion": crate::CHANNEL_PROTOCOL})
     }
 
     fn ack(&self, channel: &mut HostChannel<Disk, Recorder>) -> Result<(), ChannelError> {
@@ -280,7 +280,7 @@ fn hello_signs_the_documented_bytes() {
     assert_eq!(
         wire.sent(),
         [
-            json!({"type": "Hello", "hostId": "host-1", "protocolVersion": ChannelProtocol::VERSION, "channelProtocolOldest": ChannelProtocol::OLDEST, "supervisorVersion": "0.1.0", "signature": "c2lnbmF0dXJl", "boxCapacity": 8, "diskAvailableMib": 52_000, "diskFloorMib": 16_384, "usage": {"loadAverage": 0.5, "memoryAvailableMib": 4096, "diskBudgetMib": 70_000, "diskHeldMib": 2000, "memoryBudgetMib": 30_000, "memoryHeldMib": 6144}, "heldTurnIds": [], "resendFrom": 1})
+            json!({"type": "Hello", "hostId": "host-1", "protocolVersion": crate::CHANNEL_PROTOCOL, "channelProtocolOldest": ChannelProtocol::OLDEST, "supervisorVersion": "0.1.0", "signature": "c2lnbmF0dXJl", "boxCapacity": 8, "diskAvailableMib": 52_000, "diskFloorMib": 16_384, "usage": {"loadAverage": 0.5, "memoryAvailableMib": 4096, "diskBudgetMib": 70_000, "diskHeldMib": 2000, "memoryBudgetMib": 30_000, "memoryHeldMib": 6144}, "heldTurnIds": [], "resendFrom": 1})
         ]
     );
     assert_eq!(channel.phase(), Phase::AwaitingWelcome);
@@ -1002,7 +1002,7 @@ fn a_backlog_saved_before_a_restart_is_held_at_the_welcome_and_goes_out_paced() 
         "0.1.0".to_string(),
     );
     let mut wire = Wire::default();
-    let quiet = json!({"type": "Welcome", "hostId": "host-1", "protocolVersion": ChannelProtocol::VERSION});
+    let quiet = json!({"type": "Welcome", "hostId": "host-1", "protocolVersion": crate::CHANNEL_PROTOCOL});
     let Ok(Event::Welcomed) = welcome(&mut channel, &mut wire, &quiet) else {
         panic!("the welcome opens the channel");
     };
@@ -1656,7 +1656,7 @@ async fn unfamiliar_envelopes_leave_the_handshake_and_known_notifications_workin
     ));
     assert!(matches!(
         channel.receive(
-            &json!({"type":"Welcome","hostId":"host-1","protocolVersion":ChannelProtocol::VERSION,"extra":true})
+            &json!({"type":"Welcome","hostId":"host-1","protocolVersion":crate::CHANNEL_PROTOCOL,"extra":true})
                 .to_string()
         ),
         Ok(Event::Welcomed)
@@ -1821,4 +1821,26 @@ async fn unfamiliar_setup_values_leave_known_setup_work_available() {
         assert_eq!(channel.state().received.0, 2);
         assert_eq!(*logs.0.lock().expect("logs"), [super::UPDATE_REQUIRED]);
     }
+}
+
+#[test]
+fn the_ended_turns_are_the_unacked_turn_complete_and_turn_failed_frames() {
+    let disk = Disk::default();
+    let mut channel = channel(&disk, &Recorder::default());
+    let mut wire = Wire::default();
+    open(&mut channel, &mut wire);
+    for message in [
+        json!({"type": "TurnClaim", "turnId": "turn-1", "boxId": "box-1"}),
+        json!({"type": "TurnComplete", "turnId": "turn-2", "completedAt": "2026-12-06T10:00:00Z", "lastLineSeq": 3}),
+        json!({"type": "TurnFailed", "turnId": "turn-3", "reason": "HarnessExited", "detail": "the harness exited", "failedAt": "2026-12-06T10:00:00Z"}),
+    ] {
+        channel
+            .send(serde_json::from_value(message).expect("message"), &mut wire)
+            .expect("send");
+    }
+    let ended = channel.unacked_ended_turns();
+    assert_eq!(
+        ended.iter().map(EntityId::as_str).collect::<Vec<_>>(),
+        ["turn-2", "turn-3"]
+    );
 }

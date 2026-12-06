@@ -7,8 +7,8 @@ use std::time::Duration;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 use tokio::sync::watch;
 use tumpel_api::types::{
-    ChannelHostMessage, ChannelProtocol, HostArchitecture, Sha256Digest, SupervisorUpdateFailureReason,
-    SupervisorUpdatePhase, SupervisorUpdateRefusal,
+    ChannelHostMessage, HostArchitecture, Sha256Digest, SupervisorUpdateFailureReason, SupervisorUpdatePhase,
+    SupervisorUpdateRefusal,
 };
 
 use super::{
@@ -60,7 +60,7 @@ impl FakeSource {
             bytes: script.as_bytes().to_vec(),
             sha256: sha256_hex(script.as_bytes()),
             supervisor_version: "0.4.0",
-            channel_protocol_version: u32::from(ChannelProtocol::VERSION),
+            channel_protocol_version: u32::from(tumpel_channel::CHANNEL_PROTOCOL),
             rollback: false,
             downloads: AtomicU32::new(0),
         }
@@ -95,7 +95,7 @@ fn report_script(protocol: u32) -> String {
 }
 
 fn good_script() -> String {
-    report_script(u32::from(ChannelProtocol::VERSION))
+    report_script(u32::from(tumpel_channel::CHANNEL_PROTOCOL))
 }
 
 fn layout(name: &str) -> Layout {
@@ -303,7 +303,7 @@ async fn a_dry_run_killed_by_a_signal_names_the_version_and_the_signal() {
 async fn a_dry_run_speaking_another_channel_protocol_fails() {
     let layout = layout("dry-run-protocol");
     let idle = FakeIdle::default();
-    let protocol = u32::from(ChannelProtocol::VERSION);
+    let protocol = u32::from(tumpel_channel::CHANNEL_PROTOCOL);
     let mut source = FakeSource::binary(&report_script(protocol + 1));
     source.channel_protocol_version = protocol;
     let mut run = updater(&layout, source, &idle, limits());

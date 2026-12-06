@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const CARGO = join(ROOT, "Cargo.toml");
+const CHANNEL = join(ROOT, "crates/tumpel-channel/src/lib.rs");
 const TARGET = "x86_64-unknown-linux-gnu";
 const VERSION = /^\d+\.\d+\.\d+(-rc\.\d+)?$/;
 
@@ -24,6 +25,12 @@ export const schemasPin = (packageJson) =>
   JSON.parse(packageJson).dependencies?.["@tumpel/schemas"]?.match(
     /tumpel-schemas-(\d+\.\d+\.\d+(?:-rc\.\d+)?)\.tgz$/,
   )?.[1] ?? die("package.json pins no @tumpel/schemas release tarball");
+
+export const implementedChannel = (source) =>
+  Number(
+    source.match(/^pub const CHANNEL_PROTOCOL: u16 = (\d+);$/m)?.[1] ??
+      die("the channel crate names no CHANNEL_PROTOCOL the supervisor implements"),
+  );
 
 export const assertProtocolPinsAgree = (schemas, api) => {
   if (schemas !== api)
@@ -66,7 +73,7 @@ const assets = async (version, out) => {
     supervisorVersion: version,
     tumpelApiVersion: api,
     channelProtocolOldest: ChannelProtocol.Oldest,
-    channelProtocolVersion: ChannelProtocol.Version,
+    channelProtocolVersion: implementedChannel(readFileSync(CHANNEL, "utf8")),
     guestProtocolOldest: GuestProtocol.Oldest,
     guestProtocolVersion: GuestProtocol.Version,
     binaries: [{ architecture: "Amd64", sha256: sha256(supervisor), sizeBytes: readFileSync(supervisor).byteLength }],
