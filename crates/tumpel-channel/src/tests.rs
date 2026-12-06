@@ -688,9 +688,20 @@ fn a_channel_that_negotiates_down_to_43_sends_its_hello_and_heartbeat_without_th
     );
 
     channel.disconnect();
-    assert_eq!(channel.step_down(), Some(43));
+    assert_eq!(channel.step_down(), Some(44));
     channel.connect();
     let challenge = json!({"type": "Challenge", "nonce": NONCE}).to_string();
+    let Ok(Event::Challenged(nonce)) = channel.receive(&challenge) else {
+        panic!("the challenge asks for a Hello");
+    };
+    channel
+        .hello(&nonce, capacity(), usage(), Vec::new(), &mut wire)
+        .expect("hello");
+    assert_eq!(wire.sent()[0]["protocolVersion"], json!(44));
+
+    channel.disconnect();
+    assert_eq!(channel.step_down(), Some(43));
+    channel.connect();
     let Ok(Event::Challenged(nonce)) = channel.receive(&challenge) else {
         panic!("the challenge asks for a Hello");
     };
