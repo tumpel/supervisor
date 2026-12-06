@@ -762,31 +762,58 @@ pub(crate) fn load_runtime(dir: &Path) -> Result<SupervisorRuntime, Failure> {
         .and_then(|current| dir::runtime_with_defaults(&path, &current).map_err(unreadable))
 }
 
+fn absent(path: &Path) -> Result<bool, Failure> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(fail(
+            SupervisorFailure::NotEnrolled,
+            format!("reading {}: {error}", path.display()),
+        )),
+    }
+}
+
 pub(crate) fn load(dir: &Path) -> Result<(SupervisorConfig, Ed25519KeyPair, SupervisorChannelState), RunFailure> {
     let unreadable = |error: anyhow::Error| fail(SupervisorFailure::NotEnrolled, format!("{error:#}"));
-    let config: SupervisorConfig = dir::read_json(&dir.join(CONFIG_FILE), "SupervisorConfig")
-        .map_err(unreadable)?
-        .ok_or_else(|| {
-            RunFailure::Refused(fail(
+    let dangling = |path: &Path| {
+        format!(
+            "{} exists but its target cannot be read; restore the file it points to or enrol again",
+            path.display()
+        )
+    };
+    let config_path = dir.join(CONFIG_FILE);
+    let Some(config) = dir::read_json::<SupervisorConfig>(&config_path, "SupervisorConfig").map_err(unreadable)? else {
+        if !absent(&config_path)? {
+            return Err(RunFailure::Supervisor(fail(
                 SupervisorFailure::NotEnrolled,
-                format!(
-                    "{} holds no enrolment; enrol with tumpel-supervisor enrol",
-                    dir.display()
-                ),
-            ))
-        })?;
-    let key: SupervisorHostKey = dir::read_json(&dir.join(KEY_FILE), "SupervisorHostKey")
-        .map_err(unreadable)?
-        .ok_or_else(|| {
-            RunFailure::Refused(fail(
+                dangling(&config_path),
+            )));
+        }
+        return Err(RunFailure::Refused(fail(
+            SupervisorFailure::NotEnrolled,
+            format!(
+                "{} holds no enrolment; enrol with tumpel-supervisor enrol",
+                dir.display()
+            ),
+        )));
+    };
+    let key_path = dir.join(KEY_FILE);
+    let Some(key) = dir::read_json::<SupervisorHostKey>(&key_path, "SupervisorHostKey").map_err(unreadable)? else {
+        if !absent(&key_path)? {
+            return Err(RunFailure::Supervisor(fail(
                 SupervisorFailure::HostRevoked,
-                format!(
-                    "{} has no host key, so host {} was revoked or its key deleted; mint a token and enrol again",
-                    dir.join(KEY_FILE).display(),
-                    *config.host_id
-                ),
-            ))
-        })?;
+                dangling(&key_path),
+            )));
+        }
+        return Err(RunFailure::Refused(fail(
+            SupervisorFailure::HostRevoked,
+            format!(
+                "{} has no host key, so host {} was revoked or its key deleted; mint a token and enrol again",
+                key_path.display(),
+                *config.host_id
+            ),
+        )));
+    };
     let state: SupervisorChannelState = dir::read_json(&dir.join(CHANNEL_FILE), "SupervisorChannelState")
         .map_err(unreadable)?
         .ok_or_else(|| {
@@ -1990,5 +2017,22 @@ mod tests {
         assert_eq!(outcome(Some(config), None), "refused HostRevoked");
         assert_eq!(outcome(Some("{"), None), "failed NotEnrolled");
         assert_eq!(outcome(Some(config), Some("{")), "failed NotEnrolled");
+        let dangling = |link: &str| {
+            std::os::unix::fs::symlink(dir.join("missing.json"), dir.join(link)).expect("a dangling link");
+        };
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir).expect("clearing the last case");
+        }
+        std::fs::create_dir_all(&dir).expect("the supervisor directory");
+        dangling(CONFIG_FILE);
+        assert!(
+            matches!(load(&dir), Err(RunFailure::Supervisor(failure)) if failure.kind == SupervisorFailure::NotEnrolled)
+        );
+        std::fs::remove_file(dir.join(CONFIG_FILE)).expect("removing the link");
+        std::fs::write(dir.join(CONFIG_FILE), config).expect("config.json");
+        dangling(KEY_FILE);
+        assert!(
+            matches!(load(&dir), Err(RunFailure::Supervisor(failure)) if failure.kind == SupervisorFailure::HostRevoked)
+        );
     }
 }
