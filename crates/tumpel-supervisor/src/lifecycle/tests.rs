@@ -438,6 +438,13 @@ struct MemoryVmm {
     ended: Ended,
     free_disk: Arc<Mutex<Result<u64, String>>>,
     ext4: Arc<Mutex<Option<PathBuf>>>,
+    upper_gate: Arc<Mutex<Option<UpperGate>>>,
+}
+
+struct UpperGate {
+    skip: u32,
+    entered: UnboundedSender<()>,
+    release: std::sync::mpsc::Receiver<()>,
 }
 
 enum Mounted {
@@ -555,6 +562,20 @@ impl Vmm for MemoryVmm {
     }
 
     fn open_upper(&self, drive: &Path) -> Result<Mounted, String> {
+        let gate = {
+            let mut gate = self.upper_gate.lock().expect("upper gate");
+            match gate.as_mut() {
+                Some(waiting) if waiting.skip > 0 => {
+                    waiting.skip -= 1;
+                    None
+                }
+                _ => gate.take(),
+            }
+        };
+        if let Some(gate) = gate {
+            gate.entered.send(()).expect("the test waits for the upper");
+            gate.release.recv().expect("the test releases the upper");
+        }
         if let Some(image) = &*self.ext4.lock().expect("ext4") {
             return Ext4Upper::load(image).map(Mounted::Ext4);
         }
@@ -1066,6 +1087,7 @@ fn memory_vmm(staging: PathBuf, harness: Harness, boot: Boot) -> MemoryVmm {
         ended: Arc::new(tokio::sync::watch::Sender::new(BTreeSet::new())),
         free_disk: Arc::new(Mutex::new(Ok(1 << 30))),
         ext4: Arc::default(),
+        upper_gate: Arc::default(),
     }
 }
 
@@ -1801,6 +1823,10 @@ async fn a_snapshot_of_10000_small_files_lists_about_one_chunk_a_mib_and_restore
         streamed > 50 * mib && listed * 10 * mib >= streamed * 8 && listed * 10 * mib <= streamed * 12,
         "{listed} chunks for {streamed} bytes"
     );
+    let packs: BTreeSet<&str> = chunks.iter().map(|place| place.pack.as_str()).collect();
+    assert!(packs
+        .iter()
+        .all(|pack| host.store.get(&pack_url(pack)).expect("a pack").len() <= 16 * 1024 * 1024));
     *host.vmm.ext4.lock().expect("ext4") = None;
     drive(&host).clear();
 
@@ -4038,6 +4064,53 @@ async fn a_snapshot_stages_only_what_its_base_lacks_and_never_below_the_host_dis
     *host.vmm.free_disk.lock().expect("free disk") = Ok(floor + 20);
     host.snapshot("session-1");
     assert_eq!(host.settle_until("snapshot done").await, ["snapshot done"]);
+
+    *host.vmm.free_disk.lock().expect("free disk") = Ok(floor);
+    host.snapshot("session-1");
+    let unchanged = host.settle(SETTLE).await;
+    assert!(
+        unchanged.len() == 1 && unchanged[0].contains("caching and packing the snapshot's 0 new bytes"),
+        "{unchanged:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_snapshot_cancelled_while_opening_the_upper_holds_its_disk_charge_until_its_worker_stops() {
+    let mut host = host("snapshot-cancel-upper", 2, Harness::Echo, Boot::Works);
+    for (turn, session) in [("turn-1", "session-1"), ("turn-2", "session-2")] {
+        host.turn(turn, session, "one", Vec::new());
+        host.settle_until("complete 1").await;
+    }
+    for (seed, files) in (3..).zip(drive(&host).values_mut()) {
+        files.insert(b"root/big".to_vec(), file(noise(8 * 1024 * 1024, seed)));
+    }
+    let floor = 10_000 + 2 * crate::pool::reserve_mib(BOX.disk_mib);
+    *host.vmm.free_disk.lock().expect("free disk") = Ok(floor + 25);
+    let (entered, mut opened) = unbounded_channel();
+    let (release, released) = std::sync::mpsc::channel();
+    *host.vmm.upper_gate.lock().expect("upper gate") = Some(UpperGate {
+        skip: 1,
+        entered,
+        release: released,
+    });
+
+    let cancelled = host.snapshot("session-1");
+    opened.recv().await.expect("the second read opens the upper");
+    host.cancels.cancel(cancelled.snapshot_id.clone());
+    host.snapshot("session-2");
+    let refused = host.settle_until_starts("snapshot failed").await;
+    assert!(
+        refused.len() == 1 && refused[0].contains(&format!("the host has {} MiB free", floor + 25)),
+        "{refused:?}"
+    );
+
+    release.send(()).expect("the worker waits");
+    let scratch = host.vmm.staging.join("session-1/snapshot-00000001");
+    while scratch.exists() {
+        host.settle(SETTLE).await;
+    }
+    host.snapshot("session-2");
+    assert_eq!(host.settle_until("snapshot done").await, ["snapshot done"]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -4489,6 +4562,7 @@ fn host_in_slice(name: &str, boot: Boot, slice: &Path) -> Host {
         ended: Arc::new(tokio::sync::watch::Sender::new(BTreeSet::new())),
         free_disk: Arc::new(Mutex::new(Ok(1 << 30))),
         ext4: Arc::default(),
+        upper_gate: Arc::default(),
     };
     start_host(
         vmm,
@@ -4662,19 +4736,22 @@ async fn snapshot_until_done(host: &mut Host) -> (Option<ChannelSnapshotIndexAsk
 #[tokio::test(start_paused = true)]
 async fn a_format_2_snapshot_puts_its_checked_index_after_its_root_before_snapshot_done() {
     let mut host = host("index-accepted", 1, Harness::Echo, Boot::Works);
+    let server = host.store.serve().await;
 
     let (asked, uploads) = snapshot_until_done(&mut host).await;
 
     let ask = asked.expect("the index ask");
-    let index_url = format!("{BUCKET}/index/{}", ask.digest.as_str());
-    assert_eq!(uploads.last(), Some(&index_url), "{uploads:?}");
-    assert_eq!(uploads[uploads.len() - 2], "https://store.example/session-1/1");
-    let index = host.store.get(&index_url).expect("the index");
-    assert!(index.starts_with(b"TPIX"));
+    let index_path = format!("/index/{}", ask.digest.as_str());
+    let seen = server.seen();
+    let put = seen.last().expect("the index PUT");
+    assert_eq!(put.target, index_path, "{seen:?}");
     assert_eq!(
-        crate::snapshot::hex(ring::digest::digest(&ring::digest::SHA256, &index).as_ref()),
-        ask.digest.as_str()
+        put.checksum,
+        Some(crate::store::checksum(ask.digest.as_str()).expect("a checksum"))
     );
+    assert_eq!(uploads, ["https://store.example/session-1/1"]);
+    let index = host.store.get(&format!("{BUCKET}{index_path}")).expect("the index");
+    assert!(index.starts_with(b"TPIX"));
     assert_eq!(u64::try_from(ask.size_bytes).expect("a size"), index.len() as u64);
     host.settle(SETTLE).await;
     assert!(!host.standing().boxes[0].dirty);
