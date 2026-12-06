@@ -190,14 +190,14 @@ const RESTORE_RECORD: &[u8] = b"tumpel-init: restore record ";
 
 struct Records {
     limit: AtomicU64,
-    seen: tokio::sync::watch::Sender<RestoreRecord>,
+    seen: tokio::sync::watch::Sender<Vec<RestoreRecord>>,
 }
 
 impl Records {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             limit: AtomicU64::new(0),
-            seen: tokio::sync::watch::Sender::new((0, Instant::now())),
+            seen: tokio::sync::watch::Sender::new(Vec::new()),
         })
     }
 
@@ -205,7 +205,7 @@ impl Records {
         self.limit
             .store(restore.div_ceil(RESTORE_RECORD_BYTES), Ordering::Relaxed);
         self.seen.send_if_modified(|seen| {
-            *seen = (0, Instant::now());
+            seen.clear();
             false
         });
     }
@@ -222,9 +222,9 @@ impl Records {
         let limit = self.limit.load(Ordering::Relaxed);
         let at = Instant::now();
         self.seen.send_if_modified(|seen| {
-            let counted = record > seen.0 && record <= limit;
+            let counted = record > seen.last().map_or(0, |last| last.0) && record <= limit;
             if counted {
-                *seen = (record, at);
+                seen.push((record, at));
             }
             counted
         });
@@ -1427,7 +1427,7 @@ impl Machine for FirecrackerBox {
         console_text(&tail_bytes(&self.console))
     }
 
-    fn restore_records(&self) -> tokio::sync::watch::Receiver<RestoreRecord> {
+    fn restore_records(&self) -> tokio::sync::watch::Receiver<Vec<RestoreRecord>> {
         self.records.seen.subscribe()
     }
 

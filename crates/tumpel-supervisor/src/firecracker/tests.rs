@@ -802,12 +802,16 @@ async fn the_console_reader_keeps_the_highest_restore_record_within_the_archive(
             .await
             .expect("a console write");
     }
-    let four = tokio::time::timeout(WAIT, seen.wait_for(|record| record.0 == 4))
-        .await
-        .expect("record 4 within the wait")
-        .expect("a record")
-        .0;
-    assert_eq!(four, 4);
+    let four = tokio::time::timeout(
+        WAIT,
+        seen.wait_for(|records| records.last().is_some_and(|record| record.0 == 4)),
+    )
+    .await
+    .expect("record 4 within the wait")
+    .expect("a record")
+    .last()
+    .map(|record| record.0);
+    assert_eq!(four, Some(4));
     for part in [
         b"[   30.1] \xff\xfe clocksource: Long readout interval\n".as_slice(),
         b"tumpel-init: restore record 3\n",
@@ -824,19 +828,24 @@ async fn the_console_reader_keeps_the_highest_restore_record_within_the_archive(
     tokio::time::timeout(WAIT, tail_ends_with("rejected lines read\n"))
         .await
         .expect("the rejected lines are read within the wait");
-    assert_eq!(seen.borrow_and_update().0, 4);
+    assert_eq!(seen.borrow_and_update().last().map(|record| record.0), Some(4));
     tokio::io::AsyncWriteExt::write_all(&mut console, b"tumpel-init: restore record 6\nthe end\n")
         .await
         .expect("a console write");
-    let six = tokio::time::timeout(WAIT, seen.wait_for(|record| record.0 == 6))
-        .await
-        .expect("record 6 within the wait")
-        .expect("a record")
-        .0;
-    assert_eq!(six, 6);
+    let six = tokio::time::timeout(
+        WAIT,
+        seen.wait_for(|records| records.last().is_some_and(|record| record.0 == 6)),
+    )
+    .await
+    .expect("record 6 within the wait")
+    .expect("a record")
+    .iter()
+    .map(|record| record.0)
+    .collect::<Vec<_>>();
+    assert_eq!(six, [2, 4, 6]);
     tokio::time::timeout(WAIT, tail_ends_with("the end\n"))
         .await
         .expect("the console tail is kept within the wait");
     records.expect(0);
-    assert_eq!(seen.borrow().0, 0);
+    assert!(seen.borrow().is_empty());
 }

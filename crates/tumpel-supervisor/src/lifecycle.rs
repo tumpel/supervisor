@@ -155,7 +155,7 @@ pub trait Machine: Send + 'static {
     fn stop(self) -> impl Future<Output = Stopped> + Send;
     fn console_tail(&self) -> String;
     fn clear_console(&mut self);
-    fn restore_records(&self) -> watch::Receiver<RestoreRecord>;
+    fn restore_records(&self) -> watch::Receiver<Vec<RestoreRecord>>;
     fn hand_over(self, guest: Self::Guest) -> Result<SupervisorHandoverMachine, String>;
     fn record(&self) -> Result<SupervisorHandoverMachine, String>;
     fn reconnect(&mut self, guest: &mut Self::Guest) -> impl Future<Output = Result<(), String>> + Send;
@@ -424,7 +424,7 @@ fn boot_deadline<M: Machine>(
     image: &Boot,
     machine: &M,
     sizes: Option<(u64, u64)>,
-) -> (Duration, Option<watch::Receiver<RestoreRecord>>) {
+) -> (Duration, Option<watch::Receiver<Vec<RestoreRecord>>>) {
     match (image, sizes) {
         (Boot::Full(_), Some((archived, entries))) => (restore_budget(floor, archived, entries), None),
         _ => (floor, Some(machine.restore_records())),
@@ -449,7 +449,7 @@ fn stalled(box_id: &EntityId, budget: Duration, image: &Boot, record: u64, sizes
 
 async fn booted_or_stalled<G>(
     booting: impl Future<Output = Booted<G>>,
-    mut records: Option<watch::Receiver<RestoreRecord>>,
+    mut records: Option<watch::Receiver<Vec<RestoreRecord>>>,
     budget: Duration,
 ) -> Result<Booted<G>, u64> {
     let mut booting = std::pin::pin!(booting);
@@ -466,17 +466,40 @@ async fn booted_or_stalled<G>(
         tokio::select! {
             biased;
             booted = &mut booting => return Ok(booted),
-            () = &mut deadline => return Err(record),
-            changed = changed => match (changed, records.as_mut()) {
-                (Ok(()), Some(seen)) => {
-                    let (seen, at) = *seen.borrow_and_update();
-                    record = seen;
-                    deadline.as_mut().reset(at + budget);
+            () = &mut deadline => {
+                if !records.as_mut().is_some_and(|seen| extended(seen, &mut record, deadline.as_mut(), budget)) {
+                    return Err(record);
                 }
-                _ => records = None,
-            },
+            }
+            changed = changed => {
+                if let Some(seen) = records.as_mut() {
+                    extended(seen, &mut record, deadline.as_mut(), budget);
+                }
+                if changed.is_err() {
+                    records = None;
+                }
+            }
         }
     }
+}
+
+fn extended(
+    seen: &mut watch::Receiver<Vec<RestoreRecord>>,
+    record: &mut u64,
+    mut deadline: std::pin::Pin<&mut tokio::time::Sleep>,
+    budget: Duration,
+) -> bool {
+    let mut moved = false;
+    let applied = *record;
+    for &(next, at) in seen.borrow_and_update().iter().filter(|(next, _)| *next > applied) {
+        if at >= deadline.deadline() {
+            break;
+        }
+        *record = next;
+        deadline.as_mut().reset(at + budget);
+        moved = true;
+    }
+    moved
 }
 
 async fn boot_or_exit<M: Machine>(machine: &mut M, image: &Boot, restore: Option<&Path>) -> Booted<M::Guest> {

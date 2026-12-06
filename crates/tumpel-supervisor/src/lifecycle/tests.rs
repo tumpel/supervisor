@@ -61,6 +61,7 @@ pub(crate) enum Boot {
     FailsBind,
     Extracts,
     StopsExtracting,
+    LateRecord,
 }
 
 type Files = BTreeMap<Vec<u8>, (Found, Vec<u8>)>;
@@ -274,7 +275,7 @@ struct MemoryMachine {
     memory_mib: NonZeroU32,
     console: String,
     ended: Ended,
-    records: tokio::sync::watch::Sender<crate::lifecycle::RestoreRecord>,
+    records: tokio::sync::watch::Sender<Vec<crate::lifecycle::RestoreRecord>>,
 }
 
 impl MemoryMachine {
@@ -337,13 +338,20 @@ impl Machine for MemoryMachine {
             let shown = if self.boot == Boot::Extracts { usize::MAX } else { 2 };
             for record in (100..=last).step_by(100).take(shown) {
                 tokio::time::sleep(EXTRACT_STEP).await;
-                self.records.send_replace((record, tokio::time::Instant::now()));
+                self.records
+                    .send_modify(|seen| seen.push((record, tokio::time::Instant::now())));
                 note(&self.log, format!("record {record}"));
             }
         }
         note(&self.log, format!("boot {} on {}", self.session, self.tap));
         self.console = "[ boot console ]".to_string();
-        if matches!(self.boot, Boot::Hangs | Boot::StopsExtracting) {
+        if restore.is_some() && self.boot == Boot::LateRecord {
+            tokio::time::sleep(LATE_RECORD).await;
+            let received = tokio::time::Instant::now() - Duration::from_millis(50);
+            self.records.send_modify(|seen| seen.push((100, received)));
+            note(&self.log, "record 100".to_string());
+        }
+        if matches!(self.boot, Boot::Hangs | Boot::StopsExtracting | Boot::LateRecord) {
             std::future::pending::<()>().await;
         }
         if self.boot == Boot::FailsBind {
@@ -404,7 +412,7 @@ impl Machine for MemoryMachine {
         self.console.clear();
     }
 
-    fn restore_records(&self) -> tokio::sync::watch::Receiver<crate::lifecycle::RestoreRecord> {
+    fn restore_records(&self) -> tokio::sync::watch::Receiver<Vec<crate::lifecycle::RestoreRecord>> {
         self.records.subscribe()
     }
 
@@ -486,7 +494,7 @@ impl Vmm for MemoryVmm {
             memory_mib: tap.memory_mib(),
             console: String::new(),
             ended: Arc::clone(&self.ended),
-            records: tokio::sync::watch::Sender::new((0, tokio::time::Instant::now())),
+            records: tokio::sync::watch::Sender::new(Vec::new()),
         })
     }
 
@@ -722,6 +730,7 @@ const SLOW_CLONE: Duration = Duration::from_millis(300);
 const SLOW_LINE: Duration = Duration::from_millis(300);
 const SLOW_BOOT: Duration = Duration::from_millis(50);
 const EXTRACT_STEP: Duration = Duration::from_millis(250);
+const LATE_RECORD: Duration = Duration::from_millis(300);
 const SLOW_CUT: Duration = Duration::from_millis(300);
 const LATE_CLAIM: Duration = Duration::from_millis(150);
 const STALLED_CLAIM: Duration = Duration::from_secs(600);
@@ -3308,10 +3317,7 @@ async fn a_turn_that_runs_out_its_budget_names_its_failure_and_keeps_its_box_unt
 async fn a_boot_that_runs_out_its_budget_fails_box_boot_failed_and_returns_the_tap() {
     let mut host = host("budget-boot", 1, Harness::Echo, Boot::Hangs);
     host.turn("turn-1", "session-1", "one", Vec::new());
-    let mut seen = Vec::new();
-    while !host.log().contains(&"boot session-1 on tumpel0".to_string()) {
-        seen.extend(host.settle(Duration::from_millis(1)).await);
-    }
+    let mut seen = until_logged(&mut host, "boot session-1 on tumpel0").await;
     seen.extend(host.settle(Duration::from_millis(298)).await);
     assert_eq!(seen, ["claim turn-1"]);
     assert_eq!(
@@ -4538,10 +4544,7 @@ async fn a_layered_restore_that_stops_extracting_fails_box_boot_failed_one_boot_
 
     host.send(Command::Turn(Box::new(turn)));
 
-    let mut seen = Vec::new();
-    while !host.log().contains(&"record 200".to_string()) {
-        seen.extend(host.settle(Duration::from_millis(1)).await);
-    }
+    let mut seen = until_logged(&mut host, "record 200").await;
     seen.extend(host.settle(Duration::from_millis(298)).await);
     assert_eq!(
         seen,
@@ -4559,7 +4562,45 @@ async fn a_layered_restore_that_stops_extracting_fails_box_boot_failed_one_boot_
     );
     assert!(host.log().contains(&"stop session-1".to_string()), "{:?}", host.log());
     host.turn("turn-3", "session-2", "three", Vec::new());
-    assert_eq!(host.settle_until_starts("failed").await[0], "claim turn-3");
+    host.settle(SETTLE).await;
+    assert_eq!(host.log()[0], "boot session-2 on tumpel0");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_record_received_before_the_deadline_moves_it_when_both_are_ready_at_once() {
+    let (mut host, image, download, _) = layered_restore("late-record", Boot::LateRecord, 3);
+    let mut turn = host.box_turn("turn-2", "session-1", "two", vec![download], 300);
+    turn.image = image;
+
+    host.send(Command::Turn(Box::new(turn)));
+
+    let mut seen = until_logged(&mut host, "record 100").await;
+    seen.extend(host.settle(Duration::from_millis(249)).await);
+    assert_eq!(
+        seen,
+        [
+            "claim turn-2",
+            "fetching 9537997a13eec480a6c378d57bcf92fc54300b29ab2cae9b4ae196bce9270d16"
+        ]
+    );
+    assert_eq!(
+        host.settle(Duration::from_millis(2)).await,
+        [format!(
+            "failed {}: box box-session-1 did not say GuestHello within 0 s after it extracted 1013760 of 3151360 bytes of its restore archive (3 entries); send the turn again. Console: [ boot console ]",
+            TurnFailureReason::BoxBootFailed
+        )]
+    );
+}
+
+async fn until_logged(host: &mut Host, line: &str) -> Vec<String> {
+    let mut seen = Vec::new();
+    for _ in 0..5_000 {
+        if host.log().iter().any(|logged| logged == line) {
+            return seen;
+        }
+        seen.extend(host.settle(Duration::from_millis(1)).await);
+    }
+    panic!("{line} was not logged within 5 s; the host sent {seen:?}");
 }
 
 async fn finish_with_index(name: &str, refuse: bool) -> (MemoryStore, Result<u64, String>, Vec<ChannelHostMessage>) {
