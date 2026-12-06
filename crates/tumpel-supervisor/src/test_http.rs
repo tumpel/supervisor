@@ -86,6 +86,9 @@ impl ObjectServer {
         while body.len() < length {
             let mut chunk = [0; 4096];
             let read = stream.read(&mut chunk).await.expect("a body");
+            if read == 0 {
+                return;
+            }
             body.extend_from_slice(&chunk[..read]);
         }
         self.seen.lock().expect("seen").push(Seen {
