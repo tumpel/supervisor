@@ -48,7 +48,7 @@ if ! mount -t ext4 -o noatime /dev/vdb /overlay 2>/dev/null; then
   run overlay mount -t ext4 -o noatime,noinit_itable /dev/vdb /overlay
   mkdir -p /overlay/upper
   if [ -n "$restore" ]; then
-    run restore tar -x -p --numeric-owner --xattrs --xattrs-include='trusted.overlay.*' -f "/dev/$restore" -C /overlay/upper
+    run restore tar -x -p --numeric-owner --xattrs --xattrs-include='trusted.overlay.*' --checkpoint=100 --checkpoint-action=exec='echo tumpel-init: restore record $TAR_CHECKPOINT >/dev/console' -f "/dev/$restore" -C /overlay/upper
   fi
 fi
 mkdir -p /overlay/upper /overlay/work

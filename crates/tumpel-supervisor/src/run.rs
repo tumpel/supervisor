@@ -325,6 +325,8 @@ fn setup_order(offer: ChannelClaudeSetupBoxOffer) -> Result<SetupCommand, String
         token_credential: offer.token_credential,
         url: Duration::from_secs(u64::from(offer.url_seconds.get())),
         code: Duration::from_secs(u64::from(offer.code_seconds.get())),
+        box_memory_mib: offer.box_memory_mib,
+        box_disk_mib: offer.box_disk_mib,
     })))
 }
 

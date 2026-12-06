@@ -25,7 +25,7 @@ use tumpel_channel::{Ask, Key};
 
 use super::{
     oom_sentence, restore_budget, BoxTurn, Budgets, Command, Guest, Input, Lifecycle, Machine, ScannedBoxes, Settings,
-    SliceSample, SnapshotOrder, Stopped, Taken, TeardownOrder, Vmm,
+    SetupCommand, SetupOrder, SliceSample, SnapshotOrder, Stopped, Taken, TeardownOrder, Vmm,
 };
 use crate::boot::BootOrder;
 use crate::exchange::{Answer, Answers, Cancels};
@@ -60,6 +60,9 @@ pub(crate) enum Boot {
     DiesAtResume,
     FailsResume,
     FailsBind,
+    Extracts,
+    StopsExtracting,
+    LateRecord,
 }
 
 type Files = BTreeMap<Vec<u8>, (Entry, Vec<u8>)>;
@@ -267,6 +270,7 @@ struct MemoryMachine {
     memory_mib: NonZeroU32,
     console: String,
     ended: Ended,
+    records: tokio::sync::watch::Sender<Vec<crate::lifecycle::RestoreRecord>>,
 }
 
 impl MemoryMachine {
@@ -323,9 +327,26 @@ impl Machine for MemoryMachine {
         if self.boot == Boot::Slow {
             tokio::time::sleep(SLOW_BOOT).await;
         }
+        if let Some(path) = restore.filter(|_| matches!(self.boot, Boot::Extracts | Boot::StopsExtracting)) {
+            let size = std::fs::metadata(path).expect("the restore drive").len();
+            let last = size.div_ceil(crate::lifecycle::RESTORE_RECORD_BYTES);
+            let shown = if self.boot == Boot::Extracts { usize::MAX } else { 2 };
+            for record in (100..=last).step_by(100).take(shown) {
+                tokio::time::sleep(EXTRACT_STEP).await;
+                self.records
+                    .send_modify(|seen| seen.push((record, tokio::time::Instant::now())));
+                note(&self.log, format!("record {record}"));
+            }
+        }
         note(&self.log, format!("boot {} on {}", self.session, self.tap));
         self.console = "[ boot console ]".to_string();
-        if self.boot == Boot::Hangs {
+        if restore.is_some() && self.boot == Boot::LateRecord {
+            tokio::time::sleep(LATE_RECORD).await;
+            let received = tokio::time::Instant::now() - Duration::from_millis(50);
+            self.records.send_modify(|seen| seen.push((100, received)));
+            note(&self.log, "record 100".to_string());
+        }
+        if matches!(self.boot, Boot::Hangs | Boot::StopsExtracting | Boot::LateRecord) {
             std::future::pending::<()>().await;
         }
         if self.boot == Boot::FailsBind {
@@ -384,6 +405,10 @@ impl Machine for MemoryMachine {
 
     fn clear_console(&mut self) {
         self.console.clear();
+    }
+
+    fn restore_records(&self) -> tokio::sync::watch::Receiver<Vec<crate::lifecycle::RestoreRecord>> {
+        self.records.subscribe()
     }
 
     fn hand_over(self, guest: MemoryGuest) -> Result<SupervisorHandoverMachine, String> {
@@ -493,6 +518,7 @@ impl Vmm for MemoryVmm {
             memory_mib: tap.memory_mib(),
             console: String::new(),
             ended: Arc::clone(&self.ended),
+            records: tokio::sync::watch::Sender::new(Vec::new()),
         })
     }
 
@@ -745,6 +771,8 @@ const SETTLE: Duration = Duration::from_millis(60);
 const SLOW_CLONE: Duration = Duration::from_millis(300);
 const SLOW_LINE: Duration = Duration::from_millis(300);
 const SLOW_BOOT: Duration = Duration::from_millis(50);
+const EXTRACT_STEP: Duration = Duration::from_millis(250);
+const LATE_RECORD: Duration = Duration::from_millis(300);
 const SLOW_CUT: Duration = Duration::from_millis(300);
 const LATE_CLAIM: Duration = Duration::from_millis(150);
 const STALLED_CLAIM: Duration = Duration::from_secs(600);
@@ -812,6 +840,7 @@ fn describe(message: ChannelHostMessage) -> Option<String> {
 
 pub(crate) struct Host {
     pub(crate) commands: UnboundedSender<Input>,
+    setups: UnboundedSender<SetupCommand>,
     pub(crate) cancels: Cancels,
     received: UnboundedReceiver<ChannelHostMessage>,
     store: MemoryStore,
@@ -1136,9 +1165,11 @@ fn start_host(
             .send(Input::Welcomed(protocol))
             .expect("the lifecycle reads its inputs");
     }
-    let runner = tokio::spawn(lifecycle.run(from_host, unbounded_channel().1));
+    let (setups, setup_commands) = unbounded_channel();
+    let runner = tokio::spawn(lifecycle.run(from_host, setup_commands));
     Host {
         commands,
+        setups,
         cancels,
         received,
         store,
@@ -1288,6 +1319,24 @@ impl Host {
         self.commands.send(Input::Welcomed(protocol)).expect("send");
     }
 
+    fn setup(&self, claude_setup_id: &str, box_memory_mib: Option<i32>, box_disk_mib: Option<i32>) {
+        let order = SetupOrder {
+            claude_setup_id: claude_setup_id.try_into().expect("setup id"),
+            tenant_id: "tenant-1".try_into().expect("tenant id"),
+            box_id: format!("box-{claude_setup_id}").try_into().expect("box id"),
+            image: BootOrder::Full(self.cached_image(&GuestHarnessProtocol::ShellLines)),
+            token_url: "https://api.example.test/token".try_into().expect("token url"),
+            token_credential: "t".repeat(43).try_into().expect("token credential"),
+            url: Duration::from_secs(300),
+            code: Duration::from_secs(600),
+            box_memory_mib,
+            box_disk_mib,
+        };
+        self.setups
+            .send(SetupCommand::Start(Box::new(order)))
+            .expect("the lifecycle reads its setups");
+    }
+
     pub(crate) fn turn(&self, turn_id: &str, session_id: &str, prompt: &str, snapshots: Vec<ChannelSnapshotDownload>) {
         self.turn_expiring(turn_id, session_id, prompt, snapshots, 300);
     }
@@ -1365,6 +1414,64 @@ impl Host {
         store.insert(order.download.kernel_url.to_string(), kernel);
         store.insert(order.download.manifest_url.to_string(), manifest);
         order
+    }
+
+    fn layered_image(&self) -> BootOrder {
+        let sha256 = |bytes: &[u8]| crate::snapshot::hex(ring::digest::digest(&ring::digest::SHA256, bytes).as_ref());
+        let url = |name: &str| format!("https://r2.example.test/layered/{name}");
+        let (rootfs, kernel, layer) = (b"layered rootfs".to_vec(), b"layered kernel".to_vec(), vec![7u8; 1024]);
+        let base_digest = sha256(&rootfs);
+        let mut base_manifest = image(&base_digest, self.clone_seconds, &GuestHarnessProtocol::ShellLines);
+        base_manifest["kernelDigest"] = json!(sha256(&kernel));
+        base_manifest["baseLayoutVersion"] = json!(1);
+        let harness = base_manifest
+            .as_object_mut()
+            .expect("a manifest")
+            .remove("harness")
+            .expect("a harness");
+        let base_manifest = base_manifest.to_string().into_bytes();
+        let layer_digest = sha256(&layer);
+        let layer_manifest = json!({
+            "layerDigest": layer_digest,
+            "recipeDigest": "d".repeat(64),
+            "architecture": "Amd64",
+            "harness": harness
+        })
+        .to_string()
+        .into_bytes();
+        let image = serde_json::from_value(json!({
+            "kind": "Layered",
+            "base": {
+                "imageDigest": base_digest,
+                "kernelDigest": sha256(&kernel),
+                "manifestDigest": sha256(&base_manifest),
+                "imageUrl": url(&base_digest),
+                "kernelUrl": url("kernel"),
+                "manifestUrl": url(&format!("{base_digest}.json"))
+            },
+            "layer": {
+                "layer": {
+                    "harness": "Shell",
+                    "harnessVersion": "1",
+                    "architecture": "Amd64",
+                    "layerDigest": layer_digest,
+                    "manifestDigest": sha256(&layer_manifest),
+                    "sizeBytes": layer.len()
+                },
+                "layerUrl": url(&layer_digest),
+                "manifestUrl": url(&format!("{layer_digest}.json"))
+            },
+            "downloadExpiresAt": in_seconds(300).to_rfc3339(),
+            "fetchSeconds": 5
+        }))
+        .expect("a layered boot");
+        let mut store = self.store.0.lock().expect("store");
+        store.insert(url(&base_digest), rootfs);
+        store.insert(url("kernel"), kernel);
+        store.insert(url(&format!("{base_digest}.json")), base_manifest);
+        store.insert(url(&layer_digest), layer);
+        store.insert(url(&format!("{layer_digest}.json")), layer_manifest);
+        BootOrder::from_offer(image, "Shell".to_string(), "1".to_string()).expect("a known image")
     }
 
     fn turn_fetching(&self, turn_id: &str, snapshots: Vec<ChannelSnapshotDownload>, expires_in: i64) -> ImageOrder {
@@ -3442,25 +3549,23 @@ async fn a_turn_that_runs_out_its_budget_names_its_failure_and_keeps_its_box_unt
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_boot_that_runs_out_its_budget_fails_box_boot_failed_and_returns_the_tap() {
     let mut host = host("budget-boot", 1, Harness::Echo, Boot::Hangs);
     host.turn("turn-1", "session-1", "one", Vec::new());
-    let seen = host.settle(Duration::from_millis(600)).await;
-    let last = seen.last().expect("a failure");
-    assert!(
-        last.starts_with(&format!("failed {}", TurnFailureReason::BoxBootFailed)),
-        "{seen:?}"
-    );
-    assert!(
-        last.contains("; send the turn again")
-            && !last.contains("runtime.json")
-            && last.ends_with("Console: [ boot console ]"),
-        "{last}"
+    let mut seen = until_logged(&mut host, "boot session-1 on tumpel0").await;
+    seen.extend(host.settle(Duration::from_millis(298)).await);
+    assert_eq!(seen, ["claim turn-1"]);
+    assert_eq!(
+        host.settle(Duration::from_millis(3)).await,
+        [format!(
+            "failed {}: box box-session-1 did not say GuestHello within 0 s of booting; send the turn again. Console: [ boot console ]",
+            TurnFailureReason::BoxBootFailed
+        )]
     );
     host.log();
     host.turn_expiring("turn-2", "session-2", "three", Vec::new(), 300);
-    tokio::time::sleep(SETTLE).await;
+    host.settle(SETTLE).await;
     assert_eq!(host.log()[0], "boot session-2 on tumpel0");
 }
 
@@ -4712,6 +4817,110 @@ async fn a_bind_failure_before_the_box_exits_keeps_its_detail() {
     );
 }
 
+fn layered_restore(name: &str, boot: Boot, mib: usize) -> (Host, BootOrder, ChannelSnapshotDownload, usize) {
+    let host = host(name, 1, Harness::Echo, boot);
+    let stream = inode_dense_stream(&vec![1024 * 1024; mib]);
+    let download = publish_stream(&host, name, &stream);
+    let image = host.layered_image();
+    (host, image, download, stream.len())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_layered_restore_that_extracts_for_four_boot_budgets_boots_and_runs_its_turn() {
+    let (mut host, image, download, _) = layered_restore("extracts", Boot::Extracts, 5);
+    let mut turn = host.box_turn("turn-2", "session-1", "two", vec![download], 300);
+    turn.image = image;
+
+    host.send(Command::Turn(Box::new(turn)));
+
+    assert_eq!(
+        host.settle_until("complete 1").await,
+        [
+            "claim turn-2",
+            "fetching 9537997a13eec480a6c378d57bcf92fc54300b29ab2cae9b4ae196bce9270d16",
+            "line 1 two",
+            "complete 1"
+        ]
+    );
+    let records: Vec<String> = host
+        .log()
+        .into_iter()
+        .filter(|line| line.starts_with("record"))
+        .collect();
+    assert_eq!(
+        records,
+        ["record 100", "record 200", "record 300", "record 400", "record 500"]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_layered_restore_that_stops_extracting_fails_box_boot_failed_one_boot_budget_after_its_last_record() {
+    let (mut host, image, download, archived) = layered_restore("stops-extracting", Boot::StopsExtracting, 3);
+    assert_eq!(archived, 3_151_360);
+    let mut turn = host.box_turn("turn-2", "session-1", "two", vec![download], 300);
+    turn.image = image;
+
+    host.send(Command::Turn(Box::new(turn)));
+
+    let mut seen = until_logged(&mut host, "record 200").await;
+    seen.extend(host.settle(Duration::from_millis(298)).await);
+    assert_eq!(
+        seen,
+        [
+            "claim turn-2",
+            "fetching 9537997a13eec480a6c378d57bcf92fc54300b29ab2cae9b4ae196bce9270d16"
+        ]
+    );
+    assert_eq!(
+        host.settle(Duration::from_millis(3)).await,
+        [format!(
+            "failed {}: box box-session-1 did not say GuestHello within 0 s after it extracted 2037760 of 3151360 bytes of its restore archive (3 entries); send the turn again. Console: [ boot console ]",
+            TurnFailureReason::BoxBootFailed
+        )]
+    );
+    assert!(host.log().contains(&"stop session-1".to_string()), "{:?}", host.log());
+    host.turn("turn-3", "session-2", "three", Vec::new());
+    host.settle(SETTLE).await;
+    assert_eq!(host.log()[0], "boot session-2 on tumpel0");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_record_received_before_the_deadline_moves_it_when_both_are_ready_at_once() {
+    let (mut host, image, download, _) = layered_restore("late-record", Boot::LateRecord, 3);
+    let mut turn = host.box_turn("turn-2", "session-1", "two", vec![download], 300);
+    turn.image = image;
+
+    host.send(Command::Turn(Box::new(turn)));
+
+    let mut seen = until_logged(&mut host, "record 100").await;
+    seen.extend(host.settle(Duration::from_millis(249)).await);
+    assert_eq!(
+        seen,
+        [
+            "claim turn-2",
+            "fetching 9537997a13eec480a6c378d57bcf92fc54300b29ab2cae9b4ae196bce9270d16"
+        ]
+    );
+    assert_eq!(
+        host.settle(Duration::from_millis(2)).await,
+        [format!(
+            "failed {}: box box-session-1 did not say GuestHello within 0 s after it extracted 1013760 of 3151360 bytes of its restore archive (3 entries); send the turn again. Console: [ boot console ]",
+            TurnFailureReason::BoxBootFailed
+        )]
+    );
+}
+
+async fn until_logged(host: &mut Host, line: &str) -> Vec<String> {
+    let mut seen = Vec::new();
+    for _ in 0..5_000 {
+        if host.log().iter().any(|logged| logged == line) {
+            return seen;
+        }
+        seen.extend(host.settle(Duration::from_millis(1)).await);
+    }
+    panic!("{line} was not logged within 5 s; the host sent {seen:?}");
+}
+
 async fn snapshot_until_done(host: &mut Host) -> (Option<ChannelSnapshotIndexAsk>, Vec<String>) {
     host.turn("turn-1", "session-1", "one", Vec::new());
     host.settle(SETTLE).await;
@@ -4772,4 +4981,22 @@ async fn a_refused_index_ask_stores_the_snapshot_without_an_index_and_fails_noth
     );
     assert_eq!(host.settle(SETTLE).await, Vec::<String>::new());
     assert!(!host.standing().boxes[0].dirty);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_setup_box_claims_the_size_its_offer_carries_and_the_default_size_without_one() {
+    let mut host = host("setup-size", 2, Harness::Echo, Boot::Works);
+    host.setup("setup-1", Some(2048), Some(4096));
+    host.settle(SETTLE).await;
+    assert_eq!(host.log(), ["boot setup-1 on tumpel0"]);
+    let held = host.holdings.borrow().clone();
+    assert_eq!((held.memory_held_mib, held.disk_reserved_mib), (2048, 4096));
+    host.setup("setup-2", None, None);
+    host.settle(SETTLE).await;
+    assert_eq!(host.log(), ["boot setup-2 on tumpel1"]);
+    let held = host.holdings.borrow().clone();
+    assert_eq!(
+        (held.memory_held_mib, held.disk_reserved_mib),
+        (2048 + 4096, 4096 + 8192)
+    );
 }
