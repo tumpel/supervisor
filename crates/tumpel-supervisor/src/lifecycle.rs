@@ -1825,6 +1825,25 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         Ok(self.staging.charge(charge_mib))
     }
 
+    fn charge_snapshot(&self, hashed: &[(String, u64)], wanted: &BTreeSet<String>) -> Result<Charge, String> {
+        let bytes: u64 = hashed
+            .iter()
+            .filter(|(digest, _)| wanted.contains(digest))
+            .map(|(digest, length)| (digest, *length))
+            .collect::<BTreeMap<_, _>>()
+            .values()
+            .sum();
+        let charge_mib = 2 * bytes.div_ceil(1024 * 1024);
+        let disk = self.vmm.disk(&[]).map_err(|error| {
+            format!(
+                "reading the host's free disk failed: {error}; check the disk under the supervisor's data directory"
+            )
+        })?;
+        disk.stages(self.reserves.mib(), self.staging.mib(), charge_mib)
+            .map_err(|detail| format!("caching and packing the snapshot's {bytes} new bytes: {detail}; the next turn's snapshot tries again"))?;
+        Ok(self.staging.charge(charge_mib))
+    }
+
     fn disk_failure(&self) -> Option<Failure> {
         match self.host_disk_full() {
             Ok(full) => full.map(|full| {
@@ -2381,14 +2400,15 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         &self,
         drive: PathBuf,
         cache: Arc<ChunkCache>,
+        keep: BTreeSet<String>,
         order: &SnapshotOrder,
-    ) -> Result<Vec<String>, (ChannelSnapshotFailureReason, String)> {
+    ) -> Result<Vec<(String, u64)>, (ChannelSnapshotFailureReason, String)> {
         let vmm = Arc::clone(&self.vmm);
         let shown = drive.display().to_string();
-        let cutting = tokio::task::spawn_blocking(move || -> Result<Vec<String>, String> {
+        let cutting = tokio::task::spawn_blocking(move || -> Result<Vec<(String, u64)>, String> {
             let upper = vmm.open_upper(&drive)?;
             cache.create()?;
-            cut_stream(&upper, &cache)
+            cut_stream(&upper, &cache, &|digest| keep.contains(digest))
         });
         match timeout_at(instant_at(order.upload_expires_at), cutting).await {
             Ok(Ok(Ok(digests))) => Ok(digests),
@@ -2409,6 +2429,26 @@ impl<V: Vmm, S: Store> Runner<V, S> {
                 ),
             )),
         }
+    }
+
+    async fn cache_wanted(
+        &self,
+        drive: PathBuf,
+        cache: &Arc<ChunkCache>,
+        wanted: BTreeSet<String>,
+        order: &SnapshotOrder,
+        hashed: &[(String, u64)],
+    ) -> Result<Charge, (ChannelSnapshotFailureReason, String)> {
+        let charge = self
+            .charge_snapshot(hashed, &wanted)
+            .map_err(|detail| (ChannelSnapshotFailureReason::UpperDirectoryUnreadable, detail))?;
+        if self.cut_files(drive, Arc::clone(cache), wanted, order).await? == hashed {
+            return Ok(charge);
+        }
+        Err((
+            ChannelSnapshotFailureReason::UpperDirectoryUnreadable,
+            "the box's upper directory changed between hashing and caching its stream while the box was paused; the next turn's snapshot tries again".to_string(),
+        ))
     }
 
     async fn stage_snapshot(
@@ -2448,9 +2488,14 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         }
         let known = base.places();
         let cache = Arc::new(ChunkCache::new(dir.join(CHUNKS)));
-        let digests = self.cut_files(drive, Arc::clone(&cache), order).await?;
+        let hashed = self
+            .cut_files(drive.clone(), Arc::clone(&cache), BTreeSet::new(), order)
+            .await?;
+        let digests: Vec<String> = hashed.iter().map(|(digest, _)| digest.clone()).collect();
         let new = fresh(&digests, &known);
         let held = self.held(&order.snapshot_id, &new, deadline).await.map_err(expired)?;
+        let wanted: BTreeSet<String> = new.into_iter().filter(|digest| !held.contains_key(digest)).collect();
+        let _charge = self.cache_wanted(drive, &cache, wanted, order, &hashed).await?;
         let staging = dir.to_path_buf();
         let packing = tokio::task::spawn_blocking(move || stage_stream(&digests, known, held, &cache, &staging));
         let staged = match timeout_at(deadline, packing).await {

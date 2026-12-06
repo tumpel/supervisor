@@ -30,7 +30,7 @@ use crate::boot::BootOrder;
 use crate::exchange::{Answer, Answers, Cancels};
 use crate::images::ImageOrder;
 use crate::pool::{Disk, Held, Size, Tally, Tap, TapPool};
-use crate::snapshot::{decode_layout, decode_root, Entry, Kind, Layout, Scan, Stored, Upper};
+use crate::snapshot::{decode_layout, decode_root, Entry, Ext4Upper, Kind, Layout, Place, Scan, Stored, Upper};
 use crate::store::{HttpStore, Store, TransferError};
 use crate::test_http::{backed_off, Fault, ObjectServer, Seen, BUCKET};
 
@@ -436,6 +436,28 @@ struct MemoryVmm {
     hands: Hands,
     ended: Ended,
     free_disk: Arc<Mutex<Result<u64, String>>>,
+    ext4: Arc<Mutex<Option<PathBuf>>>,
+}
+
+enum Mounted {
+    Memory(Tree),
+    Ext4(Ext4Upper),
+}
+
+impl Upper for Mounted {
+    fn scan(&self) -> Result<Scan, String> {
+        match self {
+            Mounted::Memory(tree) => tree.scan(),
+            Mounted::Ext4(upper) => upper.scan(),
+        }
+    }
+
+    fn open(&self, path: &[u8]) -> Result<Box<dyn Read + '_>, String> {
+        match self {
+            Mounted::Memory(tree) => tree.open(path),
+            Mounted::Ext4(upper) => upper.open(path),
+        }
+    }
 }
 
 impl MemoryVmm {
@@ -448,7 +470,7 @@ impl MemoryVmm {
 
 impl Vmm for MemoryVmm {
     type Machine = MemoryMachine;
-    type Upper = Tree;
+    type Upper = Mounted;
 
     fn machine(&self, session_id: &EntityId, tap: &Tap) -> Result<MemoryMachine, String> {
         Ok(MemoryMachine {
@@ -531,13 +553,16 @@ impl Vmm for MemoryVmm {
         Ok(())
     }
 
-    fn open_upper(&self, drive: &Path) -> Result<Tree, String> {
+    fn open_upper(&self, drive: &Path) -> Result<Mounted, String> {
+        if let Some(image) = &*self.ext4.lock().expect("ext4") {
+            return Ext4Upper::load(image).map(Mounted::Ext4);
+        }
         self.drives
             .lock()
             .expect("drives")
             .get(drive)
             .cloned()
-            .map(Tree)
+            .map(|files| Mounted::Memory(Tree(files)))
             .ok_or_else(|| format!("no drive at {}", drive.display()))
     }
 
@@ -1019,6 +1044,7 @@ fn memory_vmm(staging: PathBuf, harness: Harness, boot: Boot) -> MemoryVmm {
         hands: Arc::default(),
         ended: Arc::new(tokio::sync::watch::Sender::new(BTreeSet::new())),
         free_disk: Arc::new(Mutex::new(Ok(1 << 30))),
+        ext4: Arc::default(),
     }
 }
 
@@ -1531,7 +1557,7 @@ async fn a_snapshot_whose_drive_reads_past_the_snapshot_budget_is_stored_before_
     host.turn("slow-1", "session-1", "one", Vec::new());
     host.settle(SETTLE).await;
     host.snapshot("session-1");
-    assert_eq!(host.settle(SLOW_CUT * 2).await, ["snapshot done"]);
+    assert_eq!(host.settle(SLOW_CUT * 3).await, ["snapshot done"]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1619,22 +1645,16 @@ async fn a_snapshot_checks_its_new_chunks_in_batches_of_100_and_packs_none_the_c
             )
         })
         .collect();
-    let digests = stream_digests("checked-digests", &files);
+    let placed = stage_files(&host, "checked-packs", &files);
+    let digests: Vec<String> = placed.iter().map(|place| place.digest.clone()).collect();
     assert!(digests.len() > 100, "{}", digests.len());
     *drive(&host).values_mut().next().expect("the box's drive") = files;
-    host.store.2.lock().expect("index").chunks = digests[..60]
+    host.store.2.lock().expect("index").chunks = placed[..60]
         .iter()
-        .enumerate()
-        .map(|(at, digest)| {
-            let placement = serde_json::from_value(
-                json!({"digest": digest, "packDigest": "b".repeat(64), "offset": at * 8, "length": 8}),
-            )
-            .expect("a placement");
-            (digest.clone(), placement)
-        })
+        .map(|place| (place.digest.clone(), place.to_wire().expect("a placement")))
         .collect();
 
-    host.snapshot("session-1");
+    let snapshot = host.snapshot("session-1");
     let mut checks = BTreeMap::new();
     let mut packed = BTreeSet::new();
     loop {
@@ -1661,6 +1681,8 @@ async fn a_snapshot_checks_its_new_chunks_in_batches_of_100_and_packs_none_the_c
     );
     assert!(digests[..60].iter().all(|digest| !packed.contains(digest)));
     assert!(digests[60..].iter().all(|digest| packed.contains(digest)));
+    let (_, stored) = stored_list(&host, snapshot.download_url.as_str());
+    assert!(placed[..60].iter().all(|place| stored.contains(place)));
 }
 
 #[tokio::test(start_paused = true)]
@@ -1668,34 +1690,14 @@ async fn a_refused_chunk_check_still_stores_the_snapshot_with_every_chunk_packed
     let mut host = host("check-refused", 1, Harness::Echo, Boot::Works);
     host.turn("turn-1", "session-1", "one", Vec::new());
     host.settle(SETTLE).await;
-    let files: Files = (0..120u64)
-        .map(|at| {
-            (
-                format!("root/file-{at:03}").into_bytes(),
-                file(noise(1024 * 1024, at + 1)),
-            )
-        })
-        .collect();
-    let digests = stream_digests("check-refused-digests", &files);
-    assert!(digests.len() > 100, "{}", digests.len());
-    *drive(&host).values_mut().next().expect("the box's drive") = files;
-    {
-        let mut index = host.store.2.lock().expect("index");
-        index.refuse_checks = true;
-        index.chunks = digests[..60]
-            .iter()
-            .enumerate()
-            .map(|(at, digest)| {
-                let placement = serde_json::from_value(
-                    json!({"digest": digest, "packDigest": "b".repeat(64), "offset": at * 8, "length": 8}),
-                )
-                .expect("a placement");
-                (digest.clone(), placement)
-            })
-            .collect();
-    }
+    drive(&host)
+        .values_mut()
+        .next()
+        .expect("the box's drive")
+        .insert(b"root/notes".to_vec(), file(noise(3 * 1024 * 1024, 1)));
+    host.store.2.lock().expect("index").refuse_checks = true;
 
-    host.snapshot("session-1");
+    let snapshot = host.snapshot("session-1");
     let mut checked = 0;
     let mut packed = BTreeSet::new();
     loop {
@@ -1715,7 +1717,8 @@ async fn a_refused_chunk_check_still_stores_the_snapshot_with_every_chunk_packed
     }
 
     assert!(checked >= 1);
-    assert!(digests.iter().all(|digest| packed.contains(digest)));
+    let (_, stored) = stored_list(&host, snapshot.download_url.as_str());
+    assert!(stored.iter().all(|place| packed.contains(&place.digest)));
 }
 
 #[tokio::test]
@@ -1759,38 +1762,17 @@ async fn a_torn_down_box_restores_its_next_turn_from_the_latest_snapshot() {
 #[tokio::test(start_paused = true)]
 async fn a_snapshot_of_10000_small_files_lists_about_one_chunk_a_mib_and_restores_the_same_files() {
     let mut host = host_with("stream-10000", 2, Harness::Echo, Boot::Works, settings(), 120);
+    let (image, expected) = crate::snapshot::tests::small_files_drive("stream-10000-drive");
     host.turn("turn-1", "session-1", "one", Vec::new());
     host.settle(SETTLE).await;
-    let files: Files = (0..10_000u64)
-        .map(|at| {
-            let path = format!("root/d{:02}/f{at:05}", at % 100).into_bytes();
-            (
-                path,
-                file(noise(2_000 + usize::try_from(at % 7_000).expect("a size"), at + 1)),
-            )
-        })
-        .collect();
-    drive(&host)
-        .values_mut()
-        .next()
-        .expect("the box's drive")
-        .extend(files.clone());
-    let snapshot = host.snapshot("session-1");
+    *host.vmm.ext4.lock().expect("ext4") = Some(image);
+    let first = host.snapshot("session-1");
     host.teardown("session-1");
     assert_eq!(
         host.settle_until("box gone session-1 box-session-1").await,
         ["snapshot done", "box gone session-1 box-session-1"]
     );
-    let root = decode_root(&host.store.get(snapshot.download_url.as_str()).expect("the root")).expect("the root json");
-    let mut bytes = Vec::new();
-    for place in &root {
-        let pack = host.store.get(&pack_url(&place.pack)).expect("a pack");
-        let from = usize::try_from(place.offset).expect("an offset");
-        bytes.extend_from_slice(&pack[from..from + place.length as usize]);
-    }
-    let Layout::Stream(chunks) = decode_layout(&bytes).expect("the manifest") else {
-        panic!("the manifest is not a chunk list");
-    };
+    let (first_root, chunks) = stored_list(&host, first.download_url.as_str());
     let streamed: u64 = chunks.iter().map(|place| u64::from(place.length)).sum();
     let listed = chunks.len() as u64;
     let mib = 1024 * 1024;
@@ -1798,13 +1780,63 @@ async fn a_snapshot_of_10000_small_files_lists_about_one_chunk_a_mib_and_restore
         streamed > 50 * mib && listed * 10 * mib >= streamed * 8 && listed * 10 * mib <= streamed * 12,
         "{listed} chunks for {streamed} bytes"
     );
+    *host.vmm.ext4.lock().expect("ext4") = None;
     drive(&host).clear();
 
-    host.turn("turn-2", "session-1", "two", vec![snapshot]);
+    host.turn("turn-2", "session-1", "two", vec![first]);
     assert_eq!(host.settle(SETTLE).await, ["claim turn-2", "line 1 two", "complete 1"]);
+    let mut restored = drive(&host).values().next().expect("the restored drive").clone();
+    restored.remove(b"root/turn-2".as_slice());
+    let listing: BTreeMap<String, String> = restored
+        .into_iter()
+        .map(|(path, (entry, content))| {
+            let shown = match entry.kind {
+                Kind::Dir => "dir".to_string(),
+                _ => format!(
+                    "file {} {}",
+                    content.len(),
+                    crate::snapshot::hex(ring::digest::digest(&ring::digest::SHA256, &content).as_ref())
+                ),
+            };
+            (String::from_utf8(path).expect("a UTF-8 path"), shown)
+        })
+        .collect();
+    assert_eq!(listing, expected);
 
-    let restored = drive(&host).values().next().expect("the restored drive").clone();
-    assert!(files.iter().all(|(path, file)| restored.get(path) == Some(file)));
+    let second = host.snapshot("session-1");
+    let mut checked = BTreeSet::new();
+    loop {
+        match tokio::time::timeout(settings().budgets.snapshot, host.received.recv())
+            .await
+            .expect("the snapshot ends within its budget")
+            .expect("the lifecycle is running")
+        {
+            ChannelHostMessage::SnapshotChunkCheck(check) => {
+                checked.extend(check.digests.iter().map(|digest| digest.as_str().to_string()));
+            }
+            ChannelHostMessage::SnapshotFailed(failed) => panic!("the snapshot failed: {failed:?}"),
+            ChannelHostMessage::SnapshotDone(_) => break,
+            _ => {}
+        }
+    }
+    let (_, next) = stored_list(&host, second.download_url.as_str());
+    let restored_base: BTreeSet<&str> = chunks
+        .iter()
+        .chain(&first_root)
+        .map(|place| place.digest.as_str())
+        .collect();
+    let new: BTreeSet<String> = next
+        .iter()
+        .map(|place| place.digest.clone())
+        .filter(|digest| !restored_base.contains(digest.as_str()))
+        .collect();
+    assert!(
+        !new.is_empty() && new.len() < next.len(),
+        "{} of {}",
+        new.len(),
+        next.len()
+    );
+    assert_eq!(checked, new);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1894,6 +1926,69 @@ async fn a_format_2_chunk_list_without_an_idx_restores_its_tar_stream_through_re
             "reconnect session-1",
             "pause session-1"
         ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_format_1_manifest_from_the_old_writer_restores_its_multi_chunk_file() {
+    let mut host = host("format-1", 1, Harness::Echo, Boot::Works);
+    let sha256 = |bytes: &[u8]| crate::snapshot::hex(ring::digest::digest(&ring::digest::SHA256, bytes).as_ref());
+    let (head, tail) = (b"format one ".as_slice(), b"keeps restoring".as_slice());
+    let data_pack = [head, tail].concat();
+    let data_digest = sha256(&data_pack);
+    let manifest = serde_json::to_vec(&json!({"entries": [
+        {"kind": "Directory", "path": "root", "mode": 0o755, "uid": 0, "gid": 0, "mtimeSeconds": 1, "mtimeNanos": 0},
+        {"kind": "File", "path": "root/notes", "mode": 0o644, "uid": 0, "gid": 0, "mtimeSeconds": 1, "mtimeNanos": 0,
+         "sizeBytes": data_pack.len(), "chunks": [
+            {"digest": sha256(head), "packDigest": data_digest, "offset": 0, "length": head.len()},
+            {"digest": sha256(tail), "packDigest": data_digest, "offset": head.len(), "length": tail.len()}
+        ]}
+    ]}))
+    .expect("the manifest");
+    let manifest_digest = sha256(&manifest);
+    let root = serde_json::to_vec(&json!({"manifest": [
+        {"digest": manifest_digest, "packDigest": manifest_digest, "offset": 0, "length": manifest.len()}
+    ]}))
+    .expect("the root");
+    let root_url = "https://store.example/session-1/format-1";
+    {
+        let mut objects = host.store.0.lock().expect("store");
+        objects.insert(root_url.to_string(), root);
+        objects.insert(pack_url(&data_digest), data_pack.clone());
+        objects.insert(pack_url(&manifest_digest), manifest.clone());
+        let mut index = host.store.2.lock().expect("index");
+        for (digest, size) in [(&data_digest, data_pack.len()), (&manifest_digest, manifest.len())] {
+            index
+                .packs
+                .insert(digest.clone(), std::num::NonZeroU64::new(size as u64).expect("a size"));
+        }
+    }
+    let download: ChannelSnapshotDownload = serde_json::from_value(json!({
+        "snapshotId": "snapshot-1",
+        "snapshotSeq": 1,
+        "storageKey": "tenant/session-1/1",
+        "downloadUrl": root_url,
+        "downloadExpiresAt": in_seconds(60).to_rfc3339(),
+    }))
+    .expect("download");
+
+    host.turn("turn-1", "session-1", "one", vec![download]);
+    assert_eq!(host.settle(SETTLE).await, ["claim turn-1", "line 1 one", "complete 1"]);
+    assert_eq!(
+        host.log(),
+        [
+            "restore session-1 root,root/notes",
+            "boot session-1 on tumpel0",
+            "reconnect session-1",
+            "pause session-1"
+        ]
+    );
+    let restored = drive(&host).values().next().expect("the restored drive").clone();
+    assert_eq!(
+        restored
+            .get(b"root/notes".as_slice())
+            .map(|(_, content)| content.clone()),
+        Some(data_pack)
     );
 }
 
@@ -2148,10 +2243,44 @@ fn drive(host: &Host) -> std::sync::MutexGuard<'_, HashMap<PathBuf, Files>> {
     host.vmm.drives.lock().expect("drives")
 }
 
-fn stream_digests(name: &str, files: &Files) -> Vec<String> {
-    let cache = crate::snapshot::ChunkCache::new(crate::snapshot::tests::scratch(name));
+fn stage_files(host: &Host, name: &str, files: &Files) -> Vec<Place> {
+    let dir = staging(name);
+    let cache = crate::snapshot::ChunkCache::new(dir.join("chunks"));
     cache.create().expect("a cache");
-    crate::snapshot::cut_stream(&Tree(files.clone()), &cache).expect("cut")
+    let digests: Vec<String> = crate::snapshot::cut_stream(&Tree(files.clone()), &cache, &|_| true)
+        .expect("cut")
+        .into_iter()
+        .map(|(digest, _)| digest)
+        .collect();
+    let staged = crate::snapshot::stage_stream(
+        &digests,
+        crate::snapshot::Places::new(),
+        crate::snapshot::Places::new(),
+        &cache,
+        &dir,
+    )
+    .expect("the staged stream");
+    for pack in &staged.packs {
+        host.store
+            .upload_checked_now(&pack_url(&pack.digest), &pack.path, &pack.digest)
+            .map_err(String::from)
+            .expect("the pack uploads");
+    }
+    staged.base.chunks
+}
+
+fn stored_list(host: &Host, root_url: &str) -> (Vec<Place>, Vec<Place>) {
+    let root = decode_root(&host.store.get(root_url).expect("the root")).expect("the root json");
+    let mut bytes = Vec::new();
+    for place in &root {
+        let pack = host.store.get(&pack_url(&place.pack)).expect("a pack");
+        let from = usize::try_from(place.offset).expect("an offset");
+        bytes.extend_from_slice(&pack[from..from + place.length as usize]);
+    }
+    let Layout::Stream(chunks) = decode_layout(&bytes).expect("the manifest") else {
+        panic!("the manifest is not a chunk list");
+    };
+    (root, chunks)
 }
 
 async fn snapshot_after_turn(host: &mut Host, turn_id: &str, prompt: &str) -> Sent {
@@ -3855,6 +3984,39 @@ async fn a_turn_on_a_host_disk_under_its_headroom_fails_box_disk_full_naming_the
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_snapshot_stages_only_what_its_base_lacks_and_never_below_the_host_disk_floor() {
+    let mut host = host("snapshot-floor", 1, Harness::Echo, Boot::Works);
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    host.settle_until("complete 1").await;
+    drive(&host)
+        .values_mut()
+        .next()
+        .expect("the box's drive")
+        .insert(b"root/big".to_vec(), file(noise(40 * 1024 * 1024, 3)));
+    let floor = 10_000 + crate::pool::reserve_mib(BOX.disk_mib);
+
+    *host.vmm.free_disk.lock().expect("free disk") = Ok(floor + 50);
+    host.snapshot("session-1");
+    let refused = host.settle(SETTLE).await;
+    assert!(
+        refused[0].starts_with("snapshot failed UpperDirectoryUnreadable: caching and packing the snapshot's ")
+            && refused[0].contains(&format!("the host has {} MiB free, keeps 10000 MiB free", floor + 50)),
+        "{refused:?}"
+    );
+    assert_eq!(pack_uploads(&host.store.uploads()), 0);
+
+    *host.vmm.free_disk.lock().expect("free disk") = Ok(floor + 100);
+    host.snapshot("session-1");
+    assert_eq!(host.settle_until("snapshot done").await, ["snapshot done"]);
+
+    host.turn("turn-2", "session-1", "two", Vec::new());
+    host.settle_until("complete 1").await;
+    *host.vmm.free_disk.lock().expect("free disk") = Ok(floor + 20);
+    host.snapshot("session-1");
+    assert_eq!(host.settle_until("snapshot done").await, ["snapshot done"]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_running_turn_whose_host_disk_read_fails_stops_with_the_read_error_not_box_disk_full() {
     let mut host = host("disk-unread", 3, Harness::Echo, Boot::Works);
     host.turn("turn-1", "session-1", "one", Vec::new());
@@ -4302,6 +4464,7 @@ fn host_in_slice(name: &str, boot: Boot, slice: &Path) -> Host {
         hands: Arc::default(),
         ended: Arc::new(tokio::sync::watch::Sender::new(BTreeSet::new())),
         free_disk: Arc::new(Mutex::new(Ok(1 << 30))),
+        ext4: Arc::default(),
     };
     start_host(
         vmm,

@@ -150,7 +150,11 @@ fn workspace() -> Tree {
 }
 
 fn snapshot(tree: &Tree, base: &Base, host: &Host) -> Staged {
-    let digests = cut_stream(tree, &host.cache).expect("cut");
+    let digests: Vec<String> = cut_stream(tree, &host.cache, &|_| true)
+        .expect("cut")
+        .into_iter()
+        .map(|(digest, _)| digest)
+        .collect();
     stage_stream(&digests, base.places(), Places::new(), &host.cache, &host.packs).expect("stage")
 }
 
@@ -344,9 +348,8 @@ fn pack_parts_send_each_reused_pack_in_exactly_one_part_and_always_send_part_one
     assert_eq!(pack_parts(&none, &unused, 500).len(), 1);
 }
 
-#[test]
-fn a_staged_stream_of_small_files_cuts_about_one_chunk_a_mib_and_restores_the_same_files() {
-    let root = scratch("stream-small-files");
+pub(crate) fn small_files_drive(name: &str) -> (PathBuf, BTreeMap<String, String>) {
+    let root = scratch(name);
     let upper = root.join("tree/upper");
     let mut expected = BTreeMap::new();
     for dir in 0..100 {
@@ -368,9 +371,19 @@ fn a_staged_stream_of_small_files_cuts_about_one_chunk_a_mib_and_restores_the_sa
         .output()
         .expect("mkfs.ext4 runs");
     assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+    (drive, expected)
+}
+
+#[test]
+fn a_staged_stream_of_small_files_cuts_about_one_chunk_a_mib_and_restores_the_same_files() {
+    let (drive, expected) = small_files_drive("stream-small-files");
     let first = host("stream-first");
 
-    let digests = cut_stream(&Ext4Upper::load(&drive).expect("load"), &first.cache).expect("cut");
+    let digests: Vec<String> = cut_stream(&Ext4Upper::load(&drive).expect("load"), &first.cache, &|_| true)
+        .expect("cut")
+        .into_iter()
+        .map(|(digest, _)| digest)
+        .collect();
     let staged = stage_stream(&digests, Places::new(), Places::new(), &first.cache, &first.packs).expect("stage");
 
     let bytes: u64 = staged.base.chunks.iter().map(|place| u64::from(place.length)).sum();

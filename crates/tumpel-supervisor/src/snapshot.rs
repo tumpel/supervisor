@@ -294,7 +294,11 @@ fn write_root(
     Ok((root, root_file))
 }
 
-pub fn cut_stream(upper: &dyn Upper, cache: &ChunkCache) -> Result<Vec<String>, String> {
+pub fn cut_stream(
+    upper: &dyn Upper,
+    cache: &ChunkCache,
+    keep: &(dyn Fn(&str) -> bool + Sync),
+) -> Result<Vec<(String, u64)>, String> {
     let scan = upper.scan()?;
     let (reader, writer) =
         std::io::pipe().map_err(|error| format!("opening a pipe for the snapshot stream: {error}"))?;
@@ -308,10 +312,13 @@ pub fn cut_stream(upper: &dyn Upper, cache: &ChunkCache) -> Result<Vec<String>, 
                     STREAM_MAX_CHUNK_BYTES,
                     Normalization::Level3,
                 )
-                .map(|chunk| {
-                    chunk
-                        .map_err(|error| format!("cutting the snapshot stream: {error}"))
-                        .and_then(|chunk| cache.put(&chunk.data))
+                .map(|chunk| -> Result<(String, u64), String> {
+                    let chunk = chunk.map_err(|error| format!("cutting the snapshot stream: {error}"))?;
+                    let digest = sha256(&chunk.data);
+                    if keep(&digest) {
+                        cache.put(&chunk.data)?;
+                    }
+                    Ok((digest, chunk.data.len() as u64))
                 })
                 .collect::<Result<Vec<_>, _>>()
             })
