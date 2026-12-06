@@ -283,7 +283,7 @@ pub enum Command {
 }
 
 impl SnapshotOrder {
-    pub fn new(request: ChannelSnapshotRequest, answered: bool) -> Self {
+    pub(crate) fn new(request: ChannelSnapshotRequest, answered: bool) -> Self {
         Self {
             snapshot_id: request.snapshot_id,
             session_id: request.session_id,
