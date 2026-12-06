@@ -13,7 +13,7 @@ use tokio::sync::Notify;
 use tumpel_api::types::{
     BoxRetention, ChannelBoxTeardownFailureReason, ChannelChunkPlacement, ChannelHostMessage, ChannelPackUrl,
     ChannelRestoreDownloads, ChannelRestoreDownloadsType, ChannelSnapshotChunkCheck, ChannelSnapshotChunkCheckHeld,
-    ChannelSnapshotChunkCheckHeldType, ChannelSnapshotDownload, ChannelSnapshotFailureReason,
+    ChannelSnapshotChunkCheckHeldType, ChannelSnapshotDownload, ChannelSnapshotFailureReason, ChannelSnapshotIndexAsk,
     ChannelSnapshotPackUploads, ChannelSnapshotPackUploadsType, ChannelSnapshotPacks, ChannelTurnClaimed,
     ChannelTurnClaimedType, ChannelTurnWithdrawn, ChannelTurnWithdrawnType, EntityId, GuestHarnessProtocol, GuestHello,
     GuestInput, GuestMessage, Sequence, SupervisorHandover, SupervisorHandoverBox, SupervisorHandoverBoxState,
@@ -23,14 +23,14 @@ use tumpel_api::types::{
 use tumpel_channel::{Ask, Key};
 
 use super::{
-    instant_at, oom_sentence, restore_budget, BoxTurn, Budgets, Command, Guest, Input, Lifecycle, Machine, Scanned,
-    ScannedBoxes, Settings, SetupCommand, SliceSample, SnapshotOrder, Stopped, Taken, TeardownOrder, Vmm,
+    oom_sentence, restore_budget, BoxTurn, Budgets, Command, Guest, Input, Lifecycle, Machine, Scanned, ScannedBoxes,
+    Settings, SetupCommand, SliceSample, SnapshotOrder, Stopped, Taken, TeardownOrder, Vmm,
 };
 use crate::boot::BootOrder;
 use crate::exchange::{Answer, Answers, Cancels};
 use crate::images::ImageOrder;
 use crate::pool::{Disk, Held, Size, Tally, Tap, TapPool};
-use crate::snapshot::{decode, decode_root, Born, Entry, Found, IndexFile, Kind, Layout, Scan, Stored, Upper};
+use crate::snapshot::{decode_layout, decode_root, Entry, Ext4Upper, Kind, Layout, Place, Scan, Stored, Upper};
 use crate::store::{HttpStore, Store, TransferError};
 use crate::test_http::{backed_off, Fault, ObjectServer, Seen, BUCKET};
 
@@ -64,7 +64,7 @@ pub(crate) enum Boot {
     LateRecord,
 }
 
-type Files = BTreeMap<Vec<u8>, (Found, Vec<u8>)>;
+type Files = BTreeMap<Vec<u8>, (Entry, Vec<u8>)>;
 
 #[derive(Clone)]
 struct Tree(Files);
@@ -170,18 +170,15 @@ impl MemoryGuest {
         }
         if matches!(self.harness, Harness::Echo | Harness::SlowClone) {
             let file = format!("root/{}", *start.turn_id).into_bytes();
-            let found = Found {
-                entry: Entry {
-                    kind: Kind::File {
-                        size: start.prompt.len() as u64,
-                    },
-                    mode: 0o644,
-                    uid: 0,
-                    gid: 0,
-                    mtime: 1,
-                    mtime_nanos: 0,
+            let found = Entry {
+                kind: Kind::File {
+                    size: start.prompt.len() as u64,
                 },
-                born: Born { seconds: 1, nanos: 0 },
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                mtime: 1,
+                mtime_nanos: 0,
             };
             self.drives
                 .lock()
@@ -257,16 +254,13 @@ fn restored(archive: &[u8]) -> Files {
                 size: text.len() as u64,
             }
         };
-        let found = Found {
-            entry: Entry {
-                kind,
-                mode: header.mode().expect("mode"),
-                uid: header.uid().expect("uid"),
-                gid: header.gid().expect("gid"),
-                mtime: header.mtime().expect("mtime"),
-                mtime_nanos: 0,
-            },
-            born: Born { seconds: 2, nanos: 0 },
+        let found = Entry {
+            kind,
+            mode: header.mode().expect("mode"),
+            uid: header.uid().expect("uid"),
+            gid: header.gid().expect("gid"),
+            mtime: header.mtime().expect("mtime"),
+            mtime_nanos: 0,
         };
         files.insert(path, (found, text));
     }
@@ -491,6 +485,35 @@ struct MemoryVmm {
     free_disk: Arc<Mutex<Result<u64, String>>>,
     sizes: Sizes,
     leftovers: Leftovers,
+    ext4: Arc<Mutex<Option<PathBuf>>>,
+    upper_gate: Arc<Mutex<Option<UpperGate>>>,
+}
+
+struct UpperGate {
+    skip: u32,
+    entered: UnboundedSender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+
+enum Mounted {
+    Memory(Tree),
+    Ext4(Ext4Upper),
+}
+
+impl Upper for Mounted {
+    fn scan(&self) -> Result<Scan, String> {
+        match self {
+            Mounted::Memory(tree) => tree.scan(),
+            Mounted::Ext4(upper) => upper.scan(),
+        }
+    }
+
+    fn open(&self, path: &[u8]) -> Result<Box<dyn Read + '_>, String> {
+        match self {
+            Mounted::Memory(tree) => tree.open(path),
+            Mounted::Ext4(upper) => upper.open(path),
+        }
+    }
 }
 
 impl MemoryVmm {
@@ -503,7 +526,7 @@ impl MemoryVmm {
 
 impl Vmm for MemoryVmm {
     type Machine = MemoryMachine;
-    type Upper = Tree;
+    type Upper = Mounted;
 
     fn machine(&self, session_id: &EntityId, tap: &Tap) -> Result<MemoryMachine, String> {
         let size = Size {
@@ -599,13 +622,30 @@ impl Vmm for MemoryVmm {
         Ok(())
     }
 
-    fn open_upper(&self, drive: &Path) -> Result<Tree, String> {
+    fn open_upper(&self, drive: &Path) -> Result<Mounted, String> {
+        let gate = {
+            let mut gate = self.upper_gate.lock().expect("upper gate");
+            match gate.as_mut() {
+                Some(waiting) if waiting.skip > 0 => {
+                    waiting.skip -= 1;
+                    None
+                }
+                _ => gate.take(),
+            }
+        };
+        if let Some(gate) = gate {
+            gate.entered.send(()).expect("the test waits for the upper");
+            gate.release.recv().expect("the test releases the upper");
+        }
+        if let Some(image) = &*self.ext4.lock().expect("ext4") {
+            return Ext4Upper::load(image).map(Mounted::Ext4);
+        }
         self.drives
             .lock()
             .expect("drives")
             .get(drive)
             .cloned()
-            .map(Tree)
+            .map(|files| Mounted::Memory(Tree(files)))
             .ok_or_else(|| format!("no drive at {}", drive.display()))
     }
 
@@ -622,6 +662,7 @@ impl Vmm for MemoryVmm {
 struct Index {
     chunks: HashMap<String, ChannelChunkPlacement>,
     refuse_checks: bool,
+    refuse_index_asks: bool,
     packs: HashMap<String, std::num::NonZeroU64>,
     restore_asks: u32,
     renew_asks: u32,
@@ -941,6 +982,46 @@ fn check_answer(index: &Index, check: &ChannelSnapshotChunkCheck) -> Answer {
     })
 }
 
+fn index_answer(store: &MemoryStore, index: &Index, ask: &ChannelSnapshotIndexAsk) -> Answer {
+    if index.refuse_index_asks {
+        return Answer::Refused(Key::index(&ask.snapshot_id), "message.type: Invalid option".to_string());
+    }
+    Answer::IndexUpload(
+        serde_json::from_value(json!({
+            "type": "SnapshotIndexUpload",
+            "snapshotId": *ask.snapshot_id,
+            "url": store.signed(format!("{BUCKET}/index/{}", ask.digest.as_str())),
+            "uploadExpiresAt": in_seconds(60).to_rfc3339(),
+        }))
+        .expect("an index upload"),
+    )
+}
+
+fn packs_answer(store: &MemoryStore, index: &mut Index, packs: &ChannelSnapshotPacks) -> Answer {
+    for pack in &packs.packs {
+        index
+            .packs
+            .insert(pack.pack_digest.as_str().to_string(), pack.size_bytes);
+    }
+    Answer::PackUploads(ChannelSnapshotPackUploads {
+        part: packs.part,
+        root_upload_url: None,
+        snapshot_id: packs.snapshot_id.clone(),
+        type_: ChannelSnapshotPackUploadsType::SnapshotPackUploads,
+        upload_expires_at: in_seconds(60),
+        uploads: packs
+            .packs
+            .iter()
+            .filter(|pack| !store.holds(&pack_url(&pack.pack_digest)))
+            .map(|pack| ChannelPackUrl {
+                pack_digest: pack.pack_digest.clone(),
+                size_bytes: pack.size_bytes,
+                url: store.signed(pack_url(&pack.pack_digest)).parse().expect("a pack URL"),
+            })
+            .collect(),
+    })
+}
+
 fn renewal_answer(
     store: &MemoryStore,
     index: &mut Index,
@@ -993,29 +1074,12 @@ fn control_plane(
                     answers.deliver(check_answer(&index, &check));
                     forward(&sender, ChannelHostMessage::SnapshotChunkCheck(check));
                 }
+                ChannelHostMessage::SnapshotIndexAsk(ask) => {
+                    answers.deliver(index_answer(&store, &index, &ask));
+                    forward(&sender, ChannelHostMessage::SnapshotIndexAsk(ask));
+                }
                 ChannelHostMessage::SnapshotPacks(packs) => {
-                    for pack in &packs.packs {
-                        index
-                            .packs
-                            .insert(pack.pack_digest.as_str().to_string(), pack.size_bytes);
-                    }
-                    answers.deliver(Answer::PackUploads(ChannelSnapshotPackUploads {
-                        part: packs.part,
-                        root_upload_url: None,
-                        snapshot_id: packs.snapshot_id.clone(),
-                        type_: ChannelSnapshotPackUploadsType::SnapshotPackUploads,
-                        upload_expires_at: in_seconds(60),
-                        uploads: packs
-                            .packs
-                            .iter()
-                            .filter(|pack| !store.holds(&pack_url(&pack.pack_digest)))
-                            .map(|pack| ChannelPackUrl {
-                                pack_digest: pack.pack_digest.clone(),
-                                size_bytes: pack.size_bytes,
-                                url: store.signed(pack_url(&pack.pack_digest)).parse().expect("a pack URL"),
-                            })
-                            .collect(),
-                    }));
+                    answers.deliver(packs_answer(&store, &mut index, &packs));
                     forward(&sender, ChannelHostMessage::SnapshotPacks(packs));
                 }
                 ChannelHostMessage::SnapshotUploadsRenew(renew) => {
@@ -1140,6 +1204,8 @@ fn memory_vmm(staging: PathBuf, harness: Harness, boot: Boot) -> MemoryVmm {
         hands: Arc::default(),
         ended: Arc::new(tokio::sync::watch::Sender::new(BTreeSet::new())),
         free_disk: Arc::new(Mutex::new(Ok(1 << 30))),
+        ext4: Arc::default(),
+        upper_gate: Arc::default(),
         sizes: Arc::default(),
         leftovers: Arc::default(),
     }
@@ -1734,7 +1800,7 @@ async fn a_snapshot_whose_drive_reads_past_the_snapshot_budget_is_stored_before_
     host.turn("slow-1", "session-1", "one", Vec::new());
     host.settle(SETTLE).await;
     host.snapshot("session-1");
-    assert_eq!(host.settle(SLOW_CUT * 2).await, ["snapshot done"]);
+    assert_eq!(host.settle(SLOW_CUT * 3).await, ["snapshot done"]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1744,6 +1810,11 @@ async fn a_snapshot_over_a_base_names_each_reused_pack_once_and_counts_every_pla
     for (turn_id, prompt) in [("turn-1", "one"), ("turn-2", "one")] {
         host.turn(turn_id, "session-1", prompt, Vec::new());
         host.settle(SETTLE).await;
+        drive(&host)
+            .values_mut()
+            .next()
+            .expect("the box's drive")
+            .insert(b"root/0-stable".to_vec(), file(noise(4 * 1024 * 1024, 7)));
         let order = host.snapshot("session-1");
         let mut parts = Vec::new();
         let done = loop {
@@ -1769,8 +1840,7 @@ async fn a_snapshot_over_a_base_names_each_reused_pack_once_and_counts_every_pla
 
     assert_eq!(first_parts[0].part.get(), 1);
     assert!(first_parts.iter().all(|part| part.reused_pack_digests.is_empty()));
-    assert_eq!(first_done.chunk_count, 1);
-    assert_eq!(done.chunk_count, 2);
+    assert!(first_done.chunk_count > 1);
     let first_packs = packs_of(&first_parts);
     let written = packs_of(&parts);
     let reused: Vec<String> = parts
@@ -1793,13 +1863,11 @@ async fn a_snapshot_over_a_base_names_each_reused_pack_once_and_counts_every_pla
         let from = usize::try_from(place.offset).expect("an offset");
         bytes.extend_from_slice(&pack[from..from + place.length as usize]);
     }
-    let manifest = decode(&bytes).expect("the manifest");
-    let referenced: BTreeSet<String> = manifest
-        .values()
-        .flat_map(|stored| stored.chunks.iter())
-        .chain(&root)
-        .map(|place| place.pack.clone())
-        .collect();
+    let Layout::Stream(chunks) = decode_layout(&bytes).expect("the manifest") else {
+        panic!("the manifest is not a chunk list");
+    };
+    assert_eq!(usize::try_from(done.chunk_count).expect("a count"), chunks.len());
+    let referenced: BTreeSet<String> = chunks.iter().chain(&root).map(|place| place.pack.clone()).collect();
     assert_eq!(referenced, written.union(&once).cloned().collect::<BTreeSet<_>>());
 }
 
@@ -1812,54 +1880,24 @@ async fn a_snapshot_checks_its_new_chunks_in_batches_of_100_and_packs_none_the_c
     let mut host = host("checked", 1, Harness::Echo, Boot::Works);
     host.turn("turn-1", "session-1", "one", Vec::new());
     host.settle(SETTLE).await;
-    let contents: Vec<String> = (0..250).map(|file| format!("file {file:03}")).collect();
-    let digests: Vec<String> = contents
-        .iter()
-        .map(|text| crate::snapshot::hex(ring::digest::digest(&ring::digest::SHA256, text.as_bytes()).as_ref()))
-        .collect();
-    *host
-        .vmm
-        .drives
-        .lock()
-        .expect("drives")
-        .values_mut()
-        .next()
-        .expect("the box's drive") = contents
-        .iter()
-        .enumerate()
-        .map(|(file, text)| {
-            let found = Found {
-                entry: Entry {
-                    kind: Kind::File {
-                        size: text.len() as u64,
-                    },
-                    mode: 0o644,
-                    uid: 0,
-                    gid: 0,
-                    mtime: 1,
-                    mtime_nanos: 0,
-                },
-                born: Born { seconds: 1, nanos: 0 },
-            };
+    let files: Files = (0..120u64)
+        .map(|at| {
             (
-                format!("root/file-{file:03}").into_bytes(),
-                (found, text.clone().into_bytes()),
+                format!("root/file-{at:03}").into_bytes(),
+                file(noise(1024 * 1024, at + 1)),
             )
         })
         .collect();
-    host.store.2.lock().expect("index").chunks = digests[..60]
+    let placed = stage_files(&host, "checked-packs", &files);
+    let digests: Vec<String> = placed.iter().map(|place| place.digest.clone()).collect();
+    assert!(digests.len() > 100, "{}", digests.len());
+    *drive(&host).values_mut().next().expect("the box's drive") = files;
+    host.store.2.lock().expect("index").chunks = placed[..60]
         .iter()
-        .enumerate()
-        .map(|(at, digest)| {
-            let placement = serde_json::from_value(
-                json!({"digest": digest, "packDigest": "b".repeat(64), "offset": at * 8, "length": 8}),
-            )
-            .expect("a placement");
-            (digest.clone(), placement)
-        })
+        .map(|place| (place.digest.clone(), place.to_wire().expect("a placement")))
         .collect();
 
-    host.snapshot("session-1");
+    let snapshot = host.snapshot("session-1");
     let mut checks = BTreeMap::new();
     let mut packed = BTreeSet::new();
     loop {
@@ -1880,9 +1918,14 @@ async fn a_snapshot_checks_its_new_chunks_in_batches_of_100_and_packs_none_the_c
         }
     }
 
-    assert_eq!(checks.into_iter().collect::<Vec<_>>(), [(1, 100), (2, 100), (3, 50)]);
+    assert_eq!(
+        checks.into_iter().collect::<Vec<_>>(),
+        [(1, 100), (2, digests.len() - 100)]
+    );
     assert!(digests[..60].iter().all(|digest| !packed.contains(digest)));
     assert!(digests[60..].iter().all(|digest| packed.contains(digest)));
+    let (_, stored) = stored_list(&host, snapshot.download_url.as_str());
+    assert!(placed[..60].iter().all(|place| stored.contains(place)));
 }
 
 #[tokio::test(start_paused = true)]
@@ -1890,58 +1933,14 @@ async fn a_refused_chunk_check_still_stores_the_snapshot_with_every_chunk_packed
     let mut host = host("check-refused", 1, Harness::Echo, Boot::Works);
     host.turn("turn-1", "session-1", "one", Vec::new());
     host.settle(SETTLE).await;
-    let contents: Vec<String> = (0..250).map(|file| format!("file {file:03}")).collect();
-    let digests: Vec<String> = contents
-        .iter()
-        .map(|text| crate::snapshot::hex(ring::digest::digest(&ring::digest::SHA256, text.as_bytes()).as_ref()))
-        .collect();
-    *host
-        .vmm
-        .drives
-        .lock()
-        .expect("drives")
+    drive(&host)
         .values_mut()
         .next()
-        .expect("the box's drive") = contents
-        .iter()
-        .enumerate()
-        .map(|(file, text)| {
-            let found = Found {
-                entry: Entry {
-                    kind: Kind::File {
-                        size: text.len() as u64,
-                    },
-                    mode: 0o644,
-                    uid: 0,
-                    gid: 0,
-                    mtime: 1,
-                    mtime_nanos: 0,
-                },
-                born: Born { seconds: 1, nanos: 0 },
-            };
-            (
-                format!("root/file-{file:03}").into_bytes(),
-                (found, text.clone().into_bytes()),
-            )
-        })
-        .collect();
-    {
-        let mut index = host.store.2.lock().expect("index");
-        index.refuse_checks = true;
-        index.chunks = digests[..60]
-            .iter()
-            .enumerate()
-            .map(|(at, digest)| {
-                let placement = serde_json::from_value(
-                    json!({"digest": digest, "packDigest": "b".repeat(64), "offset": at * 8, "length": 8}),
-                )
-                .expect("a placement");
-                (digest.clone(), placement)
-            })
-            .collect();
-    }
+        .expect("the box's drive")
+        .insert(b"root/notes".to_vec(), file(noise(3 * 1024 * 1024, 1)));
+    host.store.2.lock().expect("index").refuse_checks = true;
 
-    host.snapshot("session-1");
+    let snapshot = host.snapshot("session-1");
     let mut checked = 0;
     let mut packed = BTreeSet::new();
     loop {
@@ -1961,7 +1960,8 @@ async fn a_refused_chunk_check_still_stores_the_snapshot_with_every_chunk_packed
     }
 
     assert!(checked >= 1);
-    assert!(digests.iter().all(|digest| packed.contains(digest)));
+    let (_, stored) = stored_list(&host, snapshot.download_url.as_str());
+    assert!(stored.iter().all(|place| packed.contains(&place.digest)));
 }
 
 #[tokio::test]
@@ -1984,7 +1984,7 @@ async fn a_torn_down_box_restores_its_next_turn_from_the_latest_snapshot() {
     assert_eq!(host.log(), ["stop session-1"]);
     let uploads = host.store.uploads();
     assert_eq!(pack_uploads(&uploads), 2, "{uploads:?}");
-    assert_eq!(uploads.last().map(String::as_str), Some(second.download_url.as_str()));
+    assert_eq!(uploads[uploads.len() - 2], second.download_url.as_str());
 
     host.turn("turn-3", "session-1", "three", vec![second]);
     assert_eq!(
@@ -2000,6 +2000,102 @@ async fn a_torn_down_box_restores_its_next_turn_from_the_latest_snapshot() {
             "pause session-1"
         ]
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_snapshot_of_10000_small_files_lists_about_one_chunk_a_mib_and_restores_the_same_files() {
+    let mut host = host_with("stream-10000", 2, Harness::Echo, Boot::Works, settings(), 120);
+    let (image, expected) = crate::snapshot::tests::small_files_drive("stream-10000-drive");
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    host.settle(SETTLE).await;
+    *host.vmm.ext4.lock().expect("ext4") = Some(image);
+    let first = host.snapshot("session-1");
+    host.teardown("session-1");
+    assert_eq!(
+        host.settle_until("box gone session-1 box-session-1").await,
+        ["snapshot done", "box gone session-1 box-session-1"]
+    );
+    let (first_root, chunks) = stored_list(&host, first.download_url.as_str());
+    let streamed: u64 = chunks.iter().map(|place| u64::from(place.length)).sum();
+    let listed = chunks.len() as u64;
+    let mib = 1024 * 1024;
+    assert!(
+        streamed > 50 * mib && listed * 10 * mib >= streamed * 8 && listed * 10 * mib <= streamed * 12,
+        "{listed} chunks for {streamed} bytes"
+    );
+    let written: BTreeMap<String, usize> = host
+        .store
+        .0
+        .lock()
+        .expect("store")
+        .iter()
+        .filter_map(|(url, bytes)| {
+            url.strip_prefix(&pack_url(""))
+                .map(|pack| (pack.to_string(), bytes.len()))
+        })
+        .collect();
+    assert!(written.values().all(|size| *size <= 16 * 1024 * 1024), "{written:?}");
+    assert!(
+        first_root.iter().all(|place| written.contains_key(&place.pack)),
+        "{first_root:?}"
+    );
+    *host.vmm.ext4.lock().expect("ext4") = None;
+    drive(&host).clear();
+
+    host.turn("turn-2", "session-1", "two", vec![first]);
+    assert_eq!(host.settle(SETTLE).await, ["claim turn-2", "line 1 two", "complete 1"]);
+    let mut restored = drive(&host).values().next().expect("the restored drive").clone();
+    restored.remove(b"root/turn-2".as_slice());
+    let listing: BTreeMap<String, String> = restored
+        .into_iter()
+        .map(|(path, (entry, content))| {
+            let shown = match entry.kind {
+                Kind::Dir => "dir".to_string(),
+                _ => format!(
+                    "file {} {}",
+                    content.len(),
+                    crate::snapshot::hex(ring::digest::digest(&ring::digest::SHA256, &content).as_ref())
+                ),
+            };
+            (String::from_utf8(path).expect("a UTF-8 path"), shown)
+        })
+        .collect();
+    assert_eq!(listing, expected);
+
+    let second = host.snapshot("session-1");
+    let mut checked = BTreeSet::new();
+    loop {
+        match tokio::time::timeout(settings().budgets.snapshot, host.received.recv())
+            .await
+            .expect("the snapshot ends within its budget")
+            .expect("the lifecycle is running")
+        {
+            ChannelHostMessage::SnapshotChunkCheck(check) => {
+                checked.extend(check.digests.iter().map(|digest| digest.as_str().to_string()));
+            }
+            ChannelHostMessage::SnapshotFailed(failed) => panic!("the snapshot failed: {failed:?}"),
+            ChannelHostMessage::SnapshotDone(_) => break,
+            _ => {}
+        }
+    }
+    let (_, next) = stored_list(&host, second.download_url.as_str());
+    let restored_base: BTreeSet<&str> = chunks
+        .iter()
+        .chain(&first_root)
+        .map(|place| place.digest.as_str())
+        .collect();
+    let new: BTreeSet<String> = next
+        .iter()
+        .map(|place| place.digest.clone())
+        .filter(|digest| !restored_base.contains(digest.as_str()))
+        .collect();
+    assert!(
+        !new.is_empty() && new.len() < next.len(),
+        "{} of {}",
+        new.len(),
+        next.len()
+    );
+    assert_eq!(checked, new);
 }
 
 #[tokio::test(start_paused = true)]
@@ -2089,6 +2185,69 @@ async fn a_format_2_chunk_list_without_an_idx_restores_its_tar_stream_through_re
             "reconnect session-1",
             "pause session-1"
         ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_format_1_manifest_from_the_old_writer_restores_its_multi_chunk_file() {
+    let mut host = host("format-1", 1, Harness::Echo, Boot::Works);
+    let sha256 = |bytes: &[u8]| crate::snapshot::hex(ring::digest::digest(&ring::digest::SHA256, bytes).as_ref());
+    let (head, tail) = (b"format one ".as_slice(), b"keeps restoring".as_slice());
+    let data_pack = [head, tail].concat();
+    let data_digest = sha256(&data_pack);
+    let manifest = serde_json::to_vec(&json!({"entries": [
+        {"kind": "Directory", "path": "root", "mode": 0o755, "uid": 0, "gid": 0, "mtimeSeconds": 1, "mtimeNanos": 0},
+        {"kind": "File", "path": "root/notes", "mode": 0o644, "uid": 0, "gid": 0, "mtimeSeconds": 1, "mtimeNanos": 0,
+         "sizeBytes": data_pack.len(), "chunks": [
+            {"digest": sha256(head), "packDigest": data_digest, "offset": 0, "length": head.len()},
+            {"digest": sha256(tail), "packDigest": data_digest, "offset": head.len(), "length": tail.len()}
+        ]}
+    ]}))
+    .expect("the manifest");
+    let manifest_digest = sha256(&manifest);
+    let root = serde_json::to_vec(&json!({"manifest": [
+        {"digest": manifest_digest, "packDigest": manifest_digest, "offset": 0, "length": manifest.len()}
+    ]}))
+    .expect("the root");
+    let root_url = "https://store.example/session-1/format-1";
+    {
+        let mut objects = host.store.0.lock().expect("store");
+        objects.insert(root_url.to_string(), root);
+        objects.insert(pack_url(&data_digest), data_pack.clone());
+        objects.insert(pack_url(&manifest_digest), manifest.clone());
+        let mut index = host.store.2.lock().expect("index");
+        for (digest, size) in [(&data_digest, data_pack.len()), (&manifest_digest, manifest.len())] {
+            index
+                .packs
+                .insert(digest.clone(), std::num::NonZeroU64::new(size as u64).expect("a size"));
+        }
+    }
+    let download: ChannelSnapshotDownload = serde_json::from_value(json!({
+        "snapshotId": "snapshot-1",
+        "snapshotSeq": 1,
+        "storageKey": "tenant/session-1/1",
+        "downloadUrl": root_url,
+        "downloadExpiresAt": in_seconds(60).to_rfc3339(),
+    }))
+    .expect("download");
+
+    host.turn("turn-1", "session-1", "one", vec![download]);
+    assert_eq!(host.settle(SETTLE).await, ["claim turn-1", "line 1 one", "complete 1"]);
+    assert_eq!(
+        host.log(),
+        [
+            "restore session-1 root,root/notes",
+            "boot session-1 on tumpel0",
+            "reconnect session-1",
+            "pause session-1"
+        ]
+    );
+    let restored = drive(&host).values().next().expect("the restored drive").clone();
+    assert_eq!(
+        restored
+            .get(b"root/notes".as_slice())
+            .map(|(_, content)| content.clone()),
+        Some(data_pack)
     );
 }
 
@@ -2253,13 +2412,10 @@ async fn a_snapshot_asks_for_no_held_chunks_and_uploads_every_chunk_its_base_doe
             let from = usize::try_from(place.offset).expect("an offset");
             bytes.extend_from_slice(&pack[from..from + place.length as usize]);
         }
-        let placed: BTreeSet<String> = decode(&bytes)
-            .expect("the manifest")
-            .values()
-            .flat_map(|stored| stored.chunks.iter())
-            .chain(&root)
-            .map(|place| place.digest.clone())
-            .collect();
+        let Layout::Stream(chunks) = decode_layout(&bytes).expect("the manifest") else {
+            panic!("the manifest is not a chunk list");
+        };
+        let placed: BTreeSet<String> = chunks.iter().chain(&root).map(|place| place.digest.clone()).collect();
         snapshots.push((sent, placed));
     }
     let [(first_sent, first_placed), (second_sent, second_placed)] =
@@ -2316,19 +2472,90 @@ async fn sent_by_snapshot(host: &mut Host, snapshot_id: EntityId) -> Sent {
     }
 }
 
+fn noise(length: usize, seed: u64) -> Vec<u8> {
+    let mut state = seed;
+    (0..length)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state.to_le_bytes()[0]
+        })
+        .collect()
+}
+
+fn file(bytes: Vec<u8>) -> (Entry, Vec<u8>) {
+    let entry = Entry {
+        kind: Kind::File {
+            size: bytes.len() as u64,
+        },
+        mode: 0o644,
+        uid: 0,
+        gid: 0,
+        mtime: 1,
+        mtime_nanos: 0,
+    };
+    (entry, bytes)
+}
+
+fn drive(host: &Host) -> std::sync::MutexGuard<'_, HashMap<PathBuf, Files>> {
+    host.vmm.drives.lock().expect("drives")
+}
+
+fn stage_files(host: &Host, name: &str, files: &Files) -> Vec<Place> {
+    let dir = staging(name);
+    let cache = crate::snapshot::ChunkCache::new(dir.join("chunks"));
+    cache.create().expect("a cache");
+    let digests: Vec<String> = crate::snapshot::cut_stream(&Tree(files.clone()), &cache, &|_| true)
+        .expect("cut")
+        .into_iter()
+        .map(|(digest, _)| digest)
+        .collect();
+    let staged = crate::snapshot::stage_stream(
+        &digests,
+        crate::snapshot::Places::new(),
+        crate::snapshot::Places::new(),
+        &cache,
+        &dir,
+    )
+    .expect("the staged stream");
+    for pack in &staged.packs {
+        host.store
+            .upload_checked_now(&pack_url(&pack.digest), &pack.path, &pack.digest)
+            .map_err(String::from)
+            .expect("the pack uploads");
+    }
+    staged.base.chunks
+}
+
+fn stored_list(host: &Host, root_url: &str) -> (Vec<Place>, Vec<Place>) {
+    let root = decode_root(&host.store.get(root_url).expect("the root")).expect("the root json");
+    let mut bytes = Vec::new();
+    for place in &root {
+        let pack = host.store.get(&pack_url(&place.pack)).expect("a pack");
+        let from = usize::try_from(place.offset).expect("an offset");
+        bytes.extend_from_slice(&pack[from..from + place.length as usize]);
+    }
+    let Layout::Stream(chunks) = decode_layout(&bytes).expect("the manifest") else {
+        panic!("the manifest is not a chunk list");
+    };
+    (root, chunks)
+}
+
 async fn snapshot_after_turn(host: &mut Host, turn_id: &str, prompt: &str) -> Sent {
     host.turn(turn_id, "session-1", prompt, Vec::new());
     host.settle(SETTLE).await;
+    drive(host)
+        .values_mut()
+        .next()
+        .expect("the box's drive")
+        .insert(b"root/0-stable".to_vec(), file(noise(4 * 1024 * 1024, 7)));
     let order = host.snapshot("session-1");
     sent_by_snapshot(host, order.snapshot_id).await
 }
 
 fn stored(host: &Host, sent: &Sent) -> bool {
     sent.written.iter().all(|pack| host.store.holds(&pack_url(pack)))
-}
-
-fn chunk_digest(text: &str) -> String {
-    crate::snapshot::hex(ring::digest::digest(&ring::digest::SHA256, text.as_bytes()).as_ref())
 }
 
 async fn assert_dirty(host: &mut Host) {
@@ -2346,7 +2573,7 @@ async fn assert_dirty(host: &mut Host) {
 #[tokio::test(start_paused = true)]
 async fn a_refused_snapshot_done_leaves_an_empty_base_and_a_dirty_box_and_the_next_snapshot_stores() {
     let mut host = host("snapshot-done-refused", 1, Harness::Echo, Boot::Works);
-    snapshot_after_turn(&mut host, "turn-1", "one").await;
+    let first = snapshot_after_turn(&mut host, "turn-1", "one").await;
     host.accepting.store(false, Ordering::SeqCst);
     let refused = snapshot_after_turn(&mut host, "turn-2", "two").await;
     host.commands
@@ -2359,7 +2586,7 @@ async fn a_refused_snapshot_done_leaves_an_empty_base_and_a_dirty_box_and_the_ne
 
     assert_eq!(next.reused, BTreeSet::new());
     assert!(next.reused.is_disjoint(&refused.written));
-    assert!(next.checked.contains(&chunk_digest("two")), "{:?}", next.checked);
+    assert!(!next.checked.is_disjoint(&first.checked), "{:?}", next.checked);
     assert!(stored(&host, &next), "{:?}", next.written);
 }
 
@@ -2392,7 +2619,7 @@ async fn a_snapshot_not_stored_cancels_the_later_snapshot_on_its_base_and_the_ne
         next.reused,
         first.written
     );
-    assert!(next.checked.contains(&chunk_digest("one")), "{:?}", next.checked);
+    assert!(!next.checked.is_disjoint(&first.checked), "{:?}", next.checked);
     assert!(stored(&host, &next), "{:?}", next.written);
 }
 
@@ -2415,9 +2642,9 @@ async fn a_stored_snapshot_keeps_its_base_and_the_next_snapshot_checks_only_new_
     let first = snapshot_after_turn(&mut host, "turn-1", "one").await;
     let next = snapshot_after_turn(&mut host, "turn-2", "two").await;
 
-    assert!(first.checked.contains(&chunk_digest("one")), "{:?}", first.checked);
-    assert!(!next.checked.contains(&chunk_digest("one")), "{:?}", next.checked);
-    assert!(next.checked.contains(&chunk_digest("two")), "{:?}", next.checked);
+    assert!(first.checked.len() > 1, "{:?}", first.checked);
+    assert!(next.checked.is_disjoint(&first.checked), "{:?}", next.checked);
+    assert!(!next.checked.is_empty());
     assert!(!next.reused.is_empty());
     assert!(next.reused.is_subset(&first.written));
 }
@@ -2512,7 +2739,10 @@ async fn a_snapshot_after_a_restore_on_another_host_uploads_no_chunk() {
     );
     let again = second.snapshot("session-1");
     assert_eq!(second.settle_until("snapshot done").await, ["snapshot done"]);
-    assert_eq!(second.store.uploads(), [again.download_url.to_string()]);
+    let uploads = second.store.uploads();
+    assert_eq!(uploads.len(), 2, "{uploads:?}");
+    assert_eq!(uploads[0], again.download_url.to_string());
+    assert!(uploads[1].starts_with(&format!("{BUCKET}/index/")), "{uploads:?}");
 }
 
 #[tokio::test]
@@ -2915,6 +3145,7 @@ async fn a_snapshot_stops_retrying_a_pack_upload_after_ten_attempts_and_fails_up
 #[tokio::test(start_paused = true)]
 async fn a_snapshot_renews_its_upload_urls_once_when_two_packs_and_the_root_answer_403_and_is_stored() {
     let mut host = host("upload-renewal", 1, Harness::Echo, Boot::Works);
+    host.store.2.lock().expect("index").refuse_index_asks = true;
     host.turn("turn-1", "session-1", "one", Vec::new());
     host.settle(SETTLE).await;
     let server = host.store.serve().await;
@@ -4099,6 +4330,14 @@ fn a_snapshot_larger_than_the_box_disk_names_both_sizes_and_the_persona_setting(
     );
 }
 
+#[test]
+fn a_snapshot_of_small_chunks_reserves_whole_blocks_for_its_cache_files_and_packs() {
+    let cache_files = 1_000 * 4096;
+    let packs = (1_000u64 * 2048).div_ceil(4096) * 4096;
+    let charged = super::staging_bytes(std::iter::repeat_n(2048, 1_000), 16 + 76 * 1_000);
+    assert!(charged >= cache_files + packs, "{charged}");
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_turn_on_a_host_disk_under_its_headroom_fails_box_disk_full_naming_the_host_disk() {
     let mut host = host("disk-full", 3, Harness::Echo, Boot::Works);
@@ -4114,6 +4353,95 @@ async fn a_turn_on_a_host_disk_under_its_headroom_fails_box_disk_full_naming_the
         ),
         "{seen:?}"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_snapshot_stages_only_what_its_base_lacks_and_never_below_the_host_disk_floor() {
+    let mut host = host("snapshot-floor", 1, Harness::Echo, Boot::Works);
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    host.settle_until("complete 1").await;
+    drive(&host)
+        .values_mut()
+        .next()
+        .expect("the box's drive")
+        .insert(b"root/big".to_vec(), file(noise(40 * 1024 * 1024, 3)));
+    let floor = 10_000 + crate::pool::reserve_mib(BOX.disk_mib);
+
+    *host.vmm.free_disk.lock().expect("free disk") = Ok(floor + 50);
+    host.snapshot("session-1");
+    let refused = host.settle(SETTLE).await;
+    assert!(
+        refused[0].starts_with("snapshot failed UpperDirectoryUnreadable: caching and packing the snapshot's ")
+            && refused[0].contains(&format!("the host has {} MiB free, keeps 10000 MiB free", floor + 50)),
+        "{refused:?}"
+    );
+    assert_eq!(pack_uploads(&host.store.uploads()), 0);
+
+    *host.vmm.free_disk.lock().expect("free disk") = Ok(floor + 100);
+    host.snapshot("session-1");
+    assert_eq!(host.settle_until("snapshot done").await, ["snapshot done"]);
+
+    host.turn("turn-2", "session-1", "two", Vec::new());
+    host.settle_until("complete 1").await;
+    *host.vmm.free_disk.lock().expect("free disk") = Ok(floor + 20);
+    host.snapshot("session-1");
+    assert_eq!(host.settle_until("snapshot done").await, ["snapshot done"]);
+
+    *host.vmm.free_disk.lock().expect("free disk") = Ok(floor);
+    host.snapshot("session-1");
+    let unchanged = host.settle(SETTLE).await;
+    assert!(
+        unchanged.len() == 1 && unchanged[0].contains("caching and packing the snapshot's 0 new bytes"),
+        "{unchanged:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_snapshot_cancelled_while_opening_the_upper_holds_its_disk_charge_until_its_worker_stops() {
+    let mut host = host("snapshot-cancel-upper", 2, Harness::Echo, Boot::Works);
+    for (turn, session) in [("turn-1", "session-1"), ("turn-2", "session-2")] {
+        host.turn(turn, session, "one", Vec::new());
+        host.settle_until("complete 1").await;
+    }
+    for (seed, files) in (3..).zip(drive(&host).values_mut()) {
+        files.insert(b"root/big".to_vec(), file(noise(8 * 1024 * 1024, seed)));
+    }
+    let floor = 10_000 + 2 * crate::pool::reserve_mib(BOX.disk_mib);
+    *host.vmm.free_disk.lock().expect("free disk") = Ok(floor + 25);
+    let (entered, mut opened) = unbounded_channel();
+    let (release, released) = std::sync::mpsc::channel();
+    *host.vmm.upper_gate.lock().expect("upper gate") = Some(UpperGate {
+        skip: 1,
+        entered,
+        release: released,
+    });
+
+    let cancelled = host.snapshot("session-1");
+    opened.recv().await.expect("the second read opens the upper");
+    host.cancels.cancel(cancelled.snapshot_id.clone());
+    host.snapshot("session-2");
+    let refused = host.settle_until_starts("snapshot failed").await;
+    assert!(
+        refused.len() == 1 && refused[0].contains(&format!("the host has {} MiB free", floor + 25)),
+        "{refused:?}"
+    );
+
+    release.send(()).expect("the worker waits");
+    let scratch = host.vmm.staging.join("session-1/snapshot-00000001");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while scratch.exists() {
+        if tokio::time::Instant::now() >= deadline {
+            let left: Vec<_> = std::fs::read_dir(&scratch)
+                .expect("the scratch directory lists")
+                .flatten()
+                .map(|entry| entry.file_name())
+                .collect();
+            panic!("{} is still there after 5 s, holding {left:?}", scratch.display());
+        }
+        host.settle(SETTLE).await;
+    }
+    host.snapshot("session-2");
+    assert_eq!(host.settle_until("snapshot done").await, ["snapshot done"]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -4313,7 +4641,7 @@ async fn a_stuck_reassembly_outlasts_the_boot_budget_then_fails_with_its_size() 
     assert!(
         seen.len() == 1
             && seen[0].starts_with(&format!("failed {}", TurnFailureReason::SnapshotUnreadable))
-            && seen[0].contains("took longer than 2 s for")
+            && seen[0].contains("took longer than 1 s for")
             && seen[0].contains("bytes in"),
         "{seen:?}"
     );
@@ -4564,6 +4892,8 @@ fn host_in_slice(name: &str, boot: Boot, slice: &Path) -> Host {
         hands: Arc::default(),
         ended: Arc::new(tokio::sync::watch::Sender::new(BTreeSet::new())),
         free_disk: Arc::new(Mutex::new(Ok(1 << 30))),
+        ext4: Arc::default(),
+        upper_gate: Arc::default(),
         sizes: Arc::default(),
         leftovers: Arc::default(),
     };
@@ -4819,96 +5149,67 @@ async fn until_logged(host: &mut Host, line: &str) -> Vec<String> {
     panic!("{line} was not logged within 5 s; the host sent {seen:?}");
 }
 
-async fn finish_with_index(name: &str, refuse: bool) -> (MemoryStore, Result<u64, String>, Vec<ChannelHostMessage>) {
-    let dir = staging(name);
-    let store = MemoryStore::default();
-    let (out, mut sent) = unbounded_channel();
-    let lifecycle = Lifecycle::new(
-        memory_vmm(dir.clone(), Harness::Echo, Boot::Works),
-        store.clone(),
-        settings(),
-        TapPool::new(4096, BOX),
-        out,
-        dir.join("boxes.json"),
-    );
-    std::fs::write(dir.join("root"), b"the root").expect("the root");
-    std::fs::write(dir.join("root.idx"), b"TPIX the index").expect("the index");
-    let digest = crate::snapshot::hex(ring::digest::digest(&ring::digest::SHA256, b"TPIX the index").as_ref());
-    let index = IndexFile {
-        path: dir.join("root.idx"),
-        digest: digest.clone(),
-        size: 14,
-    };
-    let order = SnapshotOrder {
-        snapshot_id: "snapshot-1".try_into().expect("snapshot id"),
-        session_id: "session-1".try_into().expect("session id"),
-        box_id: "box-session-1".try_into().expect("box id"),
-        snapshot_seq: Sequence(1),
-        upload_url: format!("{BUCKET}/root"),
-        upload_expires_at: in_seconds(60),
-    };
-    let answers = lifecycle.answers();
-    let control_plane = async {
-        let Some(ChannelHostMessage::SnapshotIndexAsk(ask)) = sent.recv().await else {
-            panic!("expected the index ask");
-        };
-        assert_eq!((ask.digest.as_str(), ask.size_bytes), (digest.as_str(), 14));
-        if refuse {
-            answers.deliver(Answer::Refused(
-                Key::index(&ask.snapshot_id),
-                "message.type: Invalid option".to_string(),
-            ));
-        } else {
-            answers.deliver(Answer::IndexUpload(
-                serde_json::from_value(json!({
-                    "type": "SnapshotIndexUpload",
-                    "snapshotId": "snapshot-1",
-                    "url": format!("{BUCKET}/index/{digest}"),
-                    "uploadExpiresAt": in_seconds(60).to_rfc3339(),
-                }))
-                .expect("an index upload"),
-            ));
+async fn snapshot_until_done(host: &mut Host) -> (Option<ChannelSnapshotIndexAsk>, Vec<String>) {
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    host.settle(SETTLE).await;
+    host.store.uploads();
+    host.snapshot("session-1");
+    let mut asked = None;
+    loop {
+        match tokio::time::timeout(settings().budgets.snapshot, host.received.recv())
+            .await
+            .expect("the snapshot ends within its budget")
+            .expect("the lifecycle is running")
+        {
+            ChannelHostMessage::SnapshotIndexAsk(ask) => asked = Some(ask),
+            ChannelHostMessage::SnapshotFailed(failed) => panic!("the snapshot failed: {failed:?}"),
+            ChannelHostMessage::TurnFailed(failed) => panic!("the turn failed: {failed:?}"),
+            ChannelHostMessage::SnapshotDone(_) => return (asked, host.store.uploads()),
+            _ => {}
         }
-    };
-    let root = dir.join("root");
-    let deadline = instant_at(order.upload_expires_at);
-    let (finished, ()) = tokio::join!(
-        lifecycle
-            .runner
-            .finish_snapshot(&order, &root, None, Some(&index), deadline),
-        control_plane
-    );
-    let mut rest = Vec::new();
-    while let Ok(message) = sent.try_recv() {
-        rest.push(message);
     }
-    (store, finished.map_err(|(_, detail)| detail), rest)
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_format_2_snapshot_puts_its_index_after_its_root_before_it_is_done() {
-    let (store, finished, rest) = finish_with_index("index-accepted", false).await;
-    assert_eq!(finished, Ok(8 + 14));
+async fn a_format_2_snapshot_puts_its_checked_index_after_its_root_before_snapshot_done() {
+    let mut host = host("index-accepted", 1, Harness::Echo, Boot::Works);
+    let server = host.store.serve().await;
+
+    let (asked, _) = snapshot_until_done(&mut host).await;
+
+    let ask = asked.expect("the index ask");
+    let index_path = format!("/index/{}", ask.digest.as_str());
+    let seen = server.seen();
+    let put = seen.last().expect("the index PUT");
+    assert_eq!(put.target, index_path, "{seen:?}");
     assert_eq!(
-        store.uploads(),
-        [
-            format!("{BUCKET}/root"),
-            format!(
-                "{BUCKET}/index/{}",
-                crate::snapshot::hex(ring::digest::digest(&ring::digest::SHA256, b"TPIX the index").as_ref())
-            )
-        ]
+        put.checksum,
+        Some(crate::store::checksum(ask.digest.as_str()).expect("a checksum"))
     );
-    assert_eq!(store.get(&format!("{BUCKET}/root")), Ok(b"the root".to_vec()));
-    assert_eq!(rest, [] as [ChannelHostMessage; 0]);
+    let targets: Vec<&str> = seen.iter().map(|put| put.target.as_str()).collect();
+    assert_eq!(targets[targets.len() - 2..], ["/session-1/1", index_path.as_str()]);
+    let index = host.store.get(&format!("{BUCKET}{index_path}")).expect("the index");
+    assert!(index.starts_with(b"TPIX"));
+    assert_eq!(u64::try_from(ask.size_bytes).expect("a size"), index.len() as u64);
+    host.settle(SETTLE).await;
+    assert!(!host.standing().boxes[0].dirty);
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_refused_index_ask_stores_the_snapshot_without_an_index() {
-    let (store, finished, rest) = finish_with_index("index-refused", true).await;
-    assert_eq!(finished, Ok(8));
-    assert_eq!(store.uploads(), [format!("{BUCKET}/root")]);
-    assert_eq!(rest, [] as [ChannelHostMessage; 0]);
+async fn a_refused_index_ask_stores_the_snapshot_without_an_index_and_fails_nothing() {
+    let mut host = host("index-refused", 1, Harness::Echo, Boot::Works);
+    host.store.2.lock().expect("index").refuse_index_asks = true;
+
+    let (asked, uploads) = snapshot_until_done(&mut host).await;
+
+    assert!(asked.is_some());
+    assert!(uploads.iter().all(|url| !url.contains("/index/")), "{uploads:?}");
+    assert_eq!(
+        uploads.last().map(String::as_str),
+        Some("https://store.example/session-1/1")
+    );
+    assert_eq!(host.settle(SETTLE).await, Vec::<String>::new());
+    assert!(!host.standing().boxes[0].dirty);
 }
 
 #[tokio::test(start_paused = true)]

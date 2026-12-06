@@ -4,7 +4,7 @@ use std::io::BufWriter;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use chrono::{DateTime, FixedOffset};
@@ -46,9 +46,9 @@ use crate::images;
 use crate::layers::LayerCache;
 use crate::pool::{mib, restore_charge_mib, Charge, Disk, Held, PoolExhausted, Size, Tally, Tap, TapPool};
 use crate::snapshot::{
-    assemble, cut, decode_layout, decode_root, draft_digests, fetches, fresh, lacking, pack_parts, restore_parts,
-    stage, unpack, write_restore, write_stream, Base, Births, ChunkCache, Cut, Fetch, IndexFile, Kind, Layout,
-    Manifest, PackFile, Place, Places, Span,
+    assemble, cut_stream, decode_layout, decode_root, fetches, fresh, lacking, pack_parts, restore_parts, stage_stream,
+    unpack, write_restore, write_stream, Base, ChunkCache, Fetch, IndexFile, Kind, Layout, PackFile, Place, Places,
+    Span,
 };
 use crate::store::{counted, transfer, GaveUp, Store, TransferError, Unrenewable};
 use crate::telemetry::{self, Phase};
@@ -67,6 +67,7 @@ const DISK_CHECK: Duration = Duration::from_secs(1);
 const RESTORE_BYTES_PER_SECOND: u64 = 32 * 1024 * 1024;
 const RESTORE_ENTRIES_PER_SECOND: u64 = 2_000;
 const OVERLAY_BYTES_PER_INODE: u64 = 16 * 1024;
+const STAGING_BLOCK: u64 = 4096;
 pub(crate) const RESTORE_RECORD_BYTES: u64 = 10 * 1024;
 pub type RestoreRecord = (u64, Instant);
 
@@ -1036,7 +1037,7 @@ fn rebuild_archive(
     cache: &ChunkCache,
     output: &Path,
     cancelled: &AtomicBool,
-) -> Result<(Manifest, u64, Option<Totals>), String> {
+) -> Result<(Vec<Place>, u64, Option<Totals>), String> {
     let out = std::fs::OpenOptions::new()
         .write(true)
         .open(output)
@@ -1044,21 +1045,21 @@ fn rebuild_archive(
     if cancelled.load(Ordering::Relaxed) {
         return Err(crate::snapshot::CANCELLED.to_string());
     }
-    let (manifest, extracted) = match layout {
+    let (chunks, extracted) = match layout {
         Layout::Files(manifest) => {
             write_restore(&manifest, cache, BufWriter::new(&out), cancelled)?;
-            (manifest, None)
+            (manifest.into_values().flat_map(|stored| stored.chunks).collect(), None)
         }
-        Layout::Stream(chunks) => (
-            Manifest::new(),
-            Some(write_stream(&chunks, cache, BufWriter::new(&out), cancelled)?),
-        ),
+        Layout::Stream(chunks) => {
+            let extracted = write_stream(&chunks, cache, BufWriter::new(&out), cancelled)?;
+            (chunks, Some(extracted))
+        }
     };
     let archived = out
         .metadata()
         .map_err(|error| format!("reading the size of {}: {error}", output.display()))?
         .len();
-    Ok((manifest, archived, extracted))
+    Ok((chunks, archived, extracted))
 }
 
 fn console_during_turn(tail: &str) -> String {
@@ -1946,6 +1947,25 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         Ok(self.staging.charge(charge_mib))
     }
 
+    fn charge_snapshot(&self, hashed: &[(String, u64)], wanted: &BTreeSet<String>) -> Result<Charge, String> {
+        let lengths = hashed
+            .iter()
+            .filter(|(digest, _)| wanted.contains(digest))
+            .map(|(digest, length)| (digest, *length))
+            .collect::<BTreeMap<_, _>>();
+        let bytes: u64 = lengths.values().sum();
+        let chunk_list = 16 + 76 * hashed.len() as u64;
+        let charge_mib = staging_bytes(lengths.into_values(), chunk_list).div_ceil(1024 * 1024);
+        let disk = self.vmm.disk(&[]).map_err(|error| {
+            format!(
+                "reading the host's free disk failed: {error}; check the disk under the supervisor's data directory"
+            )
+        })?;
+        disk.stages(self.reserves.mib(), self.staging.mib(), charge_mib)
+            .map_err(|detail| format!("caching and packing the snapshot's {bytes} new bytes: {detail}; the next turn's snapshot tries again"))?;
+        Ok(self.staging.charge(charge_mib))
+    }
+
     fn disk_failure(&self) -> Option<Failure> {
         match self.host_disk_full() {
             Ok(full) => full.map(|full| {
@@ -2037,18 +2057,14 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             remove_file(&target).map_err(unreadable)?;
         }
         match outcome {
-            Ok(Ok((manifest, archived, extracted))) => {
+            Ok(Ok((placed, archived, extracted))) => {
                 remove_dir(&chunks).map_err(unreadable)?;
                 let (_, entries) = extracted
                     .map_or(Ok((bytes, entries)), |parsed| fits(&named, parsed, overlay))
                     .map_err(unreadable)?;
                 Ok(Some((
                     target,
-                    Base {
-                        manifest,
-                        root,
-                        births: Births::new(),
-                    },
+                    Base { chunks: placed, root },
                     archived,
                     entries,
                     charge,
@@ -2491,12 +2507,19 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             .map_err(unreadable)?
             .join(format!("snapshot-{:08}", order.snapshot_seq.0));
         std::fs::create_dir_all(&dir).map_err(|error| unreadable(format!("creating {}: {error}", dir.display())))?;
+        let scratch = Arc::new(Scratch {
+            cache: ChunkCache::new(dir.join(CHUNKS)),
+            dir,
+            charge: OnceLock::new(),
+        });
         let staged = tokio::select! {
             biased;
             () = self.cancels.cancelled(&order.snapshot_id) => Ok(None),
-            staged = self.stage_snapshot(drive, base, order, &dir) => staged.map(Some),
+            staged = self.stage_snapshot(drive, base, order, &scratch) => staged.map(Some),
         };
-        let removed = remove_dir(&dir).map_err(unreadable);
+        let removed = Arc::into_inner(scratch)
+            .map_or(Ok(()), Scratch::remove)
+            .map_err(unreadable);
         let stored = staged?;
         removed?;
         Ok(stored)
@@ -2505,19 +2528,19 @@ impl<V: Vmm, S: Store> Runner<V, S> {
     async fn cut_files(
         &self,
         drive: PathBuf,
-        base: Arc<Base>,
-        cache: Arc<ChunkCache>,
+        scratch: Arc<Scratch>,
+        keep: BTreeSet<String>,
         order: &SnapshotOrder,
-    ) -> Result<Cut, (ChannelSnapshotFailureReason, String)> {
+    ) -> Result<Vec<(String, u64)>, (ChannelSnapshotFailureReason, String)> {
         let vmm = Arc::clone(&self.vmm);
         let shown = drive.display().to_string();
-        let cutting = tokio::task::spawn_blocking(move || -> Result<Cut, String> {
+        let cutting = tokio::task::spawn_blocking(move || -> Result<Vec<(String, u64)>, String> {
             let upper = vmm.open_upper(&drive)?;
-            cache.create()?;
-            cut(&upper, &base, &cache)
+            scratch.cache.create()?;
+            cut_stream(&upper, &scratch.cache, &|digest| keep.contains(digest))
         });
         match timeout_at(instant_at(order.upload_expires_at), cutting).await {
-            Ok(Ok(Ok(cut))) => Ok(cut),
+            Ok(Ok(Ok(digests))) => Ok(digests),
             Ok(Ok(Err(error))) => Err((
                 ChannelSnapshotFailureReason::UpperDirectoryUnreadable,
                 format!("reading the upper directory of the box's drive {shown} failed: {error}; the next turn's snapshot tries again"),
@@ -2537,29 +2560,54 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         }
     }
 
+    async fn cache_wanted(
+        &self,
+        drive: PathBuf,
+        scratch: &Arc<Scratch>,
+        wanted: BTreeSet<String>,
+        order: &SnapshotOrder,
+        hashed: &[(String, u64)],
+    ) -> Result<(), (ChannelSnapshotFailureReason, String)> {
+        let charge = self.charge_snapshot(hashed, &wanted).map_err(unreadable)?;
+        scratch
+            .charge
+            .set(charge)
+            .map_err(|_| unreadable("the snapshot's staging was charged twice".to_string()))?;
+        if wanted.is_empty() || self.cut_files(drive, Arc::clone(scratch), wanted, order).await? == hashed {
+            return Ok(());
+        }
+        Err(unreadable(
+            "the box's upper directory changed between hashing and caching its stream while the box was paused; the next turn's snapshot tries again".to_string(),
+        ))
+    }
+
     async fn stage_snapshot(
         &self,
         drive: PathBuf,
         base: &Arc<Base>,
         order: &SnapshotOrder,
-        dir: &Path,
+        scratch: &Arc<Scratch>,
     ) -> Result<(i64, i32, Base), (ChannelSnapshotFailureReason, String)> {
         let deadline = instant_at(order.upload_expires_at);
         if deadline <= Instant::now() {
             return Err(upload_expired(order, "the request reached the box too late"));
         }
         let known = base.places();
-        let cache = Arc::new(ChunkCache::new(dir.join(CHUNKS)));
-        let cut = self
-            .cut_files(drive, Arc::clone(base), Arc::clone(&cache), order)
+        let hashed = self
+            .cut_files(drive.clone(), Arc::clone(scratch), BTreeSet::new(), order)
             .await?;
-        let new = fresh(draft_digests(&cut.draft), &known);
+        let digests: Vec<String> = hashed.iter().map(|(digest, _)| digest.clone()).collect();
+        let new = fresh(&digests, &known);
         let held = self
             .held(&order.snapshot_id, &new, deadline)
             .await
             .map_err(|detail| upload_expired(order, &detail))?;
-        let staging = dir.to_path_buf();
-        let packing = tokio::task::spawn_blocking(move || stage(cut, known, held, &new, &cache, &staging));
+        let wanted: BTreeSet<String> = new.into_iter().filter(|digest| !held.contains_key(digest)).collect();
+        self.cache_wanted(drive, scratch, wanted, order, &hashed).await?;
+        let packing = {
+            let scratch = Arc::clone(scratch);
+            tokio::task::spawn_blocking(move || stage_stream(&digests, known, held, &scratch.cache, &scratch.dir))
+        };
         let staged = match timeout_at(deadline, packing).await {
             Ok(Ok(Ok(staged))) => staged,
             Ok(Ok(Err(error))) => return Err(unreadable(format!("packing the snapshot's chunks failed: {error}"))),
@@ -2609,7 +2657,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         }
         let root_part = parts.first();
         let finished = self
-            .finish_snapshot(order, &staged.root, root_part, None, deadline)
+            .finish_snapshot(order, &staged.root, root_part, Some(&staged.index), deadline)
             .await?;
         let uploaded = uploads.iter().map(|(_, _, pack)| pack.size).sum::<u64>() + finished;
         let uploaded = i64::try_from(uploaded).map_err(|_| {
@@ -2727,6 +2775,34 @@ fn pack_urls(answer: ChannelRestoreDownloads) -> BTreeMap<String, String> {
 
 fn url_of(urls: &BTreeMap<String, String>, pack: &str) -> Result<String, String> {
     urls.get(pack).cloned().ok_or_else(|| format!("pack {pack} has no URL"))
+}
+
+struct Scratch {
+    dir: PathBuf,
+    cache: ChunkCache,
+    charge: OnceLock<Charge>,
+}
+
+impl Scratch {
+    fn remove(mut self) -> Result<(), String> {
+        remove_dir(&std::mem::take(&mut self.dir))
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        if !self.dir.as_os_str().is_empty() {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+}
+
+fn staging_bytes(wanted: impl IntoIterator<Item = u64>, chunk_list: u64) -> u64 {
+    let chunks: u64 = wanted
+        .into_iter()
+        .map(|length| 2 * (length.div_ceil(STAGING_BLOCK) + 1) * STAGING_BLOCK)
+        .sum();
+    chunks + 4 * (chunk_list.div_ceil(STAGING_BLOCK) + 1) * STAGING_BLOCK
 }
 
 fn unreadable(detail: String) -> (ChannelSnapshotFailureReason, String) {
