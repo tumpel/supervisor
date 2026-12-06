@@ -292,6 +292,7 @@ pub enum Ask {
     SnapshotPacks,
     RestoreChunks,
     TurnClaim,
+    SnapshotIndexAsk,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -319,6 +320,15 @@ impl Key {
     }
 
     #[must_use]
+    pub fn index(snapshot_id: &EntityId) -> Self {
+        Self {
+            ask: Ask::SnapshotIndexAsk,
+            id: snapshot_id.clone(),
+            part: NonZeroU32::MIN,
+        }
+    }
+
+    #[must_use]
     pub fn claim(turn_id: &EntityId) -> Self {
         Self {
             ask: Ask::TurnClaim,
@@ -337,6 +347,7 @@ impl fmt::Display for Key {
             Ask::SnapshotPacks => write!(out, "SnapshotPacks part {part} of snapshot {id}"),
             Ask::RestoreChunks => write!(out, "RestoreChunks part {part} of turn {id}"),
             Ask::TurnClaim => write!(out, "the TurnClaim of turn {id}"),
+            Ask::SnapshotIndexAsk => write!(out, "the SnapshotIndexAsk of snapshot {id}"),
         }
     }
 }
@@ -811,9 +822,13 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
             }
             Some("RestoreChunks") => (Key::restore(&message), None),
             Some("SnapshotChunkCheck") => (Key::check(&message), None),
+            Some("SnapshotIndexAsk") => (snapshot_id(&message).as_ref().map(Key::index), None),
             _ => (None, None),
         };
-        if let Some(key) = key.as_ref().filter(|key| key.ask != Ask::SnapshotChunkCheck) {
+        if let Some(key) = key
+            .as_ref()
+            .filter(|key| matches!(key.ask, Ask::RestoreChunks | Ask::TurnClaim))
+        {
             let failed = ChannelTurnFailed {
                 credential_file: None,
                 detail: refused

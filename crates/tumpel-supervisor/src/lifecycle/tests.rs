@@ -14,23 +14,26 @@ use tumpel_api::types::{
     BoxRetention, ChannelBoxTeardownFailureReason, ChannelChunkPlacement, ChannelHostMessage, ChannelPackUrl,
     ChannelProtocol, ChannelRestoreDownloads, ChannelRestoreDownloadsType, ChannelSnapshotChunkCheck,
     ChannelSnapshotChunkCheckHeld, ChannelSnapshotChunkCheckHeldType, ChannelSnapshotDownload,
-    ChannelSnapshotFailureReason, ChannelSnapshotPackUploads, ChannelSnapshotPackUploadsType, ChannelSnapshotPacks,
-    ChannelTurnClaimed, ChannelTurnClaimedType, ChannelTurnWithdrawn, ChannelTurnWithdrawnType, EntityId,
-    GuestHarnessProtocol, GuestHello, GuestInput, GuestMessage, Sequence, SupervisorHandover, SupervisorHandoverBox,
-    SupervisorHandoverBoxState, SupervisorHandoverCommand, SupervisorHandoverMachine, SupervisorHandoverSnapshot,
-    SupervisorHandoverSnapshotKind, SupervisorHandoverTeardown, SupervisorHandoverTeardownKind, TurnFailureReason,
+    ChannelSnapshotFailureReason, ChannelSnapshotIndexAsk, ChannelSnapshotPackUploads, ChannelSnapshotPackUploadsType,
+    ChannelSnapshotPacks, ChannelTurnClaimed, ChannelTurnClaimedType, ChannelTurnWithdrawn, ChannelTurnWithdrawnType,
+    EntityId, GuestHarnessProtocol, GuestHello, GuestInput, GuestMessage, Sequence, SupervisorHandover,
+    SupervisorHandoverBox, SupervisorHandoverBoxState, SupervisorHandoverCommand, SupervisorHandoverMachine,
+    SupervisorHandoverSnapshot, SupervisorHandoverSnapshotKind, SupervisorHandoverTeardown,
+    SupervisorHandoverTeardownKind, TurnFailureReason,
 };
 use tumpel_channel::{Ask, Key};
 
 use super::{
-    oom_sentence, restore_budget, BoxTurn, Budgets, Command, Guest, Input, Lifecycle, Machine, ScannedBoxes, Settings,
-    SliceSample, SnapshotOrder, Stopped, Taken, TeardownOrder, Vmm,
+    instant_at, oom_sentence, restore_budget, BoxTurn, Budgets, Command, Guest, Input, Lifecycle, Machine,
+    ScannedBoxes, Settings, SliceSample, SnapshotOrder, Stopped, Taken, TeardownOrder, Vmm,
 };
 use crate::boot::BootOrder;
 use crate::exchange::{Answer, Answers, Cancels};
 use crate::images::ImageOrder;
 use crate::pool::{Disk, Held, Size, Tally, Tap, TapPool};
-use crate::snapshot::{decode_layout, decode_root, Entry, Ext4Upper, Kind, Layout, Place, Scan, Stored, Upper};
+use crate::snapshot::{
+    decode_layout, decode_root, Entry, Ext4Upper, IndexFile, Kind, Layout, Place, Scan, Stored, Upper,
+};
 use crate::store::{HttpStore, Store, TransferError};
 use crate::test_http::{backed_off, Fault, ObjectServer, Seen, BUCKET};
 
@@ -890,6 +893,18 @@ fn check_answer(index: &Index, check: &ChannelSnapshotChunkCheck) -> Answer {
     })
 }
 
+fn index_answer(store: &MemoryStore, ask: &ChannelSnapshotIndexAsk) -> Answer {
+    Answer::IndexUpload(
+        serde_json::from_value(json!({
+            "type": "SnapshotIndexUpload",
+            "snapshotId": *ask.snapshot_id,
+            "url": store.signed(format!("{BUCKET}/index/{}", ask.digest.as_str())),
+            "uploadExpiresAt": in_seconds(60).to_rfc3339(),
+        }))
+        .expect("an index upload"),
+    )
+}
+
 fn control_plane(
     store: MemoryStore,
     answers: Answers,
@@ -905,6 +920,10 @@ fn control_plane(
                 ChannelHostMessage::SnapshotChunkCheck(check) => {
                     answers.deliver(check_answer(&index, &check));
                     forward(&sender, ChannelHostMessage::SnapshotChunkCheck(check));
+                }
+                ChannelHostMessage::SnapshotIndexAsk(ask) => {
+                    answers.deliver(index_answer(&store, &ask));
+                    forward(&sender, ChannelHostMessage::SnapshotIndexAsk(ask));
                 }
                 ChannelHostMessage::SnapshotPacks(packs) => {
                     for pack in &packs.packs {
@@ -1741,7 +1760,7 @@ async fn a_torn_down_box_restores_its_next_turn_from_the_latest_snapshot() {
     assert_eq!(host.log(), ["stop session-1"]);
     let uploads = host.store.uploads();
     assert_eq!(pack_uploads(&uploads), 2, "{uploads:?}");
-    assert_eq!(uploads.last().map(String::as_str), Some(second.download_url.as_str()));
+    assert_eq!(uploads[uploads.len() - 2], second.download_url.as_str());
 
     host.turn("turn-3", "session-1", "three", vec![second]);
     assert_eq!(
@@ -2480,7 +2499,10 @@ async fn a_snapshot_after_a_restore_on_another_host_uploads_no_chunk() {
     );
     let again = second.snapshot("session-1");
     assert_eq!(second.settle_until("snapshot done").await, ["snapshot done"]);
-    assert_eq!(second.store.uploads(), [again.download_url.to_string()]);
+    let uploads = second.store.uploads();
+    assert_eq!(uploads.len(), 2, "{uploads:?}");
+    assert_eq!(uploads[0], again.download_url.to_string());
+    assert!(uploads[1].starts_with(&format!("{BUCKET}/index/")), "{uploads:?}");
 }
 
 #[tokio::test]
@@ -4612,4 +4634,94 @@ async fn a_bind_failure_before_the_box_exits_keeps_its_detail() {
         failed,
         "failed BoxBootFailed: booting box box-session-1 failed: listening on box0/ready.sock: Address already in use (os error 98). Console: [ boot console ]"
     );
+}
+
+async fn finish_with_index(name: &str, refuse: bool) -> (MemoryStore, Result<u64, String>, Vec<ChannelHostMessage>) {
+    let dir = staging(name);
+    let store = MemoryStore::default();
+    let (out, mut sent) = unbounded_channel();
+    let lifecycle = Lifecycle::new(
+        memory_vmm(dir.clone(), Harness::Echo, Boot::Works),
+        store.clone(),
+        settings(),
+        TapPool::new(4096, BOX),
+        out,
+        dir.join("boxes.json"),
+    );
+    std::fs::write(dir.join("root"), b"the root").expect("the root");
+    std::fs::write(dir.join("root.idx"), b"TPIX the index").expect("the index");
+    let digest = crate::snapshot::hex(ring::digest::digest(&ring::digest::SHA256, b"TPIX the index").as_ref());
+    let index = IndexFile {
+        path: dir.join("root.idx"),
+        digest: digest.clone(),
+        size: 14,
+    };
+    let order = SnapshotOrder {
+        snapshot_id: "snapshot-1".try_into().expect("snapshot id"),
+        session_id: "session-1".try_into().expect("session id"),
+        box_id: "box-session-1".try_into().expect("box id"),
+        snapshot_seq: Sequence(1),
+        upload_url: format!("{BUCKET}/root"),
+        upload_expires_at: in_seconds(60),
+    };
+    let answers = lifecycle.answers();
+    let control_plane = async {
+        let Some(ChannelHostMessage::SnapshotIndexAsk(ask)) = sent.recv().await else {
+            panic!("expected the index ask");
+        };
+        assert_eq!((ask.digest.as_str(), ask.size_bytes), (digest.as_str(), 14));
+        if refuse {
+            answers.deliver(Answer::Refused(
+                Key::index(&ask.snapshot_id),
+                "message.type: Invalid option".to_string(),
+            ));
+        } else {
+            answers.deliver(Answer::IndexUpload(
+                serde_json::from_value(json!({
+                    "type": "SnapshotIndexUpload",
+                    "snapshotId": "snapshot-1",
+                    "url": format!("{BUCKET}/index/{digest}"),
+                    "uploadExpiresAt": in_seconds(60).to_rfc3339(),
+                }))
+                .expect("an index upload"),
+            ));
+        }
+    };
+    let root = dir.join("root");
+    let deadline = instant_at(order.upload_expires_at);
+    let (finished, ()) = tokio::join!(
+        lifecycle.runner.finish_snapshot(&order, &root, Some(&index), deadline),
+        control_plane
+    );
+    let mut rest = Vec::new();
+    while let Ok(message) = sent.try_recv() {
+        rest.push(message);
+    }
+    (store, finished.map_err(|(_, detail)| detail), rest)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_format_2_snapshot_puts_its_index_after_its_root_before_it_is_done() {
+    let (store, finished, rest) = finish_with_index("index-accepted", false).await;
+    assert_eq!(finished, Ok(8 + 14));
+    assert_eq!(
+        store.uploads(),
+        [
+            format!("{BUCKET}/root"),
+            format!(
+                "{BUCKET}/index/{}",
+                crate::snapshot::hex(ring::digest::digest(&ring::digest::SHA256, b"TPIX the index").as_ref())
+            )
+        ]
+    );
+    assert_eq!(store.get(&format!("{BUCKET}/root")), Ok(b"the root".to_vec()));
+    assert_eq!(rest, [] as [ChannelHostMessage; 0]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_index_ask_stores_the_snapshot_without_an_index() {
+    let (store, finished, rest) = finish_with_index("index-refused", true).await;
+    assert_eq!(finished, Ok(8));
+    assert_eq!(store.uploads(), [format!("{BUCKET}/root")]);
+    assert_eq!(rest, [] as [ChannelHostMessage; 0]);
 }
