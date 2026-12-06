@@ -24,16 +24,14 @@ use tumpel_api::types::{
 use tumpel_channel::{Ask, Key};
 
 use super::{
-    instant_at, oom_sentence, restore_budget, BoxTurn, Budgets, Command, Guest, Input, Lifecycle, Machine,
-    ScannedBoxes, Settings, SliceSample, SnapshotOrder, Stopped, Taken, TeardownOrder, Vmm,
+    oom_sentence, restore_budget, BoxTurn, Budgets, Command, Guest, Input, Lifecycle, Machine, ScannedBoxes, Settings,
+    SliceSample, SnapshotOrder, Stopped, Taken, TeardownOrder, Vmm,
 };
 use crate::boot::BootOrder;
 use crate::exchange::{Answer, Answers, Cancels};
 use crate::images::ImageOrder;
 use crate::pool::{Disk, Held, Size, Tally, Tap, TapPool};
-use crate::snapshot::{
-    decode_layout, decode_root, Entry, Ext4Upper, IndexFile, Kind, Layout, Place, Scan, Stored, Upper,
-};
+use crate::snapshot::{decode_layout, decode_root, Entry, Ext4Upper, Kind, Layout, Place, Scan, Stored, Upper};
 use crate::store::{HttpStore, Store, TransferError};
 use crate::test_http::{backed_off, Fault, ObjectServer, Seen, BUCKET};
 
@@ -582,6 +580,7 @@ impl Vmm for MemoryVmm {
 struct Index {
     chunks: HashMap<String, ChannelChunkPlacement>,
     refuse_checks: bool,
+    refuse_index_asks: bool,
     packs: HashMap<String, std::num::NonZeroU64>,
     restore_asks: u32,
 }
@@ -893,7 +892,10 @@ fn check_answer(index: &Index, check: &ChannelSnapshotChunkCheck) -> Answer {
     })
 }
 
-fn index_answer(store: &MemoryStore, ask: &ChannelSnapshotIndexAsk) -> Answer {
+fn index_answer(store: &MemoryStore, index: &Index, ask: &ChannelSnapshotIndexAsk) -> Answer {
+    if index.refuse_index_asks {
+        return Answer::Refused(Key::index(&ask.snapshot_id), "message.type: Invalid option".to_string());
+    }
     Answer::IndexUpload(
         serde_json::from_value(json!({
             "type": "SnapshotIndexUpload",
@@ -922,7 +924,7 @@ fn control_plane(
                     forward(&sender, ChannelHostMessage::SnapshotChunkCheck(check));
                 }
                 ChannelHostMessage::SnapshotIndexAsk(ask) => {
-                    answers.deliver(index_answer(&store, &ask));
+                    answers.deliver(index_answer(&store, &index, &ask));
                     forward(&sender, ChannelHostMessage::SnapshotIndexAsk(ask));
                 }
                 ChannelHostMessage::SnapshotPacks(packs) => {
@@ -4636,92 +4638,61 @@ async fn a_bind_failure_before_the_box_exits_keeps_its_detail() {
     );
 }
 
-async fn finish_with_index(name: &str, refuse: bool) -> (MemoryStore, Result<u64, String>, Vec<ChannelHostMessage>) {
-    let dir = staging(name);
-    let store = MemoryStore::default();
-    let (out, mut sent) = unbounded_channel();
-    let lifecycle = Lifecycle::new(
-        memory_vmm(dir.clone(), Harness::Echo, Boot::Works),
-        store.clone(),
-        settings(),
-        TapPool::new(4096, BOX),
-        out,
-        dir.join("boxes.json"),
-    );
-    std::fs::write(dir.join("root"), b"the root").expect("the root");
-    std::fs::write(dir.join("root.idx"), b"TPIX the index").expect("the index");
-    let digest = crate::snapshot::hex(ring::digest::digest(&ring::digest::SHA256, b"TPIX the index").as_ref());
-    let index = IndexFile {
-        path: dir.join("root.idx"),
-        digest: digest.clone(),
-        size: 14,
-    };
-    let order = SnapshotOrder {
-        snapshot_id: "snapshot-1".try_into().expect("snapshot id"),
-        session_id: "session-1".try_into().expect("session id"),
-        box_id: "box-session-1".try_into().expect("box id"),
-        snapshot_seq: Sequence(1),
-        upload_url: format!("{BUCKET}/root"),
-        upload_expires_at: in_seconds(60),
-    };
-    let answers = lifecycle.answers();
-    let control_plane = async {
-        let Some(ChannelHostMessage::SnapshotIndexAsk(ask)) = sent.recv().await else {
-            panic!("expected the index ask");
-        };
-        assert_eq!((ask.digest.as_str(), ask.size_bytes), (digest.as_str(), 14));
-        if refuse {
-            answers.deliver(Answer::Refused(
-                Key::index(&ask.snapshot_id),
-                "message.type: Invalid option".to_string(),
-            ));
-        } else {
-            answers.deliver(Answer::IndexUpload(
-                serde_json::from_value(json!({
-                    "type": "SnapshotIndexUpload",
-                    "snapshotId": "snapshot-1",
-                    "url": format!("{BUCKET}/index/{digest}"),
-                    "uploadExpiresAt": in_seconds(60).to_rfc3339(),
-                }))
-                .expect("an index upload"),
-            ));
+async fn snapshot_until_done(host: &mut Host) -> (Option<ChannelSnapshotIndexAsk>, Vec<String>) {
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    host.settle(SETTLE).await;
+    host.store.uploads();
+    host.snapshot("session-1");
+    let mut asked = None;
+    loop {
+        match tokio::time::timeout(settings().budgets.snapshot, host.received.recv())
+            .await
+            .expect("the snapshot ends within its budget")
+            .expect("the lifecycle is running")
+        {
+            ChannelHostMessage::SnapshotIndexAsk(ask) => asked = Some(ask),
+            ChannelHostMessage::SnapshotFailed(failed) => panic!("the snapshot failed: {failed:?}"),
+            ChannelHostMessage::TurnFailed(failed) => panic!("the turn failed: {failed:?}"),
+            ChannelHostMessage::SnapshotDone(_) => return (asked, host.store.uploads()),
+            _ => {}
         }
-    };
-    let root = dir.join("root");
-    let deadline = instant_at(order.upload_expires_at);
-    let (finished, ()) = tokio::join!(
-        lifecycle.runner.finish_snapshot(&order, &root, Some(&index), deadline),
-        control_plane
-    );
-    let mut rest = Vec::new();
-    while let Ok(message) = sent.try_recv() {
-        rest.push(message);
     }
-    (store, finished.map_err(|(_, detail)| detail), rest)
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_format_2_snapshot_puts_its_index_after_its_root_before_it_is_done() {
-    let (store, finished, rest) = finish_with_index("index-accepted", false).await;
-    assert_eq!(finished, Ok(8 + 14));
+async fn a_format_2_snapshot_puts_its_checked_index_after_its_root_before_snapshot_done() {
+    let mut host = host("index-accepted", 1, Harness::Echo, Boot::Works);
+
+    let (asked, uploads) = snapshot_until_done(&mut host).await;
+
+    let ask = asked.expect("the index ask");
+    let index_url = format!("{BUCKET}/index/{}", ask.digest.as_str());
+    assert_eq!(uploads.last(), Some(&index_url), "{uploads:?}");
+    assert_eq!(uploads[uploads.len() - 2], "https://store.example/session-1/1");
+    let index = host.store.get(&index_url).expect("the index");
+    assert!(index.starts_with(b"TPIX"));
     assert_eq!(
-        store.uploads(),
-        [
-            format!("{BUCKET}/root"),
-            format!(
-                "{BUCKET}/index/{}",
-                crate::snapshot::hex(ring::digest::digest(&ring::digest::SHA256, b"TPIX the index").as_ref())
-            )
-        ]
+        crate::snapshot::hex(ring::digest::digest(&ring::digest::SHA256, &index).as_ref()),
+        ask.digest.as_str()
     );
-    assert_eq!(store.get(&format!("{BUCKET}/root")), Ok(b"the root".to_vec()));
-    assert_eq!(rest, [] as [ChannelHostMessage; 0]);
+    assert_eq!(u64::try_from(ask.size_bytes).expect("a size"), index.len() as u64);
+    host.settle(SETTLE).await;
+    assert!(!host.standing().boxes[0].dirty);
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_refused_index_ask_stores_the_snapshot_without_an_index() {
-    let (store, finished, rest) = finish_with_index("index-refused", true).await;
-    assert_eq!(finished, Ok(8));
-    assert_eq!(store.uploads(), [format!("{BUCKET}/root")]);
-    assert_eq!(rest, [] as [ChannelHostMessage; 0]);
+async fn a_refused_index_ask_stores_the_snapshot_without_an_index_and_fails_nothing() {
+    let mut host = host("index-refused", 1, Harness::Echo, Boot::Works);
+    host.store.2.lock().expect("index").refuse_index_asks = true;
+
+    let (asked, uploads) = snapshot_until_done(&mut host).await;
+
+    assert!(asked.is_some());
+    assert!(uploads.iter().all(|url| !url.contains("/index/")), "{uploads:?}");
+    assert_eq!(
+        uploads.last().map(String::as_str),
+        Some("https://store.example/session-1/1")
+    );
+    assert_eq!(host.settle(SETTLE).await, Vec::<String>::new());
+    assert!(!host.standing().boxes[0].dirty);
 }
