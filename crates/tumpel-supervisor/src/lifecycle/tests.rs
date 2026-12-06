@@ -736,6 +736,7 @@ const EXTRACT_STEP: Duration = Duration::from_millis(250);
 const LATE_RECORD: Duration = Duration::from_millis(300);
 const SLOW_CUT: Duration = Duration::from_millis(300);
 const LATE_CLAIM: Duration = Duration::from_millis(150);
+const SLOW_RENEWAL: Duration = Duration::from_millis(100);
 const STALLED_CLAIM: Duration = Duration::from_secs(600);
 const WITHHOLD_RESTORE_ANSWER: &str = "refused-restore-chunks";
 
@@ -982,7 +983,12 @@ fn control_plane(
                     forward(&sender, ChannelHostMessage::SnapshotPacks(packs));
                 }
                 ChannelHostMessage::SnapshotUploadsRenew(renew) => {
-                    answers.deliver(renewal_answer(&store, &mut index, renew));
+                    let answer = renewal_answer(&store, &mut index, renew);
+                    let answers = answers.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(SLOW_RENEWAL).await;
+                        answers.deliver(answer);
+                    });
                 }
                 ChannelHostMessage::RestoreChunks(chunks) if chunks.turn_id.as_str() != WITHHOLD_RESTORE_ANSWER => {
                     index.restore_asks += 1;
@@ -2868,20 +2874,34 @@ async fn a_snapshot_stops_retrying_a_pack_upload_after_ten_attempts_and_fails_up
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_snapshot_renews_its_upload_urls_once_when_a_pack_and_the_root_answer_403_and_is_stored() {
+async fn a_snapshot_renews_its_upload_urls_once_when_two_packs_and_the_root_answer_403_and_is_stored() {
     let mut host = host("upload-renewal", 1, Harness::Echo, Boot::Works);
     host.turn("turn-1", "session-1", "one", Vec::new());
     host.settle(SETTLE).await;
     let server = host.store.serve().await;
-    server.fail([Fault::Status(403), Fault::Pass, Fault::Pass, Fault::Status(403)]);
+    server.fail([
+        Fault::Status(403),
+        Fault::Status(403),
+        Fault::Pass,
+        Fault::Pass,
+        Fault::Status(403),
+    ]);
     let snapshot = host.snapshot("session-1");
     assert_eq!(host.settle_until("snapshot done").await, ["snapshot done"]);
     assert!(host.store.holds(snapshot.download_url.as_ref()));
     assert_eq!(host.store.2.lock().expect("index").renew_asks, 1);
-    let puts: Vec<String> = server.seen().into_iter().map(|put| put.target).collect();
-    let renewed: Vec<&String> = puts.iter().filter(|target| target.ends_with("?renew=1")).collect();
+    let seen = server.seen();
+    let puts: Vec<&str> = seen.iter().map(|put| put.target.as_str()).collect();
     assert!(
-        puts.len() == 5 && renewed.len() == 2 && renewed[1].starts_with("/session-1/"),
+        puts.len() == 6
+            && puts[..2]
+                .iter()
+                .all(|put| put.starts_with("/packs/") && !put.contains('?'))
+            && seen[1].at == seen[0].at
+            && seen[2].at - seen[0].at >= SLOW_RENEWAL
+            && [puts[2], puts[3], puts[5]].iter().all(|put| put.ends_with("?renew=1"))
+            && puts[4] == "/session-1/1"
+            && puts[5].starts_with("/session-1/"),
         "{puts:?}"
     );
 }

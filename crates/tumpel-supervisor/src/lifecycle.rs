@@ -1658,11 +1658,12 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         packs: &[PackFile],
         reused: &[String],
         deadline: Instant,
-    ) -> Result<Vec<(Arc<UploadPart>, BTreeMap<String, String>)>, String> {
+    ) -> Result<(Vec<UploadPart>, BTreeMap<String, (String, usize)>), String> {
         let sizes: BTreeMap<&str, u64> = packs.iter().map(|pack| (pack.digest.as_str(), pack.size)).collect();
         let placed: Vec<&Place> = packs.iter().flat_map(|pack| pack.chunks.iter()).collect();
         let parts = pack_parts(&placed, reused, DIGESTS_PER_PART);
-        let mut urls = Vec::new();
+        let mut renewals = Vec::new();
+        let mut urls = BTreeMap::new();
         for (index, (part, reused)) in parts.into_iter().enumerate() {
             let key = Key {
                 ask: Ask::SnapshotPacks,
@@ -1710,25 +1711,28 @@ impl<V: Vmm, S: Store> Runner<V, S> {
                 snapshot_id: snapshot_id.clone(),
                 type_: ChannelSnapshotUploadsRenewType::SnapshotUploadsRenew,
             };
-            let part = Arc::new(UploadPart {
+            urls.extend(
+                upload_urls(answer)
+                    .into_iter()
+                    .map(|(digest, url)| (digest, (url, index))),
+            );
+            renewals.push(UploadPart {
                 key,
                 renew,
                 fresh: OnceCell::new(),
             });
-            urls.push((part, upload_urls(answer)));
         }
-        Ok(urls)
+        Ok((renewals, urls))
     }
 
-    async fn renewed_upload<'a>(
-        &self,
-        part: &'a UploadPart,
-        deadline: Instant,
-    ) -> Result<&'a ChannelSnapshotPackUploads, String> {
+    async fn renewed_upload<'a>(&self, part: &'a UploadPart, deadline: Instant) -> Result<&'a Renewed, String> {
         part.fresh
             .get_or_init(|| async {
                 match self.ask(part.key.clone(), part.renew.clone(), deadline).await? {
-                    Answer::PackUploads(answer) => Ok(answer),
+                    Answer::PackUploads(answer) => Ok(Renewed {
+                        root: answer.root_upload_url.clone().map(String::from),
+                        packs: upload_urls(answer),
+                    }),
                     Answer::Refused(_, detail) => {
                         Err(format!("the control plane refused to renew {}: {detail}", part.key))
                     }
@@ -2563,17 +2567,14 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             Ok(Err(error)) => return Err(unreadable(format!("packing the snapshot's chunks stopped: {error}"))),
             Err(_) => return Err(upload_expired(order, "its chunks were still being packed")),
         };
-        let urls = self
+        let (parts, urls) = self
             .pack_uploads(&order.snapshot_id, &staged.packs, &staged.reused, deadline)
             .await
             .map_err(|detail| upload_expired(order, &detail))?;
         let uploads: Vec<(&String, &UploadPart, &PackFile)> = staged
             .packs
             .iter()
-            .filter_map(|pack| {
-                urls.iter()
-                    .find_map(|(part, urls)| urls.get(&pack.digest).map(|url| (url, &**part, pack)))
-            })
+            .filter_map(|pack| urls.get(&pack.digest).map(|(url, part)| (url, &parts[*part], pack)))
             .collect();
         let store = &*self.store;
         let sent = timeout_at(
@@ -2584,7 +2585,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
                     let renewal = move |gave: GaveUp| async move {
                         let fresh = self.renewed_upload(part, deadline).await;
                         fresh
-                            .and_then(|answer| url_of(&upload_urls(answer.clone()), &pack.digest))
+                            .and_then(|renewed| url_of(&renewed.packs, &pack.digest))
                             .map_err(|detail| renewal_failed(&gave, &detail))
                     };
                     let upload = transfer(
@@ -2607,7 +2608,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
                 ))
             }
         }
-        let root_part = urls.first().map(|(part, _)| &**part);
+        let root_part = parts.first();
         let finished = self
             .finish_snapshot(order, &staged.root, root_part, None, deadline)
             .await?;
@@ -2632,19 +2633,19 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         let root_bytes = std::fs::metadata(root)
             .map_err(|error| unreadable(format!("sizing {}: {error}", root.display())))?
             .len();
-        let renewal =
-            part.map(|part| {
-                move |gave: GaveUp| async move {
-                    let fresh = self.renewed_upload(part, deadline).await;
-                    fresh
-                        .and_then(|answer| {
-                            answer.root_upload_url.clone().map(String::from).ok_or_else(|| {
-                                format!("the control plane renewed {} without a root upload URL", part.key)
-                            })
-                        })
-                        .map_err(|detail| renewal_failed(&gave, &detail))
-                }
-            });
+        let renewal = part.map(|part| {
+            move |gave: GaveUp| async move {
+                let fresh = self.renewed_upload(part, deadline).await;
+                fresh
+                    .and_then(|renewed| {
+                        renewed
+                            .root
+                            .clone()
+                            .ok_or_else(|| format!("the control plane renewed {} without a root upload URL", part.key))
+                    })
+                    .map_err(|detail| renewal_failed(&gave, &detail))
+            }
+        });
         let upload = transfer(
             order.upload_url.clone(),
             |url| async move { self.store.upload(&url, root).await },
@@ -2694,7 +2695,12 @@ struct PartUrls {
 struct UploadPart {
     key: Key,
     renew: ChannelSnapshotUploadsRenew,
-    fresh: OnceCell<Result<ChannelSnapshotPackUploads, String>>,
+    fresh: OnceCell<Result<Renewed, String>>,
+}
+
+struct Renewed {
+    packs: BTreeMap<String, String>,
+    root: Option<String>,
 }
 
 fn upload_urls(answer: ChannelSnapshotPackUploads) -> BTreeMap<String, String> {
