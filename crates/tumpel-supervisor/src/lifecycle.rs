@@ -156,6 +156,7 @@ pub trait Machine: Send + 'static {
     fn drive(&self) -> PathBuf;
     fn stop(self) -> impl Future<Output = Stopped> + Send;
     fn console_tail(&self) -> String;
+    fn instance_started(&self) -> Option<Instant>;
     fn clear_console(&mut self);
     fn restore_records(&self) -> watch::Receiver<Vec<RestoreRecord>>;
     fn hand_over(self, guest: Self::Guest) -> Result<SupervisorHandoverMachine, String>;
@@ -436,20 +437,35 @@ fn boot_deadline<M: Machine>(
     }
 }
 
-fn stalled(box_id: &EntityId, budget: Duration, image: &Boot, record: u64, sizes: Option<(u64, u64)>) -> String {
-    let seconds = budget.as_secs();
-    match (image, sizes) {
-        (_, None) => format!("box {} did not say GuestHello within {seconds} s of booting; send the turn again", **box_id),
-        (Boot::Full(_), Some((archived, entries))) => format!(
-            "box {} did not say GuestHello within {seconds} s of booting with a restore archive of {archived} bytes in {entries} entries; send the turn again",
-            **box_id
-        ),
-        (Boot::Layered(_), Some((archived, entries))) => format!(
-            "box {} did not say GuestHello within {seconds} s after it extracted {} of {archived} bytes of its restore archive ({entries} entries); send the turn again",
+fn stalled(
+    box_id: &EntityId,
+    budget: Duration,
+    split: Option<(Duration, Duration)>,
+    image: &Boot,
+    record: u64,
+    sizes: Option<(u64, u64)>,
+) -> String {
+    let seconds = budget.as_secs_f64();
+    let late = match split {
+        Some((launch, guest)) => format!(
+            "box {} sent InstanceStart {:.1} s into its boot and its guest ran {:.1} s without saying GuestHello, within a budget of {seconds:.1} s",
             **box_id,
+            launch.as_secs_f64(),
+            guest.as_secs_f64()
+        ),
+        None => format!("box {} did not reach InstanceStart within {seconds:.1} s of booting", **box_id),
+    };
+    let restore = match (image, sizes) {
+        (_, None) => String::new(),
+        (Boot::Full(_), Some((archived, entries))) => {
+            format!(" with a restore archive of {archived} bytes in {entries} entries")
+        }
+        (Boot::Layered(_), Some((archived, entries))) => format!(
+            ", after it extracted {} of {archived} bytes of its restore archive ({entries} entries)",
             record.saturating_sub(1).saturating_mul(RESTORE_RECORD_BYTES)
         ),
-    }
+    };
+    format!("{late}{restore}; send the turn again")
 }
 
 async fn booted_or_stalled<G>(
@@ -1495,8 +1511,10 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         let sizes = restore.as_ref().map(|_| (archived, entries));
         let (budget, records) = boot_deadline(self.settings.budgets.boot, &image, &machine, sizes);
         let oom_kills = self.oom_baseline();
+        let began = Instant::now();
         let booting = boot_or_exit(&mut machine, &image, restore.as_deref());
         let started = claiming.during(booted_or_stalled(booting, records, budget)).await;
+        let ended = Instant::now();
         let counted = match &started {
             Ok(Ok(Booted::Exited)) => self.oom_counted(oom_kills),
             _ => None,
@@ -1529,7 +1547,10 @@ impl<V: Vmm, S: Store> Runner<V, S> {
                 "the Firecracker process of box {} ended while it booted; send the turn again",
                 *turn.box_id
             ),
-            (Err(record), _) => stalled(&turn.box_id, budget, &image, record, sizes),
+            (Err(record), _) => {
+                let split = machine.instance_started().map(|at| (at - began, ended - at));
+                stalled(&turn.box_id, budget, split, &image, record, sizes)
+            }
         };
         self.boot_failed(machine, tap, turn, failed, counted).await
     }

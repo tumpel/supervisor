@@ -953,6 +953,7 @@ impl Vmm for Firecracker {
             stderr: None,
             console: Arc::new(Mutex::new(VecDeque::with_capacity(CONSOLE_TAIL))),
             records: Records::new(),
+            instance_started: None,
         })
     }
 
@@ -1072,6 +1073,7 @@ pub struct FirecrackerBox {
     stderr: Option<OwnedFd>,
     console: Arc<Mutex<VecDeque<u8>>>,
     records: Arc<Records>,
+    instance_started: Option<Instant>,
 }
 
 impl Drop for FirecrackerBox {
@@ -1295,6 +1297,7 @@ impl Machine for FirecrackerBox {
     type Exit = Exit;
 
     async fn start(&mut self, boot: &Boot, restore: Option<&Path>) -> Result<(VsockGuest, GuestHello), String> {
+        self.instance_started = None;
         let layout = self.layout(boot)?;
         let boot_args = format!(
             "{}{}{}",
@@ -1352,6 +1355,7 @@ impl Machine for FirecrackerBox {
         .await?;
         self.call("PUT", "/actions", &json!({ "action_type": "InstanceStart" }))
             .await?;
+        self.instance_started = Some(Instant::now());
         let Some(Process::Spawned(process)) = self.process.as_mut() else {
             return Err("the box is not running".to_string());
         };
