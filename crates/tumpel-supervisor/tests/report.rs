@@ -17,13 +17,14 @@ use tokio_tungstenite::tungstenite::Message;
 use tumpel_api::types::{GuestProtocol, SupervisorCheckReport};
 
 const BINARY: &str = env!("CARGO_BIN_EXE_tumpel-supervisor");
-const CHECKS: [&str; 6] = [
+const CHECKS: [&str; 7] = [
     "startup",
     "boxes.json",
     "handover.json",
     "guest drive",
     "image cache",
     "Firecracker",
+    "host pressure",
 ];
 
 struct Host {
