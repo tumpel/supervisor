@@ -238,6 +238,18 @@ fn a_persona_mcp_server_that_takes_a_connector_name_refuses_the_turn() {
     )
     .expect_err("the Vibe persona takes the connector's name");
     assert!(vibe.contains(".vibe/config.toml") && vibe.contains("linear"), "{vibe}");
+    std::fs::write(
+        home.join(".vibe/config.toml"),
+        "[[mcp_servers]]\nname = 'linear'\ntransport = 'streamable-http'\nurl = 'https://other.example.com/mcp'\n",
+    )
+    .expect("the persona Vibe config with literal strings is written");
+    assert!(refuse_reserved(
+        &GuestHarnessProtocol::VibeStreaming,
+        &home,
+        &[".vibe/config.toml"],
+        &[connector("A1", "Linear")],
+    )
+    .is_err());
     assert_eq!(
         refuse_reserved(
             &GuestHarnessProtocol::VibeStreaming,

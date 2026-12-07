@@ -190,7 +190,15 @@ pub fn variables(
                 .collect();
             vec![(VIBE_MCP_SERVERS.to_string(), Value::Array(entries).to_string())]
         }
-        _ => Vec::new(),
+        GuestHarnessProtocol::ClaudeStreamJson
+        | GuestHarnessProtocol::CodexExecJson
+        | GuestHarnessProtocol::PiRpc
+        | GuestHarnessProtocol::GeminiStreamJson
+        | GuestHarnessProtocol::ShellLines => Vec::new(),
+        GuestHarnessProtocol::Unrecognised(_) => {
+            tumpel_guest::update_required();
+            Vec::new()
+        }
     }
 }
 
@@ -298,6 +306,7 @@ pub fn refuse_reserved(
         if let Some((key, _)) = servers.iter().find(|(key, _)| {
             [
                 format!("\"{key}\""),
+                format!("'{key}'"),
                 format!("mcp_servers.{key}]"),
                 format!("mcp_servers.{key}."),
             ]

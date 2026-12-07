@@ -429,28 +429,14 @@ fn a_vibe_turn_names_its_model_only_on_the_first_turn_and_continues_after_it() {
     }]))
     .expect("the built-in connector");
     let forwarder = forwarder();
-    let catalog = ["-p", "--output", "streaming", "--auto-approve", "--trust"].map(String::from);
-    let command = |started: bool| {
-        let mut command = catalog.to_vec();
-        command.extend(turn_arguments(&VIBE, &turn, started, None, &forwarder).expect("a Vibe turn"));
-        command
-    };
+    let session = "ddacd0bb-1f4e-4c55-9a4f-8d3c2b1a0e9f";
     assert_eq!(
-        command(false),
-        [
-            "-p",
-            "--output",
-            "streaming",
-            "--auto-approve",
-            "--trust",
-            "--model",
-            "mistral-medium-3.5"
-        ]
-        .map(String::from)
+        turn_arguments(&VIBE, &turn, false, None, &forwarder).expect("a first Vibe turn"),
+        ["--model", "mistral-medium-3.5"].map(String::from)
     );
     assert_eq!(
-        command(true),
-        ["-p", "--output", "streaming", "--auto-approve", "--trust", "--continue"].map(String::from)
+        turn_arguments(&VIBE, &turn, true, Some(session), &forwarder).expect("a later Vibe turn"),
+        ["--continue"].map(String::from)
     );
     let opencode = GuestHarnessProtocol::PromptOnStdin;
     assert_eq!(
@@ -465,6 +451,23 @@ fn a_vibe_turn_names_its_model_only_on_the_first_turn_and_continues_after_it() {
     assert_eq!(
         super::prompt_input(&VIBE, false, "fix the build", "marker"),
         "fix the build"
+    );
+}
+
+#[test]
+fn a_vibe_turn_after_a_first_turn_that_saved_no_session_starts_a_new_session() {
+    let turn = start("mistral-medium-3.5", &json!([]), &json!([]));
+    let refused = "Error: Invalid API key (from env var MISTRAL_API_KEY). Please check your API key and try again.";
+    let assistant: Value = serde_json::from_str(r#"{"id":"assistant-515d","sessionId":"ddacd0bb-1f4e-4c55-9a4f-8d3c2b1a0e9f","turnId":"turn-ae30","type":"message","role":"assistant","content":[{"type":"text","text":"first user message: turn one says apple"}]}"#).expect("a Vibe streaming line");
+    assert_eq!(super::harness_session(&VIBE, &json!(refused)), None);
+    assert_eq!(
+        super::harness_session(&VIBE, &assistant),
+        Some("ddacd0bb-1f4e-4c55-9a4f-8d3c2b1a0e9f")
+    );
+    assert_eq!(
+        turn_arguments(&VIBE, &turn, true, None, &forwarder()).expect("a Vibe turn"),
+        ["--model", "mistral-medium-3.5"].map(String::from),
+        "the harness started before, but Vibe saved no session, so --continue would exit 1"
     );
 }
 
