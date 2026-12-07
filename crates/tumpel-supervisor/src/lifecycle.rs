@@ -804,7 +804,7 @@ enum Victim {
 fn victim<M: Machine>(slots: &HashMap<String, Slot<M>>) -> Option<Victim> {
     let open = slots
         .iter()
-        .filter(|(_, slot)| !slot.evicting && slot.parked.is_none() && slot.queue.is_empty());
+        .filter(|(_, slot)| slot.eviction == Eviction::Unmarked && slot.parked.is_none() && slot.queue.is_empty());
     let idle = open
         .clone()
         .filter_map(|(session, slot)| {
@@ -895,7 +895,14 @@ struct Slot<M: Machine> {
     not_stored: bool,
     exit: Option<(u64, AbortHandle)>,
     #[cfg_attr(not(test), expect(dead_code, reason = "the eviction loop uses it"))]
-    evicting: bool,
+    eviction: Eviction,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Eviction {
+    Unmarked,
+    #[cfg_attr(not(test), expect(dead_code, reason = "the eviction loop marks a victim"))]
+    Marked,
 }
 
 enum Awaited {
@@ -964,7 +971,7 @@ impl<M: Machine> Default for Slot<M> {
             snapshots: Vec::new(),
             not_stored: false,
             exit: None,
-            evicting: false,
+            eviction: Eviction::Unmarked,
         }
     }
 }
@@ -3903,9 +3910,9 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             Some(live)
         });
         self.runner.standing.idle_until(&session, None);
-        let runner = self.runner.clone();
         telemetry::start_kind(&root, warm.is_some());
         if let Some(live) = warm {
+            let runner = self.runner.clone();
             let running = Running::Turn {
                 turn_id: turn.turn_id.clone(),
                 box_id: turn.box_id.clone(),
@@ -3919,6 +3926,11 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             );
             return Ok(());
         }
+        self.start_cold_turn(session, turn, root);
+        Ok(())
+    }
+
+    fn start_cold_turn(&mut self, session: String, turn: BoxTurn, root: tracing::Span) {
         let memory_mib = match positive_mib(turn.box_memory_mib) {
             Ok(memory_mib) => memory_mib,
             Err(mib) => {
@@ -3935,7 +3947,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                     );
                 });
                 self.prune(&session);
-                return Ok(());
+                return;
             }
         };
         let disk_mib = match positive_mib(turn.box_disk_mib) {
@@ -3954,12 +3966,13 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                     );
                 });
                 self.prune(&session);
-                return Ok(());
+                return;
             }
         };
         let (reason, detail) = match self.claim(memory_mib, disk_mib) {
             Ok(Ok(tap)) => {
                 self.slots.entry(session.clone()).or_default().busy = true;
+                let runner = self.runner.clone();
                 let running = Running::Turn {
                     turn_id: turn.turn_id.clone(),
                     box_id: turn.box_id.clone(),
@@ -3967,7 +3980,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 };
                 let cold = async move { runner.cold_turn(tap, &turn).await };
                 self.spawn(session, Work::Turn, running, cold.instrument(root));
-                return Ok(());
+                return;
             }
             Err(unread) => (TurnFailureReason::BoxBootFailed, unread),
             Ok(Err(refused)) => (
@@ -3977,7 +3990,6 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         };
         root.in_scope(|| turn_failed(&self.runner.out, &turn.turn_id, reason, detail));
         self.prune(&session);
-        Ok(())
     }
 
     async fn welcomed(&mut self, protocol: u16) -> Result<(), String> {

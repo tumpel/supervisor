@@ -23,8 +23,8 @@ use tumpel_api::types::{
 use tumpel_channel::{Ask, Key};
 
 use super::{
-    oom_sentence, restore_budget, victim, BoxTurn, Budgets, Command, Guest, Input, Left, Lifecycle, LiveBox, Machine,
-    Parked, Running, ScannedBoxes, Settings, SetupCommand, SliceSample, Slot, SnapshotOrder, Stopped, Taken,
+    oom_sentence, restore_budget, victim, BoxTurn, Budgets, Command, Eviction, Guest, Input, Left, Lifecycle, LiveBox,
+    Machine, Parked, Running, ScannedBoxes, Settings, SetupCommand, SliceSample, Slot, SnapshotOrder, Stopped, Taken,
     TeardownOrder, Victim, Vmm,
 };
 use crate::boot::{BootOrder, Holds};
@@ -5541,7 +5541,7 @@ async fn warm_off_snapshotting_parked_queued_and_marked_boxes_are_no_victims() {
     }));
     slots.insert("queued".to_string(), queued);
     let mut marked_idle = idle_box(&vmm, "marked-idle", BoxRetention::Auto, 600, 1);
-    marked_idle.evicting = true;
+    marked_idle.eviction = Eviction::Marked;
     slots.insert("marked-idle".to_string(), marked_idle);
     let marked_turn = Running::Turn {
         turn_id: EntityId::try_from("turn-marked-running").expect("id"),
@@ -5553,7 +5553,7 @@ async fn warm_off_snapshotting_parked_queued_and_marked_boxes_are_no_victims() {
         Slot {
             busy: true,
             task: Some((marked_turn, tokio::spawn(async {}))),
-            evicting: true,
+            eviction: Eviction::Marked,
             ..Slot::default()
         },
     );
