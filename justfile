@@ -18,7 +18,7 @@ fmt-check:
     cargo fmt --all --check
 
 clippy:
-    cargo clippy --workspace --all-targets --profile ci -- -D warnings
+    cargo clippy --workspace --all-targets --features tumpel-supervisor/host-tests --profile ci -- -D warnings
 
 check: lint pins fmt-check clippy
 

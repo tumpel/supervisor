@@ -133,7 +133,9 @@ pub fn stage(cache: &Path, order: &ImageOrder) -> Result<Staged, Refusal> {
     stage_parts(cache, order.digest(), &order.download.kernel_digest).map_err(|detail| order.failed(detail))
 }
 
-fn sha256_file(path: &Path) -> Result<String, String> {
+/// # Errors
+/// Fails when the file cannot be opened or read.
+pub fn sha256_file(path: &Path) -> Result<String, String> {
     let mut file = std::fs::File::open(path).map_err(|error| format!("opening {}: {error}", path.display()))?;
     let mut context = Context::new(&SHA256);
     let mut buffer = vec![0_u8; 1 << 20];
