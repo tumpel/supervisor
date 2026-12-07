@@ -750,6 +750,38 @@ fn a_heartbeat_names_every_held_session_and_setup_and_an_empty_list_when_none() 
 }
 
 #[test]
+fn a_deteriorated_host_reports_deteriorated_on_channel_50_and_its_rate_health_on_49() {
+    let sent_at = chrono::DateTime::parse_from_rfc3339("2026-11-18T10:00:00+01:00").expect("time");
+    let health_on = |version: u16, deteriorated: bool, limited: HostReportedHealth| {
+        let disk = Disk::default();
+        let mut channel = channel(&disk, &Recorder::default());
+        let mut wire = Wire::default();
+        open_at(&mut channel, &mut wire, version);
+        wire.sent();
+        let health = channel.health(deteriorated, limited);
+        channel
+            .heartbeat(sent_at, usage(), HeldIds::default(), health, no_points, &mut wire)
+            .expect("heartbeat");
+        wire.sent()[0]["health"].clone()
+    };
+
+    assert_eq!(health_on(50, true, HostReportedHealth::Healthy), json!("Deteriorated"));
+    assert_eq!(
+        health_on(50, true, HostReportedHealth::RateLimited),
+        json!("Deteriorated")
+    );
+    assert_eq!(
+        health_on(50, false, HostReportedHealth::RateLimited),
+        json!("RateLimited")
+    );
+    assert_eq!(health_on(49, true, HostReportedHealth::Healthy), json!("Healthy"));
+    assert_eq!(
+        health_on(49, true, HostReportedHealth::RateLimited),
+        json!("RateLimited")
+    );
+}
+
+#[test]
 fn a_channel_that_negotiates_down_to_43_sends_its_hello_and_heartbeat_without_the_free_disk() {
     let disk = Disk::default();
     let mut channel = channel(&disk, &Recorder::default());

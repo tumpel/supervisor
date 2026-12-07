@@ -1,4 +1,5 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::hash_map::Entry;
+use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -88,29 +89,52 @@ impl Answers {
     }
 }
 
+#[derive(Clone)]
+pub enum Stop {
+    Cancelled,
+    Evicted(String),
+}
+
 #[derive(Clone, Default)]
-pub struct Cancels(Arc<watch::Sender<HashSet<EntityId>>>);
+pub struct Cancels(Arc<watch::Sender<HashMap<EntityId, Stop>>>);
 
 impl Cancels {
-    pub fn cancel(&self, turn_id: EntityId) {
-        self.0.send_modify(|cancelled| {
-            cancelled.insert(turn_id);
+    pub fn cancel(&self, id: EntityId) {
+        self.stop(id, Stop::Cancelled);
+    }
+
+    pub fn evict(&self, id: EntityId, signals: String) {
+        self.stop(id, Stop::Evicted(signals));
+    }
+
+    fn stop(&self, id: EntityId, stop: Stop) {
+        self.0.send_if_modified(|stops| match stops.entry(id) {
+            Entry::Occupied(_) => false,
+            Entry::Vacant(entry) => {
+                entry.insert(stop);
+                true
+            }
         });
     }
 
-    pub async fn cancelled(&self, turn_id: &EntityId) {
-        let _ = self
-            .0
-            .subscribe()
-            .wait_for(|cancelled| cancelled.contains(turn_id))
-            .await;
+    #[expect(
+        clippy::expect_used,
+        reason = "self holds the sender, so the watch never closes, and wait_for returns only once the id has a stop"
+    )]
+    pub async fn cancelled(&self, id: &EntityId) -> Stop {
+        let mut stops = self.0.subscribe();
+        let stops = stops
+            .wait_for(|stops| stops.contains_key(id))
+            .await
+            .expect("the sender lives in self");
+        stops.get(id).cloned().expect("wait_for saw the stop")
     }
 
-    pub fn contains(&self, turn_id: &EntityId) -> bool {
-        self.0.borrow().contains(turn_id)
+    pub fn contains(&self, id: &EntityId) -> bool {
+        self.0.borrow().contains_key(id)
     }
 
-    pub fn forget(&self, turn_id: &EntityId) {
-        self.0.send_if_modified(|cancelled| cancelled.remove(turn_id));
+    pub fn forget(&self, id: &EntityId) {
+        self.0.send_if_modified(|stops| stops.remove(id).is_some());
     }
 }
