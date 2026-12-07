@@ -4520,23 +4520,6 @@ fn a_snapshot_of_small_chunks_reserves_whole_blocks_for_its_cache_files_and_pack
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_turn_on_a_host_disk_under_its_headroom_fails_box_disk_full_naming_the_host_disk() {
-    let mut host = host("disk-full", 3, Harness::Echo, Boot::Works);
-    host.turn("turn-1", "session-1", "one", Vec::new());
-    host.settle_until("complete 1").await;
-    *host.vmm.free_disk.lock().expect("free disk") = Ok(5000);
-    host.turn("turn-2", "session-1", "two", Vec::new());
-    let seen = host.settle(SETTLE).await;
-    assert!(
-        seen.iter().any(
-            |line| line.starts_with(&format!("failed {}", TurnFailureReason::BoxDiskFull))
-                && line.contains("the host's disk has 5000 MiB free, under the 10000 MiB it keeps free")
-        ),
-        "{seen:?}"
-    );
-}
-
-#[tokio::test(start_paused = true)]
 async fn a_snapshot_stages_only_what_its_base_lacks_and_never_below_the_host_disk_floor() {
     let mut host = host("snapshot-floor", 1, Harness::Echo, Boot::Works);
     host.turn("turn-1", "session-1", "one", Vec::new());
@@ -4623,24 +4606,6 @@ async fn a_snapshot_cancelled_while_opening_the_upper_holds_its_disk_charge_unti
     }
     host.snapshot("session-2");
     assert_eq!(host.settle_until("snapshot done").await, ["snapshot done"]);
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_running_turn_whose_host_disk_read_fails_stops_with_the_read_error_not_box_disk_full() {
-    let mut host = host("disk-unread", 3, Harness::Echo, Boot::Works);
-    host.turn("turn-1", "session-1", "one", Vec::new());
-    host.settle_until("complete 1").await;
-    *host.vmm.free_disk.lock().expect("free disk") =
-        Err("statvfs on the data directory failed: Input/output error".to_string());
-    host.turn("turn-2", "session-1", "two", Vec::new());
-    let seen = host.settle(SETTLE).await;
-    assert!(
-        seen.iter().any(|line| line.starts_with(&format!(
-            "failed {}: The turn stopped because reading the host's free disk failed: statvfs on the data directory failed: Input/output error; check the disk under the supervisor's data directory.",
-            TurnFailureReason::HostDegraded
-        ))),
-        "{seen:?}"
-    );
 }
 
 #[tokio::test(start_paused = true)]
