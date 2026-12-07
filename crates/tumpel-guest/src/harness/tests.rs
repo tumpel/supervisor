@@ -989,3 +989,67 @@ fn a_harness_line_within_the_character_limit_but_over_the_host_frame_cap_is_sent
     assert_eq!(line.line_seq.0, 8);
     assert!(line.text.contains("4000000"), "{}", line.text.as_str());
 }
+
+#[test]
+fn changing_the_tool_digest_or_path_order_restarts_a_warm_harness() {
+    let keys = RandomState::new();
+    let mut turn = start("claude-sonnet", &json!([]), &json!([]));
+    let tools = json!([
+        {"name":"build", "digest":"a".repeat(64), "content":"YQ=="},
+        {"name":"check", "digest":"b".repeat(64), "content":"Yg=="}
+    ]);
+    turn.tools = serde_json::from_value(tools.clone()).expect("two tools");
+    let running = launch(&keys, &turn);
+    assert!(reuses(Some(&running), &launch(&keys, &turn)));
+    turn.tools.swap(0, 1);
+    assert!(!reuses(Some(&running), &launch(&keys, &turn)));
+    turn.tools.swap(0, 1);
+    turn.tools[0].digest = "c".repeat(64).try_into().expect("new digest");
+    assert!(!reuses(Some(&running), &launch(&keys, &turn)));
+}
+
+#[test]
+fn stream_json_redacts_tokens_and_preserves_ordinary_values() {
+    let mut turn = start(
+        "claude-sonnet",
+        &json!([
+            {"name":"API_KEY","value":"key-\"quoted\""},
+            {"name":"CI","value":"true"},
+            {"name":"TOOL_SETTINGS","value":"process\nstart"},
+            {"name":"TUMPEL_GITHUB_TOKENS","value":"owner=repo-token"},
+        ]),
+        &json!([]),
+    );
+    turn.credential.credential_file = Some(
+        serde_json::from_value(json!({
+            "path": ".claude/credentials.json",
+            "value": json!({
+                "claudeAiOauth": {"accessToken": "file-token", "subscriptionType": "pro"},
+                "token_type": "Bearer",
+            }).to_string()
+        }))
+        .expect("credential file"),
+    );
+    let redaction = super::CredentialRedaction::new(&turn.credential).expect("redaction");
+    let text = json!({
+        "type": "assistant",
+        "ok": true,
+        "output": "process start: Bearer key-\"quoted\", file-token and repo-token",
+    })
+    .to_string();
+    let mut bytes = Vec::new();
+    super::send_line(&mut bytes, &turn.turn_id, 1, redaction.apply(&text)).expect("transcript frame");
+    let mut decoder = tumpel_guest::Decoder::default();
+    decoder.push(&bytes);
+    let Some(tumpel_api::types::GuestMessage::TurnLine(line)) = decoder.take().expect("valid frame") else {
+        panic!("a turn line");
+    };
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&line.text).expect("valid stream JSON"),
+        json!({
+            "type": "assistant",
+            "ok": true,
+            "output": "process start: Bearer [redacted API_KEY], [redacted CREDENTIAL_FILE] and [redacted TUMPEL_GITHUB_TOKENS]",
+        })
+    );
+}
