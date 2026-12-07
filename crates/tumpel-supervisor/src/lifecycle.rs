@@ -3962,8 +3962,11 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 .and_then(|slot| slot.live.as_mut())
                 .filter(|live| live.box_id == hold.box_id);
             if let (None, Some(live)) = (hold.turn, warm) {
-                live.dirty = !hold.snapshot_current;
-                self.runner.standing.put(live, None)?;
+                let dirty = !hold.snapshot_current;
+                if live.dirty != dirty {
+                    live.dirty = dirty;
+                    self.runner.standing.put(live, None)?;
+                }
             }
         }
         Ok(())

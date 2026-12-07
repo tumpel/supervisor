@@ -3718,6 +3718,39 @@ async fn a_hold_without_a_current_snapshot_keeps_a_dirty_off_box_dirty_so_its_te
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_hold_without_a_current_snapshot_records_a_clean_auto_box_dirty_so_neither_teardown_nor_idle_stops_it() {
+    let mut host = host("hold-dirties-clean", 1, Harness::Echo, Boot::Works);
+    host.idle_seconds = NonZeroU32::new(300).expect("five minutes");
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    host.settle_until("complete 1").await;
+    host.snapshot("session-1");
+    assert_eq!(host.settle_until("snapshot done").await, ["snapshot done"]);
+    host.settle(SETTLE).await;
+    assert!(!host.standing().boxes[0].dirty);
+    let holds = serde_json::from_value(json!([
+        {"sessionId": "session-1", "boxId": "box-session-1", "boxRetention": "Auto", "idleSeconds": 300, "snapshotCurrent": false}
+    ]))
+    .expect("BoxHolds");
+    host.commands.send(Input::Welcomed(47, Some(holds))).expect("send");
+    assert_eq!(host.settle(SETTLE).await, Vec::<String>::new());
+    assert!(host.standing().boxes[0].dirty);
+    host.log();
+
+    host.teardown("session-1");
+    let seen = host.settle(SETTLE).await;
+    assert!(
+        seen.len() == 1
+            && seen[0].starts_with(&format!(
+                "teardown failed {}",
+                ChannelBoxTeardownFailureReason::BoxDirty
+            )),
+        "{seen:?}"
+    );
+    assert_eq!(host.settle(Duration::from_mins(10)).await, Vec::<String>::new());
+    assert_eq!(host.log(), Vec::<String>::new());
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_reconnect_on_47_after_a_welcome_on_45_answers_a_stale_box_id_and_not_a_booting_box() {
     let mut old = host("welcome-45-then-47", 2, Harness::Echo, Boot::Slow);
     old.turn("turn-1", "session-1", "one", Vec::new());
