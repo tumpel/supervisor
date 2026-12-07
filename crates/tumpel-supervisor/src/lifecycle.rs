@@ -64,6 +64,7 @@ const TRANSFERS: usize = 16;
 const CHECKS_IN_FLIGHT: usize = 8;
 const CHUNKS: &str = "chunks";
 const HANDOVER_REPORT_ALLOWANCE: Duration = Duration::from_secs(60);
+const HANDING_OVER: &str = "is handing its boxes to a new supervisor binary";
 const CANCEL_END: Duration = Duration::from_secs(10);
 const RESTORE_BYTES_PER_SECOND: u64 = 32 * 1024 * 1024;
 const RESTORE_ENTRIES_PER_SECOND: u64 = 2_000;
@@ -3282,20 +3283,27 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         HANDOVER_REPORT_ALLOWANCE + budgets.boot + budgets.snapshot
     }
 
-    fn refusal(&self) -> Option<&'static str> {
+    fn refusal(&self) -> Option<(TurnFailureReason, &'static str)> {
         match self.mode {
+            Mode::HandingOver => Some((TurnFailureReason::HostUpdating, HANDING_OVER)),
+            Mode::TakingTurns if self.health.deteriorated() => {
+                Some((TurnFailureReason::HostDegraded, "is under memory or disk pressure"))
+            }
             Mode::TakingTurns => None,
-            Mode::HandingOver => Some("is handing its boxes to a new supervisor binary"),
         }
     }
 
-    fn refuse_turn(&self, turn_id: &EntityId, why: &str) {
+    fn refuse_turn(&self, turn_id: &EntityId, reason: TurnFailureReason, why: &str) {
+        let then = match reason {
+            TurnFailureReason::HostDegraded => "offers it again once this host is healthy",
+            _ => "offers it to another host",
+        };
         turn_failed(
             &self.runner.out,
             turn_id,
-            TurnFailureReason::HostUpdating,
+            reason,
             format!(
-                "this host {why} and took no turn {}; the control plane offers it to another host",
+                "this host {why} and took no turn {}; the control plane {then}",
                 **turn_id
             ),
         );
@@ -3322,7 +3330,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         }
         for command in queued {
             if let Command::Turn(turn) = command {
-                self.refuse_turn(&turn.turn_id, "is handing its boxes to a new supervisor binary");
+                self.refuse_turn(&turn.turn_id, TurnFailureReason::HostUpdating, HANDING_OVER);
             }
         }
         for inputs in self.setups.values() {
@@ -3410,7 +3418,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
     fn answer_lost(&self, session: &str, queue: VecDeque<Command>) {
         for command in queue {
             match command {
-                Command::Turn(turn) => self.refuse_turn(&turn.turn_id, "is handing its boxes to a new supervisor binary"),
+                Command::Turn(turn) => self.refuse_turn(&turn.turn_id, TurnFailureReason::HostUpdating, HANDING_OVER),
                 Command::Snapshot(order) => emit(
                     &self.runner.out,
                     ChannelSnapshotFailed {
@@ -3712,8 +3720,8 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
     }
 
     async fn command(&mut self, command: Command) -> Result<(), String> {
-        if let (Some(why), Command::Turn(turn)) = (self.refusal(), &command) {
-            self.refuse_turn(&turn.turn_id, why);
+        if let (Some((reason, why)), Command::Turn(turn)) = (self.refusal(), &command) {
+            self.refuse_turn(&turn.turn_id, reason, why);
             return Ok(());
         }
         if let Command::Snapshot(order) = &command {
@@ -3776,6 +3784,11 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
     async fn dispatch(&mut self, session: String, command: Command) -> Result<(), String> {
         match command {
             Command::Turn(turn) => {
+                if let Some((reason, why)) = self.refusal() {
+                    self.refuse_turn(&turn.turn_id, reason, why);
+                    self.prune(&session);
+                    return Ok(());
+                }
                 let turn_id = turn.turn_id.clone();
                 self.start_turn(session, *turn).await.inspect_err(|error| {
                     turn_failed(
@@ -3831,13 +3844,12 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             reason: tumpel_api::types::ClaudeSetupFailureReason::NoHostOnline,
             type_: tumpel_api::types::ChannelClaudeSetupBoxFailedType::ClaudeSetupBoxFailed,
         };
-        if self.refusal().is_some() {
+        if let Some((_, why)) = self.refusal() {
             emit(
                 &self.runner.out,
-                refused(
-                    "this host is updating its supervisor and took no setup box; start the Claude setup again once the host is back online"
-                        .to_string(),
-                ),
+                refused(format!(
+                    "this host {why} and took no setup box; start the Claude setup again once the host is back online"
+                )),
             );
             return;
         }
