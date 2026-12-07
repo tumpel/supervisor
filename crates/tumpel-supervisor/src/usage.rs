@@ -29,7 +29,7 @@ fn read_meminfo() -> Result<String> {
     std::fs::read_to_string(MEMINFO).with_context(|| format!("reading {MEMINFO} for the host's memory failed"))
 }
 
-fn meminfo_kib(meminfo: &str, field: &str) -> Result<u64> {
+pub(crate) fn meminfo_kib(meminfo: &str, field: &str) -> Result<u64> {
     meminfo
         .lines()
         .find_map(|line| line.strip_prefix(field)?.strip_prefix(':'))
