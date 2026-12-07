@@ -955,6 +955,7 @@ impl GuestState {
                     .map_err(|error| format!("the turn end detail: {error}"))?,
                 last_line_seq: Sequence(self.last_line_seq),
                 metrics,
+                plan_limit_resets_at: None,
                 reason,
                 turn_id: start.turn_id.clone(),
                 type_: GuestTurnEndType::TurnEnd,

@@ -1821,9 +1821,9 @@ checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 
 [[package]]
 name = "tumpel-api"
-version = "1.0.0-rc.98"
+version = "1.0.0-rc.101"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e46fa7248e02900d75b6cdde8c514d6230b95ad305f1197efa9776562efcc5d8"
+checksum = "aee2e4c4d033c56f95dd2c33248578863a3b934d9749fb220c6dbd85c8642e04"
 dependencies = [
  "chrono",
  "progenitor-client",

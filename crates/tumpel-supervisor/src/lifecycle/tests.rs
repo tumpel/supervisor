@@ -630,7 +630,7 @@ impl Vmm for MemoryVmm {
 }
 
 #[derive(Default)]
-struct Index {
+pub(crate) struct Index {
     chunks: HashMap<String, ChannelChunkPlacement>,
     refuse_checks: bool,
     refuse_index_asks: bool,
@@ -644,10 +644,10 @@ struct Index {
 type Remote = Arc<Mutex<Option<(Arc<HttpStore>, String)>>>;
 
 #[derive(Default, Clone)]
-struct MemoryStore(
+pub(crate) struct MemoryStore(
     Arc<Mutex<HashMap<String, Vec<u8>>>>,
     Log,
-    Arc<Mutex<Index>>,
+    pub(crate) Arc<Mutex<Index>>,
     Duration,
     Remote,
     Option<(String, Arc<(Notify, Notify)>)>,
@@ -853,8 +853,8 @@ pub(crate) struct Host {
     pub(crate) commands: UnboundedSender<Input>,
     setups: UnboundedSender<SetupCommand>,
     pub(crate) cancels: Cancels,
-    received: UnboundedReceiver<ChannelHostMessage>,
-    store: MemoryStore,
+    pub(crate) received: UnboundedReceiver<ChannelHostMessage>,
+    pub(crate) store: MemoryStore,
     log: Log,
     seq: i64,
     clone_seconds: u32,
@@ -866,7 +866,7 @@ pub(crate) struct Host {
     settings: Settings,
     sessions: tokio::sync::watch::Receiver<Vec<EntityId>>,
     holdings: tokio::sync::watch::Receiver<Held>,
-    runner: tokio::task::JoinHandle<Result<(), String>>,
+    pub(crate) runner: tokio::task::JoinHandle<Result<(), String>>,
     staging: Tally,
     answering: Arc<AtomicBool>,
     pub(crate) accepting: Arc<AtomicBool>,
@@ -881,6 +881,20 @@ fn staging(name: &str) -> PathBuf {
         std::fs::remove_dir_all(&dir).expect("clearing the last run");
     }
     dir
+}
+
+pub(crate) fn host_on_socket(name: &str, capacity: u32, harness: Harness, boot: Boot) -> Host {
+    start_host(
+        memory_vmm(staging(name), harness, boot),
+        MemoryStore::default(),
+        capacity,
+        settings(),
+        120,
+        None,
+        None,
+        None,
+        true,
+    )
 }
 
 pub(crate) fn host(name: &str, capacity: u32, harness: Harness, boot: Boot) -> Host {
@@ -903,7 +917,7 @@ fn pack_url(digest: &str) -> String {
     format!("{BUCKET}/packs/{digest}")
 }
 
-fn claim_answer(turn_id: EntityId) -> Answer {
+pub(crate) fn claim_answer(turn_id: EntityId) -> Answer {
     if turn_id.starts_with("withdrawn") {
         return Answer::Withdrawn(ChannelTurnWithdrawn {
             turn_id,
@@ -932,7 +946,7 @@ fn channel(mut from_lifecycle: UnboundedReceiver<ChannelHostMessage>) -> Unbound
     sent
 }
 
-fn check_answer(index: &Index, check: &ChannelSnapshotChunkCheck) -> Answer {
+pub(crate) fn check_answer(index: &Index, check: &ChannelSnapshotChunkCheck) -> Answer {
     if index.refuse_checks {
         let key = Key {
             ask: Ask::SnapshotChunkCheck,
@@ -953,7 +967,7 @@ fn check_answer(index: &Index, check: &ChannelSnapshotChunkCheck) -> Answer {
     })
 }
 
-fn index_answer(store: &MemoryStore, index: &Index, ask: &ChannelSnapshotIndexAsk) -> Answer {
+pub(crate) fn index_answer(store: &MemoryStore, index: &Index, ask: &ChannelSnapshotIndexAsk) -> Answer {
     if index.refuse_index_asks {
         return Answer::Refused(Key::index(&ask.snapshot_id), "message.type: Invalid option".to_string());
     }
@@ -968,7 +982,7 @@ fn index_answer(store: &MemoryStore, index: &Index, ask: &ChannelSnapshotIndexAs
     )
 }
 
-fn packs_answer(store: &MemoryStore, index: &mut Index, packs: &ChannelSnapshotPacks) -> Answer {
+pub(crate) fn packs_answer(store: &MemoryStore, index: &mut Index, packs: &ChannelSnapshotPacks) -> Answer {
     for pack in &packs.packs {
         index
             .packs
@@ -1161,6 +1175,7 @@ fn host_on(
         None,
         Some(tumpel_channel::CHANNEL_VERSION),
         None,
+        false,
     )
 }
 
@@ -1191,6 +1206,7 @@ fn start_host(
     taken: Option<(SupervisorHandover, Taken)>,
     welcome: Option<u16>,
     slice: Option<PathBuf>,
+    socket: bool,
 ) -> Host {
     let log = Arc::clone(&vmm.log);
     let images = vmm.staging.join("images");
@@ -1207,14 +1223,18 @@ fn start_host(
     let accepting = Arc::new(AtomicBool::new(true));
     let (commands, from_host) = unbounded_channel();
     let answers = lifecycle.answers();
-    let received = control_plane(
-        store.clone(),
-        answers.clone(),
-        Arc::clone(&log),
-        Arc::clone(&answering),
-        channel(from_lifecycle),
-    );
-    let received = acking(received, Arc::clone(&accepting), commands.clone());
+    let received = if socket {
+        from_lifecycle
+    } else {
+        let received = control_plane(
+            store.clone(),
+            answers.clone(),
+            Arc::clone(&log),
+            Arc::clone(&answering),
+            channel(from_lifecycle),
+        );
+        acking(received, Arc::clone(&accepting), commands.clone())
+    };
     lifecycle.runner.slice = slice;
     lifecycle.start(taken).expect("the lifecycle starts");
     let sessions = lifecycle.sessions();
@@ -1297,7 +1317,7 @@ fn in_seconds(seconds: i64) -> chrono::DateTime<chrono::FixedOffset> {
 }
 
 impl Host {
-    fn ask_handover(&self) -> tokio::sync::oneshot::Receiver<SupervisorHandover> {
+    pub(crate) fn ask_handover(&self) -> tokio::sync::oneshot::Receiver<SupervisorHandover> {
         let (reply, answer) = tokio::sync::oneshot::channel();
         self.answering.store(false, Ordering::SeqCst);
         self.commands.send(Input::HandOver(reply)).expect("send");
@@ -1328,15 +1348,16 @@ impl Host {
             Some((record, Taken::Handed)),
             welcome,
             None,
+            false,
         )
     }
 
-    fn standing(&self) -> SupervisorHandover {
+    pub(crate) fn standing(&self) -> SupervisorHandover {
         let text = std::fs::read_to_string(self.vmm.staging.join("boxes.json")).expect("boxes.json is written");
         serde_json::from_str(&text).expect("boxes.json is a SupervisorHandover")
     }
 
-    fn keep_guest(&self, handed: &mut SupervisorHandoverBox, fd: i32) {
+    pub(crate) fn keep_guest(&self, handed: &mut SupervisorHandoverBox, fd: i32) {
         let memory_mib = NonZeroU32::new(4096).expect("4096");
         let size = Size {
             memory_mib,
@@ -1350,7 +1371,7 @@ impl Host {
         handed.machine.guest_fd = fd;
     }
 
-    fn after_crash(&self, standing: SupervisorHandover) -> Host {
+    pub(crate) fn crashed(&self, standing: SupervisorHandover, on_socket: bool) -> Host {
         let vmm = MemoryVmm {
             log: Arc::default(),
             ..self.vmm.clone()
@@ -1362,8 +1383,9 @@ impl Host {
             self.settings,
             self.clone_seconds,
             Some((standing, Taken::Crashed)),
-            Some(tumpel_channel::CHANNEL_VERSION),
+            (!on_socket).then_some(tumpel_channel::CHANNEL_VERSION),
             None,
+            on_socket,
         )
     }
 
@@ -1372,7 +1394,7 @@ impl Host {
         self.successor(&handover)
     }
 
-    fn send(&self, command: Command) {
+    pub(crate) fn send(&self, command: Command) {
         self.commands.send(Input::Command(command)).expect("send");
     }
 
@@ -1535,7 +1557,7 @@ impl Host {
         order
     }
 
-    fn box_turn(
+    pub(crate) fn box_turn(
         &self,
         turn_id: &str,
         session_id: &str,
@@ -1599,6 +1621,34 @@ impl Host {
         self.send(Command::Teardown(order));
     }
 
+    pub(crate) fn snapshot_request(&self, seq: i64, session_id: &str, expires_in: i64) -> serde_json::Value {
+        let url = format!("https://store.example/{session_id}/{seq}");
+        self.store.2.lock().expect("index").root = Some(url.clone());
+        json!({
+            "type": "SnapshotRequest",
+            "snapshotId": format!("snapshot-{seq}"),
+            "sessionId": session_id,
+            "boxId": format!("box-{session_id}"),
+            "turnId": "turn-1",
+            "snapshotSeq": seq,
+            "storageKey": format!("tenant/{session_id}/{seq}"),
+            "uploadUrl": self.store.signed(url),
+            "uploadExpiresAt": in_seconds(expires_in).to_rfc3339(),
+        })
+    }
+
+    fn snapshot_order(&self, seq: i64, session_id: &str, box_id: &str) -> SnapshotOrder {
+        SnapshotOrder {
+            snapshot_id: format!("snapshot-{seq}").try_into().expect("snapshot id"),
+            session_id: session_id.try_into().expect("session id"),
+            box_id: box_id.try_into().expect("box id"),
+            snapshot_seq: Sequence(seq),
+            upload_url: self.store.signed(format!("https://store.example/{session_id}/{seq}")),
+            upload_expires_at: in_seconds(60),
+            answered: None,
+        }
+    }
+
     pub(crate) fn snapshot(&mut self, session_id: &str) -> ChannelSnapshotDownload {
         self.snapshot_expiring(session_id, 60)
     }
@@ -1607,12 +1657,8 @@ impl Host {
         self.seq += 1;
         let url = format!("https://store.example/{session_id}/{}", self.seq);
         let order = SnapshotOrder {
-            snapshot_id: format!("snapshot-{}", self.seq).try_into().expect("snapshot id"),
-            session_id: session_id.try_into().expect("session id"),
-            box_id: format!("box-{session_id}").try_into().expect("box id"),
-            snapshot_seq: Sequence(self.seq),
-            upload_url: self.store.signed(url.clone()),
             upload_expires_at: in_seconds(expires_in),
+            ..self.snapshot_order(self.seq, session_id, &format!("box-{session_id}"))
         };
         self.store.2.lock().expect("index").root = Some(url.clone());
         self.send(Command::Snapshot(order));
@@ -1659,7 +1705,7 @@ impl Host {
         seen
     }
 
-    fn log(&self) -> Vec<String> {
+    pub(crate) fn log(&self) -> Vec<String> {
         std::mem::take(&mut *self.log.lock().expect("log"))
     }
 }
@@ -2532,6 +2578,47 @@ async fn assert_dirty(host: &mut Host) {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_snapshot_request_repeated_while_it_runs_runs_once_and_the_next_snapshot_builds_on_it() {
+    let mut host = host("repeat-while-running", 1, Harness::Echo, Boot::Works);
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    host.settle(SETTLE).await;
+    drive(&host)
+        .values_mut()
+        .next()
+        .expect("the box's drive")
+        .insert(b"root/0-stable".to_vec(), file(noise(4 * 1024 * 1024, 7)));
+    let order = host.snapshot("session-1");
+    host.send(Command::Snapshot(host.snapshot_order(1, "session-1", "box-session-1")));
+    let first = sent_by_snapshot(&mut host, order.snapshot_id).await;
+    tokio::time::sleep(settings().budgets.snapshot).await;
+    assert!(host.received.try_recv().is_err(), "the repeat sent nothing");
+    let next = snapshot_after_turn(&mut host, "turn-2", "two").await;
+
+    assert!(!first.written.is_empty());
+    assert!(next.checked.is_disjoint(&first.checked), "{:?}", next.checked);
+    assert!(!next.reused.is_empty());
+    assert!(next.reused.is_subset(&first.written));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_repeated_teardown_stops_one_box_and_answers_box_gone_twice() {
+    let mut host = host("repeat-teardown", 1, Harness::Echo, Boot::Works);
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    host.settle(SETTLE).await;
+    host.snapshot("session-1");
+    assert_eq!(host.settle_until("snapshot done").await, ["snapshot done"]);
+    host.log();
+    host.teardown("session-1");
+    host.teardown("session-1");
+
+    assert_eq!(
+        host.settle(SETTLE).await,
+        ["box gone session-1 box-session-1", "box gone session-1 box-session-1"]
+    );
+    assert_eq!(host.log(), ["stop session-1"]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_refused_snapshot_done_leaves_an_empty_base_and_a_dirty_box_and_the_next_snapshot_stores() {
     let mut host = host("snapshot-done-refused", 1, Harness::Echo, Boot::Works);
     let first = snapshot_after_turn(&mut host, "turn-1", "one").await;
@@ -2631,7 +2718,7 @@ async fn a_snapshot_not_stored_after_a_crash_leaves_the_next_snapshot_reusing_no
     let not_stored = snapshot_after_turn(&mut old, "turn-2", "two").await.snapshot_id;
     let mut standing = old.standing();
     old.keep_guest(&mut standing.boxes[0], 40);
-    let mut new = old.after_crash(standing);
+    let mut new = old.crashed(standing, false);
     drop(old);
     new.commands.send(Input::SnapshotNotStored(not_stored)).expect("send");
     let next = snapshot_after_turn(&mut new, "turn-3", "three").await;
@@ -3388,7 +3475,7 @@ async fn a_supervisor_started_after_a_crash_keeps_every_box_and_fails_only_the_c
     assert_eq!(standing.boxes.len(), 2, "both running boxes are on record");
     old.keep_guest(&mut standing.boxes[0], 40);
     old.keep_guest(&mut standing.boxes[1], 41);
-    let mut new = old.after_crash(standing);
+    let mut new = old.crashed(standing, false);
     let cut = format!(
         "failed {}: the supervisor stopped unexpectedly during turn turn-2, so the turn ended; its box is kept, so send the turn again",
         TurnFailureReason::HarnessExited
@@ -3445,7 +3532,7 @@ async fn a_host_with_no_record_of_boxes_starts_without_the_systemd_user_manager_
     );
     let standing = first.standing();
     assert_eq!(standing.boxes.len(), 0);
-    let next = first.after_crash(standing);
+    let next = first.crashed(standing, false);
     tokio::time::sleep(Duration::from_millis(1)).await;
     assert_eq!(next.log(), ["keep boxes [] and stop the rest"]);
 }
@@ -3460,7 +3547,7 @@ async fn a_box_on_record_that_cannot_be_reattached_after_a_crash_is_stopped_with
     let mut standing = old.standing();
     old.keep_guest(&mut standing.boxes[0], 40);
     standing.boxes[1].machine.guest_fd = 41;
-    let new = old.after_crash(standing);
+    let new = old.crashed(standing, false);
     tokio::time::sleep(Duration::from_millis(1)).await;
     assert_eq!(
         new.log(),
@@ -3966,7 +4053,7 @@ async fn a_box_snapshotted_late_keeps_its_idle_deadline_across_a_crash() {
     old.settle(SETTLE).await;
     let mut standing = old.standing();
     old.keep_guest(&mut standing.boxes[0], 40);
-    let mut new = old.after_crash(standing);
+    let mut new = old.crashed(standing, false);
     drop(old);
     assert_eq!(new.settle(Duration::from_mins(4)).await, Vec::<String>::new());
     assert_eq!(
@@ -4859,6 +4946,7 @@ fn host_in_slice(name: &str, boot: Boot, slice: &Path) -> Host {
         None,
         Some(tumpel_channel::CHANNEL_VERSION),
         Some(slice.to_path_buf()),
+        false,
     )
 }
 
