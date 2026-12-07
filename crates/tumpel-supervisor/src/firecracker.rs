@@ -1431,6 +1431,10 @@ impl Machine for FirecrackerBox {
         console_text(&tail_bytes(&self.console))
     }
 
+    fn instance_started(&self) -> Option<Instant> {
+        self.instance_started
+    }
+
     fn restore_records(&self) -> tokio::sync::watch::Receiver<Vec<RestoreRecord>> {
         self.records.seen.subscribe()
     }
