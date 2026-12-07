@@ -176,8 +176,14 @@ fn owner_tokens(start: &GuestTurnStart) -> bool {
         .any(|variable| variable.name.as_str() == repository::OWNER_TOKENS)
 }
 
-fn environment(config: &GuestHarness, start: &GuestTurnStart) -> Vec<(String, String)> {
+fn environment(config: &GuestHarness, start: &GuestTurnStart, token_route: String) -> Vec<(String, String)> {
     let routed = owner_tokens(start);
+    let token_url = start
+        .credential
+        .connectors
+        .iter()
+        .any(|connector| connector.connector_id.as_str() == forwarder::TUMPEL_CONNECTOR)
+        .then(|| ("TUMPEL_TOKEN_URL".to_string(), token_route));
     image_environment(config)
         .into_iter()
         .map(|(name, value)| match name.as_str() {
@@ -192,6 +198,7 @@ fn environment(config: &GuestHarness, start: &GuestTurnStart) -> Vec<(String, St
         )
         .chain(turn_environment(start))
         .chain(connectors::variables(&config.protocol, &start.credential.connectors))
+        .chain(token_url)
         .collect()
 }
 
@@ -203,14 +210,6 @@ fn turn_environment(start: &GuestTurnStart) -> Vec<(String, String)> {
             .iter()
             .map(|variable| (variable.name.to_string(), variable.value.to_string())),
     );
-    if start
-        .credential
-        .connectors
-        .iter()
-        .any(|connector| connector.connector_id.as_str() == forwarder::TUMPEL_CONNECTOR)
-    {
-        environment.push(("TUMPEL_TOKEN_URL".to_string(), forwarder::token_route()));
-    }
     let token = variables
         .iter()
         .find(|variable| variable.name.as_str() == repository::TOKEN)
@@ -815,7 +814,8 @@ impl GuestState {
             }
             usage::install_codex_hook()?;
         }
-        let harness = self.start_process(command, environment(&self.config, start), per_turn, start)?;
+        let variables = environment(&self.config, start, self.forwarder.token_route());
+        let harness = self.start_process(command, variables, per_turn, start)?;
         std::fs::create_dir_all(STATE_DIR).map_err(|error| format!("creating {STATE_DIR}: {error}"))?;
         std::fs::write(STARTED_FILE, b"").map_err(|error| format!("writing {STARTED_FILE}: {error}"))?;
         Ok(harness)
@@ -980,7 +980,7 @@ impl GuestState {
         if let Err(failure) = repository::prepare(
             Path::new(&*self.config.working_directory),
             &start.repository,
-            &environment(&self.config, start),
+            &environment(&self.config, start, self.forwarder.token_route()),
             &self.memory.confinement,
             Duration::from_secs(u64::from(self.config.clone_seconds.get())),
             start.prebuild_commit_sha.as_deref().map(String::as_str),

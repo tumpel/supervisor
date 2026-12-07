@@ -84,10 +84,6 @@ pub fn route(connector_id: &str) -> String {
     format!("http://127.0.0.1:{PORT}{PREFIX}{connector_id}")
 }
 
-pub fn token_route() -> String {
-    format!("http://127.0.0.1:{PORT}{TOKEN_PATH}")
-}
-
 fn loopback(host: &str) -> bool {
     host == "localhost"
         || host
@@ -128,12 +124,17 @@ fn destination(raw: &str, what: &str, connector_id: &str) -> Result<String, Stri
 
 #[derive(Clone)]
 pub struct Forwarder {
+    port: u16,
     turn: Turn,
 }
 
 impl Forwarder {
     pub fn start() -> Result<Self, String> {
         Ok(Self::listen(PORT, UPSTREAM_BUDGET)?.0)
+    }
+
+    pub fn token_route(&self) -> String {
+        format!("http://127.0.0.1:{}{TOKEN_PATH}", self.port)
     }
 
     pub(crate) fn listen(port: u16, budget: Duration) -> Result<(Self, u16), String> {
@@ -156,6 +157,7 @@ impl Forwarder {
             .build()
             .map_err(|error| format!("building the connector forwarder client: {error}"))?;
         let forwarder = Self {
+            port,
             turn: Arc::new(Shared::default()),
         };
         let turn = Arc::clone(&forwarder.turn);

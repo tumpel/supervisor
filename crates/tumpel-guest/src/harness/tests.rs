@@ -130,7 +130,7 @@ fn the_harness_environment_holds_every_variable_of_the_grant() {
         ],
     }))
     .expect("the test config matches GuestHarness");
-    let exported = environment(&config, &turn);
+    let exported = environment(&config, &turn, String::new());
     let last = |name: &str| {
         exported
             .iter()
@@ -493,17 +493,19 @@ fn serve_turn_tokens(control: &TcpListener, running: &AtomicU8) {
 
 #[test]
 fn a_warm_harness_reads_each_turns_bearer_from_the_same_url() {
-    use crate::forwarder::{route, token_route, Forwarder};
+    use crate::forwarder::Forwarder;
 
     let control = TcpListener::bind("127.0.0.1:0").expect("the control plane stub binds");
     let endpoint = format!("http://{}", control.local_addr().expect("the control plane address"));
     let active = Arc::new(AtomicU8::new(0));
     let running = Arc::clone(&active);
     let stub = std::thread::spawn(move || serve_turn_tokens(&control, &running));
-    let mut guest = shell_state(Forwarder::start().expect("the forwarder starts"));
+    let (forwarder, port) = Forwarder::listen(0, Duration::from_secs(10)).expect("the forwarder starts");
+    let token_url = forwarder.token_route();
+    let mut guest = shell_state(forwarder);
     let variables = json!([{ "name": "TUMPEL_ENDPOINT", "value": endpoint }]);
     let mut turn = start("m", &variables, &json!([]));
-    assert!(!environment(&guest.config, &turn)
+    assert!(!environment(&guest.config, &turn, token_url.clone())
         .iter()
         .any(|(name, _)| name == "TUMPEL_TOKEN_URL"));
     turn.credential.connectors = serde_json::from_value(json!([{
@@ -527,7 +529,7 @@ fn a_warm_harness_reads_each_turns_bearer_from_the_same_url() {
     let shell = guest
         .start_process(
             std::process::Command::new("sh"),
-            environment(&guest.config, &turn),
+            environment(&guest.config, &turn, token_url.clone()),
             false,
             &turn,
         )
@@ -561,11 +563,14 @@ fn a_warm_harness_reads_each_turns_bearer_from_the_same_url() {
             harness.output.recv_timeout(Duration::from_secs(5)),
             Ok(Output::Line(line)) if line == "turn-finished"
         ));
-        let mcp = client.get(route("tumpel")).send().expect("the MCP request answers");
+        let mcp = client
+            .get(format!("http://127.0.0.1:{port}/connectors/tumpel"))
+            .send()
+            .expect("the MCP request answers");
         assert_eq!(mcp.status(), 200);
         guest.forwarder.end().expect("the turn ends");
         active.store(0, Ordering::SeqCst);
-        let idle = client.get(token_route()).send().expect("the idle token route answers");
+        let idle = client.get(&token_url).send().expect("the idle token route answers");
         assert_eq!(idle.status(), 409);
         if number == 1 {
             let expired = client
