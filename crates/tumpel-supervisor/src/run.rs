@@ -1911,7 +1911,7 @@ mod tests {
         }
     }
 
-    async fn closed(mut socket: tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>) -> Vec<serde_json::Value> {
+    async fn closed(socket: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>) -> Vec<serde_json::Value> {
         let mut frames = Vec::new();
         while let Ok(Some(Ok(message))) = tokio::time::timeout(Duration::from_secs(1), socket.next()).await {
             frames.extend(serde_json::from_str::<serde_json::Value>(message.to_text().unwrap_or("null")).ok());
@@ -1945,7 +1945,7 @@ mod tests {
             }
         };
         let mut limit = RateLimit::default();
-        let serving = session(
+        let serving = Box::pin(session(
             &mut host.channel,
             url,
             Duration::from_secs(30),
@@ -1954,7 +1954,7 @@ mod tests {
             &mut from_box,
             &host.updates,
             &mut limit,
-        );
+        ));
         tokio::time::timeout(Duration::from_secs(30), async {
             tokio::select! {
                 (_, answer) = async { tokio::join!(serving, control_plane) } => answer,
@@ -1975,6 +1975,7 @@ mod tests {
         let mut standing = old.standing();
         old.keep_guest(&mut standing.boxes[0], 40);
         let new = old.after_crash(standing);
+        drop(old);
         new.accepting.store(false, std::sync::atomic::Ordering::SeqCst);
         new
     }
@@ -1994,7 +1995,7 @@ mod tests {
             socket.send(frame(1, &request)).await.expect("the request");
             let done = host_frame(&mut socket, "SnapshotDone").await;
             socket.send(frame(2, &request)).await.expect("the repeat");
-            (done, closed(socket).await)
+            (done, closed(&mut socket).await)
         })
         .await;
         let (done, after_repeat) = first;
@@ -2009,7 +2010,7 @@ mod tests {
             let resent = host_frame(&mut socket, "SnapshotDone").await;
             let ack = json!({"type": "Ack", "seq": resent["seq"]});
             socket.send(Message::text(ack.to_string())).await.expect("the ack");
-            let mut frames = closed(socket).await;
+            let mut frames = closed(&mut socket).await;
             frames.push(resent);
             (hello, frames)
         })
@@ -2028,7 +2029,7 @@ mod tests {
             let (mut socket, _) = welcomed(&listener).await;
             socket.send(frame(4, &teardown)).await.expect("the teardown");
             let gone = host_frame(&mut socket, "BoxGone").await;
-            closed(socket).await;
+            closed(&mut socket).await;
             gone
         })
         .await;
@@ -2052,7 +2053,7 @@ mod tests {
             let (mut socket, _) = welcomed(&listener).await;
             socket.send(frame(1, &request)).await.expect("the request");
             let failed = host_frame(&mut socket, "SnapshotFailed").await;
-            closed(socket).await;
+            closed(&mut socket).await;
             failed
         })
         .await;
@@ -2067,7 +2068,7 @@ mod tests {
             let resent = host_frame(&mut socket, "SnapshotFailed").await;
             let ack = json!({"type": "Ack", "seq": resent["seq"]});
             socket.send(Message::text(ack.to_string())).await.expect("the ack");
-            let mut frames = closed(socket).await;
+            let mut frames = closed(&mut socket).await;
             frames.push(resent);
             frames
         })
@@ -2085,7 +2086,7 @@ mod tests {
             let (mut socket, _) = welcomed(&listener).await;
             socket.send(frame(3, &teardown)).await.expect("the teardown");
             let refused = host_frame(&mut socket, "BoxTeardownFailed").await;
-            closed(socket).await;
+            closed(&mut socket).await;
             refused
         })
         .await;
@@ -2109,7 +2110,7 @@ mod tests {
         let (commands, _lost_with_the_process) = unbounded_channel();
         let (_out, mut from_box) = unbounded_channel();
         let mut limit = RateLimit::default();
-        let serving = session(
+        let serving = Box::pin(session(
             &mut host.channel,
             &url,
             Duration::from_secs(30),
@@ -2118,11 +2119,11 @@ mod tests {
             &mut from_box,
             &host.updates,
             &mut limit,
-        );
+        ));
         let control_plane = async {
             let (mut socket, _) = welcomed(&listener).await;
             socket.send(frame(1, &request)).await.expect("the request");
-            closed(socket).await;
+            closed(&mut socket).await;
         };
         let (ended, ()) = tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(serving, control_plane) })
             .await
@@ -2142,7 +2143,7 @@ mod tests {
             let (mut socket, hello) = welcomed(&listener).await;
             socket.send(frame(2, &request)).await.expect("the request sent again");
             let done = host_frame(&mut socket, "SnapshotDone").await;
-            closed(socket).await;
+            closed(&mut socket).await;
             (hello, done)
         })
         .await;
