@@ -1,5 +1,10 @@
 use std::hash::RandomState;
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
 use std::path::Path;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::{json, Value};
 use tumpel_api::types::{GuestHarness, GuestTurnStart};
@@ -125,7 +130,7 @@ fn the_harness_environment_holds_every_variable_of_the_grant() {
         ],
     }))
     .expect("the test config matches GuestHarness");
-    let exported = environment(&config, &turn);
+    let exported = environment(&config, &turn, String::new());
     let last = |name: &str| {
         exported
             .iter()
@@ -418,10 +423,7 @@ fn a_cancel_of_the_running_turn_wakes_that_turn_and_a_cancel_of_another_does_not
     ));
 }
 
-#[test]
-fn a_cancel_kills_a_persistent_harness_and_every_process_it_started() {
-    use std::io::Write;
-    use std::time::Duration;
+fn shell_state(forwarder: crate::forwarder::Forwarder) -> super::GuestState {
     let config: GuestHarness = serde_json::from_value(json!({
         "harness": "Shell", "harnessVersion": "1", "protocol": "ShellLines",
         "command": ["sh"], "workingDirectory": "/", "cloneSeconds": 120,
@@ -436,7 +438,157 @@ fn a_cancel_kills_a_persistent_harness_and_every_process_it_started() {
         kernel: crate::memory::KernelLog::open(Path::new("/dev/null")).expect("a kernel log"),
         box_mib: 1024,
     };
-    let state = super::GuestState::new(config, memory).expect("a guest state");
+    super::GuestState::new(config, memory, forwarder).expect("a guest state")
+}
+
+fn turn_grant(turn: u8) -> String {
+    char::from(b'a' + turn).to_string().repeat(43)
+}
+
+fn serve_turn_tokens(control: &TcpListener, running: &AtomicU8) {
+    for request in [
+        "POST /token",
+        "GET /whoami",
+        "GET /whoami",
+        "POST /token",
+        "GET /whoami",
+    ] {
+        let (mut stream, _) = control.accept().expect("a control plane request");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("a read deadline");
+        let headers: Vec<_> = BufReader::new(&stream)
+            .lines()
+            .map(|line| line.expect("a request header"))
+            .take_while(|line| !line.is_empty())
+            .collect();
+        assert_eq!(headers[0], format!("{request} HTTP/1.1"));
+        let turn = running.load(Ordering::SeqCst);
+        let authorized = |value: &str| {
+            headers.iter().any(|header| {
+                header.split_once(": ").is_some_and(|(name, actual)| {
+                    name.eq_ignore_ascii_case("authorization") && actual == format!("Bearer {value}")
+                })
+            })
+        };
+        let bearer = format!("bearer-{turn}");
+        let (status, body) = if turn == 0 {
+            assert!(authorized("bearer-1"));
+            ("401 Unauthorized", String::new())
+        } else if request == "POST /token" {
+            assert!(authorized(&turn_grant(turn)));
+            ("200 OK", json!({ "accessToken": bearer }).to_string())
+        } else {
+            assert!(authorized(&bearer));
+            ("200 OK", String::new())
+        };
+        write!(
+                stream,
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .expect("the control plane answers");
+    }
+}
+
+#[test]
+fn a_warm_harness_reads_each_turns_bearer_from_the_same_url() {
+    use crate::forwarder::Forwarder;
+
+    let control = TcpListener::bind("127.0.0.1:0").expect("the control plane stub binds");
+    let endpoint = format!("http://{}", control.local_addr().expect("the control plane address"));
+    let active = Arc::new(AtomicU8::new(0));
+    let running = Arc::clone(&active);
+    let stub = std::thread::spawn(move || serve_turn_tokens(&control, &running));
+    let (forwarder, port) = Forwarder::listen(0, Duration::from_secs(10)).expect("the forwarder starts");
+    let token_url = forwarder.token_route();
+    let mut guest = shell_state(forwarder);
+    let variables = json!([{ "name": "TUMPEL_ENDPOINT", "value": endpoint }]);
+    let mut turn = start("m", &variables, &json!([]));
+    assert!(!environment(&guest.config, &turn, token_url.clone())
+        .iter()
+        .any(|(name, _)| name == "TUMPEL_TOKEN_URL"));
+    turn.credential.connectors = serde_json::from_value(json!([{
+        "connectorId": "tumpel",
+        "name": "tumpel",
+        "url": format!("{endpoint}/whoami"),
+        "tokenUrl": format!("{endpoint}/token"),
+        "tokenCredential": turn_grant(1),
+    }]))
+    .expect("the built-in connector");
+    let mut next = turn.clone();
+    next.turn_id = "turn-2".try_into().expect("a turn id");
+    next.credential.connectors[0].token_credential = turn_grant(2).try_into().expect("a grant credential");
+    assert_eq!(launch(&guest.keys, &turn), launch(&guest.keys, &next));
+
+    let client = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .expect("an HTTP client");
+    let shell = guest
+        .start_process(
+            std::process::Command::new("sh"),
+            environment(&guest.config, &turn, token_url.clone()),
+            false,
+            &turn,
+        )
+        .expect("the shell starts");
+    let pid = shell.child.id();
+    guest.harness = Some(shell);
+    for (number, start) in [(1, &turn), (2, &next)] {
+        active.store(number, Ordering::SeqCst);
+        guest
+            .forwarder
+            .begin(&start.credential.connectors)
+            .expect("the turn starts");
+        let harness = guest.harness_for(start).expect("the shell is reused");
+        assert_eq!(harness.child.id(), pid);
+        let input = super::prompt_input(
+            &GuestHarnessProtocol::ShellLines,
+            false,
+            r#"printf '%s\n' "$(curl --noproxy '*' -fsS --max-time 5 "$TUMPEL_TOKEN_URL")""#,
+            "turn-finished",
+        );
+        harness
+            .stdin
+            .write_all(input.as_bytes())
+            .expect("the shell receives the prompt");
+        harness.stdin.flush().expect("the shell reads the prompt");
+        let Ok(Output::Line(bearer)) = harness.output.recv_timeout(Duration::from_secs(6)) else {
+            panic!("the shell reads its bearer");
+        };
+        assert_eq!(bearer, format!("bearer-{number}"));
+        assert!(matches!(
+            harness.output.recv_timeout(Duration::from_secs(5)),
+            Ok(Output::Line(line)) if line == "turn-finished"
+        ));
+        let mcp = client
+            .get(format!("http://127.0.0.1:{port}/connectors/tumpel"))
+            .send()
+            .expect("the MCP request answers");
+        assert_eq!(mcp.status(), 200);
+        guest.forwarder.end().expect("the turn ends");
+        active.store(0, Ordering::SeqCst);
+        let idle = client.get(&token_url).send().expect("the idle token route answers");
+        assert_eq!(idle.status(), 409);
+        if number == 1 {
+            let expired = client
+                .get(format!("{endpoint}/whoami"))
+                .bearer_auth(bearer)
+                .send()
+                .expect("the authorization request answers");
+            assert_eq!(expired.status(), 401);
+        }
+    }
+    guest.harness.take().expect("the shell is still running").stop();
+    stub.join().expect("the control plane saw every expected request");
+}
+
+#[test]
+fn a_cancel_kills_a_persistent_harness_and_every_process_it_started() {
+    let (forwarder, _) = crate::forwarder::Forwarder::listen(0, Duration::from_secs(10)).expect("the forwarder starts");
+    let state = shell_state(forwarder);
     let turn = start("m", &json!([]), &json!([]));
     let mut harness = state
         .start_process(std::process::Command::new("sh"), Vec::new(), false, &turn)
