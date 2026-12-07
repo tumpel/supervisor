@@ -4001,7 +4001,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 let running = Running::Turn {
                     turn_id: turn.turn_id.clone(),
                     box_id: turn.box_id.clone(),
-                    memory_mib,
+                    memory_mib: tap.memory_mib(),
                 };
                 let cold = async move { runner.cold_turn(tap, &turn).await };
                 self.spawn(session, Work::Turn, running, cold.instrument(root));
