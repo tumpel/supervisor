@@ -51,10 +51,11 @@ fn claude_reading(window: &Value, field: &str, refused: bool) -> Result<QuotaRea
         window
             .get("utilization")
             .and_then(Value::as_f64)
-            .filter(|value| (0.0..=1.0).contains(value))
+            .filter(|value| *value >= 0.0)
             .ok_or_else(|| {
-                format!("rate_limit_event field {field}.utilization must be a number from 0 to 1 to report Claude plan quota")
-            })? * 100.0
+                format!("rate_limit_event field {field}.utilization must be a nonnegative number to report Claude plan quota")
+            })?
+            .min(1.0) * 100.0
     };
     let resets_at = window
         .get("resetsAt")
