@@ -415,6 +415,79 @@ fn a_gemini_exit_41_ends_the_turn_credential_refused_and_other_failures_harness_
     assert_eq!(exit_reason(&CODEX, &exit("41")), GuestTurnEndReason::HarnessExited);
 }
 
+const VIBE: GuestHarnessProtocol = GuestHarnessProtocol::VibeStreaming;
+
+#[test]
+fn a_vibe_turn_names_its_model_only_on_the_first_turn_and_continues_after_it() {
+    let mut turn = start("mistral-medium-3.5", &json!([]), &json!([]));
+    turn.credential.connectors = serde_json::from_value(json!([{
+        "connectorId": "tumpel",
+        "name": "tumpel",
+        "url": "https://tumpel.example.com/mcp",
+        "tokenUrl": "https://tumpel.example.com/token",
+        "tokenCredential": "c".repeat(43),
+    }]))
+    .expect("the built-in connector");
+    let forwarder = forwarder();
+    let session = "ddacd0bb-1f4e-4c55-9a4f-8d3c2b1a0e9f";
+    assert_eq!(
+        turn_arguments(&VIBE, &turn, false, None, &forwarder).expect("a first Vibe turn"),
+        ["--model", "mistral-medium-3.5"].map(String::from)
+    );
+    assert_eq!(
+        turn_arguments(&VIBE, &turn, true, Some(session), &forwarder).expect("a later Vibe turn"),
+        ["--continue"].map(String::from)
+    );
+    let opencode = GuestHarnessProtocol::PromptOnStdin;
+    assert_eq!(
+        turn_arguments(&opencode, &turn, false, None, &forwarder).expect("an OpenCode turn"),
+        ["--model", "mistral-medium-3.5"].map(String::from)
+    );
+    assert_eq!(
+        turn_arguments(&opencode, &turn, true, None, &forwarder).expect("an OpenCode turn"),
+        ["--model", "mistral-medium-3.5", "--continue"].map(String::from)
+    );
+    assert!(super::per_turn(&VIBE));
+    assert_eq!(
+        super::prompt_input(&VIBE, false, "fix the build", "marker"),
+        "fix the build"
+    );
+}
+
+#[test]
+fn a_vibe_turn_after_a_first_turn_that_saved_no_session_starts_a_new_session() {
+    let turn = start("mistral-medium-3.5", &json!([]), &json!([]));
+    let refused = "Error: Invalid API key (from env var MISTRAL_API_KEY). Please check your API key and try again.";
+    let assistant: Value = serde_json::from_str(r#"{"id":"assistant-515d","sessionId":"ddacd0bb-1f4e-4c55-9a4f-8d3c2b1a0e9f","turnId":"turn-ae30","type":"message","role":"assistant","content":[{"type":"text","text":"first user message: turn one says apple"}]}"#).expect("a Vibe streaming line");
+    assert_eq!(super::harness_session(&VIBE, &json!(refused)), None);
+    assert_eq!(
+        super::harness_session(&VIBE, &assistant),
+        Some("ddacd0bb-1f4e-4c55-9a4f-8d3c2b1a0e9f")
+    );
+    assert_eq!(
+        turn_arguments(&VIBE, &turn, true, None, &forwarder()).expect("a Vibe turn"),
+        ["--model", "mistral-medium-3.5"].map(String::from),
+        "the harness started before, but Vibe saved no session, so --continue would exit 1"
+    );
+}
+
+#[test]
+fn a_vibe_exit_0_completes_the_turn_and_exits_1_and_2_end_it_harness_exited() {
+    let exit = |code: &str| {
+        std::process::Command::new("sh")
+            .args(["-c", &format!("exit {code}")])
+            .status()
+    };
+    assert_eq!(exit_reason(&VIBE, &exit("0")), GuestTurnEndReason::Completed);
+    assert_eq!(exit_reason(&VIBE, &exit("1")), GuestTurnEndReason::HarnessExited);
+    assert_eq!(exit_reason(&VIBE, &exit("2")), GuestTurnEndReason::HarnessExited);
+    assert_eq!(
+        exit_reason(&GuestHarnessProtocol::ClaudeStreamJson, &exit("0")),
+        GuestTurnEndReason::HarnessExited,
+        "a persistent harness that exits mid-turn has not completed it"
+    );
+}
+
 #[test]
 fn a_host_that_hangs_up_mid_turn_wakes_that_turn() {
     use std::os::fd::AsFd;

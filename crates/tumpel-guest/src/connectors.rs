@@ -19,6 +19,7 @@ const OAUTH_FILES: [(&str, &[u8]); 7] = [
 ];
 const OAUTH_DIRECTORIES: [&str; 1] = [".codex/secrets"];
 pub const OPENCODE_CONFIG: &str = "OPENCODE_CONFIG_CONTENT";
+pub const VIBE_MCP_SERVERS: &str = "VIBE_MCP_SERVERS";
 const PI_CONFIG: &str = ".pi/agent/mcp.json";
 const PI_GENERATED: &str = "/run/tumpel/connectors/pi-mcp.json";
 
@@ -101,6 +102,7 @@ pub fn arguments(
             .collect(),
         GuestHarnessProtocol::PiRpc
         | GuestHarnessProtocol::PromptOnStdin
+        | GuestHarnessProtocol::VibeStreaming
         | GuestHarnessProtocol::GeminiStreamJson
         | GuestHarnessProtocol::ShellLines => Vec::new(),
         GuestHarnessProtocol::Unrecognised(_) => {
@@ -169,15 +171,35 @@ pub fn variables(
     forwarder: &Forwarder,
 ) -> Vec<(String, String)> {
     let servers = servers(connectors);
-    if servers.is_empty() || *protocol != GuestHarnessProtocol::PromptOnStdin {
+    if servers.is_empty() {
         return Vec::new();
     }
-    let mcp = object(
-        &servers,
-        forwarder,
-        |url| json!({ "type": "remote", "url": url, "oauth": false }),
-    );
-    vec![(OPENCODE_CONFIG.to_string(), json!({ "mcp": mcp }).to_string())]
+    match protocol {
+        GuestHarnessProtocol::PromptOnStdin => {
+            let mcp = object(
+                &servers,
+                forwarder,
+                |url| json!({ "type": "remote", "url": url, "oauth": false }),
+            );
+            vec![(OPENCODE_CONFIG.to_string(), json!({ "mcp": mcp }).to_string())]
+        }
+        GuestHarnessProtocol::VibeStreaming => {
+            let entries: Vec<Value> = servers
+                .iter()
+                .map(|(key, id)| json!({ "name": key, "transport": "streamable-http", "url": forwarder.route(id) }))
+                .collect();
+            vec![(VIBE_MCP_SERVERS.to_string(), Value::Array(entries).to_string())]
+        }
+        GuestHarnessProtocol::ClaudeStreamJson
+        | GuestHarnessProtocol::CodexExecJson
+        | GuestHarnessProtocol::PiRpc
+        | GuestHarnessProtocol::GeminiStreamJson
+        | GuestHarnessProtocol::ShellLines => Vec::new(),
+        GuestHarnessProtocol::Unrecognised(_) => {
+            tumpel_guest::update_required();
+            Vec::new()
+        }
+    }
 }
 
 fn bind(source: &Path, target: &Path) -> Result<(), String> {
@@ -250,6 +272,7 @@ fn harness_configs(protocol: &GuestHarnessProtocol) -> &'static [&'static str] {
         GuestHarnessProtocol::CodexExecJson => &[".codex/config.toml"],
         GuestHarnessProtocol::PromptOnStdin => &[".config/opencode/opencode.json", ".config/opencode/opencode.jsonc"],
         GuestHarnessProtocol::PiRpc => &[PI_CONFIG],
+        GuestHarnessProtocol::VibeStreaming => &[".vibe/config.toml"],
         GuestHarnessProtocol::GeminiStreamJson | GuestHarnessProtocol::ShellLines => &[],
         GuestHarnessProtocol::Unrecognised(_) => {
             tumpel_guest::update_required();
@@ -283,6 +306,7 @@ pub fn refuse_reserved(
         if let Some((key, _)) = servers.iter().find(|(key, _)| {
             [
                 format!("\"{key}\""),
+                format!("'{key}'"),
                 format!("mcp_servers.{key}]"),
                 format!("mcp_servers.{key}."),
             ]
