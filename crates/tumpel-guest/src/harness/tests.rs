@@ -709,6 +709,78 @@ fn a_turn_without_token_usage_keeps_quota_readings_and_both_warnings() {
 }
 
 #[test]
+fn a_claude_plan_refusal_reports_its_reset_at_turn_end() {
+    let protocol = GuestHarnessProtocol::ClaudeStreamJson;
+    let mut spend = super::Spend::new(&protocol);
+    let mut lines = include_str!("../usage/fixtures/claude-plan-refused.jsonl").lines();
+    let assistant = lines.next().expect("the refusal line");
+    let result = lines.next().expect("the error result");
+    assert!(!ends_turn(&protocol, assistant));
+    spend.read(assistant);
+    spend.read(result);
+    assert!(ends_turn(&protocol, result));
+
+    let super::Ending::Turn {
+        plan_limit_resets_at, ..
+    } = super::with_spend(
+        super::ended(GuestTurnEndReason::Completed, ""),
+        &mut spend,
+        &protocol,
+        true,
+        Path::new(""),
+    )
+    .expect("turn with refusal")
+    else {
+        panic!("a turn ending");
+    };
+    assert_eq!(plan_limit_resets_at.map(|reset| reset.timestamp()), Some(1_796_601_500));
+}
+
+#[test]
+fn a_codex_plan_refusal_reports_the_latest_spent_window_at_turn_end() {
+    let dir = std::env::temp_dir().join(format!("tumpel-codex-plan-refusal-{}", std::process::id()));
+    std::fs::create_dir(&dir).expect("a scratch directory for the rollouts");
+    let limits = dir.join("codex-limits.json");
+    let rollout = dir.join("rollout.jsonl");
+    let input = json!({"session_id":"session-1","transcript_path":rollout}).to_string();
+    let protocol = GuestHarnessProtocol::CodexExecJson;
+    for (captured, expected) in [
+        (
+            include_str!("../usage/fixtures/codex-rollout-refused.jsonl"),
+            Some(1_796_597_900),
+        ),
+        (include_str!("../usage/fixtures/codex-rollout-below-limit.jsonl"), None),
+        (
+            include_str!("../usage/fixtures/codex-rollout-both-spent.jsonl"),
+            Some(1_797_019_100),
+        ),
+    ] {
+        let mut spend = super::Spend::new(&protocol);
+        let failed = include_str!("../usage/fixtures/codex-plan-refused.jsonl").trim();
+        spend.read(failed);
+        assert!(!ends_turn(&protocol, failed));
+        std::fs::write(&rollout, captured).expect("the captured rollout");
+        super::usage::codex_session_end(input.as_bytes(), &limits).expect("SessionEnd saves the refused rollout");
+
+        let super::Ending::Turn {
+            plan_limit_resets_at, ..
+        } = super::with_spend(
+            super::ended(GuestTurnEndReason::HarnessExited, ""),
+            &mut spend,
+            &protocol,
+            true,
+            &limits,
+        )
+        .expect("turn with refusal")
+        else {
+            panic!("a turn ending");
+        };
+        assert_eq!(plan_limit_resets_at.map(|reset| reset.timestamp()), expected);
+    }
+    std::fs::remove_dir_all(dir).expect("remove the scratch directory");
+}
+
+#[test]
 fn codex_session_end_preserves_the_refusal_and_turn_end_uses_the_latest_plan_windows() {
     let dir = std::env::temp_dir().join(format!("tumpel-codex-rollout-{}", std::process::id()));
     std::fs::create_dir(&dir).expect("a scratch directory for the rollout");
