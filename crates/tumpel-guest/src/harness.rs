@@ -425,6 +425,7 @@ fn per_turn(protocol: &GuestHarnessProtocol) -> bool {
     matches!(
         protocol,
         GuestHarnessProtocol::PromptOnStdin
+            | GuestHarnessProtocol::VibeStreaming
             | GuestHarnessProtocol::CodexExecJson
             | GuestHarnessProtocol::GeminiStreamJson
     )
@@ -530,8 +531,14 @@ fn turn_arguments(
             }
             arguments
         }
-        GuestHarnessProtocol::ClaudeStreamJson | GuestHarnessProtocol::PiRpc | GuestHarnessProtocol::PromptOnStdin => {
-            let mut arguments = vec!["--model".to_string(), model];
+        GuestHarnessProtocol::ClaudeStreamJson
+        | GuestHarnessProtocol::PiRpc
+        | GuestHarnessProtocol::PromptOnStdin
+        | GuestHarnessProtocol::VibeStreaming => {
+            let mut arguments = Vec::new();
+            if !started || *protocol != GuestHarnessProtocol::VibeStreaming {
+                arguments.extend(["--model".to_string(), model]);
+            }
             if started {
                 arguments.push("--continue".to_string());
             }
@@ -570,6 +577,7 @@ fn skips(protocol: &GuestHarnessProtocol, line: &str) -> bool {
         GuestHarnessProtocol::CodexExecJson => record_type(&value) == Some("item.updated"),
         GuestHarnessProtocol::ShellLines
         | GuestHarnessProtocol::PromptOnStdin
+        | GuestHarnessProtocol::VibeStreaming
         | GuestHarnessProtocol::GeminiStreamJson => false,
     }
 }
@@ -1095,12 +1103,12 @@ impl GuestState {
                 }
                 Ok(Output::Closed) | Err(_) => {
                     let waited = harness.child.wait();
-                    if per_turn(&protocol) && waited.as_ref().is_ok_and(std::process::ExitStatus::success) {
-                        break ended(GuestTurnEndReason::Completed, "");
+                    let reason = exit_reason(&protocol, &waited);
+                    if reason == GuestTurnEndReason::Completed {
+                        break ended(reason, "");
                     }
                     killed = (waited.as_ref().ok().and_then(ExitStatusExt::signal) == Some(libc::SIGKILL))
                         .then(|| (harness.child.id(), harness.stderr_tail()));
-                    let reason = exit_reason(&protocol, &waited);
                     let status = waited.map_or_else(|error| error.to_string(), |status| status.to_string());
                     break ended(
                         reason,
@@ -1168,13 +1176,14 @@ fn exit_reason(
     protocol: &GuestHarnessProtocol,
     waited: &std::io::Result<std::process::ExitStatus>,
 ) -> GuestTurnEndReason {
-    let refused = *protocol == GuestHarnessProtocol::GeminiStreamJson
-        && waited.as_ref().ok().and_then(std::process::ExitStatus::code) == Some(GEMINI_SIGN_IN_NEEDED);
-    if refused {
-        GuestTurnEndReason::CredentialRefused
-    } else {
-        GuestTurnEndReason::HarnessExited
+    let code = waited.as_ref().ok().and_then(std::process::ExitStatus::code);
+    if per_turn(protocol) && code == Some(0) {
+        return GuestTurnEndReason::Completed;
     }
+    if *protocol == GuestHarnessProtocol::GeminiStreamJson && code == Some(GEMINI_SIGN_IN_NEEDED) {
+        return GuestTurnEndReason::CredentialRefused;
+    }
+    GuestTurnEndReason::HarnessExited
 }
 
 fn prompt_input(protocol: &GuestHarnessProtocol, setup: bool, prompt: &str, marker: &str) -> String {
@@ -1188,6 +1197,7 @@ fn prompt_input(protocol: &GuestHarnessProtocol, setup: bool, prompt: &str, mark
         GuestHarnessProtocol::PiRpc => pi_prompt(prompt),
         GuestHarnessProtocol::ShellLines => format!("{prompt}\nprintf '%s\\n' '{marker}'\n"),
         GuestHarnessProtocol::PromptOnStdin
+        | GuestHarnessProtocol::VibeStreaming
         | GuestHarnessProtocol::CodexExecJson
         | GuestHarnessProtocol::GeminiStreamJson => prompt.to_string(),
     }

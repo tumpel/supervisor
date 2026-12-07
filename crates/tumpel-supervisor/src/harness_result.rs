@@ -105,7 +105,7 @@ pub fn error_result(protocol: &GuestHarnessProtocol, line: &str) -> Option<(Turn
         GuestHarnessProtocol::PromptOnStdin => opencode_error(&value),
         GuestHarnessProtocol::CodexExecJson => codex_error(&value),
         GuestHarnessProtocol::GeminiStreamJson => gemini_error(&value),
-        GuestHarnessProtocol::ShellLines => None,
+        GuestHarnessProtocol::VibeStreaming | GuestHarnessProtocol::ShellLines => None,
         GuestHarnessProtocol::Unrecognised(_) => {
             tumpel_channel::update_required();
             None
@@ -470,6 +470,30 @@ mod tests {
             r#"{"type":"turn.completed","usage":{"input_tokens":10,"cached_input_tokens":0,"output_tokens":3}}"#,
         ];
         assert_eq!(lines.iter().find_map(|line| error_result(&CODEX, line)), None);
+    }
+
+    const VIBE: GuestHarnessProtocol = GuestHarnessProtocol::VibeStreaming;
+
+    #[test]
+    fn a_vibe_turn_that_exits_1_or_2_fails_harness_exited_with_its_stderr_tail() {
+        let line = r#"{"id":"headless-streaming-assistant","sessionId":"00000000-0000-4000-8000-000000000001","turnId":"00000000-0000-4000-8000-000000000002","createdAt":1787593260000,"updatedAt":1787593260000,"generationStatus":"completed","relatedEntryId":null,"type":"message","role":"assistant","content":[{"type":"text","text":"streamed before completion"}],"source":null,"userDisplayContent":null}"#;
+        assert_eq!(error_result(&VIBE, line), None);
+        let refused = "the harness exited (exit status: 1) mid-turn; Error: Invalid API key (from env var MISTRAL_API_KEY). Please check your API key and try again.";
+        let unreachable = "the harness exited (exit status: 2) mid-turn; Error: the model API kept failing";
+        for detail in [refused, unreachable] {
+            let end: GuestTurnEnd = serde_json::from_value(serde_json::json!({
+                "type": "TurnEnd", "turnId": "turn-1", "reason": "HarnessExited", "lastLineSeq": 1, "detail": detail,
+            }))
+            .expect("a TurnEnd");
+            let error = exit_result(&VIBE, &end);
+            assert_eq!(
+                turn_end(end, error, Some(PLAN_LIMIT_PROTOCOL)),
+                Err((
+                    TurnFailureReason::HarnessExited,
+                    format!("the harness stopped (HarnessExited): {detail}")
+                ))
+            );
+        }
     }
 
     const GEMINI: GuestHarnessProtocol = GuestHarnessProtocol::GeminiStreamJson;

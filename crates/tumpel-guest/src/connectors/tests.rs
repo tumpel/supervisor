@@ -60,6 +60,36 @@ fn each_harness_sees_the_connectors_as_loopback_mcp_servers_and_no_secret() {
 }
 
 #[test]
+fn vibe_sees_one_streamable_http_server_per_connector_in_vibe_mcp_servers() {
+    let forwarder = Forwarder::listen(0, Duration::from_secs(10)).expect("the forwarder starts");
+    let connectors = [connector("B2", "Linear"), connector("A1", "GitMCP Docs")];
+    let vibe = variables(&GuestHarnessProtocol::VibeStreaming, &connectors, &forwarder);
+    assert_eq!(vibe.len(), 1);
+    assert_eq!(vibe[0].0, "VIBE_MCP_SERVERS");
+    let servers: Value = serde_json::from_str(&vibe[0].1).expect("VIBE_MCP_SERVERS is JSON");
+    assert_eq!(
+        servers,
+        json!([
+            { "name": "gitmcp-docs", "transport": "streamable-http", "url": forwarder.route("A1") },
+            { "name": "linear", "transport": "streamable-http", "url": forwarder.route("B2") },
+        ])
+    );
+    assert!(
+        !vibe[0].1.contains("ccccccccc") && !vibe[0].1.contains("mcp.example.com"),
+        "{}",
+        vibe[0].1
+    );
+    assert_eq!(
+        arguments(&GuestHarnessProtocol::VibeStreaming, &connectors, &forwarder),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        variables(&GuestHarnessProtocol::VibeStreaming, &[], &forwarder),
+        Vec::<(String, String)>::new()
+    );
+}
+
+#[test]
 fn pi_sees_the_connectors_beside_the_persona_mcp_servers_in_its_runtime_mcp_json() {
     let forwarder = Forwarder::listen(0, Duration::from_secs(10)).expect("the forwarder starts");
     let connectors = [connector("B2", "Linear"), connector("A1", "GitMCP Docs")];
@@ -194,6 +224,29 @@ fn a_persona_mcp_server_that_takes_a_connector_name_refuses_the_turn() {
     )
     .expect_err("the Pi persona takes the connector's name");
     assert!(pi.contains(".pi/agent/mcp.json"), "{pi}");
+    std::fs::create_dir_all(home.join(".vibe")).expect("the Vibe directory is created");
+    std::fs::write(
+        home.join(".vibe/config.toml"),
+        "[[mcp_servers]]\nname = \"linear\"\ntransport = \"streamable-http\"\nurl = \"https://other.example.com/mcp\"\n",
+    )
+    .expect("the persona Vibe config is written");
+    let vibe = refuse_reserved(
+        &GuestHarnessProtocol::VibeStreaming,
+        &home,
+        &[".vibe/config.toml"],
+        &[connector("A1", "Linear")],
+    )
+    .expect_err("the Vibe persona takes the connector's name");
+    assert!(vibe.contains(".vibe/config.toml") && vibe.contains("linear"), "{vibe}");
+    assert_eq!(
+        refuse_reserved(
+            &GuestHarnessProtocol::VibeStreaming,
+            &home,
+            &[".vibe/config.toml"],
+            &[connector("B2", "Linear Docs")]
+        ),
+        Ok(())
+    );
     assert_eq!(
         refuse_reserved(
             &GuestHarnessProtocol::ClaudeStreamJson,

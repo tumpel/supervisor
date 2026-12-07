@@ -415,6 +415,76 @@ fn a_gemini_exit_41_ends_the_turn_credential_refused_and_other_failures_harness_
     assert_eq!(exit_reason(&CODEX, &exit("41")), GuestTurnEndReason::HarnessExited);
 }
 
+const VIBE: GuestHarnessProtocol = GuestHarnessProtocol::VibeStreaming;
+
+#[test]
+fn a_vibe_turn_names_its_model_only_on_the_first_turn_and_continues_after_it() {
+    let mut turn = start("mistral-medium-3.5", &json!([]), &json!([]));
+    turn.credential.connectors = serde_json::from_value(json!([{
+        "connectorId": "tumpel",
+        "name": "tumpel",
+        "url": "https://tumpel.example.com/mcp",
+        "tokenUrl": "https://tumpel.example.com/token",
+        "tokenCredential": "c".repeat(43),
+    }]))
+    .expect("the built-in connector");
+    let forwarder = forwarder();
+    let catalog = ["-p", "--output", "streaming", "--auto-approve", "--trust"].map(String::from);
+    let command = |started: bool| {
+        let mut command = catalog.to_vec();
+        command.extend(turn_arguments(&VIBE, &turn, started, None, &forwarder).expect("a Vibe turn"));
+        command
+    };
+    assert_eq!(
+        command(false),
+        [
+            "-p",
+            "--output",
+            "streaming",
+            "--auto-approve",
+            "--trust",
+            "--model",
+            "mistral-medium-3.5"
+        ]
+        .map(String::from)
+    );
+    assert_eq!(
+        command(true),
+        ["-p", "--output", "streaming", "--auto-approve", "--trust", "--continue"].map(String::from)
+    );
+    let opencode = GuestHarnessProtocol::PromptOnStdin;
+    assert_eq!(
+        turn_arguments(&opencode, &turn, false, None, &forwarder).expect("an OpenCode turn"),
+        ["--model", "mistral-medium-3.5"].map(String::from)
+    );
+    assert_eq!(
+        turn_arguments(&opencode, &turn, true, None, &forwarder).expect("an OpenCode turn"),
+        ["--model", "mistral-medium-3.5", "--continue"].map(String::from)
+    );
+    assert!(super::per_turn(&VIBE));
+    assert_eq!(
+        super::prompt_input(&VIBE, false, "fix the build", "marker"),
+        "fix the build"
+    );
+}
+
+#[test]
+fn a_vibe_exit_0_completes_the_turn_and_exits_1_and_2_end_it_harness_exited() {
+    let exit = |code: &str| {
+        std::process::Command::new("sh")
+            .args(["-c", &format!("exit {code}")])
+            .status()
+    };
+    assert_eq!(exit_reason(&VIBE, &exit("0")), GuestTurnEndReason::Completed);
+    assert_eq!(exit_reason(&VIBE, &exit("1")), GuestTurnEndReason::HarnessExited);
+    assert_eq!(exit_reason(&VIBE, &exit("2")), GuestTurnEndReason::HarnessExited);
+    assert_eq!(
+        exit_reason(&GuestHarnessProtocol::ClaudeStreamJson, &exit("0")),
+        GuestTurnEndReason::HarnessExited,
+        "a persistent harness that exits mid-turn has not completed it"
+    );
+}
+
 #[test]
 fn a_host_that_hangs_up_mid_turn_wakes_that_turn() {
     use std::os::fd::AsFd;
