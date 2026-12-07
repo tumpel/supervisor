@@ -23,14 +23,15 @@ use tumpel_api::types::{
 use tumpel_channel::{Ask, Key};
 
 use super::{
-    oom_sentence, restore_budget, BoxTurn, Budgets, Command, Guest, Input, Lifecycle, Machine, ScannedBoxes, Settings,
-    SetupCommand, SliceSample, SnapshotOrder, Stopped, Taken, TeardownOrder, Vmm,
+    oom_sentence, restore_budget, victim, BoxTurn, Budgets, Command, Guest, Input, Left, Lifecycle, LiveBox, Machine,
+    Parked, Running, ScannedBoxes, Settings, SetupCommand, SliceSample, Slot, SnapshotOrder, Stopped, Taken,
+    TeardownOrder, Victim, Vmm,
 };
-use crate::boot::BootOrder;
+use crate::boot::{BootOrder, Holds};
 use crate::exchange::{Answer, Answers, Cancels};
 use crate::images::ImageOrder;
 use crate::pool::{Disk, Held, Size, Tally, Tap, TapPool};
-use crate::snapshot::{decode_layout, decode_root, Entry, Ext4Upper, Kind, Layout, Place, Scan, Stored, Upper};
+use crate::snapshot::{decode_layout, decode_root, Base, Entry, Ext4Upper, Kind, Layout, Place, Scan, Stored, Upper};
 use crate::store::{HttpStore, Store, TransferError};
 use crate::test_http::{backed_off, Fault, ObjectServer, Seen, BUCKET};
 
@@ -126,6 +127,9 @@ fn message(value: serde_json::Value) -> GuestMessage {
 
 impl MemoryGuest {
     fn send_now(&mut self, input: &GuestInput) {
+        if let GuestInput::TurnCancel(cancel) = input {
+            note(&self.log, format!("cancel {}", *cancel.turn_id));
+        }
         if let (GuestInput::TurnCancel(cancel), Harness::StallsAfterFirstLine) = (input, self.harness) {
             self.pending.push_back(message(json!({
                 "type": "TurnEnd", "turnId": *cancel.turn_id, "reason": "Cancelled", "lastLineSeq": self.lines,
@@ -4227,6 +4231,7 @@ async fn a_cancelled_turn_ends_in_the_guest_with_its_credential_file_and_the_pla
         host.log(),
         [
             "boot session-1 on tumpel0",
+            "cancel turn-1",
             "reconnect session-1",
             "pause session-1",
             "stop session-1"
@@ -4247,7 +4252,56 @@ async fn a_cancel_an_older_guest_never_answers_ends_the_turn_by_closing_the_gues
     assert_eq!(host.settle_until(&failed).await, [failed]);
     assert_eq!(
         host.log(),
+        [
+            "boot session-1 on tumpel0",
+            "cancel turn-1",
+            "reconnect session-1",
+            "pause session-1"
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_evicted_turn_ends_host_degraded_at_once_and_sends_the_guest_no_cancel() {
+    let mut host = host("evict-turn", 1, Harness::StallsAfterFirstLine, Boot::Works);
+    host.turn("turn-1", "session-1", "one\ntwo", Vec::new());
+    assert_eq!(host.settle_until("line 1 one").await, ["claim turn-1", "line 1 one"]);
+    host.cancels.evict(
+        "turn-1".try_into().expect("turn id"),
+        "memory PSI full avg10 at 12".to_string(),
+    );
+    host.cancel("turn-1");
+    let failed = format!(
+        "failed {}: this host deteriorated (memory PSI full avg10 at 12), so it stopped turn turn-1 and its box; the work since the turn started is lost, so send the turn again. The box's console printed nothing during the turn.",
+        TurnFailureReason::HostDegraded
+    );
+    assert_eq!(host.settle_until(&failed).await, [failed]);
+    assert_eq!(
+        host.log(),
         ["boot session-1 on tumpel0", "reconnect session-1", "pause session-1"]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_handover_started_after_an_eviction_finds_the_turn_ended_and_not_parked() {
+    let mut old = host("evict-handover", 1, Harness::StallsAfterFirstLine, Boot::Works);
+    old.turn("turn-1", "session-1", "one\ntwo", Vec::new());
+    assert_eq!(old.settle_until("line 1 one").await, ["claim turn-1", "line 1 one"]);
+    old.cancels.evict(
+        "turn-1".try_into().expect("turn id"),
+        "free disk at 3% of the disk".to_string(),
+    );
+    let handover = old.ask_handover();
+    let failed = format!(
+        "failed {}: this host deteriorated (free disk at 3% of the disk), so it stopped turn turn-1 and its box; the work since the turn started is lost, so send the turn again. The box's console printed nothing during the turn.",
+        TurnFailureReason::HostDegraded
+    );
+    assert_eq!(old.settle_until(&failed).await, [failed]);
+    let handover = handover.await.expect("the boxes are handed over");
+    assert!(
+        matches!(handover.boxes[0].state, SupervisorHandoverBoxState::Warm(_)),
+        "{:?}",
+        handover.boxes[0].state
     );
 }
 
@@ -4466,23 +4520,6 @@ fn a_snapshot_of_small_chunks_reserves_whole_blocks_for_its_cache_files_and_pack
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_turn_on_a_host_disk_under_its_headroom_fails_box_disk_full_naming_the_host_disk() {
-    let mut host = host("disk-full", 3, Harness::Echo, Boot::Works);
-    host.turn("turn-1", "session-1", "one", Vec::new());
-    host.settle_until("complete 1").await;
-    *host.vmm.free_disk.lock().expect("free disk") = Ok(5000);
-    host.turn("turn-2", "session-1", "two", Vec::new());
-    let seen = host.settle(SETTLE).await;
-    assert!(
-        seen.iter().any(
-            |line| line.starts_with(&format!("failed {}", TurnFailureReason::BoxDiskFull))
-                && line.contains("the host's disk has 5000 MiB free, under the 10000 MiB it keeps free")
-        ),
-        "{seen:?}"
-    );
-}
-
-#[tokio::test(start_paused = true)]
 async fn a_snapshot_stages_only_what_its_base_lacks_and_never_below_the_host_disk_floor() {
     let mut host = host("snapshot-floor", 1, Harness::Echo, Boot::Works);
     host.turn("turn-1", "session-1", "one", Vec::new());
@@ -4569,24 +4606,6 @@ async fn a_snapshot_cancelled_while_opening_the_upper_holds_its_disk_charge_unti
     }
     host.snapshot("session-2");
     assert_eq!(host.settle_until("snapshot done").await, ["snapshot done"]);
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_running_turn_whose_host_disk_read_fails_stops_with_the_read_error_not_box_disk_full() {
-    let mut host = host("disk-unread", 3, Harness::Echo, Boot::Works);
-    host.turn("turn-1", "session-1", "one", Vec::new());
-    host.settle_until("complete 1").await;
-    *host.vmm.free_disk.lock().expect("free disk") =
-        Err("statvfs on the data directory failed: Input/output error".to_string());
-    host.turn("turn-2", "session-1", "two", Vec::new());
-    let seen = host.settle(SETTLE).await;
-    assert!(
-        seen.iter().any(|line| line.starts_with(&format!(
-            "failed {}: The turn stopped because reading the host's free disk failed: statvfs on the data directory failed: Input/output error; check the disk under the supervisor's data directory.",
-            TurnFailureReason::HostDegraded
-        ))),
-        "{seen:?}"
-    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -5392,4 +5411,134 @@ async fn a_setup_box_claims_the_size_its_offer_carries_and_the_default_size_with
             BOX
         )
     );
+}
+
+fn idle_box(
+    vmm: &MemoryVmm,
+    session: &str,
+    box_retention: BoxRetention,
+    idle_seconds: u64,
+    ends_in_seconds: u64,
+) -> Slot<MemoryMachine> {
+    let session_id = EntityId::try_from(session).expect("id");
+    let tap = TapPool::new(1 << 20, BOX).claim_device(0, BOX).expect("a tap");
+    let machine = vmm.machine(&session_id, &tap).expect("a machine");
+    let manifest =
+        serde_json::from_value(image(&"a".repeat(64), 120, &GuestHarnessProtocol::ShellLines)).expect("a manifest");
+    Slot {
+        live: Some(LiveBox {
+            session_id: session_id.clone(),
+            box_id: session_id,
+            guest: machine.guest(),
+            machine,
+            tap,
+            base: Arc::new(Base::default()),
+            image: Box::new(crate::boot::Boot::Full(manifest)),
+            _hold: Holds::default().hold(Vec::new()),
+            dirty: false,
+            credential_file: None,
+            box_retention,
+            idle: Duration::from_secs(idle_seconds),
+            oom_kills: None,
+        }),
+        idle_end: Some(tokio::time::Instant::now() + Duration::from_secs(ends_in_seconds)),
+        ..Slot::default()
+    }
+}
+
+#[tokio::test]
+async fn the_victim_is_the_auto_box_idle_longest_then_the_largest_running_turn() {
+    let vmm = memory_vmm(staging("victim-order"), Harness::Echo, Boot::Works);
+    let mut slots = HashMap::new();
+    slots.insert(
+        "idle-recent".to_string(),
+        idle_box(&vmm, "idle-recent", BoxRetention::Auto, 60, 50),
+    );
+    slots.insert(
+        "idle-oldest".to_string(),
+        idle_box(&vmm, "idle-oldest", BoxRetention::Auto, 600, 400),
+    );
+    for (session, mib) in [
+        ("running-small", 2048),
+        ("running-large-b", 8192),
+        ("running-large-a", 8192),
+    ] {
+        let running = Running::Turn {
+            turn_id: EntityId::try_from(format!("turn-{session}")).expect("id"),
+            box_id: EntityId::try_from(session).expect("id"),
+            memory_mib: NonZeroU32::new(mib).expect("a positive size"),
+        };
+        let slot = Slot {
+            busy: true,
+            task: Some((running, tokio::spawn(async {}))),
+            ..Slot::default()
+        };
+        slots.insert(session.to_string(), slot);
+    }
+
+    assert_eq!(
+        victim(&slots),
+        Some(Victim::Idle {
+            session: "idle-oldest".to_string()
+        })
+    );
+    slots.remove("idle-oldest");
+    assert_eq!(
+        victim(&slots),
+        Some(Victim::Idle {
+            session: "idle-recent".to_string()
+        })
+    );
+    slots.remove("idle-recent");
+    assert_eq!(
+        victim(&slots),
+        Some(Victim::Running {
+            session: "running-large-a".to_string(),
+            turn_id: EntityId::try_from("turn-running-large-a").expect("id"),
+        })
+    );
+    slots.remove("running-large-a");
+    assert_eq!(
+        victim(&slots),
+        Some(Victim::Running {
+            session: "running-large-b".to_string(),
+            turn_id: EntityId::try_from("turn-running-large-b").expect("id"),
+        })
+    );
+}
+
+#[tokio::test]
+async fn warm_off_snapshotting_parked_and_queued_boxes_are_no_victims() {
+    let vmm = memory_vmm(staging("victim-none"), Harness::Echo, Boot::Works);
+    let mut slots = HashMap::new();
+    slots.insert("warm".to_string(), idle_box(&vmm, "warm", BoxRetention::Warm, 600, 1));
+    slots.insert("off".to_string(), idle_box(&vmm, "off", BoxRetention::Off, 600, 1));
+    let snapshot = Running::Snapshot(EntityId::try_from("snapshotting").expect("id"));
+    slots.insert(
+        "snapshotting".to_string(),
+        Slot {
+            busy: true,
+            task: Some((snapshot, tokio::spawn(async {}))),
+            ..Slot::default()
+        },
+    );
+    let mut parked = idle_box(&vmm, "parked", BoxRetention::Auto, 600, 1);
+    parked.parked = Some(Box::new(Parked {
+        turn_id: EntityId::try_from("turn-parked").expect("id"),
+        left: Left {
+            turn: Duration::from_secs(1),
+            first_line: Duration::from_secs(1),
+            repository_ready: true,
+            seen_line: true,
+            error: None,
+        },
+    }));
+    slots.insert("parked".to_string(), parked);
+    let mut queued = idle_box(&vmm, "queued", BoxRetention::Auto, 600, 1);
+    queued.queue.push_back(Command::Teardown(TeardownOrder {
+        session_id: EntityId::try_from("queued").expect("id"),
+        box_id: EntityId::try_from("queued").expect("id"),
+    }));
+    slots.insert("queued".to_string(), queued);
+    assert_eq!(victim(&slots), None);
 }

@@ -1,10 +1,55 @@
 use std::path::Path;
+use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
 use tokio::time::Instant;
 
 use crate::pool::Disk;
-use crate::usage::{disk, meminfo_kib};
+use crate::usage::{disk, meminfo_kib, read_meminfo};
+
+pub const HOLD: Duration = Duration::from_secs(10);
+pub const CALM: Duration = Duration::from_secs(60);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Health {
+    Healthy,
+    Holding(Instant),
+    Tripped(Instant),
+    Calm(Instant),
+}
+
+impl Health {
+    #[must_use]
+    pub fn observe(self, now: Instant, tripped: bool) -> Self {
+        match (self, tripped) {
+            (Self::Healthy, true) => Self::Holding(now),
+            (Self::Holding(since), true) if now.duration_since(since) >= HOLD => Self::Tripped(since),
+            (Self::Holding(_), false) => Self::Healthy,
+            (Self::Tripped(_), false) => Self::Calm(now),
+            (Self::Calm(_), true) => Self::Tripped(now),
+            (Self::Calm(since), false) if now.duration_since(since) >= CALM => Self::Healthy,
+            (health, _) => health,
+        }
+    }
+
+    #[must_use]
+    pub fn due(self, now: Instant) -> bool {
+        matches!(self, Self::Tripped(since) if now.duration_since(since) >= HOLD)
+    }
+
+    #[must_use]
+    pub fn acted(self, now: Instant) -> Self {
+        match self {
+            Self::Tripped(_) => Self::Tripped(now),
+            health => health,
+        }
+    }
+
+    #[must_use]
+    pub fn deteriorated(self) -> bool {
+        matches!(self, Self::Tripped(_) | Self::Calm(_))
+    }
+}
 
 const SWAP_IN_PAGES_PER_SECOND: u64 = 1000;
 const MEMORY_FULL_AVG10: f64 = 5.0;
@@ -33,13 +78,14 @@ pub struct Reading {
 
 impl Reading {
     pub fn read(proc_dir: &Path, data_dir: &Path, at: Instant, swap_in_pages_per_second: u64) -> Result<Self> {
-        let meminfo = read(proc_dir, "meminfo", "the host's memory")?;
+        let meminfo = read_meminfo(proc_dir)?;
         Ok(Self {
             at,
             memory_available_mib: meminfo_kib(&meminfo, "MemAvailable")? / 1024,
             memory_total_mib: meminfo_kib(&meminfo, "MemTotal")? / 1024,
             swap_in_pages_per_second,
-            memory_full_avg10: memory_full_avg10(proc_dir)?,
+            memory_full_avg10: memory_full_avg10(proc_dir)
+                .context("run the host on a Linux kernel with pressure stall information enabled")?,
             disk: disk(data_dir, &[])?,
         })
     }
@@ -66,7 +112,7 @@ impl Reading {
 
 pub fn swapped_in_pages(proc_dir: &Path) -> Result<u64> {
     let path = proc_dir.join("vmstat");
-    read(proc_dir, "vmstat", "the pages swapped in")?
+    read(&path, "the pages swapped in")?
         .lines()
         .find_map(|line| line.strip_prefix("pswpin "))
         .and_then(|count| count.trim().parse().ok())
@@ -75,7 +121,7 @@ pub fn swapped_in_pages(proc_dir: &Path) -> Result<u64> {
 
 fn memory_full_avg10(proc_dir: &Path) -> Result<f64> {
     let path = proc_dir.join("pressure/memory");
-    read(proc_dir, "pressure/memory", "the host's memory pressure")?
+    read(&path, "the host's memory pressure")?
         .lines()
         .find_map(|line| line.strip_prefix("full "))
         .and_then(|fields| fields.split_whitespace().find_map(|field| field.strip_prefix("avg10=")))
@@ -83,96 +129,193 @@ fn memory_full_avg10(proc_dir: &Path) -> Result<f64> {
         .ok_or_else(|| anyhow!("{} has no full avg10 value", path.display()))
 }
 
-fn read(proc_dir: &Path, file: &str, what: &str) -> Result<String> {
-    let path = proc_dir.join(file);
-    std::fs::read_to_string(&path).with_context(|| {
-        format!(
-            "reading {} for {what} failed; run the host on a Linux kernel with pressure stall information enabled",
-            path.display()
-        )
-    })
+fn read(path: &Path, what: &str) -> Result<String> {
+    std::fs::read_to_string(path).with_context(|| format!("reading {} for {what} failed", path.display()))
 }
 
 #[cfg(test)]
 mod tests {
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
+    use std::time::Duration;
 
     use tokio::time::Instant;
 
-    use super::{swapped_in_pages, Reading, Signal};
+    use super::{swapped_in_pages, Health, Reading, Signal};
     use crate::pool::Disk;
 
-    fn proc_dir(name: &str, meminfo: &str, vmstat: &str, pressure: Option<&str>) -> PathBuf {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/pressure-tests")
-            .join(name);
-        if dir.exists() {
-            std::fs::remove_dir_all(&dir).expect("clearing the last run");
+    fn observed(mut health: Health, start: Instant, seconds: std::ops::RangeInclusive<u64>, tripped: bool) -> Health {
+        for second in seconds {
+            health = health.observe(start + Duration::from_secs(second), tripped);
         }
-        std::fs::create_dir_all(dir.join("pressure")).expect("a proc directory");
-        std::fs::write(dir.join("meminfo"), meminfo).expect("meminfo");
-        std::fs::write(dir.join("vmstat"), vmstat).expect("vmstat");
-        if let Some(pressure) = pressure {
-            std::fs::write(dir.join("pressure/memory"), pressure).expect("pressure");
-        }
-        dir
+        health
     }
 
-    fn read(dir: &Path, swap_in_pages_per_second: u64) -> Reading {
-        Reading::read(dir, dir, Instant::now(), swap_in_pages_per_second).expect("a reading")
+    #[test]
+    fn nine_seconds_of_trips_stay_healthy() {
+        let start = Instant::now();
+
+        let health = observed(Health::Healthy, start, 0..=9, true);
+
+        assert_eq!(health, Health::Holding(start));
+        assert!(!health.deteriorated());
+        assert!(!health.due(start + Duration::from_secs(9)));
+    }
+
+    #[test]
+    fn ten_seconds_of_trips_deteriorate_and_a_stop_is_due() {
+        let start = Instant::now();
+
+        let health = observed(Health::Healthy, start, 0..=10, true);
+
+        assert_eq!(health, Health::Tripped(start));
+        assert!(health.deteriorated());
+        assert!(health.due(start + Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn a_calm_reading_while_holding_is_healthy_again() {
+        let start = Instant::now();
+
+        let health = observed(Health::Healthy, start, 0..=9, true).observe(start + Duration::from_secs(10), false);
+
+        assert_eq!(health, Health::Healthy);
+    }
+
+    #[test]
+    fn fifty_nine_seconds_of_calm_stay_deteriorated() {
+        let start = Instant::now();
+        let tripped = observed(Health::Healthy, start, 0..=10, true);
+
+        let health = observed(tripped, start, 11..=70, false);
+
+        assert_eq!(health, Health::Calm(start + Duration::from_secs(11)));
+        assert!(health.deteriorated());
+        assert!(!health.due(start + Duration::from_secs(70)));
+    }
+
+    #[test]
+    fn sixty_seconds_of_calm_recover() {
+        let start = Instant::now();
+        let tripped = observed(Health::Healthy, start, 0..=10, true);
+
+        let health = observed(tripped, start, 11..=71, false);
+
+        assert_eq!(health, Health::Healthy);
+        assert!(!health.deteriorated());
+    }
+
+    #[test]
+    fn a_trip_while_calm_deteriorates_again_without_a_stop_due() {
+        let start = Instant::now();
+        let tripped = observed(Health::Healthy, start, 0..=10, true);
+        let calm = observed(tripped, start, 11..=20, false);
+
+        let health = calm.observe(start + Duration::from_secs(21), true);
+
+        assert_eq!(health, Health::Tripped(start + Duration::from_secs(21)));
+        assert!(!health.due(start + Duration::from_secs(30)));
+        assert!(health.due(start + Duration::from_secs(31)));
+    }
+
+    #[test]
+    fn after_a_stop_the_next_is_due_ten_seconds_later() {
+        let start = Instant::now();
+        let tripped = observed(Health::Healthy, start, 0..=10, true);
+
+        let acted = tripped.acted(start + Duration::from_secs(10));
+        let health = observed(acted, start, 11..=19, true);
+
+        assert!(!health.due(start + Duration::from_secs(19)));
+        assert!(observed(health, start, 20..=20, true).due(start + Duration::from_secs(20)));
     }
 
     #[test]
     fn memory_trips_under_a_tenth_of_total_and_not_at_it() {
-        let calm = "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n";
-        let at = proc_dir(
-            "memory-at",
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/pressure-tests/memory");
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir).expect("clearing the last run");
+        }
+        std::fs::create_dir_all(dir.join("pressure")).expect("a proc directory");
+        std::fs::write(
+            dir.join("meminfo"),
             "MemTotal:       10240000 kB\nMemFree:          100000 kB\nMemAvailable:    1024000 kB\n",
-            "pswpin 0\n",
-            Some(calm),
-        );
-        let under = proc_dir(
-            "memory-under",
+        )
+        .expect("meminfo");
+        std::fs::write(dir.join("vmstat"), "pswpin 0\n").expect("vmstat");
+        std::fs::write(
+            dir.join("pressure/memory"),
+            "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+        )
+        .expect("pressure");
+
+        let at = Reading::read(&dir, &dir, Instant::now(), 0).expect("a reading");
+        assert_eq!((at.memory_available_mib, at.memory_total_mib), (1000, 10_000));
+        assert!(!at.tripped().contains(&Signal::MemoryLow));
+
+        std::fs::write(
+            dir.join("meminfo"),
             "MemTotal:       10240000 kB\nMemFree:          100000 kB\nMemAvailable:    1022976 kB\n",
-            "pswpin 0\n",
-            Some(calm),
-        );
-        let reading = read(&at, 0);
-        assert_eq!((reading.memory_available_mib, reading.memory_total_mib), (1000, 10_000));
-        assert!(!reading.tripped().contains(&Signal::MemoryLow));
-        assert!(read(&under, 0).tripped().contains(&Signal::MemoryLow));
+        )
+        .expect("meminfo");
+        let under = Reading::read(&dir, &dir, Instant::now(), 0).expect("a reading");
+        assert!(under.tripped().contains(&Signal::MemoryLow));
     }
 
     #[test]
     fn memory_stall_trips_above_a_full_avg10_of_five_and_not_at_it() {
-        let meminfo = "MemTotal:       10240000 kB\nMemAvailable:    5120000 kB\n";
-        let at = proc_dir(
-            "stall-at",
-            meminfo,
-            "pswpin 0\n",
-            Some("some avg10=40.00 avg60=0.00 avg300=0.00 total=9\nfull avg10=5.00 avg60=0.00 avg300=0.00 total=9\n"),
-        );
-        let above = proc_dir(
-            "stall-above",
-            meminfo,
-            "pswpin 0\n",
-            Some("some avg10=40.00 avg60=0.00 avg300=0.00 total=9\nfull avg10=5.01 avg60=0.00 avg300=0.00 total=9\n"),
-        );
-        assert!(!read(&at, 0).tripped().contains(&Signal::MemoryStalled));
-        assert!(read(&above, 0).tripped().contains(&Signal::MemoryStalled));
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/pressure-tests/stall");
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir).expect("clearing the last run");
+        }
+        std::fs::create_dir_all(dir.join("pressure")).expect("a proc directory");
+        std::fs::write(
+            dir.join("meminfo"),
+            "MemTotal:       10240000 kB\nMemAvailable:    5120000 kB\n",
+        )
+        .expect("meminfo");
+        std::fs::write(dir.join("vmstat"), "pswpin 0\n").expect("vmstat");
+        std::fs::write(
+            dir.join("pressure/memory"),
+            "some avg10=40.00 avg60=0.00 avg300=0.00 total=9\nfull avg10=5.00 avg60=0.00 avg300=0.00 total=9\n",
+        )
+        .expect("pressure");
+
+        let at = Reading::read(&dir, &dir, Instant::now(), 0).expect("a reading");
+        assert!(!at.tripped().contains(&Signal::MemoryStalled));
+
+        std::fs::write(
+            dir.join("pressure/memory"),
+            "some avg10=40.00 avg60=0.00 avg300=0.00 total=9\nfull avg10=5.01 avg60=0.00 avg300=0.00 total=9\n",
+        )
+        .expect("pressure");
+        let above = Reading::read(&dir, &dir, Instant::now(), 0).expect("a reading");
+        assert!(above.tripped().contains(&Signal::MemoryStalled));
     }
 
     #[test]
     fn swap_in_trips_above_a_thousand_pages_a_second_and_not_at_it() {
-        let dir = proc_dir(
-            "swap",
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/pressure-tests/swap");
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir).expect("clearing the last run");
+        }
+        std::fs::create_dir_all(dir.join("pressure")).expect("a proc directory");
+        std::fs::write(
+            dir.join("meminfo"),
             "MemTotal:       10240000 kB\nMemAvailable:    5120000 kB\n",
-            "pgpgin 812\npswpin 48213\npswpout 90021\n",
-            Some("some avg10=0.00 avg60=0.00 avg300=0.00 total=0\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n"),
-        );
+        )
+        .expect("meminfo");
+        std::fs::write(dir.join("vmstat"), "pgpgin 812\npswpin 48213\npswpout 90021\n").expect("vmstat");
+        std::fs::write(
+            dir.join("pressure/memory"),
+            "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+        )
+        .expect("pressure");
+
         assert_eq!(swapped_in_pages(&dir).expect("pswpin"), 48_213);
-        assert_eq!(read(&dir, 1000).tripped(), Vec::<Signal>::new());
-        assert_eq!(read(&dir, 1001).tripped(), vec![Signal::SwappingIn]);
+        let at = Reading::read(&dir, &dir, Instant::now(), 1000).expect("a reading");
+        assert_eq!(at.tripped(), Vec::<Signal>::new());
+        let above = Reading::read(&dir, &dir, Instant::now(), 1001).expect("a reading");
+        assert_eq!(above.tripped(), vec![Signal::SwappingIn]);
     }
 
     #[test]

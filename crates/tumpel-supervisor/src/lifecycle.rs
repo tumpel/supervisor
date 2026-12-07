@@ -1,3 +1,4 @@
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::future::Future;
 use std::io::BufWriter;
@@ -39,7 +40,7 @@ use tumpel_channel::{Ask, Key, SnapshotAnswer};
 
 use crate::boot::{self, Boot, BootOrder, Caches, Hold, Holds};
 use crate::bounded::{bounded, reported};
-use crate::exchange::{part_number, Answer, Answers, Cancels, Waiting, DIGESTS_PER_CHECK, DIGESTS_PER_PART};
+use crate::exchange::{part_number, Answer, Answers, Cancels, Stop, Waiting, DIGESTS_PER_CHECK, DIGESTS_PER_PART};
 use crate::firecracker::BOX_SLICE;
 use crate::harness_result::{error_result, exit_result, turn_end};
 use crate::images;
@@ -63,7 +64,6 @@ const CHECKS_IN_FLIGHT: usize = 8;
 const CHUNKS: &str = "chunks";
 const HANDOVER_REPORT_ALLOWANCE: Duration = Duration::from_secs(60);
 const CANCEL_END: Duration = Duration::from_secs(10);
-const DISK_CHECK: Duration = Duration::from_secs(1);
 const RESTORE_BYTES_PER_SECOND: u64 = 32 * 1024 * 1024;
 const RESTORE_ENTRIES_PER_SECOND: u64 = 2_000;
 const OVERLAY_BYTES_PER_INODE: u64 = 16 * 1024;
@@ -75,6 +75,15 @@ fn restore_budget(floor: Duration, bytes: u64, entries: u64) -> Duration {
     floor
         + Duration::from_secs(bytes.div_ceil(RESTORE_BYTES_PER_SECOND))
         + Duration::from_secs(entries.div_ceil(RESTORE_ENTRIES_PER_SECOND))
+}
+
+fn box_size(value: Option<i32>, turn_id: &EntityId, size: &str, setting: &str) -> Result<Option<NonZeroU32>, String> {
+    positive_mib(value).map_err(|mib| {
+        format!(
+            "turn {} asks for {size} of {mib} MiB, which is not a positive size; set {setting}",
+            **turn_id
+        )
+    })
 }
 
 fn positive_mib(value: Option<i32>) -> Result<Option<NonZeroU32>, i32> {
@@ -784,8 +793,59 @@ struct Parked {
 }
 
 enum Running {
-    Turn(EntityId, EntityId),
+    Turn {
+        turn_id: EntityId,
+        box_id: EntityId,
+        #[cfg_attr(not(test), expect(dead_code, reason = "the eviction loop uses it"))]
+        memory_mib: NonZeroU32,
+    },
     Snapshot(EntityId),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(not(test), expect(dead_code, reason = "the eviction loop uses it"))]
+enum Victim {
+    Idle { session: String },
+    Running { session: String, turn_id: EntityId },
+}
+
+#[cfg_attr(not(test), expect(dead_code, reason = "the eviction loop uses it"))]
+fn victim<M: Machine>(slots: &HashMap<String, Slot<M>>) -> Option<Victim> {
+    let open = slots
+        .iter()
+        .filter(|(_, slot)| slot.parked.is_none() && slot.queue.is_empty());
+    let idle = open
+        .clone()
+        .filter_map(|(session, slot)| {
+            let live = slot
+                .live
+                .as_ref()
+                .filter(|live| slot.task.is_none() && live.box_retention == BoxRetention::Auto)?;
+            Some((slot.idle_end? - live.idle, session))
+        })
+        .min();
+    if let Some((_, session)) = idle {
+        return Some(Victim::Idle {
+            session: session.clone(),
+        });
+    }
+    open.filter_map(|(session, slot)| {
+        let (
+            Running::Turn {
+                turn_id, memory_mib, ..
+            },
+            _,
+        ) = slot.task.as_ref()?
+        else {
+            return None;
+        };
+        Some((*memory_mib, Reverse(session), turn_id))
+    })
+    .max()
+    .map(|(_, Reverse(session), turn_id)| Victim::Running {
+        session: session.clone(),
+        turn_id: turn_id.clone(),
+    })
 }
 
 fn milliseconds(duration: Duration) -> i64 {
@@ -860,7 +920,7 @@ impl<M: Machine> Slot<M> {
 
     fn box_id(&self) -> Option<&EntityId> {
         self.live.as_ref().map(|live| &live.box_id).or(match &self.task {
-            Some((Running::Turn(_, box_id) | Running::Snapshot(box_id), _)) => Some(box_id),
+            Some((Running::Turn { box_id, .. } | Running::Snapshot(box_id), _)) => Some(box_id),
             None => None,
         })
     }
@@ -871,7 +931,7 @@ impl<M: Machine> Slot<M> {
 
     fn turns(&self) -> Vec<EntityId> {
         let running = self.task.iter().filter_map(|(running, _)| match running {
-            Running::Turn(turn_id, _) => Some(turn_id.clone()),
+            Running::Turn { turn_id, .. } => Some(turn_id.clone()),
             Running::Snapshot(_) => None,
         });
         let queued = self.queue.iter().filter_map(|command| match command {
@@ -995,12 +1055,6 @@ fn remove_file(path: &Path) -> Result<(), String> {
         }
         _ => Ok(()),
     }
-}
-
-fn disk_checks() -> tokio::time::Interval {
-    let mut checks = tokio::time::interval(DISK_CHECK);
-    checks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    checks
 }
 
 fn cancel_unanswered(turn_id: &EntityId) -> Failure {
@@ -1894,14 +1948,6 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         .await
     }
 
-    fn host_disk_full(&self) -> Result<Option<String>, String> {
-        self.vmm.disk(&[]).map(|disk| disk.full()).map_err(|error| {
-            format!(
-                "reading the host's free disk failed: {error}; check the disk under the supervisor's data directory"
-            )
-        })
-    }
-
     async fn restore_root(&self, snapshot: &ChannelSnapshotDownload, file: &Path, named: &str) -> Result<(), String> {
         let expires = snapshot.download_expires_at;
         let download = transfer::<GaveUp, _, _, Unrenewable>(
@@ -1956,21 +2002,6 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         disk.stages(self.reserves.mib(), self.staging.mib(), charge_mib)
             .map_err(|detail| format!("caching and packing the snapshot's {bytes} new bytes: {detail}; the next turn's snapshot tries again"))?;
         Ok(self.staging.charge(charge_mib))
-    }
-
-    fn disk_failure(&self) -> Option<Failure> {
-        match self.host_disk_full() {
-            Ok(full) => full.map(|full| {
-                Failure::turn(
-                    TurnFailureReason::BoxDiskFull,
-                    format!("The turn stopped before the host disk filled under the box: {full}."),
-                )
-            }),
-            Err(error) => Some(Failure::turn(
-                TurnFailureReason::HostDegraded,
-                format!("The turn stopped because {error}."),
-            )),
-        }
     }
 
     async fn restore_snapshot(&self, turn: &BoxTurn, tap: &Tap) -> Result<Option<Restored>, RestoreFailure> {
@@ -2393,23 +2424,28 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         let clone = Duration::from_secs(u64::from(live.image.harness().clone_seconds.get()));
         let protocol = live.image.harness().protocol.clone();
         let ((mut cloning, mut first_output), mut parking) = (phases, self.parking.clone());
-        let (mut cancelling, mut disk_check) = (false, disk_checks());
+        let mut cancelling = false;
         loop {
             let waiting_for_first = !state.seen_line && state.first_line < state.end;
             let deadline = if waiting_for_first { state.first_line } else { state.end };
             let received = tokio::select! {
                 biased;
-                () = self.cancels.cancelled(turn_id), if !cancelling => None,
+                stop = self.cancels.cancelled(turn_id), if !cancelling => match stop {
+                    Stop::Cancelled => None,
+                    Stop::Evicted(signals) => return Followed::Ended(Err(Failure::turn(
+                        TurnFailureReason::HostDegraded,
+                        format!(
+                            "this host deteriorated ({signals}), so it stopped turn {} and its box; the work since the turn started is lost, so send the turn again.",
+                            **turn_id
+                        ),
+                    ))),
+                },
                 Ok(_) = parking.wait_for(|parking| *parking), if live.guest.between_frames() => {
                     if live.guest.between_frames() {
                         return Followed::Parked(state.park());
                     }
                     continue;
                 }
-                _ = disk_check.tick() => match self.disk_failure() {
-                    Some(failure) => return Followed::Ended(Err(failure)),
-                    None => continue,
-                },
                 received = timeout_at(deadline, live.guest.receive()) => Some(received),
             };
             let Some(received) = received else {
@@ -2537,7 +2573,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         });
         let staged = tokio::select! {
             biased;
-            () = self.cancels.cancelled(&order.snapshot_id) => Ok(None),
+            _ = self.cancels.cancelled(&order.snapshot_id) => Ok(None),
             staged = self.stage_snapshot(drive, base, order, &scratch) => staged.map(Some),
         };
         let removed = Arc::into_inner(scratch)
@@ -3314,7 +3350,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                     task.abort();
                     let _ = task.await;
                     match running {
-                        Running::Turn(turn_id, _) => Some(turn_id),
+                        Running::Turn { turn_id, .. } => Some(turn_id),
                         Running::Snapshot(_) => None,
                     }
                 }
@@ -3475,7 +3511,11 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         };
         slot.busy = true;
         let runner = self.runner.clone();
-        let running = Running::Turn(parked.turn_id.clone(), live.box_id.clone());
+        let running = Running::Turn {
+            turn_id: parked.turn_id.clone(),
+            box_id: live.box_id.clone(),
+            memory_mib: live.tap.memory_mib(),
+        };
         self.spawn(session, Work::Turn, running, async move {
             runner.resume_turn(live, parked).await
         });
@@ -3608,7 +3648,11 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 self.spawn(
                     session,
                     Work::Turn,
-                    Running::Turn(turn.turn_id, live.box_id.clone()),
+                    Running::Turn {
+                        turn_id: turn.turn_id,
+                        box_id: live.box_id.clone(),
+                        memory_mib: live.tap.memory_mib(),
+                    },
                     async move { runner.recover(live).await },
                 );
             }
@@ -3868,7 +3912,11 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         let runner = self.runner.clone();
         telemetry::start_kind(&root, warm.is_some());
         if let Some(live) = warm {
-            let running = Running::Turn(turn.turn_id.clone(), turn.box_id.clone());
+            let running = Running::Turn {
+                turn_id: turn.turn_id.clone(),
+                box_id: turn.box_id.clone(),
+                memory_mib: live.tap.memory_mib(),
+            };
             self.spawn(
                 session,
                 Work::Turn,
@@ -3877,32 +3925,23 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             );
             return Ok(());
         }
-        let memory_mib = match positive_mib(turn.box_memory_mib) {
-            Ok(memory_mib) => memory_mib,
-            Err(mib) => {
-                let detail = format!(
-                    "turn {} asks for a box of {mib} MiB, which is not a positive size; set the persona's box memory between 128 and 65536 MiB",
-                    *turn.turn_id
-                );
-                root.in_scope(|| {
-                    turn_failed(
-                        &self.runner.out,
-                        &turn.turn_id,
-                        TurnFailureReason::BoxBootFailed,
-                        detail,
-                    );
-                });
-                self.prune(&session);
-                return Ok(());
-            }
-        };
-        let disk_mib = match positive_mib(turn.box_disk_mib) {
-            Ok(disk_mib) => disk_mib,
-            Err(mib) => {
-                let detail = format!(
-                    "turn {} asks for a box disk of {mib} MiB, which is not a positive size; set the persona's boxDiskMib between 32768 and 262144 MiB",
-                    *turn.turn_id
-                );
+        let sizes = (
+            box_size(
+                turn.box_memory_mib,
+                &turn.turn_id,
+                "a box",
+                "the persona's box memory between 128 and 65536 MiB",
+            ),
+            box_size(
+                turn.box_disk_mib,
+                &turn.turn_id,
+                "a box disk",
+                "the persona's boxDiskMib between 32768 and 262144 MiB",
+            ),
+        );
+        let (memory_mib, disk_mib) = match sizes {
+            (Ok(memory_mib), Ok(disk_mib)) => (memory_mib, disk_mib),
+            (Err(detail), _) | (_, Err(detail)) => {
                 root.in_scope(|| {
                     turn_failed(
                         &self.runner.out,
@@ -3918,7 +3957,11 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         let (reason, detail) = match self.claim(memory_mib, disk_mib) {
             Ok(Ok(tap)) => {
                 self.slots.entry(session.clone()).or_default().busy = true;
-                let running = Running::Turn(turn.turn_id.clone(), turn.box_id.clone());
+                let running = Running::Turn {
+                    turn_id: turn.turn_id.clone(),
+                    box_id: turn.box_id.clone(),
+                    memory_mib: tap.memory_mib(),
+                };
                 let cold = async move { runner.cold_turn(tap, &turn).await };
                 self.spawn(session, Work::Turn, running, cold.instrument(root));
                 return Ok(());
