@@ -46,16 +46,18 @@ jobs:
       - if: steps.changes.outputs.code == 'true'
         uses: Swatinem/rust-cache@v2
 
-      - run: npm ci --no-audit --no-fund
+      - uses: extractions/setup-just@v4
+
+      - run: just install
 
       - if: steps.changes.outputs.code == 'false'
         name: Run Biome and the comments and secrets checks
-        run: npm run lint && npm run comments:check && npm run secrets:check
+        run: just lint
 
       - if: steps.changes.outputs.code == 'true'
         name: Run Biome, the comments and secrets checks, clippy and rustfmt
-        run: npm run check
+        run: just check
 
       - if: steps.changes.outputs.code == 'true'
         name: Run the unit and lifecycle tests
-        run: npm test
+        run: just test
