@@ -92,10 +92,6 @@ impl Answers {
 #[derive(Clone)]
 pub enum Stop {
     Cancelled,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the lifecycle evicts a running turn from task 10 of #177")
-    )]
     Evicted(String),
 }
 
@@ -107,10 +103,6 @@ impl Cancels {
         self.stop(id, Stop::Cancelled);
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the lifecycle evicts a running turn from task 10 of #177")
-    )]
     pub fn evict(&self, id: EntityId, signals: String) {
         self.stop(id, Stop::Evicted(signals));
     }

@@ -77,6 +77,15 @@ fn restore_budget(floor: Duration, bytes: u64, entries: u64) -> Duration {
         + Duration::from_secs(entries.div_ceil(RESTORE_ENTRIES_PER_SECOND))
 }
 
+fn box_size(value: Option<i32>, turn_id: &EntityId, size: &str, setting: &str) -> Result<Option<NonZeroU32>, String> {
+    positive_mib(value).map_err(|mib| {
+        format!(
+            "turn {} asks for {size} of {mib} MiB, which is not a positive size; set {setting}",
+            **turn_id
+        )
+    })
+}
+
 fn positive_mib(value: Option<i32>) -> Result<Option<NonZeroU32>, i32> {
     value.map(|value| mib(value.into()).ok_or(value)).transpose()
 }
@@ -804,7 +813,7 @@ enum Victim {
 fn victim<M: Machine>(slots: &HashMap<String, Slot<M>>) -> Option<Victim> {
     let open = slots
         .iter()
-        .filter(|(_, slot)| !slot.evicting && slot.parked.is_none() && slot.queue.is_empty());
+        .filter(|(_, slot)| slot.parked.is_none() && slot.queue.is_empty());
     let idle = open
         .clone()
         .filter_map(|(session, slot)| {
@@ -894,8 +903,6 @@ struct Slot<M: Machine> {
     snapshots: Vec<EntityId>,
     not_stored: bool,
     exit: Option<(u64, AbortHandle)>,
-    #[cfg_attr(not(test), expect(dead_code, reason = "the eviction loop uses it"))]
-    evicting: bool,
 }
 
 enum Awaited {
@@ -964,7 +971,6 @@ impl<M: Machine> Default for Slot<M> {
             snapshots: Vec::new(),
             not_stored: false,
             exit: None,
-            evicting: false,
         }
     }
 }
@@ -3919,32 +3925,23 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             );
             return Ok(());
         }
-        let memory_mib = match positive_mib(turn.box_memory_mib) {
-            Ok(memory_mib) => memory_mib,
-            Err(mib) => {
-                let detail = format!(
-                    "turn {} asks for a box of {mib} MiB, which is not a positive size; set the persona's box memory between 128 and 65536 MiB",
-                    *turn.turn_id
-                );
-                root.in_scope(|| {
-                    turn_failed(
-                        &self.runner.out,
-                        &turn.turn_id,
-                        TurnFailureReason::BoxBootFailed,
-                        detail,
-                    );
-                });
-                self.prune(&session);
-                return Ok(());
-            }
-        };
-        let disk_mib = match positive_mib(turn.box_disk_mib) {
-            Ok(disk_mib) => disk_mib,
-            Err(mib) => {
-                let detail = format!(
-                    "turn {} asks for a box disk of {mib} MiB, which is not a positive size; set the persona's boxDiskMib between 32768 and 262144 MiB",
-                    *turn.turn_id
-                );
+        let sizes = (
+            box_size(
+                turn.box_memory_mib,
+                &turn.turn_id,
+                "a box",
+                "the persona's box memory between 128 and 65536 MiB",
+            ),
+            box_size(
+                turn.box_disk_mib,
+                &turn.turn_id,
+                "a box disk",
+                "the persona's boxDiskMib between 32768 and 262144 MiB",
+            ),
+        );
+        let (memory_mib, disk_mib) = match sizes {
+            (Ok(memory_mib), Ok(disk_mib)) => (memory_mib, disk_mib),
+            (Err(detail), _) | (_, Err(detail)) => {
                 root.in_scope(|| {
                     turn_failed(
                         &self.runner.out,
