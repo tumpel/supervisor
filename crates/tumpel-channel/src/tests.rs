@@ -148,7 +148,7 @@ fn offer(seq: i64, credential: &str) -> String {
             },
             "lastLineSeq": 0,
             "snapshots": [],
-            "personaFiles": [],
+            "personaFiles": [], "tools": [],
             "image": {
                 "kind": "Full",
                 "imageDigest": "b".repeat(64),
@@ -280,7 +280,7 @@ fn hello_signs_the_documented_bytes() {
     assert_eq!(
         wire.sent(),
         [
-            json!({"type": "Hello", "hostId": "host-1", "protocolVersion": crate::CHANNEL_VERSION, "channelProtocolOldest": ChannelProtocol::OLDEST, "supervisorVersion": "0.1.0", "signature": "c2lnbmF0dXJl", "boxCapacity": 8, "diskAvailableMib": 52_000, "diskFloorMib": 16_384, "usage": {"loadAverage": 0.5, "memoryAvailableMib": 4096, "diskBudgetMib": 70_000, "diskHeldMib": 2000, "memoryBudgetMib": 30_000, "memoryHeldMib": 6144}, "heldTurnIds": [], "received": 0, "resendFrom": 1})
+            json!({"type": "Hello", "hostId": "host-1", "protocolVersion": crate::CHANNEL_VERSION, "channelProtocolOldest": ChannelProtocol::OLDEST, "supervisorVersion": "0.1.0", "signature": "c2lnbmF0dXJl", "boxCapacity": 8, "diskAvailableMib": 52_000, "diskFloorMib": 16_384, "usage": {"loadAverage": 0.5, "memoryAvailableMib": 4096, "diskBudgetMib": 70_000, "diskHeldMib": 2000, "memoryBudgetMib": 30_000, "memoryHeldMib": 6144}, "heldTurnIds": [], "received": 0, "resendFrom": 1, "guestProtocol": {"guestProtocolOldest": tumpel_api::types::GuestProtocol::OLDEST, "guestProtocolVersion": 16}})
         ]
     );
     assert_eq!(channel.phase(), Phase::AwaitingWelcome);
@@ -801,7 +801,7 @@ fn a_channel_that_negotiates_down_to_43_sends_its_hello_and_heartbeat_without_th
     assert_eq!(
         wire.sent(),
         [
-            json!({"type": "Hello", "hostId": "host-1", "protocolVersion": 43, "channelProtocolOldest": ChannelProtocol::OLDEST, "supervisorVersion": "0.1.0", "signature": "c2lnbmF0dXJl", "boxCapacity": 8, "usage": usage_json, "heldTurnIds": [], "resendFrom": 1})
+            json!({"type": "Hello", "hostId": "host-1", "protocolVersion": 43, "channelProtocolOldest": ChannelProtocol::OLDEST, "supervisorVersion": "0.1.0", "signature": "c2lnbmF0dXJl", "boxCapacity": 8, "usage": usage_json, "heldTurnIds": [], "resendFrom": 1, "guestProtocol": {"guestProtocolOldest": tumpel_api::types::GuestProtocol::OLDEST, "guestProtocolVersion": 16}})
         ]
     );
 }
@@ -1832,7 +1832,7 @@ async fn unfamiliar_turn_values_are_acked_without_starting_them_and_known_offers
         "type":"TurnOffer","turnId":"turn-1","sessionId":"session-1","boxId":"box-1",
         "repository":"https://example.test/repo.git","harness":"ClaudeCode","harnessVersion":"1","model":"model","prompt":"hello",
         "credential":{"credentialHandoverId":"grant-1","expiresAt":"2026-11-23T12:00:00Z","variables":[],"connectors":[]},
-        "lastLineSeq":0,"snapshots":[],"personaFiles":[],
+        "lastLineSeq":0,"snapshots":[],"personaFiles":[],"tools":[],
         "image":{"kind":"Full","imageDigest":"b".repeat(64),"kernelDigest":"c".repeat(64),"manifestDigest":"d".repeat(64),"imageUrl":"https://example.test/image","kernelUrl":"https://example.test/kernel","manifestUrl":"https://example.test/manifest","downloadExpiresAt":"2026-11-23T12:00:00Z","fetchSeconds":60},
         "gitAuthorName":"Agent","gitAuthorEmail":"agent@example.test","boxRetention":"Auto","turnSeconds":60,"idleSeconds":60
     });
@@ -1911,4 +1911,54 @@ async fn unfamiliar_setup_values_leave_known_setup_work_available() {
         assert_eq!(channel.state().received.0, 2);
         assert_eq!(*logs.0.lock().expect("logs"), [super::UPDATE_REQUIRED]);
     }
+}
+
+#[test]
+fn an_offer_after_negotiating_down_to_48_keeps_the_old_wire_and_advances_the_cursor() {
+    let disk = Disk::default();
+    let mut channel = channel(&disk, &Recorder::default());
+    let mut wire = Wire::default();
+    open(&mut channel, &mut wire);
+    channel.disconnect();
+    open_at(&mut channel, &mut wire, 48);
+
+    let mut older: Value = serde_json::from_str(&offer(1, "original")).expect("offer");
+    older["message"]
+        .as_object_mut()
+        .expect("message object")
+        .remove("tools");
+    let frozen: tumpel_api::frozen::v48::types::ChannelControlEnvelope =
+        serde_json::from_value(older.clone()).expect("the version 48 offer");
+    assert_eq!(serde_json::to_value(frozen).expect("old envelope writes"), older);
+    let Ok(Event::Message(message)) = channel.receive(&older.to_string()) else {
+        panic!("the older offer is delivered");
+    };
+    let ChannelControlMessage::TurnOffer(accepted) = *message else {
+        panic!("the delivered message is a turn offer");
+    };
+    assert_eq!(accepted.tools, Vec::<tumpel_api::types::ChannelToolDownload>::new());
+    assert_eq!(disk.0.borrow().as_ref().expect("state").received.0, 1);
+    assert!(matches!(channel.receive(&older.to_string()), Ok(Event::None)));
+    assert!(matches!(channel.receive(&frame(2, 0, "snap-2")), Ok(Event::Message(_))));
+}
+
+#[test]
+fn a_tool_offer_on_49_preserves_the_download_descriptors() {
+    let disk = Disk::default();
+    let mut channel = channel(&disk, &Recorder::default());
+    let mut wire = Wire::default();
+    open_at(&mut channel, &mut wire, 49);
+    let mut offered: Value = serde_json::from_str(&offer(1, "grant")).expect("offer");
+    let tools = json!([{
+        "name":"build", "toolVersion":2, "digest":"e".repeat(64), "sizeBytes":32,
+        "downloadUrl":"https://r2.example.test/tool", "downloadExpiresAt":"2026-11-14T12:00:00+01:00"
+    }]);
+    offered["message"]["tools"] = tools.clone();
+    let Ok(Event::Message(message)) = channel.receive(&offered.to_string()) else {
+        panic!("the tool offer is delivered");
+    };
+    let ChannelControlMessage::TurnOffer(accepted) = *message else {
+        panic!("the delivered message is a turn offer");
+    };
+    assert_eq!(serde_json::to_value(accepted.tools).expect("tools encode"), tools);
 }

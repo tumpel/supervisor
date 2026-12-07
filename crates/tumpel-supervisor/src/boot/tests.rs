@@ -44,7 +44,12 @@ impl Store for Bucket {
         std::future::ready(Err(TransferError::Refused(format!("PUT {url} is not served"))))
     }
 
-    fn download(&self, url: &str, file: &Path) -> impl Future<Output = Result<(), TransferError>> + Send {
+    fn download_bounded(
+        &self,
+        url: &str,
+        file: &Path,
+        _max_bytes: Option<u64>,
+    ) -> impl Future<Output = Result<(), TransferError>> + Send {
         std::future::ready(match self.0.get(url) {
             Some(bytes) => std::fs::write(file, bytes).map_err(|error| TransferError::Refused(error.to_string())),
             None => Err(TransferError::Refused(format!("GET {url} answered 404 Not Found"))),

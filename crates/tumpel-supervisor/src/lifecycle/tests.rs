@@ -140,6 +140,9 @@ impl MemoryGuest {
         if start.turn_id.starts_with("late") {
             note(&self.log, format!("start {}", *start.turn_id));
         }
+        for tool in &start.tools {
+            note(&self.log, format!("tool {} {}", tool.name, tool.content));
+        }
         self.lines = start.last_line_seq.0;
         self.ready_at = Some(tokio::time::Instant::now() + SLOW_CLONE);
         if self.harness == Harness::HangsCloning {
@@ -774,10 +777,10 @@ impl Store for MemoryStore {
         }
     }
 
-    async fn download(&self, url: &str, file: &Path) -> Result<(), TransferError> {
+    async fn download_bounded(&self, url: &str, file: &Path, max_bytes: Option<u64>) -> Result<(), TransferError> {
         self.hold_download(url).await;
         if let Some(http) = self.remote(url) {
-            return http.download(url, file).await;
+            return http.download_bounded(url, file, max_bytes).await;
         }
         if url == FETCHED_IMAGE_URL {
             tokio::time::sleep(self.3).await;
@@ -1609,6 +1612,7 @@ impl Host {
             last_line_seq: Sequence(0),
             snapshots,
             persona_files: Vec::new(),
+            tools: Vec::new(),
             repository: "https://github.com/acme/app.git".try_into().expect("repository"),
             git_author_name: "Tumpel Agent".try_into().expect("author name"),
             git_author_email: "agent@tumpel.invalid".try_into().expect("author email"),
@@ -3355,12 +3359,27 @@ async fn a_box_handed_to_a_new_supervisor_is_charged_the_memory_it_booted_with()
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_turn_mid_flight_is_handed_to_the_new_supervisor_and_completes_there() {
+async fn a_turn_with_tools_is_handed_to_the_new_supervisor_without_restarting_it() {
     let mut old = host("handover-turn", 2, Harness::SlowClone, Boot::Works);
-    old.turn("turn-1", "session-1", "one", Vec::new());
+    old.store
+        .0
+        .lock()
+        .expect("store")
+        .insert(PERSONA_FILE_URL.to_string(), b"hello world".to_vec());
+    let mut turn = old.box_turn("turn-1", "session-1", "one", Vec::new(), 300);
+    turn.files_dir = old.vmm.staging.join("persona-files");
+    let staged = turn.files_dir.join(turn.turn_id.as_str());
+    turn.tools = vec![serde_json::from_value(json!({
+        "name": "build", "toolVersion": 1,
+        "digest": "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9",
+        "sizeBytes": 11, "downloadUrl": PERSONA_FILE_URL, "downloadExpiresAt": in_seconds(300),
+    }))
+    .expect("tool descriptor")];
+    old.send(Command::Turn(Box::new(turn)));
     assert_eq!(old.settle_until("claim turn-1").await, ["claim turn-1"]);
     tokio::time::sleep(SLOW_CLONE / 2).await;
-    old.log();
+    assert!(old.log().iter().any(|entry| entry == "tool build aGVsbG8gd29ybGQ="));
+    assert!(!staged.exists());
     let answer = old.ask_handover();
     old.turn("turn-2", "session-2", "two", Vec::new());
     let handover = answer.await.expect("the boxes are handed over");
