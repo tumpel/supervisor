@@ -233,6 +233,7 @@ struct Usage {
     sessions: watch::Receiver<Vec<EntityId>>,
     claude_setups: watch::Receiver<Vec<EntityId>>,
     turns: watch::Receiver<Vec<EntityId>>,
+    deteriorated: watch::Receiver<bool>,
     holdings: watch::Receiver<Held>,
     staging: Tally,
     data_dir: PathBuf,
@@ -498,6 +499,7 @@ fn start_boxes(
         sessions: lifecycle.sessions(),
         claude_setups: lifecycle.claude_setups(),
         turns: lifecycle.turns(),
+        deteriorated: lifecycle.deteriorated(),
         holdings: lifecycle.holdings(),
         staging: lifecycle.staging(),
         data_dir: PathBuf::from(&*runtime.data_dir),
@@ -1340,7 +1342,8 @@ async fn session(
                     Some(Ok(dropped(channel.progressed(), format!("nothing arrived for {} seconds", HEARTBEAT_DEADLINE.as_secs()))))
                 } else if channel.phase() == Phase::Open && last_beat.elapsed() >= heartbeat {
                     last_beat = Instant::now();
-                    beat(channel, usage, from_box, limit.health(now), &mut outbox).err().map(Err)
+                    let health = channel.health(*usage.deteriorated.borrow(), limit.health(now));
+                    beat(channel, usage, from_box, health, &mut outbox).err().map(Err)
                 } else if channel.phase() == Phase::Open && channel.withholding() && !limit.paused(now) {
                     channel.release(limit.release_budget(TICK), &mut outbox).err().map(|error| Err(store_lost(&error)))
                 } else if channel.phase() == Phase::Open {
@@ -1407,6 +1410,7 @@ mod tests {
             sessions: watch::channel(Vec::new()).1,
             claude_setups: watch::channel(Vec::new()).1,
             turns: watch::channel(Vec::new()).1,
+            deteriorated: watch::channel(false).1,
             holdings: watch::channel(Held::default()).1,
             staging: Tally::default(),
             data_dir: dir.clone(),
@@ -2543,7 +2547,7 @@ mod tests {
         );
         let mut backoff = Backoff::default();
         let url = "wss://control.example.test/v1/channel";
-        assert_eq!(hello_version(&mut channel), serde_json::json!(49));
+        assert_eq!(hello_version(&mut channel), serde_json::json!(50));
 
         let refusal = CloseFrame {
             code: CloseCode::from(4426),
@@ -2578,7 +2582,7 @@ mod tests {
             panic!("a dropped connection reconnects");
         };
         assert_eq!(wait, Duration::from_secs(1));
-        assert_eq!(hello_version(&mut channel), serde_json::json!(49));
+        assert_eq!(hello_version(&mut channel), serde_json::json!(50));
     }
 
     #[test]

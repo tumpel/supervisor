@@ -287,8 +287,9 @@ impl RateLimit {
     }
 }
 
-pub const CHANNEL_VERSION: u16 = 49;
+pub const CHANNEL_VERSION: u16 = 50;
 const TOOL_OFFER_PROTOCOL: u16 = 49;
+const DETERIORATED_PROTOCOL: u16 = 50;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SnapshotAnswer {
@@ -675,6 +676,14 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
             }
         }
         held
+    }
+
+    #[must_use]
+    pub fn health(&self, deteriorated: bool, limited: HostReportedHealth) -> HostReportedHealth {
+        if deteriorated && self.version >= DETERIORATED_PROTOCOL {
+            return HostReportedHealth::Deteriorated;
+        }
+        limited
     }
 
     /// # Errors
