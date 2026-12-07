@@ -5953,3 +5953,172 @@ async fn a_deteriorated_host_refuses_a_setup_box_and_names_the_pressure() {
     );
     assert!(host.log().is_empty(), "a refused setup boots no box");
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_deteriorated_host_stops_the_least_recently_used_idle_auto_box_clean_or_dirty_and_the_next_ten_seconds_later()
+{
+    let mut host = host("evict-idle", 2, Harness::Echo, Boot::Works);
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    host.settle_until("complete 1").await;
+    host.snapshot("session-1");
+    host.settle_until("snapshot done").await;
+    host.turn("turn-2", "session-2", "two", Vec::new());
+    host.settle_until("complete 1").await;
+    host.log();
+    let start = tokio::time::Instant::now();
+    let reading = |second: u64| {
+        Input::Reading(Reading {
+            at: start + Duration::from_secs(second),
+            memory_available_mib: 5000,
+            memory_total_mib: 10_000,
+            swap_in_pages_per_second: 0,
+            memory_full_avg10: 12.0,
+            disk: Disk {
+                total_mib: 100_000,
+                free_mib: 50_000,
+                written_mib: 0,
+            },
+        })
+    };
+
+    for second in 0..=10 {
+        host.commands.send(reading(second)).expect("the lifecycle reads");
+    }
+    assert_eq!(
+        host.settle_until("box gone session-1 box-session-1").await,
+        ["box gone session-1 box-session-1"],
+        "the clean box went idle first"
+    );
+    assert_eq!(host.log(), ["stop session-1"]);
+
+    for second in 11..=19 {
+        host.commands.send(reading(second)).expect("the lifecycle reads");
+    }
+    assert_eq!(host.settle(SETTLE).await, Vec::<String>::new());
+    host.commands.send(reading(20)).expect("the lifecycle reads");
+    assert_eq!(
+        host.settle_until("box gone session-2 box-session-2").await,
+        ["box gone session-2 box-session-2"],
+        "the dirty box goes ten seconds after the first stop"
+    );
+    assert_eq!(host.log(), ["stop session-2"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_deteriorated_host_ends_the_running_turn_host_degraded_and_stops_its_box_without_a_snapshot() {
+    let mut host = host("evict-running", 1, Harness::StallsAfterFirstLine, Boot::Works);
+    host.turn("turn-1", "session-1", "one\ntwo", Vec::new());
+    assert_eq!(host.settle_until("line 1 one").await, ["claim turn-1", "line 1 one"]);
+    let start = tokio::time::Instant::now();
+    for second in 0..=10 {
+        host.commands
+            .send(Input::Reading(Reading {
+                at: start + Duration::from_secs(second),
+                memory_available_mib: 5000,
+                memory_total_mib: 10_000,
+                swap_in_pages_per_second: 0,
+                memory_full_avg10: 12.0,
+                disk: Disk {
+                    total_mib: 100_000,
+                    free_mib: 50_000,
+                    written_mib: 0,
+                },
+            }))
+            .expect("the lifecycle reads");
+    }
+
+    let failed = format!(
+        "failed {}: this host deteriorated (memory PSI full avg10 at 12), so it stopped turn turn-1 and its box; the work since the turn started is lost, so send the turn again. The box's console printed nothing during the turn.",
+        TurnFailureReason::HostDegraded
+    );
+    assert_eq!(
+        host.settle_until("box gone session-1 box-session-1").await,
+        [failed, "box gone session-1 box-session-1".to_string()]
+    );
+    assert_eq!(
+        host.log(),
+        [
+            "boot session-1 on tumpel0",
+            "reconnect session-1",
+            "pause session-1",
+            "stop session-1"
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_victim_whose_claim_is_withdrawn_is_stopped_at_once() {
+    let mut host = host("evict-withdrawn", 1, Harness::Echo, Boot::Works);
+    host.turn("refused-claim", "session-1", "one", Vec::new());
+    assert_eq!(host.settle_until("claim refused-claim").await, ["claim refused-claim"]);
+    let start = tokio::time::Instant::now();
+    for second in 0..=10 {
+        host.commands
+            .send(Input::Reading(Reading {
+                at: start + Duration::from_secs(second),
+                memory_available_mib: 5000,
+                memory_total_mib: 10_000,
+                swap_in_pages_per_second: 0,
+                memory_full_avg10: 12.0,
+                disk: Disk {
+                    total_mib: 100_000,
+                    free_mib: 50_000,
+                    written_mib: 0,
+                },
+            }))
+            .expect("the lifecycle reads");
+    }
+    assert_eq!(host.settle(SETTLE).await, Vec::<String>::new());
+
+    host.answers.deliver(Answer::Withdrawn(ChannelTurnWithdrawn {
+        turn_id: "refused-claim".try_into().expect("turn id"),
+        type_: ChannelTurnWithdrawnType::TurnWithdrawn,
+    }));
+
+    assert_eq!(
+        host.settle_until("box gone session-1 box-session-1").await,
+        ["box gone session-1 box-session-1"]
+    );
+    assert_eq!(
+        host.log(),
+        ["boot session-1 on tumpel0", "pause session-1", "stop session-1"]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_deteriorated_host_stops_no_box_during_a_handover() {
+    let mut host = host("evict-handover", 1, Harness::Echo, Boot::Works);
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    host.settle_until("complete 1").await;
+    host.log();
+    let answer = host.ask_handover();
+    let start = tokio::time::Instant::now();
+    for second in 0..=10 {
+        host.commands
+            .send(Input::Reading(Reading {
+                at: start + Duration::from_secs(second),
+                memory_available_mib: 5000,
+                memory_total_mib: 10_000,
+                swap_in_pages_per_second: 0,
+                memory_full_avg10: 12.0,
+                disk: Disk {
+                    total_mib: 100_000,
+                    free_mib: 50_000,
+                    written_mib: 0,
+                },
+            }))
+            .expect("the lifecycle reads");
+    }
+
+    let handover = answer.await.expect("the boxes are handed over");
+    tokio::time::timeout(SETTLE, host.deteriorated.changed())
+        .await
+        .expect("the readings deteriorate the host during the handover")
+        .expect("the lifecycle runs");
+
+    assert_eq!(handover.boxes.len(), 1);
+    assert!(
+        !host.log().iter().any(|line| line.starts_with("stop")),
+        "a handover stops no box"
+    );
+}
