@@ -67,6 +67,8 @@ pub(crate) enum Boot {
     Extracts,
     StopsExtracting,
     LateRecord,
+    LaunchesSlowlyThenHangs,
+    HangsBeforeInstanceStart,
 }
 
 type Files = BTreeMap<Vec<u8>, (Entry, Vec<u8>)>;
@@ -294,6 +296,7 @@ struct MemoryMachine {
     ended: Ended,
     records: tokio::sync::watch::Sender<Vec<crate::lifecycle::RestoreRecord>>,
     line_gate: Arc<tokio::sync::Semaphore>,
+    instance_started: Option<tokio::time::Instant>,
 }
 
 impl MemoryMachine {
@@ -335,6 +338,14 @@ impl Machine for MemoryMachine {
         _image: &crate::boot::Boot,
         restore: Option<&Path>,
     ) -> Result<(MemoryGuest, GuestHello), String> {
+        self.instance_started = None;
+        if self.boot == Boot::HangsBeforeInstanceStart {
+            std::future::pending::<()>().await;
+        }
+        if self.boot == Boot::LaunchesSlowlyThenHangs {
+            tokio::time::sleep(SLOW_LAUNCH).await;
+        }
+        self.instance_started = Some(tokio::time::Instant::now());
         let files = match restore {
             Some(path) => {
                 let archive = std::fs::read(path).expect("restore drive");
@@ -370,7 +381,10 @@ impl Machine for MemoryMachine {
             self.records.send_modify(|seen| seen.push((100, received)));
             note(&self.log, "record 100".to_string());
         }
-        if matches!(self.boot, Boot::Hangs | Boot::StopsExtracting | Boot::LateRecord) {
+        if matches!(
+            self.boot,
+            Boot::Hangs | Boot::StopsExtracting | Boot::LateRecord | Boot::LaunchesSlowlyThenHangs
+        ) {
             std::future::pending::<()>().await;
         }
         if self.boot == Boot::FailsBind {
@@ -429,6 +443,10 @@ impl Machine for MemoryMachine {
 
     fn clear_console(&mut self) {
         self.console.clear();
+    }
+
+    fn instance_started(&self) -> Option<tokio::time::Instant> {
+        self.instance_started
     }
 
     fn restore_records(&self) -> tokio::sync::watch::Receiver<Vec<crate::lifecycle::RestoreRecord>> {
@@ -551,6 +569,7 @@ impl Vmm for MemoryVmm {
             ended: Arc::clone(&self.ended),
             records: tokio::sync::watch::Sender::new(Vec::new()),
             line_gate: Arc::clone(&self.line_gate),
+            instance_started: None,
         })
     }
 
@@ -806,6 +825,7 @@ const SETTLE: Duration = Duration::from_millis(60);
 pub(crate) const SLOW_CLONE: Duration = Duration::from_millis(300);
 const SLOW_LINE: Duration = Duration::from_millis(300);
 const SLOW_BOOT: Duration = Duration::from_millis(50);
+const SLOW_LAUNCH: Duration = Duration::from_millis(100);
 const EXTRACT_STEP: Duration = Duration::from_millis(250);
 const LATE_RECORD: Duration = Duration::from_millis(300);
 const SLOW_CUT: Duration = Duration::from_millis(300);
@@ -4003,6 +4023,41 @@ async fn a_turn_that_runs_out_its_budget_names_its_failure_and_keeps_its_box_unt
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_boot_that_launches_slowly_then_never_says_hello_names_the_instance_start_split() {
+    let mut host = host("slow-launch-hangs", 1, Harness::Echo, Boot::LaunchesSlowlyThenHangs);
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    let mut seen = until_logged(&mut host, "boot session-1 on tumpel0").await;
+    seen.extend(host.settle(Duration::from_millis(198)).await);
+    assert_eq!(seen, ["claim turn-1"]);
+    assert_eq!(
+        host.settle(Duration::from_millis(3)).await,
+        [format!(
+            "failed {}: box box-session-1 sent InstanceStart 0.1 s into its boot and its guest ran 0.2 s without saying GuestHello; send the turn again. Console: [ boot console ]",
+            TurnFailureReason::BoxBootFailed
+        )]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_boot_that_never_reaches_instance_start_still_fails_at_the_budget() {
+    let mut host = host(
+        "hangs-before-instance-start",
+        1,
+        Harness::Echo,
+        Boot::HangsBeforeInstanceStart,
+    );
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    assert_eq!(host.settle(Duration::from_millis(290)).await, ["claim turn-1"]);
+    assert_eq!(
+        host.settle(Duration::from_millis(20)).await,
+        [format!(
+            "failed {}: box box-session-1 did not reach InstanceStart within 0.3 s of booting; send the turn again. Console: ",
+            TurnFailureReason::BoxBootFailed
+        )]
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_boot_that_runs_out_its_budget_fails_box_boot_failed_and_returns_the_tap() {
     let mut host = host("budget-boot", 1, Harness::Echo, Boot::Hangs);
     host.turn("turn-1", "session-1", "one", Vec::new());
@@ -4012,7 +4067,7 @@ async fn a_boot_that_runs_out_its_budget_fails_box_boot_failed_and_returns_the_t
     assert_eq!(
         host.settle(Duration::from_millis(3)).await,
         [format!(
-            "failed {}: box box-session-1 did not say GuestHello within 0 s of booting; send the turn again. Console: [ boot console ]",
+            "failed {}: box box-session-1 sent InstanceStart 0.0 s into its boot and its guest ran 0.3 s without saying GuestHello; send the turn again. Console: [ boot console ]",
             TurnFailureReason::BoxBootFailed
         )]
     );
@@ -5422,7 +5477,7 @@ async fn a_layered_restore_that_stops_extracting_fails_box_boot_failed_one_boot_
     assert_eq!(
         host.settle(Duration::from_millis(3)).await,
         [format!(
-            "failed {}: box box-session-1 did not say GuestHello within 0 s after it extracted 2037760 of 3151360 bytes of its restore archive (3 entries); send the turn again. Console: [ boot console ]",
+            "failed {}: box box-session-1 sent InstanceStart 0.0 s into its boot and its guest ran 0.8 s without saying GuestHello, after it extracted 2037760 of 3151360 bytes of its restore archive (3 entries); send the turn again. Console: [ boot console ]",
             TurnFailureReason::BoxBootFailed
         )]
     );
@@ -5452,7 +5507,7 @@ async fn a_record_received_before_the_deadline_moves_it_when_both_are_ready_at_o
     assert_eq!(
         host.settle(Duration::from_millis(2)).await,
         [format!(
-            "failed {}: box box-session-1 did not say GuestHello within 0 s after it extracted 1013760 of 3151360 bytes of its restore archive (3 entries); send the turn again. Console: [ boot console ]",
+            "failed {}: box box-session-1 sent InstanceStart 0.0 s into its boot and its guest ran 0.6 s without saying GuestHello, after it extracted 1013760 of 3151360 bytes of its restore archive (3 entries); send the turn again. Console: [ boot console ]",
             TurnFailureReason::BoxBootFailed
         )]
     );
