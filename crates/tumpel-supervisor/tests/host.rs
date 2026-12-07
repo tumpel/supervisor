@@ -641,7 +641,7 @@ async fn an_ext4_base_box_outlives_the_switch_to_a_squashfs_base_and_a_handover_
         (digest, manifest_path)
     };
     let (squashfs, squashfs_manifest) = publish("0");
-    let (later, later_manifest) = publish("1");
+    let (next, next_manifest) = publish("1");
     let (third, third_manifest) = publish("2");
     let systemd = std::os::unix::net::UnixDatagram::bind(data.join("notify.sock")).expect("a stand-in for systemd");
     std::env::set_var("NOTIFY_SOCKET", data.join("notify.sock"));
@@ -777,7 +777,7 @@ async fn an_ext4_base_box_outlives_the_switch_to_a_squashfs_base_and_a_handover_
         .send(layered_turn(
             "later-turn-1",
             "later-session",
-            &later_manifest,
+            &next_manifest,
             &layer,
             "echo later",
             0,
@@ -787,7 +787,7 @@ async fn an_ext4_base_box_outlives_the_switch_to_a_squashfs_base_and_a_handover_
         until_complete(&mut received).await,
         [
             "claim later-turn-1".to_string(),
-            format!("fetching {later}"),
+            format!("fetching {next}"),
             "ready later-turn-1".to_string(),
             "line 1 later".to_string(),
             "complete 1".to_string()
