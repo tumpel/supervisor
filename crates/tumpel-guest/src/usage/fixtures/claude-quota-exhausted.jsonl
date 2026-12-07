@@ -1,0 +1,1 @@
+{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1796613299,"rateLimitType":"five_hour","isUsingOverage":false,"unifiedWindows":{"five_hour":{"utilization":1.01,"resetsAt":1796613299,"status":"rejected"}}},"uuid":"4930b22d-ef68-4530-aa64-fa06b58cf821","session_id":"0ef678ff-4e63-4f74-af86-94d8f5b81b93"}

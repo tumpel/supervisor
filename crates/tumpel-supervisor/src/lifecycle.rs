@@ -917,7 +917,7 @@ impl<M: Machine> Default for Slot<M> {
 
 #[derive(Clone)]
 enum Report {
-    Turn(TurnFailureReason),
+    Turn(TurnFailureReason, Option<DateTime<FixedOffset>>),
     Lost(TurnFailureReason),
     Clone(RepositoryCloneFailureCause),
 }
@@ -930,7 +930,7 @@ struct Failure {
 impl Failure {
     fn turn(reason: TurnFailureReason, detail: impl Into<String>) -> Self {
         Self {
-            report: Report::Turn(reason),
+            report: Report::Turn(reason, None),
             detail: detail.into(),
         }
     }
@@ -969,26 +969,11 @@ pub(crate) fn turn_failed(
             detail: reported("the turn failure detail", detail.as_ref()),
             failed_at: now(),
             reason,
+            resets_at: None,
             turn_id: turn_id.clone(),
             type_: ChannelTurnFailedType::TurnFailed,
         },
     );
-}
-
-fn report_failure(out: &UnboundedSender<ChannelHostMessage>, turn_id: &EntityId, report: Report, detail: String) {
-    match report {
-        Report::Turn(reason) | Report::Lost(reason) => turn_failed(out, turn_id, reason, detail),
-        Report::Clone(cause) => emit(
-            out,
-            ChannelTurnRepositoryCloneFailed {
-                cause,
-                detail: reported("the repository clone failure detail", &detail),
-                failed_at: now(),
-                turn_id: turn_id.clone(),
-                type_: ChannelTurnRepositoryCloneFailedType::TurnRepositoryCloneFailed,
-            },
-        ),
-    }
 }
 
 fn expired(credential: &ChannelDispatchGrant, when: &str) -> Option<String> {
@@ -1230,6 +1215,7 @@ struct Runner<V: Vmm, S: Store> {
     layers: LayerCache,
     holds: Holds,
     parking: watch::Receiver<bool>,
+    channel_protocol: watch::Receiver<Option<u16>>,
     standing: Standing,
     cancels: Cancels,
     staging: Tally,
@@ -1249,6 +1235,7 @@ impl<V: Vmm, S: Store> Clone for Runner<V, S> {
             layers: self.layers.clone(),
             holds: self.holds.clone(),
             parking: self.parking.clone(),
+            channel_protocol: self.channel_protocol.clone(),
             standing: self.standing.clone(),
             cancels: self.cancels.clone(),
             staging: self.staging.clone(),
@@ -2223,12 +2210,12 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         live.dirty = true;
         let console = console_during_turn(&live.machine.console_tail());
         let result = result.map_err(|failure| match failure.report {
-            Report::Turn(_) => Failure {
+            Report::Turn(..) => Failure {
                 detail: format!("{} {console}", failure.detail),
                 ..failure
             },
             Report::Lost(reason) => Failure {
-                report: Report::Turn(reason),
+                report: Report::Turn(reason, None),
                 detail: with_count(
                     format!("{} {console}", failure.detail),
                     self.oom_counted(live.oom_kills),
@@ -2250,22 +2237,47 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             ),
             (
                 Err(Failure {
-                    report: Report::Turn(reason),
+                    report: Report::Turn(reason, resets_at),
                     detail,
                 }),
-                Some(file),
+                file,
             ) => emit(
                 &self.out,
                 ChannelTurnFailed {
-                    credential_file: file.try_into().ok(),
+                    credential_file: file.and_then(|file| file.try_into().ok()),
                     detail: reported("the turn failure detail", &detail),
                     failed_at: now(),
                     reason,
+                    resets_at,
                     turn_id: turn_id.clone(),
                     type_: ChannelTurnFailedType::TurnFailed,
                 },
             ),
-            (Err(failure), _) => report_failure(&self.out, turn_id, failure.report, failure.detail),
+            (
+                Err(Failure {
+                    report: Report::Lost(reason),
+                    detail,
+                }),
+                _,
+            ) => {
+                turn_failed(&self.out, turn_id, reason, detail);
+            }
+            (
+                Err(Failure {
+                    report: Report::Clone(cause),
+                    detail,
+                }),
+                _,
+            ) => emit(
+                &self.out,
+                ChannelTurnRepositoryCloneFailed {
+                    cause,
+                    detail: reported("the repository clone failure detail", &detail),
+                    failed_at: now(),
+                    turn_id: turn_id.clone(),
+                    type_: ChannelTurnRepositoryCloneFailedType::TurnRepositoryCloneFailed,
+                },
+            ),
         }
         self.recover(live).await
     }
@@ -2447,9 +2459,15 @@ impl<V: Vmm, S: Store> Runner<V, S> {
                     live.credential_file = end.credential_file.as_deref().cloned();
                     telemetry::guest_metrics(&end.metrics);
                     let error = state.error.or_else(|| exit_result(&protocol, &end));
-                    return Followed::Ended(
-                        turn_end(end, error).map_err(|(reason, detail)| Failure::turn(reason, detail)),
-                    );
+                    let resets_at = end.plan_limit_resets_at;
+                    let channel_protocol = *self.channel_protocol.borrow();
+                    return Followed::Ended(turn_end(end, error, channel_protocol).map_err(|(reason, detail)| {
+                        let resets_at = resets_at.filter(|_| reason == TurnFailureReason::PlanLimitReached);
+                        Failure {
+                            report: Report::Turn(reason, resets_at),
+                            detail,
+                        }
+                    }));
                 }
                 Ok(GuestMessage::TurnRepositoryCloneFailed(failed)) if failed.turn_id == *turn_id => {
                     return Followed::Ended(Err(Failure {
@@ -2971,7 +2989,7 @@ pub struct Lifecycle<V: Vmm, S: Store> {
     mode: Mode,
     parking: watch::Sender<bool>,
     handing: Option<(oneshot::Sender<SupervisorHandover>, AbortHandle)>,
-    session_protocol: Option<u16>,
+    session_protocol: watch::Sender<Option<u16>>,
     adopted: Vec<String>,
     exit_waits: u64,
 }
@@ -2988,6 +3006,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         let (events, finished) = unbounded_channel();
         let layers = LayerCache::new(&vmm.image_cache(), settings.layer_cache_mib);
         let (parking, parked) = watch::channel(false);
+        let (session_protocol, channel_protocol) = watch::channel(None);
         let holdings = watch::Sender::new(Held {
             memory_budget_mib: pool.budget_mib(),
             ..Held::default()
@@ -3003,6 +3022,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 answers: Answers::default(),
                 fetching: Arc::default(),
                 parking: parked,
+                channel_protocol,
                 standing: Standing {
                     path: standing,
                     boxes: Arc::default(),
@@ -3031,7 +3051,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             mode: Mode::TakingTurns,
             parking,
             handing: None,
-            session_protocol: None,
+            session_protocol,
             adopted: Vec::new(),
             exit_waits: 0,
         }
@@ -3915,7 +3935,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
     }
 
     async fn welcomed(&mut self, protocol: u16, holds: Option<Vec<ChannelBoxHold>>) -> Result<(), String> {
-        self.session_protocol = Some(protocol);
+        self.session_protocol.send_replace(Some(protocol));
         if let Some(holds) = holds {
             self.answer_holds(holds)?;
         }
@@ -3973,7 +3993,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
     }
 
     fn start_snapshot(&mut self, session: String, order: SnapshotOrder) {
-        if self.session_protocol.is_none() {
+        if self.session_protocol.borrow().is_none() {
             emit(
                 &self.runner.out,
                 ChannelSnapshotFailed {
