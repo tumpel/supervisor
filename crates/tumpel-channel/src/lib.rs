@@ -287,6 +287,7 @@ impl RateLimit {
 }
 
 pub const CHANNEL_VERSION: u16 = 45;
+pub const PLAN_LIMIT_PROTOCOL: u16 = 48;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Ask {
@@ -576,10 +577,21 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
     }
 
     fn wire(&self, frame: &ChannelStoredHostFrame) -> Result<String, ChannelError> {
-        let sent = ChannelStoredHostFrame {
+        let mut sent = ChannelStoredHostFrame {
             ack: Sequence(self.state.received.0),
             ..frame.clone()
         };
+        if let Some(message) = sent.message.as_object_mut().filter(|message| {
+            self.version < PLAN_LIMIT_PROTOCOL
+                && message.get("type").and_then(Value::as_str) == Some("TurnFailed")
+                && message.get("reason").and_then(Value::as_str) == Some("PlanLimitReached")
+        }) {
+            message.insert(
+                "reason".to_owned(),
+                Value::String(TurnFailureReason::HarnessReportedError.to_string()),
+            );
+            message.remove("resetsAt");
+        }
         serde_json::to_string(&sent).map_err(|error| protocol(format!("encoding a stored frame: {error}")))
     }
 
@@ -854,6 +866,7 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
                 } else {
                     TurnFailureReason::SnapshotUnreadable
                 },
+                resets_at: None,
                 turn_id: key.id.clone(),
                 type_: ChannelTurnFailedType::TurnFailed,
             };

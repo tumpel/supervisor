@@ -1151,6 +1151,34 @@ fn a_socket_closed_mid_turn_keeps_the_turn_held_and_resends_its_unacked_output_a
 }
 
 #[test]
+fn a_plan_limit_failure_replays_as_a_harness_error_when_the_channel_steps_down() {
+    let disk = Disk::default();
+    let mut channel = channel(&disk, &Recorder::default());
+    let mut wire = Wire::default();
+    channel.hello_version = 48;
+    open_at(&mut channel, &mut wire, 48);
+    let failure = json!({
+        "type": "TurnFailed", "turnId": "turn-1", "reason": "PlanLimitReached",
+        "failedAt": "2026-12-06T23:51:08+00:00", "resetsAt": "2026-12-06T23:58:20+00:00",
+        "detail": "You've hit your 5-hour limit · resets 11:58pm (UTC)"
+    });
+    channel
+        .send(serde_json::from_value(failure).expect("a turn failure"), &mut wire)
+        .expect("the channel sends the failure");
+    let [original] = wire.sent().try_into().expect("one failure on 48");
+    assert_eq!(original["message"]["reason"], "PlanLimitReached");
+    assert_eq!(original["message"]["resetsAt"], "2026-12-06T23:58:20Z");
+
+    channel.disconnect();
+    open_at(&mut channel, &mut wire, 47);
+    let [replayed] = wire.sent().try_into().expect("one failure replayed on 47");
+    assert_eq!(replayed["seq"], original["seq"]);
+    assert_eq!(replayed["message"]["reason"], "HarnessReportedError");
+    assert_eq!(replayed["message"]["detail"], original["message"]["detail"]);
+    assert!(replayed["message"].get("resetsAt").is_none());
+}
+
+#[test]
 fn twenty_failed_reconnects_wait_thirty_seconds_apart_and_keep_every_unacked_frame_for_the_next_welcome() {
     let disk = Disk::default();
     let mut channel = channel(&disk, &Recorder::default());

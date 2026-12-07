@@ -9,8 +9,9 @@ const HARNESS_TEXT_LIMIT: usize = 2048;
 pub fn turn_end(
     end: GuestTurnEnd,
     error: Option<(TurnFailureReason, String)>,
+    channel_protocol: Option<u16>,
 ) -> Result<(Sequence, Option<ChannelTurnCompleteWarning>), (TurnFailureReason, String)> {
-    let (reason, mut detail) = match (&end.reason, error) {
+    let (mut reason, mut detail) = match (&end.reason, error) {
         (GuestTurnEndReason::Unrecognised(_), _) => {
             tumpel_channel::update_required();
             (TurnFailureReason::HarnessExited, end.detail.into())
@@ -49,6 +50,22 @@ pub fn turn_end(
             format!("the harness stopped ({}): {}", end.reason, end.detail),
         ),
     };
+    if end.plan_limit_resets_at.is_some()
+        && matches!(
+            end.reason,
+            GuestTurnEndReason::Completed | GuestTurnEndReason::HarnessExited
+        )
+        && matches!(
+            reason,
+            TurnFailureReason::HarnessReportedError | TurnFailureReason::HarnessExited
+        )
+    {
+        reason = if channel_protocol.is_some_and(|version| version >= tumpel_channel::PLAN_LIMIT_PROTOCOL) {
+            TurnFailureReason::PlanLimitReached
+        } else {
+            TurnFailureReason::HarnessReportedError
+        };
+    }
     if let Some(warning) = end.warning {
         detail.push_str("; ");
         detail.push_str(&warning);
@@ -214,7 +231,7 @@ mod tests {
             }))
             .expect("a TurnEnd")
         };
-        let completed = turn_end(end("Completed", Some("the box disk of 32096 MiB is full")), None)
+        let completed = turn_end(end("Completed", Some("the box disk of 32096 MiB is full")), None, None)
             .map(|(seq, warning)| (seq.0, warning.map(String::from)));
         assert_eq!(
             completed,
@@ -226,7 +243,8 @@ mod tests {
                 Some((
                     TurnFailureReason::HarnessReportedError,
                     "the model is not served".to_string()
-                ))
+                )),
+                None,
             )
             .map(|(seq, _)| seq.0),
             Err((
@@ -235,7 +253,7 @@ mod tests {
             ))
         );
         assert_eq!(
-            turn_end(end("BoxDiskFull", None), None).map(|(seq, _)| seq.0),
+            turn_end(end("BoxDiskFull", None), None, None).map(|(seq, _)| seq.0),
             Err((
                 TurnFailureReason::BoxDiskFull,
                 "the box disk of 32096 MiB is full".to_string()
@@ -256,14 +274,14 @@ mod tests {
             .expect("a TurnEnd")
         };
         assert_eq!(
-            turn_end(end("HarnessExited", quota), None),
+            turn_end(end("HarnessExited", quota), None, None),
             Err((
                 TurnFailureReason::HarnessExited,
                 format!("the harness stopped (HarnessExited): the harness exited mid-turn; {quota}")
             ))
         );
         assert_eq!(
-            turn_end(end("Completed", &warnings), None).map(|(seq, warning)| (seq.0, warning.map(String::from))),
+            turn_end(end("Completed", &warnings), None, None).map(|(seq, warning)| (seq.0, warning.map(String::from))),
             Ok((4, Some(warnings)))
         );
     }
@@ -484,6 +502,7 @@ mod tests {
         let (reason, detail) = turn_end(
             gemini_end("HarnessExited", "the harness exited (exit status: 1) mid-turn; "),
             error,
+            None,
         )
         .map(|(seq, _)| seq.0)
         .expect_err("a failed turn");
@@ -499,7 +518,7 @@ mod tests {
         let detail = "the harness exited (exit status: 41) mid-turn; Manual authorization is required but the current session is non-interactive.";
         let signed_out = r#"{"type":"result","timestamp":"2026-11-26T10:20:03.117Z","status":"error","error":{"type":"FatalAuthenticationError","message":"Manual authorization is required but the current session is non-interactive."},"stats":{"total_tokens":0,"input_tokens":0,"output_tokens":0,"cached":0,"input":0,"duration_ms":0,"tool_calls":0,"models":{}}}"#;
         for error in [None, error_result(&GEMINI, signed_out)] {
-            let (reason, message) = turn_end(gemini_end("CredentialRefused", detail), error)
+            let (reason, message) = turn_end(gemini_end("CredentialRefused", detail), error, None)
                 .map(|(seq, _)| seq.0)
                 .expect_err("a refused turn");
             assert_eq!(reason, TurnFailureReason::CredentialRefused);
@@ -522,7 +541,7 @@ mod tests {
             r#"{"type":"TurnEnd","turnId":"turn-1","reason":"FutureEndReason","detail":"ended","lastLineSeq":1,"extra":true}"#,
         ).expect("future reason");
         assert_eq!(
-            turn_end(future, None),
+            turn_end(future, None, None),
             Err((TurnFailureReason::HarnessExited, "ended".to_string()))
         );
         tokio::time::advance(std::time::Duration::from_secs(1)).await;
@@ -530,7 +549,10 @@ mod tests {
             r#"{"type":"TurnEnd","turnId":"turn-2","reason":"Completed","detail":"done","lastLineSeq":1,"extra":true}"#,
         )
         .expect("known end");
-        assert_eq!(turn_end(known, None).expect("known work completes").0, Sequence(1));
+        assert_eq!(
+            turn_end(known, None, None).expect("known work completes").0,
+            Sequence(1)
+        );
         assert_eq!(*logs.0.lock().expect("logs"), [tumpel_channel::UPDATE_REQUIRED]);
     }
 }
