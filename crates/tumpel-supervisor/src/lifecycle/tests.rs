@@ -23,8 +23,8 @@ use tumpel_api::types::{
 use tumpel_channel::{Ask, Key};
 
 use super::{
-    oom_sentence, restore_budget, victim, BoxTurn, Budgets, Command, Eviction, Guest, Input, Left, Lifecycle, LiveBox,
-    Machine, Parked, Running, ScannedBoxes, Settings, SetupCommand, SliceSample, Slot, SnapshotOrder, Stopped, Taken,
+    oom_sentence, restore_budget, victim, BoxTurn, Budgets, Command, Guest, Input, Left, Lifecycle, LiveBox, Machine,
+    Parked, Running, ScannedBoxes, Settings, SetupCommand, SliceSample, Slot, SnapshotOrder, Stopped, Taken,
     TeardownOrder, Victim, Vmm,
 };
 use crate::boot::{BootOrder, Holds};
@@ -5508,7 +5508,7 @@ async fn the_victim_is_the_auto_box_idle_longest_then_the_largest_running_turn()
 }
 
 #[tokio::test]
-async fn warm_off_snapshotting_parked_queued_and_marked_boxes_are_no_victims() {
+async fn warm_off_snapshotting_parked_and_queued_boxes_are_no_victims() {
     let vmm = memory_vmm(staging("victim-none"), Harness::Echo, Boot::Works);
     let mut slots = HashMap::new();
     slots.insert("warm".to_string(), idle_box(&vmm, "warm", BoxRetention::Warm, 600, 1));
@@ -5540,23 +5540,5 @@ async fn warm_off_snapshotting_parked_queued_and_marked_boxes_are_no_victims() {
         box_id: EntityId::try_from("queued").expect("id"),
     }));
     slots.insert("queued".to_string(), queued);
-    let mut marked_idle = idle_box(&vmm, "marked-idle", BoxRetention::Auto, 600, 1);
-    marked_idle.eviction = Eviction::Marked;
-    slots.insert("marked-idle".to_string(), marked_idle);
-    let marked_turn = Running::Turn {
-        turn_id: EntityId::try_from("turn-marked-running").expect("id"),
-        box_id: EntityId::try_from("marked-running").expect("id"),
-        memory_mib: NonZeroU32::new(8192).expect("a positive size"),
-    };
-    slots.insert(
-        "marked-running".to_string(),
-        Slot {
-            busy: true,
-            task: Some((marked_turn, tokio::spawn(async {}))),
-            eviction: Eviction::Marked,
-            ..Slot::default()
-        },
-    );
-
     assert_eq!(victim(&slots), None);
 }

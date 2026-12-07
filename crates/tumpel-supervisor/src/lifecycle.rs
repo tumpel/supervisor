@@ -77,6 +77,15 @@ fn restore_budget(floor: Duration, bytes: u64, entries: u64) -> Duration {
         + Duration::from_secs(entries.div_ceil(RESTORE_ENTRIES_PER_SECOND))
 }
 
+fn box_size(value: Option<i32>, turn_id: &EntityId, size: &str, setting: &str) -> Result<Option<NonZeroU32>, String> {
+    positive_mib(value).map_err(|mib| {
+        format!(
+            "turn {} asks for {size} of {mib} MiB, which is not a positive size; set {setting}",
+            **turn_id
+        )
+    })
+}
+
 fn positive_mib(value: Option<i32>) -> Result<Option<NonZeroU32>, i32> {
     value.map(|value| mib(value.into()).ok_or(value)).transpose()
 }
@@ -804,7 +813,7 @@ enum Victim {
 fn victim<M: Machine>(slots: &HashMap<String, Slot<M>>) -> Option<Victim> {
     let open = slots
         .iter()
-        .filter(|(_, slot)| slot.eviction == Eviction::Unmarked && slot.parked.is_none() && slot.queue.is_empty());
+        .filter(|(_, slot)| slot.parked.is_none() && slot.queue.is_empty());
     let idle = open
         .clone()
         .filter_map(|(session, slot)| {
@@ -894,15 +903,6 @@ struct Slot<M: Machine> {
     snapshots: Vec<EntityId>,
     not_stored: bool,
     exit: Option<(u64, AbortHandle)>,
-    #[cfg_attr(not(test), expect(dead_code, reason = "the eviction loop uses it"))]
-    eviction: Eviction,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Eviction {
-    Unmarked,
-    #[cfg_attr(not(test), expect(dead_code, reason = "the eviction loop marks a victim"))]
-    Marked,
 }
 
 enum Awaited {
@@ -971,7 +971,6 @@ impl<M: Machine> Default for Slot<M> {
             snapshots: Vec::new(),
             not_stored: false,
             exit: None,
-            eviction: Eviction::Unmarked,
         }
     }
 }
@@ -3910,9 +3909,9 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             Some(live)
         });
         self.runner.standing.idle_until(&session, None);
+        let runner = self.runner.clone();
         telemetry::start_kind(&root, warm.is_some());
         if let Some(live) = warm {
-            let runner = self.runner.clone();
             let running = Running::Turn {
                 turn_id: turn.turn_id.clone(),
                 box_id: turn.box_id.clone(),
@@ -3926,18 +3925,23 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             );
             return Ok(());
         }
-        self.start_cold_turn(session, turn, root);
-        Ok(())
-    }
-
-    fn start_cold_turn(&mut self, session: String, turn: BoxTurn, root: tracing::Span) {
-        let memory_mib = match positive_mib(turn.box_memory_mib) {
-            Ok(memory_mib) => memory_mib,
-            Err(mib) => {
-                let detail = format!(
-                    "turn {} asks for a box of {mib} MiB, which is not a positive size; set the persona's box memory between 128 and 65536 MiB",
-                    *turn.turn_id
-                );
+        let sizes = (
+            box_size(
+                turn.box_memory_mib,
+                &turn.turn_id,
+                "a box",
+                "the persona's box memory between 128 and 65536 MiB",
+            ),
+            box_size(
+                turn.box_disk_mib,
+                &turn.turn_id,
+                "a box disk",
+                "the persona's boxDiskMib between 32768 and 262144 MiB",
+            ),
+        );
+        let (memory_mib, disk_mib) = match sizes {
+            (Ok(memory_mib), Ok(disk_mib)) => (memory_mib, disk_mib),
+            (Err(detail), _) | (_, Err(detail)) => {
                 root.in_scope(|| {
                     turn_failed(
                         &self.runner.out,
@@ -3947,32 +3951,12 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                     );
                 });
                 self.prune(&session);
-                return;
-            }
-        };
-        let disk_mib = match positive_mib(turn.box_disk_mib) {
-            Ok(disk_mib) => disk_mib,
-            Err(mib) => {
-                let detail = format!(
-                    "turn {} asks for a box disk of {mib} MiB, which is not a positive size; set the persona's boxDiskMib between 32768 and 262144 MiB",
-                    *turn.turn_id
-                );
-                root.in_scope(|| {
-                    turn_failed(
-                        &self.runner.out,
-                        &turn.turn_id,
-                        TurnFailureReason::BoxBootFailed,
-                        detail,
-                    );
-                });
-                self.prune(&session);
-                return;
+                return Ok(());
             }
         };
         let (reason, detail) = match self.claim(memory_mib, disk_mib) {
             Ok(Ok(tap)) => {
                 self.slots.entry(session.clone()).or_default().busy = true;
-                let runner = self.runner.clone();
                 let running = Running::Turn {
                     turn_id: turn.turn_id.clone(),
                     box_id: turn.box_id.clone(),
@@ -3980,7 +3964,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 };
                 let cold = async move { runner.cold_turn(tap, &turn).await };
                 self.spawn(session, Work::Turn, running, cold.instrument(root));
-                return;
+                return Ok(());
             }
             Err(unread) => (TurnFailureReason::BoxBootFailed, unread),
             Ok(Err(refused)) => (
@@ -3990,6 +3974,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         };
         root.in_scope(|| turn_failed(&self.runner.out, &turn.turn_id, reason, detail));
         self.prune(&session);
+        Ok(())
     }
 
     async fn welcomed(&mut self, protocol: u16) -> Result<(), String> {
