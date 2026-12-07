@@ -1,3 +1,4 @@
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::future::Future;
 use std::io::BufWriter;
@@ -784,8 +785,59 @@ struct Parked {
 }
 
 enum Running {
-    Turn(EntityId, EntityId),
+    Turn {
+        turn_id: EntityId,
+        box_id: EntityId,
+        #[cfg_attr(not(test), expect(dead_code, reason = "the eviction loop uses it"))]
+        memory_mib: NonZeroU32,
+    },
     Snapshot(EntityId),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(not(test), expect(dead_code, reason = "the eviction loop uses it"))]
+enum Victim {
+    Idle { session: String },
+    Running { session: String, turn_id: EntityId },
+}
+
+#[cfg_attr(not(test), expect(dead_code, reason = "the eviction loop uses it"))]
+fn victim<M: Machine>(slots: &HashMap<String, Slot<M>>) -> Option<Victim> {
+    let open = slots
+        .iter()
+        .filter(|(_, slot)| !slot.evicting && slot.parked.is_none() && slot.queue.is_empty());
+    let idle = open
+        .clone()
+        .filter_map(|(session, slot)| {
+            let live = slot
+                .live
+                .as_ref()
+                .filter(|live| slot.task.is_none() && live.box_retention == BoxRetention::Auto)?;
+            Some((slot.idle_end? - live.idle, session))
+        })
+        .min();
+    if let Some((_, session)) = idle {
+        return Some(Victim::Idle {
+            session: session.clone(),
+        });
+    }
+    open.filter_map(|(session, slot)| {
+        let (
+            Running::Turn {
+                turn_id, memory_mib, ..
+            },
+            _,
+        ) = slot.task.as_ref()?
+        else {
+            return None;
+        };
+        Some((*memory_mib, Reverse(session), turn_id))
+    })
+    .max()
+    .map(|(_, Reverse(session), turn_id)| Victim::Running {
+        session: session.clone(),
+        turn_id: turn_id.clone(),
+    })
 }
 
 fn milliseconds(duration: Duration) -> i64 {
@@ -843,6 +895,8 @@ struct Slot<M: Machine> {
     snapshots: Vec<EntityId>,
     not_stored: bool,
     exit: Option<(u64, AbortHandle)>,
+    #[cfg_attr(not(test), expect(dead_code, reason = "the eviction loop uses it"))]
+    evicting: bool,
 }
 
 enum Awaited {
@@ -860,7 +914,7 @@ impl<M: Machine> Slot<M> {
 
     fn box_id(&self) -> Option<&EntityId> {
         self.live.as_ref().map(|live| &live.box_id).or(match &self.task {
-            Some((Running::Turn(_, box_id) | Running::Snapshot(box_id), _)) => Some(box_id),
+            Some((Running::Turn { box_id, .. } | Running::Snapshot(box_id), _)) => Some(box_id),
             None => None,
         })
     }
@@ -871,7 +925,7 @@ impl<M: Machine> Slot<M> {
 
     fn turns(&self) -> Vec<EntityId> {
         let running = self.task.iter().filter_map(|(running, _)| match running {
-            Running::Turn(turn_id, _) => Some(turn_id.clone()),
+            Running::Turn { turn_id, .. } => Some(turn_id.clone()),
             Running::Snapshot(_) => None,
         });
         let queued = self.queue.iter().filter_map(|command| match command {
@@ -911,6 +965,7 @@ impl<M: Machine> Default for Slot<M> {
             snapshots: Vec::new(),
             not_stored: false,
             exit: None,
+            evicting: false,
         }
     }
 }
@@ -3314,7 +3369,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                     task.abort();
                     let _ = task.await;
                     match running {
-                        Running::Turn(turn_id, _) => Some(turn_id),
+                        Running::Turn { turn_id, .. } => Some(turn_id),
                         Running::Snapshot(_) => None,
                     }
                 }
@@ -3475,7 +3530,11 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         };
         slot.busy = true;
         let runner = self.runner.clone();
-        let running = Running::Turn(parked.turn_id.clone(), live.box_id.clone());
+        let running = Running::Turn {
+            turn_id: parked.turn_id.clone(),
+            box_id: live.box_id.clone(),
+            memory_mib: live.tap.memory_mib(),
+        };
         self.spawn(session, Work::Turn, running, async move {
             runner.resume_turn(live, parked).await
         });
@@ -3608,7 +3667,11 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 self.spawn(
                     session,
                     Work::Turn,
-                    Running::Turn(turn.turn_id, live.box_id.clone()),
+                    Running::Turn {
+                        turn_id: turn.turn_id,
+                        box_id: live.box_id.clone(),
+                        memory_mib: live.tap.memory_mib(),
+                    },
                     async move { runner.recover(live).await },
                 );
             }
@@ -3868,7 +3931,11 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         let runner = self.runner.clone();
         telemetry::start_kind(&root, warm.is_some());
         if let Some(live) = warm {
-            let running = Running::Turn(turn.turn_id.clone(), turn.box_id.clone());
+            let running = Running::Turn {
+                turn_id: turn.turn_id.clone(),
+                box_id: turn.box_id.clone(),
+                memory_mib: live.tap.memory_mib(),
+            };
             self.spawn(
                 session,
                 Work::Turn,
@@ -3918,7 +3985,11 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         let (reason, detail) = match self.claim(memory_mib, disk_mib) {
             Ok(Ok(tap)) => {
                 self.slots.entry(session.clone()).or_default().busy = true;
-                let running = Running::Turn(turn.turn_id.clone(), turn.box_id.clone());
+                let running = Running::Turn {
+                    turn_id: turn.turn_id.clone(),
+                    box_id: turn.box_id.clone(),
+                    memory_mib,
+                };
                 let cold = async move { runner.cold_turn(tap, &turn).await };
                 self.spawn(session, Work::Turn, running, cold.instrument(root));
                 return Ok(());

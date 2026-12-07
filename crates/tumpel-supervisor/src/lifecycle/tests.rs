@@ -23,14 +23,15 @@ use tumpel_api::types::{
 use tumpel_channel::{Ask, Key};
 
 use super::{
-    oom_sentence, restore_budget, BoxTurn, Budgets, Command, Guest, Input, Lifecycle, Machine, ScannedBoxes, Settings,
-    SetupCommand, SliceSample, SnapshotOrder, Stopped, Taken, TeardownOrder, Vmm,
+    oom_sentence, restore_budget, victim, BoxTurn, Budgets, Command, Guest, Input, Left, Lifecycle, LiveBox, Machine,
+    Parked, Running, ScannedBoxes, Settings, SetupCommand, SliceSample, Slot, SnapshotOrder, Stopped, Taken,
+    TeardownOrder, Victim, Vmm,
 };
-use crate::boot::BootOrder;
+use crate::boot::{BootOrder, Holds};
 use crate::exchange::{Answer, Answers, Cancels};
 use crate::images::ImageOrder;
 use crate::pool::{Disk, Held, Size, Tally, Tap, TapPool};
-use crate::snapshot::{decode_layout, decode_root, Entry, Ext4Upper, Kind, Layout, Place, Scan, Stored, Upper};
+use crate::snapshot::{decode_layout, decode_root, Base, Entry, Ext4Upper, Kind, Layout, Place, Scan, Stored, Upper};
 use crate::store::{HttpStore, Store, TransferError};
 use crate::test_http::{backed_off, Fault, ObjectServer, Seen, BUCKET};
 
@@ -5392,4 +5393,152 @@ async fn a_setup_box_claims_the_size_its_offer_carries_and_the_default_size_with
             BOX
         )
     );
+}
+
+fn idle_box(
+    vmm: &MemoryVmm,
+    session: &str,
+    box_retention: BoxRetention,
+    idle_seconds: u64,
+    ends_in_seconds: u64,
+) -> Slot<MemoryMachine> {
+    let session_id = EntityId::try_from(session).expect("id");
+    let tap = TapPool::new(1 << 20, BOX).claim_device(0, BOX).expect("a tap");
+    let machine = vmm.machine(&session_id, &tap).expect("a machine");
+    let manifest =
+        serde_json::from_value(image(&"a".repeat(64), 120, &GuestHarnessProtocol::ShellLines)).expect("a manifest");
+    Slot {
+        live: Some(LiveBox {
+            session_id: session_id.clone(),
+            box_id: session_id,
+            guest: machine.guest(),
+            machine,
+            tap,
+            base: Arc::new(Base::default()),
+            image: Box::new(crate::boot::Boot::Full(manifest)),
+            _hold: Holds::default().hold(Vec::new()),
+            dirty: false,
+            credential_file: None,
+            box_retention,
+            idle: Duration::from_secs(idle_seconds),
+            oom_kills: None,
+        }),
+        idle_end: Some(tokio::time::Instant::now() + Duration::from_secs(ends_in_seconds)),
+        ..Slot::default()
+    }
+}
+
+#[tokio::test]
+async fn the_victim_is_the_auto_box_idle_longest_then_the_largest_running_turn() {
+    let vmm = memory_vmm(staging("victim-order"), Harness::Echo, Boot::Works);
+    let mut slots = HashMap::new();
+    slots.insert(
+        "idle-recent".to_string(),
+        idle_box(&vmm, "idle-recent", BoxRetention::Auto, 60, 50),
+    );
+    slots.insert(
+        "idle-oldest".to_string(),
+        idle_box(&vmm, "idle-oldest", BoxRetention::Auto, 600, 400),
+    );
+    for (session, mib) in [
+        ("running-small", 2048),
+        ("running-large-b", 8192),
+        ("running-large-a", 8192),
+    ] {
+        let running = Running::Turn {
+            turn_id: EntityId::try_from(format!("turn-{session}")).expect("id"),
+            box_id: EntityId::try_from(session).expect("id"),
+            memory_mib: NonZeroU32::new(mib).expect("a positive size"),
+        };
+        let slot = Slot {
+            busy: true,
+            task: Some((running, tokio::spawn(async {}))),
+            ..Slot::default()
+        };
+        slots.insert(session.to_string(), slot);
+    }
+
+    assert_eq!(
+        victim(&slots),
+        Some(Victim::Idle {
+            session: "idle-oldest".to_string()
+        })
+    );
+    slots.remove("idle-oldest");
+    assert_eq!(
+        victim(&slots),
+        Some(Victim::Idle {
+            session: "idle-recent".to_string()
+        })
+    );
+    slots.remove("idle-recent");
+    assert_eq!(
+        victim(&slots),
+        Some(Victim::Running {
+            session: "running-large-a".to_string(),
+            turn_id: EntityId::try_from("turn-running-large-a").expect("id"),
+        })
+    );
+    slots.remove("running-large-a");
+    assert_eq!(
+        victim(&slots),
+        Some(Victim::Running {
+            session: "running-large-b".to_string(),
+            turn_id: EntityId::try_from("turn-running-large-b").expect("id"),
+        })
+    );
+}
+
+#[tokio::test]
+async fn warm_off_snapshotting_parked_queued_and_marked_boxes_are_no_victims() {
+    let vmm = memory_vmm(staging("victim-none"), Harness::Echo, Boot::Works);
+    let mut slots = HashMap::new();
+    slots.insert("warm".to_string(), idle_box(&vmm, "warm", BoxRetention::Warm, 600, 1));
+    slots.insert("off".to_string(), idle_box(&vmm, "off", BoxRetention::Off, 600, 1));
+    let snapshot = Running::Snapshot(EntityId::try_from("snapshotting").expect("id"));
+    slots.insert(
+        "snapshotting".to_string(),
+        Slot {
+            busy: true,
+            task: Some((snapshot, tokio::spawn(async {}))),
+            ..Slot::default()
+        },
+    );
+    let mut parked = idle_box(&vmm, "parked", BoxRetention::Auto, 600, 1);
+    parked.parked = Some(Box::new(Parked {
+        turn_id: EntityId::try_from("turn-parked").expect("id"),
+        left: Left {
+            turn: Duration::from_secs(1),
+            first_line: Duration::from_secs(1),
+            repository_ready: true,
+            seen_line: true,
+            error: None,
+        },
+    }));
+    slots.insert("parked".to_string(), parked);
+    let mut queued = idle_box(&vmm, "queued", BoxRetention::Auto, 600, 1);
+    queued.queue.push_back(Command::Teardown(TeardownOrder {
+        session_id: EntityId::try_from("queued").expect("id"),
+        box_id: EntityId::try_from("queued").expect("id"),
+    }));
+    slots.insert("queued".to_string(), queued);
+    let mut marked_idle = idle_box(&vmm, "marked-idle", BoxRetention::Auto, 600, 1);
+    marked_idle.evicting = true;
+    slots.insert("marked-idle".to_string(), marked_idle);
+    let marked_turn = Running::Turn {
+        turn_id: EntityId::try_from("turn-marked-running").expect("id"),
+        box_id: EntityId::try_from("marked-running").expect("id"),
+        memory_mib: NonZeroU32::new(8192).expect("a positive size"),
+    };
+    slots.insert(
+        "marked-running".to_string(),
+        Slot {
+            busy: true,
+            task: Some((marked_turn, tokio::spawn(async {}))),
+            evicting: true,
+            ..Slot::default()
+        },
+    );
+
+    assert_eq!(victim(&slots), None);
 }
