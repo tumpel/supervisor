@@ -27,7 +27,7 @@ use tumpel_guest::disk::{self, Space};
 use tumpel_guest::{credential_file, encode, Decoder};
 
 use crate::connectors;
-use crate::forwarder::Forwarder;
+use crate::forwarder::{self, Forwarder};
 use crate::memory::Memory;
 use crate::repository;
 use crate::usage::{self, Spend, Tokens, Usage};
@@ -177,8 +177,14 @@ fn owner_tokens(start: &GuestTurnStart) -> bool {
         .any(|variable| variable.name.as_str() == repository::OWNER_TOKENS)
 }
 
-fn environment(config: &GuestHarness, start: &GuestTurnStart) -> Vec<(String, String)> {
+fn environment(config: &GuestHarness, start: &GuestTurnStart, forwarder: &Forwarder) -> Vec<(String, String)> {
     let routed = owner_tokens(start);
+    let token_url = start
+        .credential
+        .connectors
+        .iter()
+        .any(|connector| connector.connector_id.as_str() == forwarder::TUMPEL_CONNECTOR_ID)
+        .then(|| ("TUMPEL_TOKEN_URL".to_string(), forwarder.token_route()));
     image_environment(config)
         .into_iter()
         .map(|(name, value)| match name.as_str() {
@@ -192,7 +198,12 @@ fn environment(config: &GuestHarness, start: &GuestTurnStart) -> Vec<(String, St
                 .map(|variable| (variable.name.to_string(), variable.value.to_string())),
         )
         .chain(turn_environment(start))
-        .chain(connectors::variables(&config.protocol, &start.credential.connectors))
+        .chain(connectors::variables(
+            &config.protocol,
+            &start.credential.connectors,
+            forwarder,
+        ))
+        .chain(token_url)
         .collect()
 }
 
@@ -479,9 +490,10 @@ fn turn_arguments(
     start: &GuestTurnStart,
     started: bool,
     thread: Option<&str>,
+    forwarder: &Forwarder,
 ) -> Result<Vec<String>, String> {
     let model = start.model.to_string();
-    let connectors = connectors::arguments(protocol, &start.credential.connectors);
+    let connectors = connectors::arguments(protocol, &start.credential.connectors, forwarder);
     Ok(match protocol {
         GuestHarnessProtocol::Unrecognised(_) => {
             tumpel_guest::update_required();
@@ -730,7 +742,7 @@ fn with_spend(
 }
 
 impl GuestState {
-    pub fn new(config: GuestHarness, memory: Memory) -> Result<Self, String> {
+    pub fn new(config: GuestHarness, memory: Memory, forwarder: Forwarder) -> Result<Self, String> {
         let home = PathBuf::from(&*config.environment.home);
         Ok(Self {
             config,
@@ -741,7 +753,7 @@ impl GuestState {
             last_line_seq: read_line_seq()?,
             markers: 0,
             memory,
-            forwarder: Forwarder::start()?,
+            forwarder,
             caches_masked: false,
             pi_config_mounted: false,
         })
@@ -782,7 +794,7 @@ impl GuestState {
         let connectors = &start.credential.connectors;
         connectors::refuse_reserved(&self.config.protocol, &self.home, &persona_files, connectors)?;
         if self.config.protocol == GuestHarnessProtocol::PiRpc && !connectors.is_empty() {
-            connectors::write_pi_config(&self.home, connectors, self.pi_config_mounted)?;
+            connectors::write_pi_config(&self.home, connectors, self.pi_config_mounted, &self.forwarder)?;
             self.pi_config_mounted = true;
         }
         std::fs::create_dir_all(STATE_DIR).map_err(|error| format!("creating {STATE_DIR}: {error}"))?;
@@ -808,6 +820,7 @@ impl GuestState {
             start,
             Path::new(STARTED_FILE).exists(),
             read_codex_thread()?.as_deref(),
+            &self.forwarder,
         )?);
         if self.config.protocol == GuestHarnessProtocol::CodexExecJson {
             match std::fs::remove_file(usage::CODEX_LIMITS_FILE) {
@@ -817,7 +830,8 @@ impl GuestState {
             }
             usage::install_codex_hook()?;
         }
-        let harness = self.start_process(command, environment(&self.config, start), per_turn, start)?;
+        let variables = environment(&self.config, start, &self.forwarder);
+        let harness = self.start_process(command, variables, per_turn, start)?;
         std::fs::create_dir_all(STATE_DIR).map_err(|error| format!("creating {STATE_DIR}: {error}"))?;
         std::fs::write(STARTED_FILE, b"").map_err(|error| format!("writing {STARTED_FILE}: {error}"))?;
         Ok(harness)
@@ -984,7 +998,7 @@ impl GuestState {
         if let Err(failure) = repository::prepare(
             Path::new(&*self.config.working_directory),
             &start.repository,
-            &environment(&self.config, start),
+            &environment(&self.config, start, &self.forwarder),
             &self.memory.confinement,
             Duration::from_secs(u64::from(self.config.clone_seconds.get())),
             start.prebuild_commit_sha.as_deref().map(String::as_str),

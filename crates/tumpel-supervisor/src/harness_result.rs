@@ -5,6 +5,7 @@ use tumpel_api::types::{
 use tumpel_guest::tail;
 
 const HARNESS_TEXT_LIMIT: usize = 2048;
+const PLAN_LIMIT_PROTOCOL: u16 = 48;
 
 pub fn turn_end(
     end: GuestTurnEnd,
@@ -50,21 +51,11 @@ pub fn turn_end(
             format!("the harness stopped ({}): {}", end.reason, end.detail),
         ),
     };
-    if end.plan_limit_resets_at.is_some()
-        && matches!(
-            end.reason,
-            GuestTurnEndReason::Completed | GuestTurnEndReason::HarnessExited
-        )
-        && matches!(
-            reason,
-            TurnFailureReason::HarnessReportedError | TurnFailureReason::HarnessExited
-        )
+    if reason == TurnFailureReason::HarnessReportedError
+        && end.plan_limit_resets_at.is_some()
+        && channel_protocol.is_some_and(|version| version >= PLAN_LIMIT_PROTOCOL)
     {
-        reason = if channel_protocol.is_some_and(|version| version >= tumpel_channel::PLAN_LIMIT_PROTOCOL) {
-            TurnFailureReason::PlanLimitReached
-        } else {
-            TurnFailureReason::HarnessReportedError
-        };
+        reason = TurnFailureReason::PlanLimitReached;
     }
     if let Some(warning) = end.warning {
         detail.push_str("; ");

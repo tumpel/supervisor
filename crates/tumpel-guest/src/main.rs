@@ -182,7 +182,7 @@ fn config() -> Result<GuestHarness, String> {
 
 fn serve() -> Result<(), String> {
     let memory = Memory::guard(Path::new(PROC), Path::new(CGROUPS), Path::new(KERNEL_LOG))?;
-    let guest = GuestState::new(config()?, memory)?;
+    let guest = GuestState::new(config()?, memory, forwarder::Forwarder::start()?)?;
     let listener = listen(GUEST_PORT)?;
     let announcement = hello(guest.config(), guest.last_line_seq())?;
     let guest = Arc::new(Mutex::new(guest));

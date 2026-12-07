@@ -11,7 +11,7 @@ use tumpel_api::types::{
 
 use super::{
     empty_state, hello_bytes, Ask, Backoff, ChannelError, Event, HeldIds, HostChannel, Key, Phase, Port, RateBackoff,
-    RateLimit, Signer, Store, Usage, TURN_LINES_WAIT,
+    RateLimit, Signer, SnapshotAnswer, Store, Usage, TURN_LINES_WAIT,
 };
 
 #[derive(Default)]
@@ -280,7 +280,7 @@ fn hello_signs_the_documented_bytes() {
     assert_eq!(
         wire.sent(),
         [
-            json!({"type": "Hello", "hostId": "host-1", "protocolVersion": crate::CHANNEL_VERSION, "channelProtocolOldest": ChannelProtocol::OLDEST, "supervisorVersion": "0.1.0", "signature": "c2lnbmF0dXJl", "boxCapacity": 8, "diskAvailableMib": 52_000, "diskFloorMib": 16_384, "usage": {"loadAverage": 0.5, "memoryAvailableMib": 4096, "diskBudgetMib": 70_000, "diskHeldMib": 2000, "memoryBudgetMib": 30_000, "memoryHeldMib": 6144}, "heldTurnIds": [], "resendFrom": 1})
+            json!({"type": "Hello", "hostId": "host-1", "protocolVersion": crate::CHANNEL_VERSION, "channelProtocolOldest": ChannelProtocol::OLDEST, "supervisorVersion": "0.1.0", "signature": "c2lnbmF0dXJl", "boxCapacity": 8, "diskAvailableMib": 52_000, "diskFloorMib": 16_384, "usage": {"loadAverage": 0.5, "memoryAvailableMib": 4096, "diskBudgetMib": 70_000, "diskHeldMib": 2000, "memoryBudgetMib": 30_000, "memoryHeldMib": 6144}, "heldTurnIds": [], "received": 0, "resendFrom": 1})
         ]
     );
     assert_eq!(channel.phase(), Phase::AwaitingWelcome);
@@ -628,6 +628,62 @@ fn an_acked_snapshot_done_is_accepted_and_a_refused_one_retires_without_acceptan
     let accepted: Vec<String> = channel.take_accepted().into_iter().map(|id| id.to_string()).collect();
     assert_eq!(accepted, ["snap-1"]);
     assert_eq!(channel.take_accepted(), Vec::<EntityId>::new());
+}
+
+#[test]
+fn a_hello_after_a_restart_names_the_last_control_frame_received() {
+    let disk = Disk::default();
+    let mut channel = channel(&disk, &Recorder::default());
+    let mut wire = Wire::default();
+    open(&mut channel, &mut wire);
+    channel.receive(&frame(1, 0, "snap-1")).expect("frame");
+    channel.receive(&frame(2, 0, "snap-2")).expect("frame");
+
+    let saved = disk.0.borrow().clone().expect("saved state");
+    let mut restarted = HostChannel::new(
+        saved,
+        disk.clone(),
+        Recorder::default(),
+        "host-1".try_into().expect("host id"),
+        "0.1.0".to_string(),
+    );
+    assert_eq!(say_hello(&mut restarted, &mut wire)["received"], json!(2));
+}
+
+#[test]
+fn a_snapshot_is_answered_by_its_unacked_done_or_failure_and_after_a_restart() {
+    let disk = Disk::default();
+    let mut channel = channel(&disk, &Recorder::default());
+    let mut wire = Wire::default();
+    open(&mut channel, &mut wire);
+    channel.send(done("snap-1"), &mut wire).expect("send");
+    channel.send(done("snap-2"), &mut wire).expect("send");
+    let refused = json!({"type": "FrameRefused", "seq": 2, "reason": "the manifest did not parse"}).to_string();
+    channel
+        .receive(&refused)
+        .expect("the refusal turns into a SnapshotFailed");
+
+    let saved = disk.0.borrow().clone().expect("saved state");
+    let mut restarted = HostChannel::new(
+        saved,
+        disk.clone(),
+        Recorder::default(),
+        "host-1".try_into().expect("host id"),
+        "0.1.0".to_string(),
+    );
+    let answered = |channel: &HostChannel<Disk, Recorder>, snapshot: &str| {
+        channel.answered(&snapshot.try_into().expect("snapshot id"))
+    };
+    assert_eq!(answered(&restarted, "snap-1"), Some(SnapshotAnswer::Done));
+    assert_eq!(answered(&restarted, "snap-2"), Some(SnapshotAnswer::Failed));
+    assert_eq!(answered(&restarted, "snap-3"), None);
+
+    open(&mut restarted, &mut wire);
+    restarted
+        .receive(&json!({"type": "Ack", "seq": 1}).to_string())
+        .expect("the ack retires the first completion");
+    assert_eq!(answered(&restarted, "snap-1"), None);
+    assert_eq!(answered(&restarted, "snap-2"), Some(SnapshotAnswer::Failed));
 }
 
 #[test]
@@ -1148,34 +1204,6 @@ fn a_socket_closed_mid_turn_keeps_the_turn_held_and_resends_its_unacked_output_a
         (&json!(3), &json!(2), &json!(["line 2", "line 3"]))
     );
     assert_eq!(unacked_seqs(&disk), [2, 3]);
-}
-
-#[test]
-fn a_plan_limit_failure_replays_as_a_harness_error_when_the_channel_steps_down() {
-    let disk = Disk::default();
-    let mut channel = channel(&disk, &Recorder::default());
-    let mut wire = Wire::default();
-    channel.hello_version = 48;
-    open_at(&mut channel, &mut wire, 48);
-    let failure = json!({
-        "type": "TurnFailed", "turnId": "turn-1", "reason": "PlanLimitReached",
-        "failedAt": "2026-12-06T23:51:08+00:00", "resetsAt": "2026-12-06T23:58:20+00:00",
-        "detail": "You've hit your 5-hour limit · resets 11:58pm (UTC)"
-    });
-    channel
-        .send(serde_json::from_value(failure).expect("a turn failure"), &mut wire)
-        .expect("the channel sends the failure");
-    let [original] = wire.sent().try_into().expect("one failure on 48");
-    assert_eq!(original["message"]["reason"], "PlanLimitReached");
-    assert_eq!(original["message"]["resetsAt"], "2026-12-06T23:58:20Z");
-
-    channel.disconnect();
-    open_at(&mut channel, &mut wire, 47);
-    let [replayed] = wire.sent().try_into().expect("one failure replayed on 47");
-    assert_eq!(replayed["seq"], original["seq"]);
-    assert_eq!(replayed["message"]["reason"], "HarnessReportedError");
-    assert_eq!(replayed["message"]["detail"], original["message"]["detail"]);
-    assert!(replayed["message"].get("resetsAt").is_none());
 }
 
 #[test]

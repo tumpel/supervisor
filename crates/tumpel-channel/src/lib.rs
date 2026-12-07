@@ -287,7 +287,12 @@ impl RateLimit {
 }
 
 pub const CHANNEL_VERSION: u16 = 45;
-pub const PLAN_LIMIT_PROTOCOL: u16 = 48;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SnapshotAnswer {
+    Done,
+    Failed,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Ask {
@@ -577,21 +582,10 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
     }
 
     fn wire(&self, frame: &ChannelStoredHostFrame) -> Result<String, ChannelError> {
-        let mut sent = ChannelStoredHostFrame {
+        let sent = ChannelStoredHostFrame {
             ack: Sequence(self.state.received.0),
             ..frame.clone()
         };
-        if let Some(message) = sent.message.as_object_mut().filter(|message| {
-            self.version < PLAN_LIMIT_PROTOCOL
-                && message.get("type").and_then(Value::as_str) == Some("TurnFailed")
-                && message.get("reason").and_then(Value::as_str) == Some("PlanLimitReached")
-        }) {
-            message.insert(
-                "reason".to_owned(),
-                Value::String(TurnFailureReason::HarnessReportedError.to_string()),
-            );
-            message.remove("resetsAt");
-        }
         serde_json::to_string(&sent).map_err(|error| protocol(format!("encoding a stored frame: {error}")))
     }
 
@@ -652,6 +646,23 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
             .filter_map(|frame| frame.message.get("turnId").and_then(Value::as_str))
             .filter_map(|turn_id| EntityId::try_from(turn_id).ok())
             .collect()
+    }
+
+    #[must_use]
+    pub fn answered(&self, snapshot_id: &EntityId) -> Option<SnapshotAnswer> {
+        self.state
+            .unacked
+            .iter()
+            .filter_map(|frame| ChannelHostMessage::deserialize(&frame.message).ok())
+            .find_map(|message| match message {
+                ChannelHostMessage::SnapshotDone(done) if done.snapshot_id == *snapshot_id => {
+                    Some(SnapshotAnswer::Done)
+                }
+                ChannelHostMessage::SnapshotFailed(failed) if failed.snapshot_id == *snapshot_id => {
+                    Some(SnapshotAnswer::Failed)
+                }
+                _ => None,
+            })
     }
 
     fn held_turns(&mut self, mut held: Vec<EntityId>) -> Vec<EntityId> {
@@ -723,7 +734,7 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
             host_id: self.host_id.clone(),
             protocol_version: NonZeroU32::new(u32::from(self.offering))
                 .ok_or_else(|| protocol("protocol version 0"))?,
-            received: None,
+            received: Some(Sequence(self.state.received.0)),
             resend_from: resend_from(&self.state)?,
             signature: self
                 .signer
