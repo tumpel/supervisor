@@ -39,7 +39,7 @@ use tumpel_channel::{Ask, Key, SnapshotAnswer};
 
 use crate::boot::{self, Boot, BootOrder, Caches, Hold, Holds};
 use crate::bounded::{bounded, reported};
-use crate::exchange::{part_number, Answer, Answers, Cancels, Waiting, DIGESTS_PER_CHECK, DIGESTS_PER_PART};
+use crate::exchange::{part_number, Answer, Answers, Cancels, Stop, Waiting, DIGESTS_PER_CHECK, DIGESTS_PER_PART};
 use crate::firecracker::BOX_SLICE;
 use crate::harness_result::{error_result, exit_result, turn_end};
 use crate::images;
@@ -1073,6 +1073,16 @@ async fn cancel<M: Machine>(live: &mut LiveBox<M>, turn_id: &EntityId, state: &m
             format!("handing the cancel of turn {} to the guest failed: {error}.", **turn_id),
         )
     })
+}
+
+fn evicted(turn_id: &EntityId, signals: &str) -> Failure {
+    Failure::turn(
+        TurnFailureReason::HostDegraded,
+        format!(
+            "this host deteriorated ({signals}), so it stopped turn {} and its box; the work since the turn started is lost, so send the turn again.",
+            **turn_id
+        ),
+    )
 }
 
 fn gone_order<M: Machine>(live: &LiveBox<M>) -> TeardownOrder {
@@ -2399,7 +2409,10 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             let deadline = if waiting_for_first { state.first_line } else { state.end };
             let received = tokio::select! {
                 biased;
-                () = self.cancels.cancelled(turn_id), if !cancelling => None,
+                stop = self.cancels.cancelled(turn_id), if !cancelling => match stop {
+                    Stop::Cancelled => None,
+                    Stop::Evicted(signals) => return Followed::Ended(Err(evicted(turn_id, &signals))),
+                },
                 Ok(_) = parking.wait_for(|parking| *parking), if live.guest.between_frames() => {
                     if live.guest.between_frames() {
                         return Followed::Parked(state.park());
@@ -2537,7 +2550,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         });
         let staged = tokio::select! {
             biased;
-            () = self.cancels.cancelled(&order.snapshot_id) => Ok(None),
+            _ = self.cancels.cancelled(&order.snapshot_id) => Ok(None),
             staged = self.stage_snapshot(drive, base, order, &scratch) => staged.map(Some),
         };
         let removed = Arc::into_inner(scratch)

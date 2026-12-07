@@ -126,6 +126,9 @@ fn message(value: serde_json::Value) -> GuestMessage {
 
 impl MemoryGuest {
     fn send_now(&mut self, input: &GuestInput) {
+        if let GuestInput::TurnCancel(cancel) = input {
+            note(&self.log, format!("cancel {}", *cancel.turn_id));
+        }
         if let (GuestInput::TurnCancel(cancel), Harness::StallsAfterFirstLine) = (input, self.harness) {
             self.pending.push_back(message(json!({
                 "type": "TurnEnd", "turnId": *cancel.turn_id, "reason": "Cancelled", "lastLineSeq": self.lines,
@@ -4227,6 +4230,7 @@ async fn a_cancelled_turn_ends_in_the_guest_with_its_credential_file_and_the_pla
         host.log(),
         [
             "boot session-1 on tumpel0",
+            "cancel turn-1",
             "reconnect session-1",
             "pause session-1",
             "stop session-1"
@@ -4247,7 +4251,56 @@ async fn a_cancel_an_older_guest_never_answers_ends_the_turn_by_closing_the_gues
     assert_eq!(host.settle_until(&failed).await, [failed]);
     assert_eq!(
         host.log(),
+        [
+            "boot session-1 on tumpel0",
+            "cancel turn-1",
+            "reconnect session-1",
+            "pause session-1"
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_evicted_turn_ends_host_degraded_at_once_and_sends_the_guest_no_cancel() {
+    let mut host = host("evict-turn", 1, Harness::StallsAfterFirstLine, Boot::Works);
+    host.turn("turn-1", "session-1", "one\ntwo", Vec::new());
+    assert_eq!(host.settle_until("line 1 one").await, ["claim turn-1", "line 1 one"]);
+    host.cancels.evict(
+        "turn-1".try_into().expect("turn id"),
+        "memory PSI full avg10 at 12".to_string(),
+    );
+    host.cancel("turn-1");
+    let failed = format!(
+        "failed {}: this host deteriorated (memory PSI full avg10 at 12), so it stopped turn turn-1 and its box; the work since the turn started is lost, so send the turn again. The box's console printed nothing during the turn.",
+        TurnFailureReason::HostDegraded
+    );
+    assert_eq!(host.settle_until(&failed).await, [failed]);
+    assert_eq!(
+        host.log(),
         ["boot session-1 on tumpel0", "reconnect session-1", "pause session-1"]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_handover_started_after_an_eviction_finds_the_turn_ended_and_not_parked() {
+    let mut old = host("evict-handover", 1, Harness::StallsAfterFirstLine, Boot::Works);
+    old.turn("turn-1", "session-1", "one\ntwo", Vec::new());
+    assert_eq!(old.settle_until("line 1 one").await, ["claim turn-1", "line 1 one"]);
+    old.cancels.evict(
+        "turn-1".try_into().expect("turn id"),
+        "free disk at 3% of the disk".to_string(),
+    );
+    let handover = old.ask_handover();
+    let failed = format!(
+        "failed {}: this host deteriorated (free disk at 3% of the disk), so it stopped turn turn-1 and its box; the work since the turn started is lost, so send the turn again. The box's console printed nothing during the turn.",
+        TurnFailureReason::HostDegraded
+    );
+    assert_eq!(old.settle_until(&failed).await, [failed]);
+    let handover = handover.await.expect("the boxes are handed over");
+    assert!(
+        matches!(handover.boxes[0].state, SupervisorHandoverBoxState::Warm(_)),
+        "{:?}",
+        handover.boxes[0].state
     );
 }
 
