@@ -11,9 +11,6 @@ use tumpel_api::types::{GuestTool, ToolLimit};
 use zip::{CompressionMethod, ZipArchive};
 
 fn extract(bytes: &[u8], root: &Path) -> Result<(), String> {
-    if bytes.len() > usize::try_from(ToolLimit::VERSION_BYTES).map_err(|error| error.to_string())? {
-        return Err("the zip exceeds the compressed byte limit".into());
-    }
     let mut zip = ZipArchive::new(Cursor::new(bytes)).map_err(|error| error.to_string())?;
     if zip.len() > usize::try_from(ToolLimit::ENTRIES_PER_VERSION).map_err(|error| error.to_string())? {
         return Err("the zip has too many entries".into());
@@ -84,9 +81,6 @@ fn extract(bytes: &[u8], root: &Path) -> Result<(), String> {
 }
 
 pub fn publish(state: &Path, tools: &[GuestTool]) -> Result<(), String> {
-    if tools.len() > usize::try_from(ToolLimit::TOOLS_PER_PERSONA).map_err(|error| error.to_string())? {
-        return Err("the persona has too many tools".into());
-    }
     let installed = state.join("tools");
     let exists = match fs::symlink_metadata(&installed) {
         Ok(metadata) if metadata.is_dir() => true,

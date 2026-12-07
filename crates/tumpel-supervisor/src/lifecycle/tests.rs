@@ -452,10 +452,6 @@ impl Machine for MemoryMachine {
         *guest = self.guest();
         std::future::ready(self.die_at(None, "the reconnect"))
     }
-    fn guest_protocol(&mut self, _guest: &mut MemoryGuest) -> impl Future<Output = Result<u32, String>> + Send {
-        std::future::ready(Ok(u32::from(tumpel_api::types::GuestProtocol::VERSION)))
-    }
-
     fn exit(&self) -> Self::Exit {
         let exit = ended(self.ended.subscribe(), self.session.clone());
         Box::pin(async move {

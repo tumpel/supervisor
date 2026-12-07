@@ -35,6 +35,71 @@ pub fn take_changed(target: &Path, written: &str) -> Result<Option<String>, Stri
     Ok((!left.trim().is_empty() && left != written).then_some(left))
 }
 
+pub struct CredentialRedaction {
+    matcher: aho_corasick::AhoCorasick,
+    labels: Vec<String>,
+}
+
+impl CredentialRedaction {
+    /// # Errors
+    /// Fails if the credential tokens cannot be encoded or the matcher cannot be built.
+    pub fn new(grant: &tumpel_api::types::ChannelDispatchGrant) -> Result<Self, String> {
+        let mut patterns = Vec::new();
+        let mut labels = Vec::new();
+        {
+            let mut add = |value: &str, name: &str| -> Result<(), String> {
+                if value.is_empty() {
+                    return Ok(());
+                }
+                let label = format!("[redacted {name}]");
+                let json = serde_json::to_string(value).map_err(|error| error.to_string())?;
+                let escaped = &json[1..json.len() - 1];
+                patterns.push(value.to_string());
+                labels.push(label.clone());
+                if escaped != value {
+                    patterns.push(escaped.to_string());
+                    labels.push(label);
+                }
+                Ok(())
+            };
+            for variable in &grant.variables {
+                let name = variable.name.as_str();
+                if name == "API_KEY" || name.ends_with("_API_KEY") || name.ends_with("_TOKEN") {
+                    add(&variable.value, name)?;
+                }
+            }
+            if let Some(file) = &grant.credential_file {
+                if let Ok(value) = serde_json::from_str::<serde_json::Value>(&file.value) {
+                    for credentials in [&value, &value["tokens"], &value["claudeAiOauth"]] {
+                        for key in [
+                            "access_token",
+                            "refresh_token",
+                            "id_token",
+                            "accessToken",
+                            "refreshToken",
+                            "OPENAI_API_KEY",
+                        ] {
+                            if let Some(token) = credentials[key].as_str() {
+                                add(token, "CREDENTIAL_FILE")?;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let matcher = aho_corasick::AhoCorasick::builder()
+            .match_kind(aho_corasick::MatchKind::LeftmostLongest)
+            .build(patterns)
+            .map_err(|error| format!("preparing credential output redaction: {error}"))?;
+        Ok(Self { matcher, labels })
+    }
+
+    #[must_use]
+    pub fn apply(&self, text: &str) -> String {
+        self.matcher.replace_all(text, &self.labels)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::PermissionsExt;

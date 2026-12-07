@@ -162,7 +162,6 @@ pub trait Machine: Send + 'static {
     fn hand_over(self, guest: Self::Guest) -> Result<SupervisorHandoverMachine, String>;
     fn record(&self) -> Result<SupervisorHandoverMachine, String>;
     fn reconnect(&mut self, guest: &mut Self::Guest) -> impl Future<Output = Result<(), String>> + Send;
-    fn guest_protocol(&mut self, guest: &mut Self::Guest) -> impl Future<Output = Result<u32, String>> + Send;
     fn exit(&self) -> Self::Exit;
     fn in_slice(&self, slice: &str) -> bool;
 }
@@ -2125,19 +2124,6 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         self.end_turn(live, &parked.turn_id, followed).await
     }
 
-    async fn check_tools(&self, live: &mut LiveBox<V::Machine>) -> Result<(), String> {
-        const TOOLS_GUEST_PROTOCOL: u32 = 16;
-        let version = timeout(self.settings.budgets.boot, live.machine.guest_protocol(&mut live.guest))
-            .await
-            .map_err(|_| {
-                "the guest did not report its protocol before the boot deadline; offer the turn again".to_string()
-            })??;
-        if version < TOOLS_GUEST_PROTOCOL {
-            return Err(format!("the guest speaks protocol {version}; tools need protocol {TOOLS_GUEST_PROTOCOL}. Offer the turn on an updated guest"));
-        }
-        Ok(())
-    }
-
     async fn run_turn(
         &self,
         mut live: LiveBox<V::Machine>,
@@ -2177,18 +2163,10 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         let mut parking = self.parking.clone();
         let answered = tokio::select! {
             biased;
-            answered = async {
-                let answer = claiming.answer().await;
-                let compatible = if matches!(answer, Some(Answer::Claimed(_))) && !turn.tools.is_empty() {
-                    self.check_tools(&mut live).await
-                } else {
-                    Ok(())
-                };
-                (answer, compatible)
-            } => Some(answered),
+            answer = claiming.answer() => Some(answer),
             Ok(_) = parking.wait_for(|parking| *parking) => None,
         };
-        let Some((answer, compatible)) = answered else {
+        let Some(answer) = answered else {
             turn_failed(
                 &self.out,
                 &turn.turn_id,
@@ -2200,10 +2178,6 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             );
             return self.pause(live).await;
         };
-        if let Err(detail) = compatible {
-            turn_failed(&self.out, &turn.turn_id, TurnFailureReason::BoxBootFailed, detail);
-            return self.pause(live).await;
-        }
         let followed = match answer {
             Some(Answer::Claimed(_)) => match start {
                 Ok(start) => self.start(&mut live, turn, start).await,

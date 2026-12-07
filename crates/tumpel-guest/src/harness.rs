@@ -22,8 +22,8 @@ use tumpel_api::types::{
     GuestTurnRepositoryCloneFailed, GuestTurnRepositoryCloneFailedType, GuestTurnRepositoryReady,
     GuestTurnRepositoryReadyType, GuestTurnStart, LongText, Sequence,
 };
+use tumpel_guest::credential_file::CredentialRedaction;
 use tumpel_guest::disk::{self, Space};
-use tumpel_guest::setup_output::CredentialRedaction;
 use tumpel_guest::{credential_file, encode, Decoder};
 
 use crate::connectors;

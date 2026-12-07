@@ -907,21 +907,33 @@ fn changing_the_tool_digest_or_path_order_restarts_a_warm_harness() {
 }
 
 #[test]
-fn tool_output_carries_redaction_markers_instead_of_credential_values() {
+fn stream_json_redacts_tokens_and_preserves_ordinary_values() {
     let mut turn = start(
         "claude-sonnet",
-        &json!([{"name":"API_KEY","value":"key-\"quoted\""}]),
+        &json!([
+            {"name":"API_KEY","value":"key-\"quoted\""},
+            {"name":"CI","value":"true"},
+            {"name":"TOOL_SETTINGS","value":"process\nstart"},
+        ]),
         &json!([]),
     );
     turn.credential.credential_file = Some(
         serde_json::from_value(json!({
             "path": ".claude/credentials.json",
-            "value": "{\"token\":\"file-token\"}"
+            "value": json!({
+                "claudeAiOauth": {"accessToken": "file-token", "subscriptionType": "pro"},
+                "token_type": "Bearer",
+            }).to_string()
         }))
         .expect("credential file"),
     );
     let redaction = super::CredentialRedaction::new(&turn.credential).expect("redaction");
-    let text = json!({"output": "key-\"quoted\" and file-token"}).to_string();
+    let text = json!({
+        "type": "assistant",
+        "ok": true,
+        "output": "process start: Bearer key-\"quoted\" and file-token",
+    })
+    .to_string();
     let mut bytes = Vec::new();
     super::send_line(&mut bytes, &turn.turn_id, 1, redaction.apply(&text)).expect("transcript frame");
     let mut decoder = tumpel_guest::Decoder::default();
@@ -930,7 +942,11 @@ fn tool_output_carries_redaction_markers_instead_of_credential_values() {
         panic!("a turn line");
     };
     assert_eq!(
-        line.text.as_str(),
-        r#"{"output":"[redacted API_KEY] and [redacted CREDENTIAL_FILE]"}"#
+        serde_json::from_str::<serde_json::Value>(&line.text).expect("valid stream JSON"),
+        json!({
+            "type": "assistant",
+            "ok": true,
+            "output": "process start: Bearer [redacted API_KEY] and [redacted CREDENTIAL_FILE]",
+        })
     );
 }

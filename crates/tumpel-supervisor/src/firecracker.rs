@@ -80,7 +80,6 @@ fn left_in_frame(buffered: &[u8]) -> usize {
 pub struct VsockGuest {
     stream: UnixStream,
     decoder: Decoder,
-    protocol: Option<u32>,
 }
 
 impl VsockGuest {
@@ -109,10 +108,7 @@ impl VsockGuest {
 
     async fn hello(mut self) -> Result<(Self, GuestHello), String> {
         match self.read_message().await? {
-            GuestMessage::Hello(hello) => {
-                self.protocol = Some(hello.protocol_version.get());
-                Ok((self, hello))
-            }
+            GuestMessage::Hello(hello) => Ok((self, hello)),
             other => Err(format!("the guest opened with {other:?} instead of GuestHello")),
         }
     }
@@ -773,14 +769,7 @@ impl Firecracker {
                 .map_err(|error| format!("keeping Firecracker process {pid}: {error}"))?,
             owner: Some(owner),
         }));
-        Ok((
-            machine,
-            VsockGuest {
-                stream,
-                decoder,
-                protocol: None,
-            },
-        ))
+        Ok((machine, VsockGuest { stream, decoder }))
     }
 }
 
@@ -1235,7 +1224,6 @@ impl FirecrackerBox {
         VsockGuest {
             stream,
             decoder: Decoder::default(),
-            protocol: None,
         }
         .hello()
         .await
@@ -1376,7 +1364,6 @@ impl Machine for FirecrackerBox {
         VsockGuest {
             stream: announcement,
             decoder: Decoder::default(),
-            protocol: None,
         }
         .hello()
         .await?;
@@ -1484,16 +1471,6 @@ impl Machine for FirecrackerBox {
         fd_store::keep(self.index, fd_store::GUEST, fresh.stream.as_fd())?;
         *guest = fresh;
         Ok(())
-    }
-
-    async fn guest_protocol(&mut self, guest: &mut VsockGuest) -> Result<u32, String> {
-        if let Some(version) = guest.protocol {
-            return Ok(version);
-        }
-        let (_, greeting) = self.connect().await?;
-        let version = greeting.protocol_version.get();
-        guest.protocol = Some(version);
-        Ok(version)
     }
 
     fn hand_over(mut self, guest: VsockGuest) -> Result<SupervisorHandoverMachine, String> {

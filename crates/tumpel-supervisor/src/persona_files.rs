@@ -42,11 +42,11 @@ async fn blob(
     wanted: &str,
     url: &str,
     expires_at: DateTime<FixedOffset>,
-    size: Option<u64>,
+    size: u64,
 ) -> Result<Vec<u8>, String> {
     let staged = dir.join(wanted);
     let deadline = crate::lifecycle::instant_at(expires_at);
-    timeout_at(deadline, store.download_bounded(url, &staged, size))
+    timeout_at(deadline, store.download_bounded(url, &staged, Some(size)))
         .await
         .map_err(|_| {
             format!(
@@ -57,12 +57,10 @@ async fn blob(
         .map_err(|error| format!("{name} is unreadable: {error}"))?;
     let bytes = std::fs::read(&staged).map_err(|error| format!("reading {}: {error}", staged.display()))?;
     let actual_size = u64::try_from(bytes.len()).map_err(|error| error.to_string())?;
-    if let Some(size) = size {
-        if actual_size != size {
-            return Err(format!(
-                "{name} downloaded with {actual_size} bytes and the offer names {size}; upload the zip again"
-            ));
-        }
+    if actual_size != size {
+        return Err(format!(
+            "{name} downloaded with {actual_size} bytes and the offer names {size}; upload it again"
+        ));
     }
     let actual = sha256(&bytes);
     if actual != wanted {
@@ -103,7 +101,7 @@ pub async fn fetch(
             &file.digest,
             &file.download_url,
             file.download_expires_at,
-            None,
+            u64::try_from(file.size_bytes.0).map_err(|error| format!("{name} has an invalid size: {error}"))?,
         )
         .await?;
         fetched.files.push(GuestPersonaFile {
@@ -128,7 +126,7 @@ pub async fn fetch(
             &tool.digest,
             &tool.download_url,
             tool.download_expires_at,
-            Some(size),
+            size,
         )
         .await?;
         fetched.tools.push(GuestTool {
