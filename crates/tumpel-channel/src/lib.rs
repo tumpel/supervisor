@@ -288,6 +288,12 @@ impl RateLimit {
 
 pub const CHANNEL_VERSION: u16 = 47;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SnapshotAnswer {
+    Done,
+    Failed,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Ask {
     SnapshotChunkCheck,
@@ -642,6 +648,23 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
             .collect()
     }
 
+    #[must_use]
+    pub fn answered(&self, snapshot_id: &EntityId) -> Option<SnapshotAnswer> {
+        self.state
+            .unacked
+            .iter()
+            .filter_map(|frame| ChannelHostMessage::deserialize(&frame.message).ok())
+            .find_map(|message| match message {
+                ChannelHostMessage::SnapshotDone(done) if done.snapshot_id == *snapshot_id => {
+                    Some(SnapshotAnswer::Done)
+                }
+                ChannelHostMessage::SnapshotFailed(failed) if failed.snapshot_id == *snapshot_id => {
+                    Some(SnapshotAnswer::Failed)
+                }
+                _ => None,
+            })
+    }
+
     fn held_turns(&mut self, mut held: Vec<EntityId>) -> Vec<EntityId> {
         self.offered.retain(|offered| !held.contains(offered));
         for turn_id in self.unacked_turns().into_iter().chain(self.offered.iter().cloned()) {
@@ -711,6 +734,7 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
             host_id: self.host_id.clone(),
             protocol_version: NonZeroU32::new(u32::from(self.offering))
                 .ok_or_else(|| protocol("protocol version 0"))?,
+            received: Some(Sequence(self.state.received.0)),
             resend_from: resend_from(&self.state)?,
             signature: self
                 .signer

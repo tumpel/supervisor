@@ -182,7 +182,7 @@ fn config() -> Result<GuestHarness, String> {
 
 fn serve() -> Result<(), String> {
     let memory = Memory::guard(Path::new(PROC), Path::new(CGROUPS), Path::new(KERNEL_LOG))?;
-    let guest = GuestState::new(config()?, memory)?;
+    let guest = GuestState::new(config()?, memory, forwarder::Forwarder::start()?)?;
     let listener = listen(GUEST_PORT)?;
     let announcement = hello(guest.config(), guest.last_line_seq())?;
     let guest = Arc::new(Mutex::new(guest));
@@ -201,7 +201,12 @@ fn serve() -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
-    match serve() {
+    let result = if std::env::args_os().nth(1).is_some_and(|arg| arg == "codex-session-end") {
+        usage::codex_session_end(std::io::stdin().lock(), Path::new(usage::CODEX_LIMITS_FILE))
+    } else {
+        serve()
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("tumpel-guest: {error}");
