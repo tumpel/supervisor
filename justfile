@@ -1,4 +1,4 @@
-target := env("TUMPEL_TARGET", "x86_64-unknown-linux-gnu")
+export TUMPEL_TARGET := env("TUMPEL_TARGET", "x86_64-unknown-linux-gnu")
 
 default:
     @just --list
@@ -34,10 +34,10 @@ host-test:
     cargo test -p tumpel-supervisor --features host-tests --profile ci
 
 guest-build:
-    RUSTFLAGS="-C target-feature=+crt-static" cargo build --release -p tumpel-guest --target {{target}}
+    RUSTFLAGS="-C target-feature=+crt-static" cargo build --release -p tumpel-guest --target {{TUMPEL_TARGET}}
 
 guest-drive:
     node npm-scripts/guest-drive.mjs
 
 supervisor-build: guest-build guest-drive
-    TUMPEL_GUEST_DRIVE="$PWD/.tmp/guest-drive/{{target}}.squashfs" RUSTFLAGS="-C target-feature=+crt-static" cargo build --release -p tumpel-supervisor --target {{target}}
+    TUMPEL_GUEST_DRIVE="$PWD/.tmp/guest-drive/{{TUMPEL_TARGET}}.squashfs" RUSTFLAGS="-C target-feature=+crt-static" cargo build --release -p tumpel-supervisor --target {{TUMPEL_TARGET}}
