@@ -31,7 +31,7 @@ test:
     cargo test --workspace --profile ci
 
 host-test:
-    cargo test -p tumpel-supervisor --features host-tests --profile ci
+    cargo test -p tumpel-supervisor --features host-tests --profile ci -- --test-threads=1
 
 guest-build:
     RUSTFLAGS="-C target-feature=+crt-static" cargo build --release -p tumpel-guest --target {{TUMPEL_TARGET}}

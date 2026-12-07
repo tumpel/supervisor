@@ -204,10 +204,12 @@ async fn a_shell_box_runs_a_turn_pauses_resumes_warm_and_its_drive_reads_back() 
 }
 
 #[cfg(test)]
-fn stored(socket: &std::os::unix::net::UnixDatagram) -> std::collections::BTreeMap<String, std::os::fd::OwnedFd> {
+fn stored(
+    socket: &std::os::unix::net::UnixDatagram,
+    store: &mut std::collections::BTreeMap<String, std::os::fd::OwnedFd>,
+) {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     socket.set_nonblocking(true).expect("non-blocking");
-    let mut store = std::collections::BTreeMap::new();
     loop {
         let mut data = [0u8; 256];
         let mut control = [0u8; 64];
@@ -221,7 +223,13 @@ fn stored(socket: &std::os::unix::net::UnixDatagram) -> std::collections::BTreeM
         message.msg_control = control.as_mut_ptr().cast();
         message.msg_controllen = control.len();
         let Ok(read) = usize::try_from(unsafe { libc::recvmsg(socket.as_raw_fd(), &raw mut message, 0) }) else {
-            return store;
+            let error = std::io::Error::last_os_error();
+            assert_eq!(
+                error.kind(),
+                std::io::ErrorKind::WouldBlock,
+                "reading the notify socket: {error}"
+            );
+            return;
         };
         let state = String::from_utf8_lossy(&data[..read]).into_owned();
         let name = state
@@ -348,7 +356,8 @@ async fn a_supervisor_started_after_a_crash_takes_over_a_box_mid_turn_and_runs_i
 
     std::env::set_var("NOTIFY_SOCKET", data.join("notify.sock"));
     unsafe { take_notify_socket(false) }.expect("the stand-in notify socket");
-    let mut descriptors = stored(&systemd);
+    let mut descriptors = std::collections::BTreeMap::new();
+    stored(&systemd, &mut descriptors);
     let record = restored_descriptors(record, &mut descriptors);
     let (runtime, settings) = crash_runtime(&data, &manifest_path);
     let (out, mut received) = unbounded_channel();
@@ -530,11 +539,15 @@ fn discard(session: &str) -> Input {
 }
 
 #[cfg(test)]
-async fn until_gone(received: &mut UnboundedReceiver<ChannelHostMessage>) {
-    while !matches!(
-        received.recv().await.expect("the box goes"),
-        ChannelHostMessage::BoxGone(_)
-    ) {}
+async fn until_gone(received: &mut UnboundedReceiver<ChannelHostMessage>, session: &str) {
+    let message = tokio::time::timeout(Duration::from_mins(1), received.recv())
+        .await
+        .expect("a message within 60 s")
+        .expect("the channel stays open");
+    assert!(
+        matches!(&message, ChannelHostMessage::BoxGone(gone) if gone.session_id.as_str() == session),
+        "discarding {session}: {message:?}"
+    );
 }
 
 #[cfg(test)]
@@ -696,13 +709,15 @@ async fn an_ext4_base_box_outlives_the_switch_to_a_squashfs_base_and_a_handover_
         until_complete(&mut received).await,
         ["claim ext4-turn-1", "ready ext4-turn-1", "line 1 on ext4", "complete 1"]
     );
+    let mut descriptors = std::collections::BTreeMap::new();
+    stored(&systemd, &mut descriptors);
     commands
         .send(layered_turn(
             "squashfs-turn-1",
             "squashfs-session",
             &squashfs_manifest,
             &layer,
-            "echo on squashfs",
+            r#"awk '$2 == "/rom" && $3 == "squashfs" {print "on squashfs"}' /proc/mounts"#,
             0,
         ))
         .expect("send");
@@ -739,7 +754,8 @@ async fn an_ext4_base_box_outlives_the_switch_to_a_squashfs_base_and_a_handover_
         .iter()
         .map(|handed| (handed.session_id.to_string(), handed.machine.process_id.get()))
         .collect();
-    let record = restored_descriptors(record, &mut stored(&systemd));
+    stored(&systemd, &mut descriptors);
+    let record = restored_descriptors(record, &mut descriptors);
     let (out, mut received) = unbounded_channel();
     let mut second = Lifecycle::new(
         Firecracker::new(&runtime),
@@ -772,7 +788,7 @@ async fn an_ext4_base_box_outlives_the_switch_to_a_squashfs_base_and_a_handover_
     assert!(opened(pids["squashfs-session"]).contains(&format!("{squashfs}.squashfs")));
 
     commands.send(discard("squashfs-session")).expect("send");
-    until_gone(&mut received).await;
+    until_gone(&mut received, "squashfs-session").await;
     commands
         .send(layered_turn(
             "later-turn-1",
@@ -797,8 +813,9 @@ async fn an_ext4_base_box_outlives_the_switch_to_a_squashfs_base_and_a_handover_
     assert!(while_held.contains(&format!("{ext4_digest}.ext4")), "{while_held:?}");
     assert!(while_held.contains(&format!("{ext4_digest}.json")), "{while_held:?}");
 
+    stored(&systemd, &mut descriptors);
     commands.send(discard("ext4-session")).expect("send");
-    until_gone(&mut received).await;
+    until_gone(&mut received, "ext4-session").await;
     commands
         .send(layered_turn(
             "third-turn-1",
@@ -820,6 +837,7 @@ async fn an_ext4_base_box_outlives_the_switch_to_a_squashfs_base_and_a_handover_
         ]
     );
     let after_gone = cached(&images);
+    stored(&systemd, &mut descriptors);
     drop(commands);
     running
         .await
