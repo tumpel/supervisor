@@ -5,8 +5,9 @@ use anyhow::{anyhow, Context, Result};
 use tokio::time::Instant;
 
 use crate::pool::Disk;
-use crate::usage::{disk, meminfo_kib, read_meminfo};
+use crate::usage::{disk, meminfo_kib, read};
 
+pub const SAMPLE: Duration = Duration::from_secs(1);
 pub const HOLD: Duration = Duration::from_secs(10);
 pub const CALM: Duration = Duration::from_secs(60);
 
@@ -64,10 +65,6 @@ pub enum Signal {
 
 #[derive(Clone, Copy, Debug)]
 pub struct Reading {
-    #[expect(
-        dead_code,
-        reason = "the lifecycle reads when each reading was taken once it keeps health"
-    )]
     pub at: Instant,
     pub memory_available_mib: u64,
     pub memory_total_mib: u64,
@@ -78,7 +75,7 @@ pub struct Reading {
 
 impl Reading {
     pub fn read(proc_dir: &Path, data_dir: &Path, at: Instant, swap_in_pages_per_second: u64) -> Result<Self> {
-        let meminfo = read_meminfo(proc_dir)?;
+        let meminfo = read(&proc_dir.join("meminfo"), "the host's memory")?;
         Ok(Self {
             at,
             memory_available_mib: meminfo_kib(&meminfo, "MemAvailable")? / 1024,
@@ -127,10 +124,6 @@ fn memory_full_avg10(proc_dir: &Path) -> Result<f64> {
         .and_then(|fields| fields.split_whitespace().find_map(|field| field.strip_prefix("avg10=")))
         .and_then(|avg10| avg10.parse().ok())
         .ok_or_else(|| anyhow!("{} has no full avg10 value", path.display()))
-}
-
-fn read(path: &Path, what: &str) -> Result<String> {
-    std::fs::read_to_string(path).with_context(|| format!("reading {} for {what} failed", path.display()))
 }
 
 #[cfg(test)]

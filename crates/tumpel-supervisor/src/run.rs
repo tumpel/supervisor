@@ -4,6 +4,7 @@ use futures_util::future::{Fuse, FusedFuture};
 use futures_util::{FutureExt, SinkExt, StreamExt};
 use ring::signature::Ed25519KeyPair;
 use std::collections::BTreeMap;
+use std::convert::Infallible;
 use std::future::Future;
 use std::num::NonZeroU32;
 use std::os::fd::OwnedFd;
@@ -41,10 +42,11 @@ use crate::lifecycle::{
     SnapshotOrder, Taken, TeardownOrder, Vmm,
 };
 use crate::pool::{memory_budget_mib, mib, Held, Size, Tally, TapPool};
+use crate::pressure::{swapped_in_pages, Reading, SAMPLE};
 use crate::store::{jitter, HttpStore};
 use crate::telemetry::Telemetry;
 use crate::update::{self, HttpSource, Layout, Limits, Outcome, Updater};
-use crate::usage;
+use crate::usage::{self, PROC};
 
 const TICK: Duration = Duration::from_millis(500);
 const UNIT_RELOAD: Duration = Duration::from_secs(30);
@@ -477,7 +479,7 @@ fn start_boxes(
     telemetry: Telemetry,
     taken: Option<(SupervisorHandover, Taken)>,
     standing: PathBuf,
-) -> Result<(Usage, IdleGate, BoxRunner), Failure> {
+) -> Result<(Usage, IdleGate, BoxRunner, UnboundedSender<Input>), Failure> {
     let unreadable = |error: anyhow::Error| fail(SupervisorFailure::UsageUnreadable, format!("{error:#}"));
     usage::prepare_data_dir(Path::new(&*runtime.data_dir)).map_err(unreadable)?;
     let settings = Settings {
@@ -512,10 +514,32 @@ fn start_boxes(
         answers,
         cancels,
         received,
-        to_lifecycle,
+        to_lifecycle.clone(),
         to_setups,
     ));
-    Ok((usage, idle, runner))
+    Ok((usage, idle, runner, to_lifecycle))
+}
+
+async fn readings(proc_dir: &Path, data_dir: &Path, lifecycle: &UnboundedSender<Input>) -> Result<Infallible, Failure> {
+    let unreadable = |error: anyhow::Error| fail(SupervisorFailure::UsageUnreadable, format!("{error:#}"));
+    let mut ticks = tokio::time::interval(SAMPLE);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut last = ticks.tick().await;
+    let mut swapped = swapped_in_pages(proc_dir).map_err(unreadable)?;
+    loop {
+        let at = ticks.tick().await;
+        let now = swapped_in_pages(proc_dir).map_err(unreadable)?;
+        let seconds = at.duration_since(last).as_secs().max(1);
+        let reading =
+            Reading::read(proc_dir, data_dir, at, now.saturating_sub(swapped) / seconds).map_err(unreadable)?;
+        (last, swapped) = (at, now);
+        lifecycle.send(Input::Reading(reading)).map_err(|_| {
+            fail(
+                SupervisorFailure::ChannelStateLost,
+                "the box runner stopped taking host readings; systemd restarts the supervisor, which takes the running boxes over",
+            )
+        })?;
+    }
 }
 
 fn boxes_stopped(ended: Result<Result<(), String>, JoinError>) -> Failure {
@@ -963,7 +987,7 @@ pub async fn run(
         .await
         .map_err(|error| fail(SupervisorFailure::GuestDriveUnwritable, error))?;
     let (commands, received) = unbounded_channel();
-    let (usage, idle, mut runner) = start_boxes(
+    let (usage, idle, mut runner, lifecycle) = start_boxes(
         &started.runtime,
         pool,
         started.store,
@@ -973,8 +997,7 @@ pub async fn run(
         taken,
         started.layout.boxes(),
     )?;
-    let url = started.url;
-    let config = started.config;
+    let (url, config) = (started.url, started.config);
     let heartbeat = Duration::from_secs(u64::from(started.runtime.heartbeat_interval_seconds.get()));
     let grace = Duration::from_secs(u64::try_from(started.runtime.update_grace_seconds).unwrap_or(0));
     let mut channel = HostChannel::new(
@@ -1014,6 +1037,7 @@ pub async fn run(
     );
     let exit = tokio::select! {
         served = &mut serving => served,
+        Err(failure) = readings(Path::new(PROC), Path::new(&*started.runtime.data_dir), &lifecycle) => Err(failure),
         Some(()) = restarted.recv() => Ok(Stopped::Updated),
         Some(()) = terminated.recv() => Ok(Stopped::Terminated),
         ended = &mut runner => Err(boxes_stopped(ended)),
@@ -1766,6 +1790,60 @@ mod tests {
         let text = std::fs::read_to_string(host.layout.handover()).expect("the handover is written");
         let handover: SupervisorHandover = serde_json::from_str(&text).expect("the handover reads back");
         assert!(handover.boxes[0].dirty, "no accepted snapshot holds the turn");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pressure_file_that_goes_missing_ends_the_run_unreadable_and_hands_the_boxes_over() {
+        use crate::lifecycle::tests::{Boot, Harness};
+        let mut lifecycle = crate::lifecycle::tests::host("run-unreadable", 1, Harness::Echo, Boot::Works);
+        lifecycle.turn("turn-1", "session-1", "one", Vec::new());
+        lifecycle.settle_until("complete 1").await;
+        let host = host("unreadable");
+        let proc_dir = host.dir.join("proc");
+        std::fs::create_dir_all(proc_dir.join("pressure")).expect("a proc directory");
+        std::fs::write(
+            proc_dir.join("meminfo"),
+            "MemTotal:       10240000 kB\nMemAvailable:    5120000 kB\n",
+        )
+        .expect("meminfo");
+        std::fs::write(proc_dir.join("vmstat"), "pswpin 0\n").expect("vmstat");
+        std::fs::write(
+            proc_dir.join("pressure/memory"),
+            "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+        )
+        .expect("pressure");
+        let (commands, from_run) = unbounded_channel();
+        tokio::spawn(boxes(
+            host.dir.clone(),
+            lifecycle.answers.clone(),
+            lifecycle.cancels.clone(),
+            from_run,
+            lifecycle.commands.clone(),
+            unbounded_channel().0,
+        ));
+        let removed = async {
+            tokio::time::sleep(Duration::from_millis(2500)).await;
+            std::fs::remove_file(proc_dir.join("pressure/memory")).expect("the pressure file is removed");
+        };
+
+        let (Err(failure), ()) = tokio::join!(readings(&proc_dir, &proc_dir, &lifecycle.commands), removed);
+
+        assert!(failure.detail.contains("pressure/memory"), "{}", failure.detail);
+        let (out, _from_box) = unbounded_channel();
+        let mut serving = Box::pin(async move { Err(failure) }.fuse());
+        let exit = (&mut serving).await;
+        assert!(keeps_boxes(&exit));
+        let settled = hand_over(&commands, &host.layout, &out, &host.updates, serving.as_mut(), exit).await;
+        assert!(matches!(
+            settled,
+            Err(Failure {
+                kind: SupervisorFailure::UsageUnreadable,
+                ..
+            })
+        ));
+        let text = std::fs::read_to_string(host.layout.handover()).expect("the handover is written");
+        let handover: SupervisorHandover = serde_json::from_str(&text).expect("the handover reads back");
+        assert_eq!(handover.boxes.len(), 1);
     }
 
     #[tokio::test]

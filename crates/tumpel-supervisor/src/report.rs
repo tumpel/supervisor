@@ -9,6 +9,7 @@ use tumpel_guest::setup_output::{redacted, strip_ansi};
 use crate::pressure::{swapped_in_pages, Reading};
 use crate::run::start;
 use crate::update::{BOXES_FILE, HANDOVER_FILE};
+use crate::usage::PROC;
 use crate::{dir, firecracker, guest_drive, lifecycle};
 
 pub(crate) const CHANNEL_PROTOCOL_LINE: &str = "PASS channel protocol ";
@@ -63,7 +64,7 @@ fn write_report(mut out: impl Write) -> io::Result<bool> {
             "host pressure",
             runtime
                 .map_err(unavailable)
-                .and_then(|runtime| check_pressure(Path::new("/proc"), Path::new(&*runtime.data_dir))),
+                .and_then(|runtime| check_pressure(Path::new(PROC), Path::new(&*runtime.data_dir))),
         ),
     ] {
         match result {

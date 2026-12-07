@@ -31,6 +31,7 @@ use crate::boot::{BootOrder, Holds};
 use crate::exchange::{Answer, Answers, Cancels};
 use crate::images::ImageOrder;
 use crate::pool::{Disk, Held, Size, Tally, Tap, TapPool};
+use crate::pressure::Reading;
 use crate::snapshot::{decode_layout, decode_root, Base, Entry, Ext4Upper, Kind, Layout, Place, Scan, Stored, Upper};
 use crate::store::{HttpStore, Store, TransferError};
 use crate::test_http::{backed_off, Fault, ObjectServer, Seen, BUCKET};
@@ -881,6 +882,7 @@ pub(crate) struct Host {
     settings: Settings,
     sessions: tokio::sync::watch::Receiver<Vec<EntityId>>,
     holdings: tokio::sync::watch::Receiver<Held>,
+    deteriorated: tokio::sync::watch::Receiver<bool>,
     pub(crate) runner: tokio::task::JoinHandle<Result<(), String>>,
     staging: Tally,
     answering: Arc<AtomicBool>,
@@ -1254,6 +1256,7 @@ fn start_host(
     lifecycle.start(taken).expect("the lifecycle starts");
     let sessions = lifecycle.sessions();
     let holdings = lifecycle.holdings();
+    let deteriorated = lifecycle.deteriorated();
     let cancels = lifecycle.cancels();
     let staging = lifecycle.staging();
     if let Some(protocol) = welcome {
@@ -1280,6 +1283,7 @@ fn start_host(
         settings,
         sessions,
         holdings,
+        deteriorated,
         runner,
         staging,
         answering,
@@ -5541,4 +5545,52 @@ async fn warm_off_snapshotting_parked_and_queued_boxes_are_no_victims() {
     }));
     slots.insert("queued".to_string(), queued);
     assert_eq!(victim(&slots), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn readings_deteriorate_the_host_after_ten_tripped_seconds_and_recover_after_sixty_calm_ones() {
+    let mut host = host("readings", 1, Harness::Echo, Boot::Works);
+    let start = tokio::time::Instant::now();
+    let reading = |second: u64, memory_full_avg10: f64| {
+        Input::Reading(Reading {
+            at: start + Duration::from_secs(second),
+            memory_available_mib: 5000,
+            memory_total_mib: 10_000,
+            swap_in_pages_per_second: 0,
+            memory_full_avg10,
+            disk: Disk {
+                total_mib: 100_000,
+                free_mib: 50_000,
+                written_mib: 0,
+            },
+        })
+    };
+
+    for second in 0..=9 {
+        host.commands.send(reading(second, 12.0)).expect("the lifecycle reads");
+    }
+    assert!(
+        tokio::time::timeout(SETTLE, host.deteriorated.changed()).await.is_err(),
+        "nine seconds of a stalled memory stay healthy"
+    );
+    host.commands.send(reading(10, 12.0)).expect("the lifecycle reads");
+    tokio::time::timeout(SETTLE, host.deteriorated.changed())
+        .await
+        .expect("ten seconds deteriorate the host")
+        .expect("the lifecycle runs");
+    assert!(*host.deteriorated.borrow_and_update());
+
+    for second in 11..=70 {
+        host.commands.send(reading(second, 0.0)).expect("the lifecycle reads");
+    }
+    assert!(
+        tokio::time::timeout(SETTLE, host.deteriorated.changed()).await.is_err(),
+        "fifty-nine calm seconds stay deteriorated"
+    );
+    host.commands.send(reading(71, 0.0)).expect("the lifecycle reads");
+    tokio::time::timeout(SETTLE, host.deteriorated.changed())
+        .await
+        .expect("sixty calm seconds recover")
+        .expect("the lifecycle runs");
+    assert!(!*host.deteriorated.borrow_and_update());
 }
