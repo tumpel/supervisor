@@ -46,13 +46,13 @@ jobs:
       - if: steps.changes.outputs.code == 'true'
         uses: Swatinem/rust-cache@v2
 
-      - uses: extractions/setup-just@v3
+      - uses: extractions/setup-just@v4
 
       - run: just install
 
       - if: steps.changes.outputs.code == 'false'
         name: Run Biome and the comments and secrets checks
-        run: just check-docs
+        run: just lint
 
       - if: steps.changes.outputs.code == 'true'
         name: Run Biome, the comments and secrets checks, clippy and rustfmt

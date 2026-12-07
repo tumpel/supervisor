@@ -1,3 +1,5 @@
+target := env("TUMPEL_TARGET", "x86_64-unknown-linux-gnu")
+
 default:
     @just --list
 
@@ -5,26 +7,37 @@ install:
     npm ci --no-audit --no-fund
 
 lint:
-    npm run lint
-    npm run comments:check
-    npm run secrets:check
+    npx biome check .
+    node npm-scripts/comments-check.mjs
+    node npm-scripts/secrets-check.mjs
 
-check-docs: lint
+pins:
+    node npm-scripts/release.mjs pins
 
-check: checks clippy
-
-checks:
-    npm run check
+fmt-check:
+    cargo fmt --all --check
 
 clippy:
     cargo clippy --workspace --all-targets --profile ci -- -D warnings
 
+check: lint pins fmt-check clippy
+
 fmt:
-    npm run fix
+    npx biome check --write .
+    cargo fmt --all
 
 test:
     node --test npm-scripts/release.test.mjs
     cargo test --workspace --profile ci
 
-supervisor-build:
-    npm run supervisor:build
+host-test:
+    cargo test -p tumpel-supervisor --features host-tests --profile ci
+
+guest-build:
+    RUSTFLAGS="-C target-feature=+crt-static" cargo build --release -p tumpel-guest --target {{target}}
+
+guest-drive:
+    node npm-scripts/guest-drive.mjs
+
+supervisor-build: guest-build guest-drive
+    TUMPEL_GUEST_DRIVE="$PWD/.tmp/guest-drive/{{target}}.squashfs" RUSTFLAGS="-C target-feature=+crt-static" cargo build --release -p tumpel-supervisor --target {{target}}

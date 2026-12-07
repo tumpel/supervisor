@@ -58,7 +58,7 @@ just test
 just supervisor-build
 ```
 
-`just supervisor-build` needs `mksquashfs` (squashfs-tools). The tests behind the `host-tests` feature need KVM and run by hand.
+`just supervisor-build` needs `mksquashfs` (squashfs-tools). The tests behind the `host-tests` feature need KVM and run by hand with `just host-test`.
 
 ## Licence
 

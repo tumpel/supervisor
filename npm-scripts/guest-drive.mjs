@@ -106,7 +106,7 @@ const mksquashfs = () => {
 };
 
 const main = () => {
-  if (!existsSync(GUEST_BIN)) die(`${GUEST_BIN} is missing; build it with TUMPEL_TARGET=${TARGET} npm run guest:build`);
+  if (!existsSync(GUEST_BIN)) die(`${GUEST_BIN} is missing; build it with TUMPEL_TARGET=${TARGET} just guest-build`);
   const tool = mksquashfs();
   const tree = join(OUT, `.tree-${process.pid}`);
   mkdirSync(tree, { recursive: true });
