@@ -5,7 +5,7 @@ use std::path::Path;
 use serde_json::{json, Map, Value};
 use tumpel_api::types::{ChannelDispatchConnector, GuestHarnessProtocol};
 
-use crate::forwarder;
+use crate::forwarder::Forwarder;
 
 const CACHES: &str = "/run/tumpel/connectors/caches";
 const OAUTH_FILES: [(&str, &[u8]); 7] = [
@@ -59,23 +59,27 @@ pub fn servers(connectors: &[ChannelDispatchConnector]) -> Vec<(String, String)>
                 n += 1;
                 key = format!("{base}-{n}");
             }
-            (key, forwarder::route(id))
+            (key, id.to_string())
         })
         .collect();
     servers.sort_unstable();
     servers
 }
 
-fn object(servers: &[(String, String)], entry: impl Fn(&str) -> Value) -> Value {
+fn object(servers: &[(String, String)], forwarder: &Forwarder, entry: impl Fn(String) -> Value) -> Value {
     Value::Object(
         servers
             .iter()
-            .map(|(key, url)| (key.clone(), entry(url)))
+            .map(|(key, id)| (key.clone(), entry(forwarder.route(id))))
             .collect::<Map<String, Value>>(),
     )
 }
 
-pub fn arguments(protocol: &GuestHarnessProtocol, connectors: &[ChannelDispatchConnector]) -> Vec<String> {
+pub fn arguments(
+    protocol: &GuestHarnessProtocol,
+    connectors: &[ChannelDispatchConnector],
+    forwarder: &Forwarder,
+) -> Vec<String> {
     let servers = servers(connectors);
     if servers.is_empty() {
         return Vec::new();
@@ -83,11 +87,17 @@ pub fn arguments(protocol: &GuestHarnessProtocol, connectors: &[ChannelDispatchC
     match protocol {
         GuestHarnessProtocol::ClaudeStreamJson => vec![
             "--mcp-config".to_string(),
-            json!({ "mcpServers": object(&servers, |url| json!({ "type": "http", "url": url })) }).to_string(),
+            json!({ "mcpServers": object(&servers, forwarder, |url| json!({ "type": "http", "url": url })) })
+                .to_string(),
         ],
         GuestHarnessProtocol::CodexExecJson => servers
             .iter()
-            .flat_map(|(key, url)| ["-c".to_string(), format!("mcp_servers.{key}.url={}", json!(url))])
+            .flat_map(|(key, id)| {
+                [
+                    "-c".to_string(),
+                    format!("mcp_servers.{key}.url={}", json!(forwarder.route(id))),
+                ]
+            })
             .collect(),
         GuestHarnessProtocol::PiRpc
         | GuestHarnessProtocol::PromptOnStdin
@@ -100,7 +110,11 @@ pub fn arguments(protocol: &GuestHarnessProtocol, connectors: &[ChannelDispatchC
     }
 }
 
-fn pi_config(base: Option<&str>, connectors: &[ChannelDispatchConnector]) -> Result<String, String> {
+fn pi_config(
+    base: Option<&str>,
+    connectors: &[ChannelDispatchConnector],
+    forwarder: &Forwarder,
+) -> Result<String, String> {
     let mut config = match base.map(str::trim).filter(|text| !text.is_empty()) {
         None => json!({}),
         Some(text) => serde_json::from_str::<Value>(text).map_err(|error| {
@@ -115,20 +129,25 @@ fn pi_config(base: Option<&str>, connectors: &[ChannelDispatchConnector]) -> Res
         .or_insert_with(|| json!({}))
         .as_object_mut()
         .ok_or_else(|| format!("mcpServers in {PI_CONFIG} is not an object"))?;
-    for (key, url) in self::servers(connectors) {
-        servers.insert(key, json!({ "url": url }));
+    for (key, id) in self::servers(connectors) {
+        servers.insert(key, json!({ "url": forwarder.route(&id) }));
     }
     serde_json::to_string_pretty(&config).map_err(|error| format!("writing {PI_CONFIG}: {error}"))
 }
 
-pub fn write_pi_config(home: &Path, connectors: &[ChannelDispatchConnector], mounted: bool) -> Result<(), String> {
+pub fn write_pi_config(
+    home: &Path,
+    connectors: &[ChannelDispatchConnector],
+    mounted: bool,
+    forwarder: &Forwarder,
+) -> Result<(), String> {
     let target = home.join(PI_CONFIG);
     let base = match std::fs::read_to_string(&target) {
         Ok(text) => Some(text),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(format!("reading {}: {error}", target.display())),
     };
-    let config = pi_config(base.as_deref(), connectors)?;
+    let config = pi_config(base.as_deref(), connectors, forwarder)?;
     if mounted {
         return std::fs::write(&target, config).map_err(|error| format!("writing {}: {error}", target.display()));
     }
@@ -144,12 +163,20 @@ pub fn write_pi_config(home: &Path, connectors: &[ChannelDispatchConnector], mou
     bind(generated, &target)
 }
 
-pub fn variables(protocol: &GuestHarnessProtocol, connectors: &[ChannelDispatchConnector]) -> Vec<(String, String)> {
+pub fn variables(
+    protocol: &GuestHarnessProtocol,
+    connectors: &[ChannelDispatchConnector],
+    forwarder: &Forwarder,
+) -> Vec<(String, String)> {
     let servers = servers(connectors);
     if servers.is_empty() || *protocol != GuestHarnessProtocol::PromptOnStdin {
         return Vec::new();
     }
-    let mcp = object(&servers, |url| json!({ "type": "remote", "url": url, "oauth": false }));
+    let mcp = object(
+        &servers,
+        forwarder,
+        |url| json!({ "type": "remote", "url": url, "oauth": false }),
+    );
     vec![(OPENCODE_CONFIG.to_string(), json!({ "mcp": mcp }).to_string())]
 }
 

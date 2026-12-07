@@ -1,9 +1,10 @@
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde_json::{json, Value};
 use tumpel_api::types::{ChannelDispatchConnector, GuestHarnessProtocol};
 
-use super::{arguments, mask_oauth_caches, pi_config, refuse_reserved, servers, variables, OPENCODE_CONFIG};
+use super::{arguments, mask_oauth_caches, pi_config, refuse_reserved, servers, variables, Forwarder, OPENCODE_CONFIG};
 
 fn connector(id: &str, name: &str) -> ChannelDispatchConnector {
     serde_json::from_value(json!({
@@ -18,33 +19,34 @@ fn connector(id: &str, name: &str) -> ChannelDispatchConnector {
 
 #[test]
 fn each_harness_sees_the_connectors_as_loopback_mcp_servers_and_no_secret() {
+    let forwarder = Forwarder::listen(0, Duration::from_secs(10)).expect("the forwarder starts");
     let connectors = [connector("B2", "Linear"), connector("A1", "GitMCP Docs")];
-    let claude = arguments(&GuestHarnessProtocol::ClaudeStreamJson, &connectors);
+    let claude = arguments(&GuestHarnessProtocol::ClaudeStreamJson, &connectors, &forwarder);
     assert_eq!(claude[0], "--mcp-config");
     let config: Value = serde_json::from_str(&claude[1]).expect("the MCP config is JSON");
     assert_eq!(
         config,
         json!({ "mcpServers": {
-            "gitmcp-docs": { "type": "http", "url": "http://127.0.0.1:47160/connectors/A1" },
-            "linear": { "type": "http", "url": "http://127.0.0.1:47160/connectors/B2" },
+            "gitmcp-docs": { "type": "http", "url": forwarder.route("A1") },
+            "linear": { "type": "http", "url": forwarder.route("B2") },
         }})
     );
     assert_eq!(
-        arguments(&GuestHarnessProtocol::CodexExecJson, &connectors),
+        arguments(&GuestHarnessProtocol::CodexExecJson, &connectors, &forwarder),
         [
-            "-c",
-            r#"mcp_servers.gitmcp-docs.url="http://127.0.0.1:47160/connectors/A1""#,
-            "-c",
-            r#"mcp_servers.linear.url="http://127.0.0.1:47160/connectors/B2""#,
+            "-c".to_string(),
+            format!(r#"mcp_servers.gitmcp-docs.url="{}""#, forwarder.route("A1")),
+            "-c".to_string(),
+            format!(r#"mcp_servers.linear.url="{}""#, forwarder.route("B2")),
         ]
     );
-    let opencode = variables(&GuestHarnessProtocol::PromptOnStdin, &connectors);
+    let opencode = variables(&GuestHarnessProtocol::PromptOnStdin, &connectors, &forwarder);
     assert_eq!(opencode.len(), 1);
     assert_eq!(opencode[0].0, OPENCODE_CONFIG);
     let config: Value = serde_json::from_str(&opencode[0].1).expect("the OpenCode config is JSON");
     assert_eq!(
         config["mcp"]["gitmcp-docs"],
-        json!({ "type": "remote", "url": "http://127.0.0.1:47160/connectors/A1", "oauth": false })
+        json!({ "type": "remote", "url": forwarder.route("A1"), "oauth": false })
     );
     let every = [claude.join(" "), opencode[0].1.clone()].join(" ");
     assert!(
@@ -52,40 +54,43 @@ fn each_harness_sees_the_connectors_as_loopback_mcp_servers_and_no_secret() {
         "{every}"
     );
     assert_eq!(
-        variables(&GuestHarnessProtocol::ClaudeStreamJson, &connectors),
+        variables(&GuestHarnessProtocol::ClaudeStreamJson, &connectors, &forwarder),
         Vec::<(String, String)>::new()
     );
 }
 
 #[test]
 fn pi_sees_the_connectors_beside_the_persona_mcp_servers_in_its_runtime_mcp_json() {
+    let forwarder = Forwarder::listen(0, Duration::from_secs(10)).expect("the forwarder starts");
     let connectors = [connector("B2", "Linear"), connector("A1", "GitMCP Docs")];
     let persona =
         r#"{ "autoEnableCodemode": false, "mcpServers": { "docs": { "url": "https://docs.example.com/mcp" } } }"#;
-    let config: Value = serde_json::from_str(&pi_config(Some(persona), &connectors).expect("the config merges"))
-        .expect("the Pi config is JSON");
+    let config: Value =
+        serde_json::from_str(&pi_config(Some(persona), &connectors, &forwarder).expect("the config merges"))
+            .expect("the Pi config is JSON");
     assert_eq!(
         config,
         json!({
             "autoEnableCodemode": false,
             "mcpServers": {
                 "docs": { "url": "https://docs.example.com/mcp" },
-                "gitmcp-docs": { "url": "http://127.0.0.1:47160/connectors/A1" },
-                "linear": { "url": "http://127.0.0.1:47160/connectors/B2" },
+                "gitmcp-docs": { "url": forwarder.route("A1") },
+                "linear": { "url": forwarder.route("B2") },
             }
         })
     );
     let fresh: Value =
-        serde_json::from_str(&pi_config(None, &connectors[1..]).expect("a config without a persona one"))
+        serde_json::from_str(&pi_config(None, &connectors[1..], &forwarder).expect("a config without a persona one"))
             .expect("the Pi config is JSON");
     assert_eq!(
         fresh,
-        json!({ "mcpServers": { "gitmcp-docs": { "url": "http://127.0.0.1:47160/connectors/A1" } } })
+        json!({ "mcpServers": { "gitmcp-docs": { "url": forwarder.route("A1") } } })
     );
-    let broken = pi_config(Some("{ mcpServers: "), &connectors).expect_err("a persona config that is not JSON");
+    let broken =
+        pi_config(Some("{ mcpServers: "), &connectors, &forwarder).expect_err("a persona config that is not JSON");
     assert!(broken.contains(".pi/agent/mcp.json"), "{broken}");
     assert_eq!(
-        arguments(&GuestHarnessProtocol::PiRpc, &connectors),
+        arguments(&GuestHarnessProtocol::PiRpc, &connectors, &forwarder),
         Vec::<String>::new()
     );
 }
