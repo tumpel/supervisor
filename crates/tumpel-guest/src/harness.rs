@@ -26,7 +26,7 @@ use tumpel_guest::disk::{self, Space};
 use tumpel_guest::{credential_file, encode, Decoder};
 
 use crate::connectors;
-use crate::forwarder::Forwarder;
+use crate::forwarder::{self, Forwarder};
 use crate::memory::Memory;
 use crate::repository;
 use crate::usage::{self, Spend, Tokens, Usage};
@@ -203,6 +203,14 @@ fn turn_environment(start: &GuestTurnStart) -> Vec<(String, String)> {
             .iter()
             .map(|variable| (variable.name.to_string(), variable.value.to_string())),
     );
+    if start
+        .credential
+        .connectors
+        .iter()
+        .any(|connector| connector.connector_id.as_str() == forwarder::TUMPEL_CONNECTOR)
+    {
+        environment.push(("TUMPEL_TOKEN_URL".to_string(), forwarder::token_route()));
+    }
     let token = variables
         .iter()
         .find(|variable| variable.name.as_str() == repository::TOKEN)
@@ -720,7 +728,7 @@ fn with_spend(
 }
 
 impl GuestState {
-    pub fn new(config: GuestHarness, memory: Memory) -> Result<Self, String> {
+    pub fn new(config: GuestHarness, memory: Memory, forwarder: Forwarder) -> Result<Self, String> {
         let home = PathBuf::from(&*config.environment.home);
         Ok(Self {
             config,
@@ -731,7 +739,7 @@ impl GuestState {
             last_line_seq: read_line_seq()?,
             markers: 0,
             memory,
-            forwarder: Forwarder::start()?,
+            forwarder,
             caches_masked: false,
             pi_config_mounted: false,
         })
