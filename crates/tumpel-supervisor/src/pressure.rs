@@ -34,19 +34,11 @@ impl Health {
     }
 
     #[must_use]
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "task 10 of #177 stops a victim when a stop is due")
-    )]
     pub fn due(self, now: Instant) -> bool {
         matches!(self, Self::Tripped(since) if now.duration_since(since) >= HOLD)
     }
 
     #[must_use]
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "task 10 of #177 stops a victim when a stop is due")
-    )]
     pub fn acted(self, now: Instant) -> Self {
         match self {
             Self::Tripped(_) => Self::Tripped(now),
@@ -93,6 +85,23 @@ impl Reading {
                 .context("run the host on a Linux kernel with pressure stall information enabled")?,
             disk: disk(data_dir, &[])?,
         })
+    }
+
+    #[must_use]
+    pub fn named(&self) -> String {
+        self.tripped()
+            .into_iter()
+            .map(|signal| match signal {
+                Signal::MemoryLow => format!(
+                    "MemAvailable at {} of {} MiB",
+                    self.memory_available_mib, self.memory_total_mib
+                ),
+                Signal::SwappingIn => format!("swap-in at {} pages a second", self.swap_in_pages_per_second),
+                Signal::MemoryStalled => format!("memory PSI full avg10 at {}", self.memory_full_avg10),
+                Signal::DiskLow => format!("free disk at {} of {} MiB", self.disk.free_mib, self.disk.total_mib),
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 
     #[must_use]

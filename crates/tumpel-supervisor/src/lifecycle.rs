@@ -189,6 +189,7 @@ pub(crate) enum BoxEnd {
     Teardown,
     NewBox,
     Idle,
+    Evicted,
     Shutdown,
     BootFailed,
     ResumeFailed,
@@ -819,24 +820,21 @@ enum Running {
     Turn {
         turn_id: EntityId,
         box_id: EntityId,
-        #[cfg_attr(not(test), expect(dead_code, reason = "the eviction loop uses it"))]
         memory_mib: NonZeroU32,
     },
     Snapshot(EntityId),
 }
 
 #[derive(Debug, PartialEq, Eq)]
-#[cfg_attr(not(test), expect(dead_code, reason = "the eviction loop uses it"))]
 enum Victim {
     Idle { session: String },
     Running { session: String, turn_id: EntityId },
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "the eviction loop uses it"))]
 fn victim<M: Machine>(slots: &HashMap<String, Slot<M>>) -> Option<Victim> {
     let open = slots
         .iter()
-        .filter(|(_, slot)| slot.parked.is_none() && slot.queue.is_empty());
+        .filter(|(_, slot)| slot.evicted.is_none() && slot.parked.is_none() && slot.queue.is_empty());
     let idle = open
         .clone()
         .filter_map(|(session, slot)| {
@@ -926,6 +924,7 @@ struct Slot<M: Machine> {
     snapshots: Vec<EntityId>,
     not_stored: bool,
     exit: Option<(u64, AbortHandle)>,
+    evicted: Option<String>,
 }
 
 enum Awaited {
@@ -994,6 +993,7 @@ impl<M: Machine> Default for Slot<M> {
             snapshots: Vec::new(),
             not_stored: false,
             exit: None,
+            evicted: None,
         }
     }
 }
@@ -3188,6 +3188,12 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
     fn observe(&mut self, reading: &Reading) {
         let tripped = reading.tripped();
         self.health = self.health.observe(reading.at, !tripped.is_empty());
+        if self.mode == Mode::TakingTurns && self.health.due(reading.at) {
+            if let Some(victim) = victim(&self.slots) {
+                self.evict(victim, reading.named());
+                self.health = self.health.acted(reading.at);
+            }
+        }
         let deteriorated = self.health.deteriorated();
         if !self
             .deteriorated
@@ -3206,6 +3212,20 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 CALM.as_secs()
             );
         }
+    }
+
+    fn evict(&mut self, victim: Victim, signals: String) {
+        let session = match victim {
+            Victim::Idle { session } => session,
+            Victim::Running { session, turn_id } => {
+                self.runner.cancels.evict(turn_id, signals.clone());
+                session
+            }
+        };
+        if let Some(slot) = self.slots.get_mut(&session) {
+            slot.evicted = Some(signals);
+        }
+        self.arm_idle(&session);
     }
 
     fn publish(&self) {
@@ -3978,8 +3998,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             if let Some(armed) = slot.idle.take() {
                 armed.abort();
             }
-            slot.idle_end = None;
-            slot.snapshot = None;
+            (slot.idle_end, slot.snapshot, slot.evicted) = (None, None, None);
             let live = slot.take_live()?;
             slot.paused = false;
             slot.busy = true;
@@ -4326,10 +4345,13 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         if self.mode != Mode::TakingTurns || slot.busy || slot.parked.is_some() || !slot.queue.is_empty() {
             return None;
         }
-        let live = slot
-            .live
-            .as_ref()
-            .filter(|live| !live.dirty && live.box_retention == BoxRetention::Auto)?;
+        let live = slot.live.as_ref()?;
+        if slot.evicted.is_some() {
+            return Some((&live.box_id, Instant::now()));
+        }
+        if live.dirty || live.box_retention != BoxRetention::Auto {
+            return None;
+        }
         Some((&live.box_id, slot.idle_end?))
     }
 
@@ -4359,7 +4381,16 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         if self.idle_box(session).map(|(idle, _)| idle) != Some(&box_id) {
             return Ok(());
         }
-        self.teardown(session, BoxEnd::Idle).await?;
+        let end = match self.slots.get(session).and_then(|slot| slot.evicted.as_deref()) {
+            Some(signals) => {
+                eprintln!(
+                    "tumpel-supervisor: this host deteriorated ({signals}), so it stops the box of session {session}"
+                );
+                BoxEnd::Evicted
+            }
+            None => BoxEnd::Idle,
+        };
+        self.teardown(session, end).await?;
         self.box_gone(TeardownOrder {
             session_id: held_session(session),
             box_id,
