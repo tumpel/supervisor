@@ -23,6 +23,7 @@ use tumpel_api::types::{
     GuestTurnRepositoryCloneFailed, GuestTurnRepositoryCloneFailedType, GuestTurnRepositoryReady,
     GuestTurnRepositoryReadyType, GuestTurnStart, LongText, Sequence,
 };
+use tumpel_guest::credential_file::CredentialRedaction;
 use tumpel_guest::disk::{self, Space};
 use tumpel_guest::{credential_file, encode, Decoder};
 
@@ -37,6 +38,7 @@ const HOST_POLL_MILLISECONDS: i32 = 200;
 const LINE_SEQ_FILE: &str = "/var/lib/tumpel/line-seq";
 const STARTED_FILE: &str = "/var/lib/tumpel/harness-started";
 const CODEX_THREAD_FILE: &str = "/var/lib/tumpel/codex-thread";
+const VIBE_SESSION_FILE: &str = "/var/lib/tumpel/vibe-session";
 const CODEX_USAGE_FILE: &str = "/var/lib/tumpel/codex-usage.json";
 const WRITTEN_FILE: &str = "/var/lib/tumpel/persona-files.json";
 const SETUP_PROGRAM: &str = "/opt/tumpel/prebuild.mjs";
@@ -142,6 +144,7 @@ struct Launch {
     model: String,
     variables: u64,
     files: u64,
+    tools: u64,
     connectors: Vec<(String, String)>,
 }
 
@@ -158,6 +161,13 @@ fn launch(keys: &RandomState, start: &GuestTurnStart) -> Launch {
         model: start.model.to_string(),
         variables: keys.hash_one(&variables),
         files: keys.hash_one(&files),
+        tools: keys.hash_one(
+            start
+                .tools
+                .iter()
+                .map(|tool| (tool.name.as_str(), tool.digest.as_str()))
+                .collect::<Vec<_>>(),
+        ),
         connectors: connectors::servers(&start.credential.connectors),
     }
 }
@@ -425,6 +435,7 @@ fn per_turn(protocol: &GuestHarnessProtocol) -> bool {
     matches!(
         protocol,
         GuestHarnessProtocol::PromptOnStdin
+            | GuestHarnessProtocol::VibeStreaming
             | GuestHarnessProtocol::CodexExecJson
             | GuestHarnessProtocol::GeminiStreamJson
     )
@@ -436,26 +447,56 @@ fn codex_thread(value: &Value) -> Option<&str> {
         .flatten()
 }
 
-fn record_codex_thread(protocol: &GuestHarnessProtocol, line: &str) -> Result<(), String> {
-    if *protocol != GuestHarnessProtocol::CodexExecJson {
-        return Ok(());
+fn session_file(protocol: &GuestHarnessProtocol) -> Option<&'static str> {
+    match protocol {
+        GuestHarnessProtocol::CodexExecJson => Some(CODEX_THREAD_FILE),
+        GuestHarnessProtocol::VibeStreaming => Some(VIBE_SESSION_FILE),
+        GuestHarnessProtocol::ClaudeStreamJson
+        | GuestHarnessProtocol::PiRpc
+        | GuestHarnessProtocol::PromptOnStdin
+        | GuestHarnessProtocol::GeminiStreamJson
+        | GuestHarnessProtocol::ShellLines
+        | GuestHarnessProtocol::Unrecognised(_) => None,
     }
-    let Some(thread) = serde_json::from_str::<Value>(line)
-        .ok()
-        .as_ref()
-        .and_then(codex_thread)
-        .map(str::to_owned)
-    else {
-        return Ok(());
-    };
-    std::fs::write(CODEX_THREAD_FILE, thread).map_err(|error| format!("writing {CODEX_THREAD_FILE}: {error}"))
 }
 
-fn read_codex_thread() -> Result<Option<String>, String> {
-    match std::fs::read_to_string(CODEX_THREAD_FILE) {
-        Ok(thread) => Ok(Some(thread)),
+fn harness_session<'a>(protocol: &GuestHarnessProtocol, line: &'a Value) -> Option<&'a str> {
+    match protocol {
+        GuestHarnessProtocol::CodexExecJson => codex_thread(line),
+        GuestHarnessProtocol::VibeStreaming => line.get("sessionId").and_then(Value::as_str),
+        GuestHarnessProtocol::ClaudeStreamJson
+        | GuestHarnessProtocol::PiRpc
+        | GuestHarnessProtocol::PromptOnStdin
+        | GuestHarnessProtocol::GeminiStreamJson
+        | GuestHarnessProtocol::ShellLines
+        | GuestHarnessProtocol::Unrecognised(_) => None,
+    }
+}
+
+fn record_session(protocol: &GuestHarnessProtocol, line: &str) -> Result<(), String> {
+    let Some(file) = session_file(protocol) else {
+        return Ok(());
+    };
+    let Ok(value) = serde_json::from_str::<Value>(line) else {
+        return Ok(());
+    };
+    let Some(session) = harness_session(protocol, &value) else {
+        return Ok(());
+    };
+    if read_session(protocol)?.as_deref() == Some(session) {
+        return Ok(());
+    }
+    std::fs::write(file, session).map_err(|error| format!("writing {file}: {error}"))
+}
+
+fn read_session(protocol: &GuestHarnessProtocol) -> Result<Option<String>, String> {
+    let Some(file) = session_file(protocol) else {
+        return Ok(None);
+    };
+    match std::fs::read_to_string(file) {
+        Ok(session) => Ok(Some(session)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(format!("reading {CODEX_THREAD_FILE}: {error}")),
+        Err(error) => Err(format!("reading {file}: {error}")),
     }
 }
 
@@ -467,7 +508,7 @@ struct CodexTotal {
 }
 
 fn codex_turn_usage(total: Usage) -> Result<Usage, String> {
-    let Some(thread_id) = read_codex_thread()? else {
+    let Some(thread_id) = read_session(&GuestHarnessProtocol::CodexExecJson)? else {
         return Ok(total);
     };
     let previous = match std::fs::read_to_string(CODEX_USAGE_FILE) {
@@ -500,7 +541,7 @@ fn turn_arguments(
     protocol: &GuestHarnessProtocol,
     start: &GuestTurnStart,
     started: bool,
-    thread: Option<&str>,
+    session: Option<&str>,
     forwarder: &Forwarder,
 ) -> Result<Vec<String>, String> {
     let model = start.model.to_string();
@@ -518,7 +559,7 @@ fn turn_arguments(
             let mut arguments = vec!["--model".to_string(), model];
             arguments.extend(start.credential.arguments.iter().map(ToString::to_string));
             arguments.extend(connectors);
-            if let Some(thread) = thread {
+            if let Some(thread) = session {
                 arguments.extend(["resume".to_string(), thread.to_string()]);
             }
             arguments
@@ -530,9 +571,20 @@ fn turn_arguments(
             }
             arguments
         }
-        GuestHarnessProtocol::ClaudeStreamJson | GuestHarnessProtocol::PiRpc | GuestHarnessProtocol::PromptOnStdin => {
-            let mut arguments = vec!["--model".to_string(), model];
-            if started {
+        GuestHarnessProtocol::ClaudeStreamJson
+        | GuestHarnessProtocol::PiRpc
+        | GuestHarnessProtocol::PromptOnStdin
+        | GuestHarnessProtocol::VibeStreaming => {
+            let continues = if *protocol == GuestHarnessProtocol::VibeStreaming {
+                session.is_some()
+            } else {
+                started
+            };
+            let mut arguments = Vec::new();
+            if !continues || *protocol != GuestHarnessProtocol::VibeStreaming {
+                arguments.extend(["--model".to_string(), model]);
+            }
+            if continues {
                 arguments.push("--continue".to_string());
             }
             arguments.extend(connectors);
@@ -570,6 +622,7 @@ fn skips(protocol: &GuestHarnessProtocol, line: &str) -> bool {
         GuestHarnessProtocol::CodexExecJson => record_type(&value) == Some("item.updated"),
         GuestHarnessProtocol::ShellLines
         | GuestHarnessProtocol::PromptOnStdin
+        | GuestHarnessProtocol::VibeStreaming
         | GuestHarnessProtocol::GeminiStreamJson => false,
     }
 }
@@ -830,7 +883,7 @@ impl GuestState {
             &self.config.protocol,
             start,
             Path::new(STARTED_FILE).exists(),
-            read_codex_thread()?.as_deref(),
+            read_session(&self.config.protocol)?.as_deref(),
             &self.forwarder,
         )?);
         if self.config.protocol == GuestHarnessProtocol::CodexExecJson {
@@ -841,7 +894,10 @@ impl GuestState {
             }
             usage::install_codex_hook()?;
         }
-        let variables = environment(&self.config, start, &self.forwarder);
+        let mut variables = environment(&self.config, start, &self.forwarder);
+        if let Some((_, path)) = variables.iter_mut().rev().find(|(name, _)| name == "PATH") {
+            *path = crate::tools::path(Path::new(STATE_DIR), path, &start.tools);
+        }
         let harness = self.start_process(command, variables, per_turn, start)?;
         std::fs::create_dir_all(STATE_DIR).map_err(|error| format!("creating {STATE_DIR}: {error}"))?;
         std::fs::write(STARTED_FILE, b"").map_err(|error| format!("writing {STARTED_FILE}: {error}"))?;
@@ -927,8 +983,13 @@ impl GuestState {
     pub fn run(&mut self, start: &GuestTurnStart, host: &mut (impl Write + AsFd)) -> Result<(), String> {
         self.last_line_seq = start.last_line_seq.0;
         let first = self.last_line_seq;
-        let ending = match self.forwarder.begin(&start.credential.connectors) {
-            Ok(()) => self.turn(start, host),
+        let redaction = CredentialRedaction::new(&start.credential)?;
+        let prepared = self
+            .forwarder
+            .begin(&start.credential.connectors)
+            .and_then(|()| crate::tools::publish(Path::new(STATE_DIR), &start.tools));
+        let ending = match prepared {
+            Ok(()) => self.turn(start, host, &redaction),
             Err(error) => Ok(ended(GuestTurnEndReason::HarnessStartFailed, error)),
         };
         self.forwarder.end()?;
@@ -940,7 +1001,7 @@ impl GuestState {
                     harness.stop();
                 }
                 unsafe { libc::sync() };
-                return Err(error);
+                return Err(redaction.apply(&error));
             }
         };
         if !matches!(
@@ -972,7 +1033,7 @@ impl GuestState {
                     .map(TryInto::try_into)
                     .transpose()
                     .map_err(|error| format!("the credential file the harness left: {error}"))?,
-                detail: detail
+                detail: tumpel_guest::tail(&redaction.apply(&detail), 16384)
                     .try_into()
                     .map_err(|error| format!("the turn end detail: {error}"))?,
                 last_line_seq: Sequence(self.last_line_seq),
@@ -982,15 +1043,14 @@ impl GuestState {
                 turn_id: start.turn_id.clone(),
                 type_: GuestTurnEndType::TurnEnd,
                 warning: warning
-                    .map(TryInto::try_into)
+                    .map(|warning| tumpel_guest::tail(&redaction.apply(&warning), 16384).try_into())
                     .transpose()
                     .map_err(|error| format!("the turn warning: {error}"))?,
             }
             .into(),
             Ending::Clone(failure) => GuestTurnRepositoryCloneFailed {
                 cause: failure.cause,
-                detail: failure
-                    .detail
+                detail: tumpel_guest::tail(&redaction.apply(&failure.detail), 16384)
                     .try_into()
                     .map_err(|error| format!("the repository clone failure detail: {error}"))?,
                 turn_id: start.turn_id.clone(),
@@ -1040,7 +1100,12 @@ impl GuestState {
         self.harness_for(start)
     }
 
-    fn turn(&mut self, start: &GuestTurnStart, host: &mut (impl Write + AsFd)) -> Result<Ending, String> {
+    fn turn(
+        &mut self,
+        start: &GuestTurnStart,
+        host: &mut (impl Write + AsFd),
+        redaction: &CredentialRedaction,
+    ) -> Result<Ending, String> {
         self.markers += 1;
         let turn = self.markers;
         let marker = format!("tumpel-turn-end-{}-{}", std::process::id(), self.markers);
@@ -1095,12 +1160,12 @@ impl GuestState {
                 }
                 Ok(Output::Closed) | Err(_) => {
                     let waited = harness.child.wait();
-                    if per_turn(&protocol) && waited.as_ref().is_ok_and(std::process::ExitStatus::success) {
-                        break ended(GuestTurnEndReason::Completed, "");
+                    let reason = exit_reason(&protocol, &waited);
+                    if reason == GuestTurnEndReason::Completed {
+                        break ended(reason, "");
                     }
                     killed = (waited.as_ref().ok().and_then(ExitStatusExt::signal) == Some(libc::SIGKILL))
                         .then(|| (harness.child.id(), harness.stderr_tail()));
-                    let reason = exit_reason(&protocol, &waited);
                     let status = waited.map_or_else(|error| error.to_string(), |status| status.to_string());
                     break ended(
                         reason,
@@ -1114,7 +1179,7 @@ impl GuestState {
             if skips(&protocol, &text) {
                 continue;
             }
-            if let Err(error) = record_codex_thread(&protocol, &text) {
+            if let Err(error) = record_session(&protocol, &text) {
                 self.last_line_seq = last_line_seq;
                 return Err(error);
             }
@@ -1124,7 +1189,7 @@ impl GuestState {
             }
             let finished = ends_turn(&protocol, &text);
             let text = if priced { text } else { without_list_price(text) };
-            if let Err(error) = send_line(host, &start.turn_id, last_line_seq, text) {
+            if let Err(error) = send_line(host, &start.turn_id, last_line_seq, redaction.apply(&text)) {
                 self.last_line_seq = last_line_seq;
                 return Err(error);
             }
@@ -1168,13 +1233,14 @@ fn exit_reason(
     protocol: &GuestHarnessProtocol,
     waited: &std::io::Result<std::process::ExitStatus>,
 ) -> GuestTurnEndReason {
-    let refused = *protocol == GuestHarnessProtocol::GeminiStreamJson
-        && waited.as_ref().ok().and_then(std::process::ExitStatus::code) == Some(GEMINI_SIGN_IN_NEEDED);
-    if refused {
-        GuestTurnEndReason::CredentialRefused
-    } else {
-        GuestTurnEndReason::HarnessExited
+    let code = waited.as_ref().ok().and_then(std::process::ExitStatus::code);
+    if per_turn(protocol) && code == Some(0) {
+        return GuestTurnEndReason::Completed;
     }
+    if *protocol == GuestHarnessProtocol::GeminiStreamJson && code == Some(GEMINI_SIGN_IN_NEEDED) {
+        return GuestTurnEndReason::CredentialRefused;
+    }
+    GuestTurnEndReason::HarnessExited
 }
 
 fn prompt_input(protocol: &GuestHarnessProtocol, setup: bool, prompt: &str, marker: &str) -> String {
@@ -1188,6 +1254,7 @@ fn prompt_input(protocol: &GuestHarnessProtocol, setup: bool, prompt: &str, mark
         GuestHarnessProtocol::PiRpc => pi_prompt(prompt),
         GuestHarnessProtocol::ShellLines => format!("{prompt}\nprintf '%s\\n' '{marker}'\n"),
         GuestHarnessProtocol::PromptOnStdin
+        | GuestHarnessProtocol::VibeStreaming
         | GuestHarnessProtocol::CodexExecJson
         | GuestHarnessProtocol::GeminiStreamJson => prompt.to_string(),
     }

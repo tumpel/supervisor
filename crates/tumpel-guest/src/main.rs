@@ -4,6 +4,7 @@ mod harness;
 mod memory;
 mod repository;
 mod setup;
+mod tools;
 mod usage;
 
 use std::fs::File;

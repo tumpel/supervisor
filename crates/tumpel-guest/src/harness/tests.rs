@@ -415,6 +415,79 @@ fn a_gemini_exit_41_ends_the_turn_credential_refused_and_other_failures_harness_
     assert_eq!(exit_reason(&CODEX, &exit("41")), GuestTurnEndReason::HarnessExited);
 }
 
+const VIBE: GuestHarnessProtocol = GuestHarnessProtocol::VibeStreaming;
+
+#[test]
+fn a_vibe_turn_names_its_model_only_on_the_first_turn_and_continues_after_it() {
+    let mut turn = start("mistral-medium-3.5", &json!([]), &json!([]));
+    turn.credential.connectors = serde_json::from_value(json!([{
+        "connectorId": "tumpel",
+        "name": "tumpel",
+        "url": "https://tumpel.example.com/mcp",
+        "tokenUrl": "https://tumpel.example.com/token",
+        "tokenCredential": "c".repeat(43),
+    }]))
+    .expect("the built-in connector");
+    let forwarder = forwarder();
+    let session = "ddacd0bb-1f4e-4c55-9a4f-8d3c2b1a0e9f";
+    assert_eq!(
+        turn_arguments(&VIBE, &turn, false, None, &forwarder).expect("a first Vibe turn"),
+        ["--model", "mistral-medium-3.5"].map(String::from)
+    );
+    assert_eq!(
+        turn_arguments(&VIBE, &turn, true, Some(session), &forwarder).expect("a later Vibe turn"),
+        ["--continue"].map(String::from)
+    );
+    let opencode = GuestHarnessProtocol::PromptOnStdin;
+    assert_eq!(
+        turn_arguments(&opencode, &turn, false, None, &forwarder).expect("an OpenCode turn"),
+        ["--model", "mistral-medium-3.5"].map(String::from)
+    );
+    assert_eq!(
+        turn_arguments(&opencode, &turn, true, None, &forwarder).expect("an OpenCode turn"),
+        ["--model", "mistral-medium-3.5", "--continue"].map(String::from)
+    );
+    assert!(super::per_turn(&VIBE));
+    assert_eq!(
+        super::prompt_input(&VIBE, false, "fix the build", "marker"),
+        "fix the build"
+    );
+}
+
+#[test]
+fn a_vibe_turn_after_a_first_turn_that_saved_no_session_starts_a_new_session() {
+    let turn = start("mistral-medium-3.5", &json!([]), &json!([]));
+    let refused = "Error: Invalid API key (from env var MISTRAL_API_KEY). Please check your API key and try again.";
+    let assistant: Value = serde_json::from_str(r#"{"id":"assistant-515d","sessionId":"ddacd0bb-1f4e-4c55-9a4f-8d3c2b1a0e9f","turnId":"turn-ae30","type":"message","role":"assistant","content":[{"type":"text","text":"first user message: turn one says apple"}]}"#).expect("a Vibe streaming line");
+    assert_eq!(super::harness_session(&VIBE, &json!(refused)), None);
+    assert_eq!(
+        super::harness_session(&VIBE, &assistant),
+        Some("ddacd0bb-1f4e-4c55-9a4f-8d3c2b1a0e9f")
+    );
+    assert_eq!(
+        turn_arguments(&VIBE, &turn, true, None, &forwarder()).expect("a Vibe turn"),
+        ["--model", "mistral-medium-3.5"].map(String::from),
+        "the harness started before, but Vibe saved no session, so --continue would exit 1"
+    );
+}
+
+#[test]
+fn a_vibe_exit_0_completes_the_turn_and_exits_1_and_2_end_it_harness_exited() {
+    let exit = |code: &str| {
+        std::process::Command::new("sh")
+            .args(["-c", &format!("exit {code}")])
+            .status()
+    };
+    assert_eq!(exit_reason(&VIBE, &exit("0")), GuestTurnEndReason::Completed);
+    assert_eq!(exit_reason(&VIBE, &exit("1")), GuestTurnEndReason::HarnessExited);
+    assert_eq!(exit_reason(&VIBE, &exit("2")), GuestTurnEndReason::HarnessExited);
+    assert_eq!(
+        exit_reason(&GuestHarnessProtocol::ClaudeStreamJson, &exit("0")),
+        GuestTurnEndReason::HarnessExited,
+        "a persistent harness that exits mid-turn has not completed it"
+    );
+}
+
 #[test]
 fn a_host_that_hangs_up_mid_turn_wakes_that_turn() {
     use std::os::fd::AsFd;
@@ -988,4 +1061,68 @@ fn a_harness_line_within_the_character_limit_but_over_the_host_frame_cap_is_sent
     };
     assert_eq!(line.line_seq.0, 8);
     assert!(line.text.contains("4000000"), "{}", line.text.as_str());
+}
+
+#[test]
+fn changing_the_tool_digest_or_path_order_restarts_a_warm_harness() {
+    let keys = RandomState::new();
+    let mut turn = start("claude-sonnet", &json!([]), &json!([]));
+    let tools = json!([
+        {"name":"build", "digest":"a".repeat(64), "content":"YQ=="},
+        {"name":"check", "digest":"b".repeat(64), "content":"Yg=="}
+    ]);
+    turn.tools = serde_json::from_value(tools.clone()).expect("two tools");
+    let running = launch(&keys, &turn);
+    assert!(reuses(Some(&running), &launch(&keys, &turn)));
+    turn.tools.swap(0, 1);
+    assert!(!reuses(Some(&running), &launch(&keys, &turn)));
+    turn.tools.swap(0, 1);
+    turn.tools[0].digest = "c".repeat(64).try_into().expect("new digest");
+    assert!(!reuses(Some(&running), &launch(&keys, &turn)));
+}
+
+#[test]
+fn stream_json_redacts_tokens_and_preserves_ordinary_values() {
+    let mut turn = start(
+        "claude-sonnet",
+        &json!([
+            {"name":"API_KEY","value":"key-\"quoted\""},
+            {"name":"CI","value":"true"},
+            {"name":"TOOL_SETTINGS","value":"process\nstart"},
+            {"name":"TUMPEL_GITHUB_TOKENS","value":"owner=repo-token"},
+        ]),
+        &json!([]),
+    );
+    turn.credential.credential_file = Some(
+        serde_json::from_value(json!({
+            "path": ".claude/credentials.json",
+            "value": json!({
+                "claudeAiOauth": {"accessToken": "file-token", "subscriptionType": "pro"},
+                "token_type": "Bearer",
+            }).to_string()
+        }))
+        .expect("credential file"),
+    );
+    let redaction = super::CredentialRedaction::new(&turn.credential).expect("redaction");
+    let text = json!({
+        "type": "assistant",
+        "ok": true,
+        "output": "process start: Bearer key-\"quoted\", file-token and repo-token",
+    })
+    .to_string();
+    let mut bytes = Vec::new();
+    super::send_line(&mut bytes, &turn.turn_id, 1, redaction.apply(&text)).expect("transcript frame");
+    let mut decoder = tumpel_guest::Decoder::default();
+    decoder.push(&bytes);
+    let Some(tumpel_api::types::GuestMessage::TurnLine(line)) = decoder.take().expect("valid frame") else {
+        panic!("a turn line");
+    };
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&line.text).expect("valid stream JSON"),
+        json!({
+            "type": "assistant",
+            "ok": true,
+            "output": "process start: Bearer [redacted API_KEY], [redacted CREDENTIAL_FILE] and [redacted TUMPEL_GITHUB_TOKENS]",
+        })
+    );
 }
