@@ -8,8 +8,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tumpel_api::types::{ChannelDispatchConnector, ConnectorAccessToken, Problem, ProblemCode};
 
-pub const PORT: u16 = 47160;
-pub const TUMPEL_CONNECTOR: &str = "tumpel";
+const PORT: u16 = 47160;
+pub const TUMPEL_CONNECTOR_ID: &str = "tumpel";
 const TOKEN_PATH: &str = "/token";
 const UPSTREAM_BUDGET: Duration = Duration::from_secs(10);
 const TOKEN_BUDGET: Duration = Duration::from_secs(15);
@@ -80,10 +80,6 @@ struct Shared {
 
 type Turn = Arc<Shared>;
 
-pub fn route(connector_id: &str) -> String {
-    format!("http://127.0.0.1:{PORT}{PREFIX}{connector_id}")
-}
-
 fn loopback(host: &str) -> bool {
     host == "localhost"
         || host
@@ -130,14 +126,18 @@ pub struct Forwarder {
 
 impl Forwarder {
     pub fn start() -> Result<Self, String> {
-        Ok(Self::listen(PORT, UPSTREAM_BUDGET)?.0)
+        Self::listen(PORT, UPSTREAM_BUDGET)
+    }
+
+    pub fn route(&self, connector_id: &str) -> String {
+        format!("http://127.0.0.1:{}{PREFIX}{connector_id}", self.port)
     }
 
     pub fn token_route(&self) -> String {
         format!("http://127.0.0.1:{}{TOKEN_PATH}", self.port)
     }
 
-    pub(crate) fn listen(port: u16, budget: Duration) -> Result<(Self, u16), String> {
+    pub(crate) fn listen(port: u16, budget: Duration) -> Result<Self, String> {
         let listener = std::net::TcpListener::bind(("127.0.0.1", port))
             .map_err(|error| format!("binding the connector forwarder on 127.0.0.1:{port}: {error}"))?;
         let port = listener
@@ -160,7 +160,7 @@ impl Forwarder {
             port,
             turn: Arc::new(Shared::default()),
         };
-        let turn = Arc::clone(&forwarder.turn);
+        let serving = forwarder.clone();
         std::thread::spawn(move || {
             runtime.block_on(async move {
                 let listener = match TcpListener::from_std(listener) {
@@ -170,14 +170,14 @@ impl Forwarder {
                 loop {
                     match listener.accept().await {
                         Ok((stream, _)) => {
-                            tokio::spawn(serve(stream, Arc::clone(&turn), client.clone(), port, budget));
+                            tokio::spawn(serve(stream, serving.clone(), client.clone(), budget));
                         }
                         Err(error) => eprintln!("tumpel-guest: connector forwarder accept: {error}"),
                     }
                 }
             });
         });
-        Ok((forwarder, port))
+        Ok(forwarder)
     }
 
     pub fn begin(&self, connectors: &[ChannelDispatchConnector]) -> Result<(), String> {
@@ -302,10 +302,14 @@ fn forwarded(name: &str, dropped: &[&str]) -> bool {
     !dropped.iter().any(|header| name.eq_ignore_ascii_case(header))
 }
 
+enum RequestRoute {
+    Connector(String),
+    Token,
+}
+
 struct Head {
     method: reqwest::Method,
-    connector_id: String,
-    token_only: bool,
+    route: RequestRoute,
     headers: Vec<(String, Vec<u8>)>,
     content_length: usize,
 }
@@ -355,22 +359,23 @@ fn parse_head(bytes: &[u8], port: u16) -> Result<Head, Refusal> {
     let path = request
         .path
         .ok_or_else(|| invalid("the request has no path".to_string()))?;
-    let token_only = path == TOKEN_PATH;
-    let connector_id = if token_only {
+    let route = if path == TOKEN_PATH {
         if method != reqwest::Method::GET {
             return Err(invalid("the token route requires GET".to_string()));
         }
-        TUMPEL_CONNECTOR
+        RequestRoute::Token
     } else {
-        connector_id(path).ok_or_else(|| {
-            refusal(
-                404,
-                ProblemCode::NotFound,
-                "No such connector route",
-                format!("{path} is not a connector route"),
-                "Use the URL in the generated MCP config.",
-            )
-        })?
+        connector_id(path)
+            .map(|id| RequestRoute::Connector(id.to_string()))
+            .ok_or_else(|| {
+                refusal(
+                    404,
+                    ProblemCode::NotFound,
+                    "No such connector route",
+                    format!("{path} is not a connector route"),
+                    "Use the URL in the generated MCP config.",
+                )
+            })?
     };
     let content_length = match header("content-length") {
         None => 0,
@@ -385,8 +390,7 @@ fn parse_head(bytes: &[u8], port: u16) -> Result<Head, Refusal> {
     };
     Ok(Head {
         method,
-        connector_id: connector_id.to_string(),
-        token_only,
+        route,
         headers: request
             .headers
             .iter()
@@ -613,8 +617,8 @@ async fn write_refusal(stream: &mut TcpStream, refusal: &Refusal) -> std::io::Re
     }
 }
 
-async fn serve(mut stream: TcpStream, turn: Turn, client: reqwest::Client, port: u16, budget: Duration) {
-    let written = match forward(&mut stream, &turn, &client, port, budget).await {
+async fn serve(mut stream: TcpStream, forwarder: Forwarder, client: reqwest::Client, budget: Duration) {
+    let written = match forward(&mut stream, &forwarder, &client, budget).await {
         Ok(()) => Ok(()),
         Err(Failure::Refused(refused)) => write_refusal(&mut stream, &refused).await,
         Err(Failure::Client(error)) => Err(error),
@@ -626,18 +630,43 @@ async fn serve(mut stream: TcpStream, turn: Turn, client: reqwest::Client, port:
 
 async fn forward(
     stream: &mut TcpStream,
-    turn: &Turn,
+    forwarder: &Forwarder,
     client: &reqwest::Client,
-    port: u16,
     budget: Duration,
 ) -> Result<(), Failure> {
-    let (head, body) = read_request(stream, port).await?;
-    let admitted = admit(turn, &head.connector_id)?;
+    let (head, body) = read_request(stream, forwarder.port).await?;
+    let id = match &head.route {
+        RequestRoute::Connector(id) => id.as_str(),
+        RequestRoute::Token => TUMPEL_CONNECTOR_ID,
+    };
+    let admitted = admit(&forwarder.turn, id)?;
     let ended = admitted.admission.ended.clone();
     tokio::select! {
         biased;
         () = turn_ended(ended) => Ok(()),
-        answered = respond(stream, &admitted, client, port, budget, head, body) => answered,
+        answered = async {
+            let access_token = token(&admitted, client, id).await?;
+            match &head.route {
+                RequestRoute::Connector(id) => {
+                    let url = &admitted.url;
+                    let mut request = client.request(head.method, url).bearer_auth(access_token).body(body);
+                    for (name, value) in head.headers {
+                        request = request.header(name, value);
+                    }
+                    proxy(stream, forwarder, budget, id, url, request).await
+                }
+                RequestRoute::Token => {
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncache-control: no-store\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                        access_token.len()
+                    );
+                    stream.write_all(head.as_bytes()).await?;
+                    stream.write_all(access_token.as_bytes()).await?;
+                    stream.flush().await?;
+                    Ok(())
+                }
+            }
+        } => answered,
     }
 }
 
@@ -668,28 +697,14 @@ fn upstream_failure(status: reqwest::StatusCode, id: &str, url: &str) -> Refusal
     }
 }
 
-async fn respond(
+async fn proxy(
     stream: &mut TcpStream,
-    admitted: &Admitted,
-    client: &reqwest::Client,
-    port: u16,
+    forwarder: &Forwarder,
     budget: Duration,
-    head: Head,
-    body: Vec<u8>,
+    id: &str,
+    url: &str,
+    request: reqwest::RequestBuilder,
 ) -> Result<(), Failure> {
-    let id = head.connector_id.as_str();
-    let url = admitted.url.as_str();
-    let access_token = token(admitted, client, id).await?;
-    if head.token_only {
-        let head = format!(
-            "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncache-control: no-store\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
-            access_token.len()
-        );
-        stream.write_all(head.as_bytes()).await?;
-        stream.write_all(access_token.as_bytes()).await?;
-        stream.flush().await?;
-        return Ok(());
-    }
     let unreachable = |detail: String| {
         refusal(
             502,
@@ -699,10 +714,6 @@ async fn respond(
             "Try the tool call again later; the turn goes on.",
         )
     };
-    let mut request = client.request(head.method, url).bearer_auth(&access_token).body(body);
-    for (name, value) in head.headers {
-        request = request.header(name, value);
-    }
     let mut response = match tokio::time::timeout(budget, request.send()).await {
         Err(_) => return Err(unreachable(format!("no answer within {} seconds", budget.as_secs_f32())).into()),
         Ok(Err(error)) => return Err(unreachable(error.to_string()).into()),
@@ -713,9 +724,10 @@ async fn respond(
         let location = response.headers().get(reqwest::header::LOCATION);
         if location.is_some_and(|location| location.as_bytes() == url.as_bytes()) {
             let head = format!(
-                "HTTP/1.1 {} {}\r\nlocation: http://127.0.0.1:{port}{PREFIX}{id}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                "HTTP/1.1 {} {}\r\nlocation: {}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
                 status.as_u16(),
-                status.canonical_reason().unwrap_or("")
+                status.canonical_reason().unwrap_or(""),
+                forwarder.route(id)
             );
             stream.write_all(head.as_bytes()).await?;
             stream.flush().await?;

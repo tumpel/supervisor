@@ -7,7 +7,7 @@ use chrono::{TimeDelta, Utc};
 use serde_json::json;
 use tumpel_api::types::ChannelDispatchConnector;
 
-use super::{destination, fresh, parse_head, route, Forwarder, Token, PORT};
+use super::{destination, fresh, parse_head, Forwarder, RequestRoute, Token};
 
 const CONNECTOR: &str = "01HZY8Q6V0M1C2D3E4F5G6H7J8";
 
@@ -101,7 +101,8 @@ fn a_token_is_fetched_again_once_fewer_than_30_seconds_remain() {
 
 #[test]
 fn a_browser_and_a_call_outside_a_turn_are_refused() {
-    let (_forwarder, forwarder_port) = Forwarder::listen(0, Duration::from_secs(10)).expect("the forwarder starts");
+    let forwarder = Forwarder::listen(0, Duration::from_secs(10)).expect("the forwarder starts");
+    let forwarder_port = forwarder.port;
     let browser = call(forwarder_port, "origin: http://127.0.0.1:3000\r\n");
     assert!(browser.starts_with("HTTP/1.1 403"), "{browser}");
     let idle = call(forwarder_port, "");
@@ -118,7 +119,8 @@ fn a_call_carries_the_fetched_token_upstream_and_streams_the_answer_back() {
             "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-type: text/event-stream\r\nmcp-session-id: s-1\r\ncontent-length: 23\r\n\r\ndata: {\"result\":\"ok\"}\n\n".to_string(),
         ),
     ]);
-    let (forwarder, forwarder_port) = Forwarder::listen(0, Duration::from_secs(10)).expect("the forwarder starts");
+    let forwarder = Forwarder::listen(0, Duration::from_secs(10)).expect("the forwarder starts");
+    let forwarder_port = forwarder.port;
     forwarder.begin(&[connector(port)]).expect("the turn begins");
     let first = call(forwarder_port, "");
     let second = call(forwarder_port, "");
@@ -152,7 +154,8 @@ fn an_upstream_refusal_fails_the_call_without_the_oauth_challenge() {
             "HTTP/1.1 401 Unauthorized\r\nconnection: close\r\nwww-authenticate: Bearer resource_metadata=\"https://x/.well-known\"\r\ncontent-length: 0\r\n\r\n".to_string(),
         ),
     ]);
-    let (forwarder, forwarder_port) = Forwarder::listen(0, Duration::from_secs(10)).expect("the forwarder starts");
+    let forwarder = Forwarder::listen(0, Duration::from_secs(10)).expect("the forwarder starts");
+    let forwarder_port = forwarder.port;
     forwarder.begin(&[connector(port)]).expect("the turn begins");
     let refused = call(forwarder_port, "");
     assert!(refused.starts_with("HTTP/1.1 502"), "{refused}");
@@ -196,7 +199,8 @@ fn an_upstream_that_sends_no_first_byte_within_the_budget_fails_the_call_unreach
         read_request(&mut stream);
         keep.send(stream).expect("the silent upstream holds its connection");
     });
-    let (forwarder, forwarder_port) = Forwarder::listen(0, Duration::from_millis(300)).expect("the forwarder starts");
+    let forwarder = Forwarder::listen(0, Duration::from_millis(300)).expect("the forwarder starts");
+    let forwarder_port = forwarder.port;
     forwarder.begin(&[connector(port)]).expect("the turn begins");
     let answer = call(forwarder_port, "");
     assert!(answer.starts_with("HTTP/1.1 502"), "{answer}");
@@ -226,7 +230,8 @@ fn a_harness_that_hangs_up_mid_stream_closes_the_upstream_stream() {
             .send(ended.kind())
             .expect("the upstream reports its stream closed");
     });
-    let (forwarder, forwarder_port) = Forwarder::listen(0, Duration::from_secs(10)).expect("the forwarder starts");
+    let forwarder = Forwarder::listen(0, Duration::from_secs(10)).expect("the forwarder starts");
+    let forwarder_port = forwarder.port;
     forwarder.begin(&[connector(port)]).expect("the turn begins");
     let mut harness = TcpStream::connect(("127.0.0.1", forwarder_port)).expect("the forwarder accepts");
     write!(
@@ -274,7 +279,8 @@ fn an_upstream_error_or_foreign_redirect_reaches_the_harness_only_as_a_problem()
             "HTTP/1.1 500 Internal Server Error\r\nconnection: close\r\nx-provider-trace: abc\r\ncontent-type: text/html\r\ncontent-length: 23\r\n\r\n<pre>stack trace</pre>\n".to_string(),
         ),
     ]);
-    let (forwarder, forwarder_port) = Forwarder::listen(0, Duration::from_secs(10)).expect("the forwarder starts");
+    let forwarder = Forwarder::listen(0, Duration::from_secs(10)).expect("the forwarder starts");
+    let forwarder_port = forwarder.port;
     forwarder.begin(&[connector(port)]).expect("the turn begins");
     let failed = call(forwarder_port, "");
     assert!(failed.starts_with("HTTP/1.1 500"), "{failed}");
@@ -339,7 +345,8 @@ fn a_turn_end_cancels_its_calls_and_a_late_token_never_reaches_the_next_turn() {
             );
         }
     });
-    let (forwarder, forwarder_port) = Forwarder::listen(0, Duration::from_secs(10)).expect("the forwarder starts");
+    let forwarder = Forwarder::listen(0, Duration::from_secs(10)).expect("the forwarder starts");
+    let forwarder_port = forwarder.port;
     forwarder.begin(&[connector(port)]).expect("turn A begins");
     let turn_a = std::thread::spawn(move || call(forwarder_port, ""));
     first_fetch
@@ -358,11 +365,13 @@ fn a_turn_end_cancels_its_calls_and_a_late_token_never_reaches_the_next_turn() {
 #[test]
 fn the_route_written_for_a_uuid_connector_parses_back_to_its_id() {
     let id = "3f2b8c1e-9d4a-4e7b-a1c6-5f0e2d9b7a84";
-    let url = route(id);
+    let forwarder = Forwarder::listen(0, Duration::from_secs(10)).expect("the forwarder starts");
+    let port = forwarder.port;
+    let url = forwarder.route(id);
     let path = url
-        .strip_prefix(&format!("http://127.0.0.1:{PORT}"))
+        .strip_prefix(&format!("http://127.0.0.1:{port}"))
         .expect("the route is on the forwarder's port");
-    let request = format!("POST {path} HTTP/1.1\r\nhost: 127.0.0.1:{PORT}\r\n\r\n");
-    let parsed = parse_head(request.as_bytes(), PORT).ok().map(|head| head.connector_id);
-    assert_eq!(parsed.as_deref(), Some(id));
+    let request = format!("POST {path} HTTP/1.1\r\nhost: 127.0.0.1:{port}\r\n\r\n");
+    let parsed = parse_head(request.as_bytes(), port);
+    assert!(matches!(parsed, Ok(super::Head { route: RequestRoute::Connector(parsed), .. }) if parsed == id));
 }
