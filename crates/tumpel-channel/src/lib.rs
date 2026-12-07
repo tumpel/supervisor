@@ -711,6 +711,7 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
             host_id: self.host_id.clone(),
             protocol_version: NonZeroU32::new(u32::from(self.offering))
                 .ok_or_else(|| protocol("protocol version 0"))?,
+            received: None,
             resend_from: resend_from(&self.state)?,
             signature: self
                 .signer
