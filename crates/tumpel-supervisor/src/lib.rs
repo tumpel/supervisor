@@ -14,6 +14,8 @@ pub mod layers;
 mod lifecycle;
 mod persona_files;
 mod pool;
+#[expect(dead_code, reason = "the lifecycle keeps Health from task 6 of #177")]
+mod pressure;
 mod report;
 mod run;
 mod snapshot;
