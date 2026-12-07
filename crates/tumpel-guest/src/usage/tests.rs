@@ -169,6 +169,22 @@ fn claude_reports_only_observed_windows_with_the_percentage_and_reset_on_one_poi
 }
 
 #[test]
+fn claude_records_an_over_limit_window_as_fully_used() {
+    let mut spend = Spend::new(&GuestHarnessProtocol::ClaudeStreamJson);
+    spend.read(include_str!("fixtures/claude-quota-exhausted.jsonl").trim_end());
+    assert_eq!(spend.warning(), None);
+    let [point]: [tumpel_api::types::GuestMetric; 1] = spend
+        .quota_metrics()
+        .expect("quota metrics")
+        .try_into()
+        .expect("one window");
+    assert_eq!(point.metric.as_str(), "claude.quota.used");
+    assert_eq!(point.dimensions["window"].as_str(), "FiveHour");
+    assert!((point.value - 100.0).abs() < f64::EPSILON);
+    assert_eq!(point.dimensions["resetsAt"].as_str(), "2026-12-07T03:14:59+00:00");
+}
+
+#[test]
 fn claude_keeps_the_latest_reading_for_each_window_even_if_the_next_event_omits_it() {
     let mut spend = Spend::new(&GuestHarnessProtocol::ClaudeStreamJson);
     spend.read(r#"{"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":{"five_hour":{"utilization":0.5,"resetsAt":1796410800},"seven_day":{"utilization":0.25,"resetsAt":1796410800}}}}"#);
@@ -220,12 +236,16 @@ fn claude_records_unified_top_level_and_refused_windows() {
 fn claude_rejects_an_unreadable_event_and_keeps_only_the_first_fixed_diagnostic() {
     for (windows, expected) in [
         (
-            r#""unifiedWindows":{"five_hour":{"utilization":94,"resetsAt":1796410800},"seven_day":{"utilization":0.94,"resetsAt":1796410800}}"#,
-            "unifiedWindows.five_hour.utilization must be a number from 0 to 1",
+            r#""unifiedWindows":{"five_hour":{"utilization":-0.1,"resetsAt":1796410800},"seven_day":{"utilization":0.94,"resetsAt":1796410800}}"#,
+            "unifiedWindows.five_hour.utilization must be a nonnegative number",
         ),
         (
             r#""unifiedWindows":{"seven_day":{"resetsAt":1796410800}}"#,
-            "unifiedWindows.seven_day.utilization must be a number from 0 to 1",
+            "unifiedWindows.seven_day.utilization must be a nonnegative number",
+        ),
+        (
+            r#""unifiedWindows":{"seven_day":{"utilization":"0.94","resetsAt":1796410800}}"#,
+            "unifiedWindows.seven_day.utilization must be a nonnegative number",
         ),
         (
             r#""unifiedWindows":{"seven_day":{"utilization":0.94,"resetsAt":9223372036854775807}}"#,
