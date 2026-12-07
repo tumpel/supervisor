@@ -22,13 +22,13 @@ use tumpel_api::types::{
     ChannelSnapshotDoneType, ChannelSnapshotDownload, ChannelSnapshotFailed, ChannelSnapshotFailedType,
     ChannelSnapshotFailureReason, ChannelSnapshotIndexAsk, ChannelSnapshotIndexAskType, ChannelSnapshotPackUploads,
     ChannelSnapshotPacks, ChannelSnapshotPacksType, ChannelSnapshotRequest, ChannelSnapshotUploadsRenew,
-    ChannelSnapshotUploadsRenewType, ChannelTurnClaim, ChannelTurnClaimType, ChannelTurnComplete,
+    ChannelSnapshotUploadsRenewType, ChannelToolDownload, ChannelTurnClaim, ChannelTurnClaimType, ChannelTurnComplete,
     ChannelTurnCompleteType, ChannelTurnCompleteWarning, ChannelTurnFailed, ChannelTurnFailedType,
     ChannelTurnImageFetching, ChannelTurnImageFetchingType, ChannelTurnLines, ChannelTurnLinesType,
     ChannelTurnRepositoryCloneFailed, ChannelTurnRepositoryCloneFailedType, ChannelTurnRepositoryReady,
     ChannelTurnRepositoryReadyType, CredentialText, DisplayName, EmailAddress, EntityId, GuestHarnessProtocol,
-    GuestHello, GuestInput, GuestMessage, GuestPersonaFile, GuestProtocol, GuestTurnCancel, GuestTurnCancelType,
-    GuestTurnLine, GuestTurnStart, GuestTurnStartPrebuildCommitSha, GuestTurnStartType, ModelName, Prompt,
+    GuestHello, GuestInput, GuestMessage, GuestProtocol, GuestTurnCancel, GuestTurnCancelType, GuestTurnLine,
+    GuestTurnStart, GuestTurnStartPrebuildCommitSha, GuestTurnStartType, ModelName, Prompt,
     RepositoryCloneFailureCause, RepositoryUrl, Sequence, Sha256Digest, SupervisorHandover, SupervisorHandoverBox,
     SupervisorHandoverBoxState, SupervisorHandoverCommand, SupervisorHandoverDiscard, SupervisorHandoverDiscardKind,
     SupervisorHandoverMachine, SupervisorHandoverSnapshot, SupervisorHandoverSnapshotKind, SupervisorHandoverTeardown,
@@ -44,6 +44,7 @@ use crate::firecracker::BOX_SLICE;
 use crate::harness_result::{error_result, exit_result, turn_end};
 use crate::images;
 use crate::layers::LayerCache;
+use crate::persona_files::Attachments;
 use crate::pool::{mib, restore_charge_mib, Charge, Disk, Held, PoolExhausted, Size, Tally, Tap, TapPool};
 use crate::snapshot::{
     assemble, cut_stream, decode_layout, decode_root, fetches, fresh, lacking, pack_parts, restore_parts, stage_stream,
@@ -161,6 +162,7 @@ pub trait Machine: Send + 'static {
     fn hand_over(self, guest: Self::Guest) -> Result<SupervisorHandoverMachine, String>;
     fn record(&self) -> Result<SupervisorHandoverMachine, String>;
     fn reconnect(&mut self, guest: &mut Self::Guest) -> impl Future<Output = Result<(), String>> + Send;
+    fn guest_protocol(&mut self, guest: &mut Self::Guest) -> impl Future<Output = Result<u32, String>> + Send;
     fn exit(&self) -> Self::Exit;
     fn in_slice(&self, slice: &str) -> bool;
 }
@@ -248,6 +250,7 @@ pub struct BoxTurn {
     pub last_line_seq: Sequence,
     pub snapshots: Vec<ChannelSnapshotDownload>,
     pub persona_files: Vec<ChannelPersonaFileDownload>,
+    pub tools: Vec<ChannelToolDownload>,
     pub repository: RepositoryUrl,
     pub git_author_name: DisplayName,
     pub git_author_email: EmailAddress,
@@ -1319,8 +1322,14 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         })
     }
 
-    async fn files(&self, turn: &BoxTurn) -> Option<Vec<GuestPersonaFile>> {
-        match crate::persona_files::fetch(&*self.store, &turn.files_dir.join(&*turn.turn_id), &turn.persona_files).await
+    async fn attachments(&self, turn: &BoxTurn) -> Option<Attachments> {
+        match crate::persona_files::fetch(
+            &*self.store,
+            &turn.files_dir.join(&*turn.turn_id),
+            &turn.persona_files,
+            &turn.tools,
+        )
+        .await
         {
             Ok(files) => Some(files),
             Err(detail) => {
@@ -1377,7 +1386,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         live.box_retention = turn.box_retention.clone();
         live.idle = Duration::from_secs(u64::from(turn.idle_seconds.get()));
         let mut claiming = self.claim(turn);
-        let files = match claiming.during(self.files(turn)).await {
+        let files = match claiming.during(self.attachments(turn)).await {
             Ok(Some(files)) => files,
             Ok(None) => return Outcome::Kept(live),
             Err(()) => {
@@ -1452,7 +1461,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
 
     async fn cold_turn(&self, tap: Tap, turn: &BoxTurn) -> Outcome<V::Machine> {
         let mut claiming = self.claim(turn);
-        let files = match claiming.during(self.files(turn)).await {
+        let files = match claiming.during(self.attachments(turn)).await {
             Ok(Some(files)) => files,
             Ok(None) => return Outcome::Gone(tap, Ok(())),
             Err(()) => {
@@ -1570,11 +1579,11 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         &self,
         live: LiveBox<V::Machine>,
         turn: &BoxTurn,
-        files: Vec<GuestPersonaFile>,
+        attachments: Attachments,
         claiming: Claiming,
     ) -> Outcome<V::Machine> {
         let Err(error) = self.standing.put(&live, Some(&turn.turn_id)) else {
-            return self.run_turn(live, turn, files, claiming).await;
+            return self.run_turn(live, turn, attachments, claiming).await;
         };
         let (tap, tail, stopped) = stop_box(&self.standing, live, BoxEnd::NotRecorded).await;
         turn_failed(
@@ -2116,11 +2125,24 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         self.end_turn(live, &parked.turn_id, followed).await
     }
 
+    async fn check_tools(&self, live: &mut LiveBox<V::Machine>) -> Result<(), String> {
+        const TOOLS_GUEST_PROTOCOL: u32 = 16;
+        let version = timeout(self.settings.budgets.boot, live.machine.guest_protocol(&mut live.guest))
+            .await
+            .map_err(|_| {
+                "the guest did not report its protocol before the boot deadline; offer the turn again".to_string()
+            })??;
+        if version < TOOLS_GUEST_PROTOCOL {
+            return Err(format!("the guest speaks protocol {version}; tools need protocol {TOOLS_GUEST_PROTOCOL}. Offer the turn on an updated guest"));
+        }
+        Ok(())
+    }
+
     async fn run_turn(
         &self,
         mut live: LiveBox<V::Machine>,
         turn: &BoxTurn,
-        files: Vec<GuestPersonaFile>,
+        attachments: Attachments,
         mut claiming: Claiming,
     ) -> Outcome<V::Machine> {
         let start = turn
@@ -2130,7 +2152,8 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             .transpose()
             .map(|prebuild_commit_sha| GuestTurnStart {
                 credential: turn.credential.clone(),
-                files,
+                files: attachments.files,
+                tools: attachments.tools,
                 git_author_email: turn.git_author_email.clone(),
                 git_author_name: turn.git_author_name.clone(),
                 last_line_seq: turn.last_line_seq.clone(),
@@ -2154,10 +2177,18 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         let mut parking = self.parking.clone();
         let answered = tokio::select! {
             biased;
-            answer = claiming.answer() => Some(answer),
+            answered = async {
+                let answer = claiming.answer().await;
+                let compatible = if matches!(answer, Some(Answer::Claimed(_))) && !turn.tools.is_empty() {
+                    self.check_tools(&mut live).await
+                } else {
+                    Ok(())
+                };
+                (answer, compatible)
+            } => Some(answered),
             Ok(_) = parking.wait_for(|parking| *parking) => None,
         };
-        let Some(answer) = answered else {
+        let Some((answer, compatible)) = answered else {
             turn_failed(
                 &self.out,
                 &turn.turn_id,
@@ -2169,6 +2200,10 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             );
             return self.pause(live).await;
         };
+        if let Err(detail) = compatible {
+            turn_failed(&self.out, &turn.turn_id, TurnFailureReason::BoxBootFailed, detail);
+            return self.pause(live).await;
+        }
         let followed = match answer {
             Some(Answer::Claimed(_)) => match start {
                 Ok(start) => self.start(&mut live, turn, start).await,

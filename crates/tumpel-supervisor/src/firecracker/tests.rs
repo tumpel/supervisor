@@ -326,6 +326,7 @@ async fn every_guest_family_survives_unknown_variants_and_extra_fields() {
         let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(logs.clone()));
         let (mut producer, stream) = tokio::net::UnixStream::pair().expect("guest socket");
         let mut guest = super::VsockGuest {
+            protocol: None,
             stream,
             decoder: tumpel_guest::Decoder::default(),
         };
@@ -377,6 +378,7 @@ fn line_frame(line: i64) -> Vec<u8> {
 fn guest_pair() -> (tokio::net::UnixStream, super::VsockGuest) {
     let (producer, stream) = tokio::net::UnixStream::pair().expect("guest socket");
     let guest = super::VsockGuest {
+        protocol: None,
         stream,
         decoder: tumpel_guest::Decoder::default(),
     };

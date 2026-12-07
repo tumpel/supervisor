@@ -115,7 +115,15 @@ pub trait Store: Send + Sync + 'static {
         file: &Path,
         sha256: &str,
     ) -> impl Future<Output = Result<(), TransferError>> + Send;
-    fn download(&self, url: &str, file: &Path) -> impl Future<Output = Result<(), TransferError>> + Send;
+    fn download(&self, url: &str, file: &Path) -> impl Future<Output = Result<(), TransferError>> + Send {
+        self.download_bounded(url, file, None)
+    }
+    fn download_bounded(
+        &self,
+        url: &str,
+        file: &Path,
+        max_bytes: Option<u64>,
+    ) -> impl Future<Output = Result<(), TransferError>> + Send;
     fn download_range(
         &self,
         url: &str,
@@ -197,6 +205,7 @@ impl HttpStore {
         file: &Path,
         headers: HeaderMap,
         accepts: fn(StatusCode) -> bool,
+        mut remaining: Option<u64>,
     ) -> Result<(), TransferError> {
         let mut response = execute("GET", url, self.downloads.get(url).headers(headers)).await?;
         let status = response.status();
@@ -211,6 +220,12 @@ impl HttpStore {
             .await
             .map_err(|error| TransferError::Transient(format!("GET {}: {}", without_query(url), error.without_url())))?
         {
+            if let Some(bytes) = &mut remaining {
+                let size = u64::try_from(chunk.len()).map_err(|error| TransferError::Refused(error.to_string()))?;
+                *bytes = bytes.checked_sub(size).ok_or_else(|| {
+                    TransferError::Refused(format!("GET {} exceeded its declared size", without_query(url)))
+                })?;
+            }
             out.write_all(&chunk)
                 .await
                 .map_err(|error| TransferError::Refused(format!("writing {}: {error}", file.display())))?;
@@ -285,17 +300,21 @@ impl Store for HttpStore {
         .await
     }
 
-    async fn download(&self, url: &str, file: &Path) -> Result<(), TransferError> {
-        self.get(url, file, HeaderMap::new(), |status| status.is_success())
+    async fn download_bounded(&self, url: &str, file: &Path, max_bytes: Option<u64>) -> Result<(), TransferError> {
+        self.get(url, file, HeaderMap::new(), |status| status.is_success(), max_bytes)
             .await
     }
 
     async fn download_range(&self, url: &str, file: &Path, first: u64, last: u64) -> Result<(), TransferError> {
         let range = HeaderValue::from_str(&format!("bytes={first}-{last}"))
             .map_err(|error| TransferError::Refused(error.to_string()))?;
-        self.get(url, file, HeaderMap::from_iter([(RANGE, range)]), |status| {
-            status == StatusCode::PARTIAL_CONTENT
-        })
+        self.get(
+            url,
+            file,
+            HeaderMap::from_iter([(RANGE, range)]),
+            |status| status == StatusCode::PARTIAL_CONTENT,
+            None,
+        )
         .await
     }
 }

@@ -362,6 +362,7 @@ fn command(files_dir: &Path, offer: ChannelTurnOffer, image: BootOrder) -> Comma
         last_line_seq: offer.last_line_seq,
         snapshots: offer.snapshots,
         persona_files: offer.persona_files,
+        tools: offer.tools,
         repository: offer.repository,
         git_author_name: offer.git_author_name,
         git_author_email: offer.git_author_email,
@@ -1449,7 +1450,7 @@ mod tests {
             },
             "gitAuthorName": "Tumpel Agent", "gitAuthorEmail": "agent@tumpel.invalid",
             "boxRetention": "Auto", "lastLineSeq": 0, "turnSeconds": 30, "idleSeconds": 900,
-            "snapshots": [], "personaFiles": []
+            "snapshots": [], "personaFiles": [], "tools": []
         })
     }
 
