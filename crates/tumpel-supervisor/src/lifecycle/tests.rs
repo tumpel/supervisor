@@ -4055,7 +4055,7 @@ async fn a_line_after_the_error_result_keeps_the_turn_failed() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_plan_refusal_reports_its_reset_only_on_a_channel_that_supports_it() {
+async fn a_plan_refusal_reports_its_reset_on_the_channel_the_supervisor_offers_and_not_below_48() {
     let claude = include_str!("../../../tumpel-guest/src/usage/fixtures/claude-plan-refused.jsonl");
     let codex = include_str!("../../../tumpel-guest/src/usage/fixtures/codex-plan-refused.jsonl");
     let claude_reset = Some("2026-12-06T23:58:20+00:00");
@@ -4064,8 +4064,8 @@ async fn a_plan_refusal_reports_its_reset_only_on_a_channel_that_supports_it() {
     let codex_detail = "You’ve hit your usage limit";
     for (name, version, protocol, lines, end_reason, guest_reset, detail, reason, channel_reset) in [
         (
-            "claude-48",
-            48,
+            "claude-newest",
+            tumpel_channel::CHANNEL_VERSION,
             GuestHarnessProtocol::ClaudeStreamJson,
             claude,
             "Completed",
@@ -4086,8 +4086,8 @@ async fn a_plan_refusal_reports_its_reset_only_on_a_channel_that_supports_it() {
             None,
         ),
         (
-            "codex-48",
-            48,
+            "codex-newest",
+            tumpel_channel::CHANNEL_VERSION,
             GuestHarnessProtocol::CodexExecJson,
             codex,
             "HarnessExited",

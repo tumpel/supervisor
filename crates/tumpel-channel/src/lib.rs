@@ -286,7 +286,7 @@ impl RateLimit {
     }
 }
 
-pub const CHANNEL_VERSION: u16 = 47;
+pub const CHANNEL_VERSION: u16 = 48;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SnapshotAnswer {
