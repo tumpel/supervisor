@@ -8,7 +8,6 @@ use tumpel_api::types::{HostArchitecture, HostDiskRoom, HostUsage};
 use crate::firecracker::OVERLAY_DRIVE;
 use crate::pool::{Disk, Held};
 
-const MEMINFO: &str = "/proc/meminfo";
 const LOADAVG: &str = "/proc/loadavg";
 const STAT: &str = "/proc/stat";
 
@@ -25,21 +24,22 @@ pub fn cpu_count() -> Result<NonZeroU32> {
     NonZeroU32::new(u32::try_from(count.get()).unwrap_or(u32::MAX)).ok_or_else(|| anyhow!("the host reports no CPUs"))
 }
 
-fn read_meminfo() -> Result<String> {
-    std::fs::read_to_string(MEMINFO).with_context(|| format!("reading {MEMINFO} for the host's memory failed"))
+pub(crate) fn read_meminfo(proc_dir: &Path) -> Result<String> {
+    let path = proc_dir.join("meminfo");
+    std::fs::read_to_string(&path).with_context(|| format!("reading {} for the host's memory failed", path.display()))
 }
 
-fn meminfo_kib(meminfo: &str, field: &str) -> Result<u64> {
+pub(crate) fn meminfo_kib(meminfo: &str, field: &str) -> Result<u64> {
     meminfo
         .lines()
         .find_map(|line| line.strip_prefix(field)?.strip_prefix(':'))
         .and_then(|rest| rest.trim().trim_end_matches("kB").trim().parse::<u64>().ok())
-        .ok_or_else(|| anyhow!("{MEMINFO} has no {field} line in kB"))
+        .ok_or_else(|| anyhow!("meminfo has no {field} line in kB"))
 }
 
 pub fn memory_bytes() -> Result<NonZeroU64> {
-    NonZeroU64::new(meminfo_kib(&read_meminfo()?, "MemTotal")? * 1024)
-        .ok_or_else(|| anyhow!("{MEMINFO} reports no memory"))
+    NonZeroU64::new(meminfo_kib(&read_meminfo(Path::new("/proc"))?, "MemTotal")? * 1024)
+        .ok_or_else(|| anyhow!("/proc/meminfo reports no memory"))
 }
 
 fn written_mib(sessions: &Path, drives: &[String]) -> Result<u64> {
@@ -166,7 +166,13 @@ pub fn sample(boxes_warm: u32, data_dir: &Path, staging_mib: u64, held: &Held) -
     let stat =
         std::fs::read_to_string(STAT).with_context(|| format!("reading {STAT} for the host's CPU time failed"))?;
     let disk = disk(data_dir, &held.drives)?;
-    stats(boxes_warm, disk, staging_mib, held, [&read_meminfo()?, &loadavg, &stat])
+    stats(
+        boxes_warm,
+        disk,
+        staging_mib,
+        held,
+        [&read_meminfo(Path::new("/proc"))?, &loadavg, &stat],
+    )
 }
 
 #[cfg(test)]
