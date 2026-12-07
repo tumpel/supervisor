@@ -46,6 +46,7 @@ use crate::harness_result::{error_result, exit_result, turn_end};
 use crate::images;
 use crate::layers::LayerCache;
 use crate::pool::{mib, restore_charge_mib, Charge, Disk, Held, PoolExhausted, Size, Tally, Tap, TapPool};
+use crate::pressure::{Health, Reading, CALM, HOLD};
 use crate::snapshot::{
     assemble, cut_stream, decode_layout, decode_root, fetches, fresh, lacking, pack_parts, restore_parts, stage_stream,
     unpack, write_restore, write_stream, Base, ChunkCache, Fetch, IndexFile, Kind, Layout, PackFile, Place, Places,
@@ -2957,6 +2958,7 @@ pub enum Input {
     SnapshotNotStored(EntityId),
     AnswersLost,
     Welcomed(u16),
+    Reading(Reading),
 }
 
 #[derive(Clone)]
@@ -3028,6 +3030,8 @@ pub struct Lifecycle<V: Vmm, S: Store> {
     session_protocol: watch::Sender<Option<u16>>,
     adopted: Vec<String>,
     exit_waits: u64,
+    health: Health,
+    deteriorated: watch::Sender<bool>,
 }
 
 impl<V: Vmm, S: Store> Lifecycle<V, S> {
@@ -3090,12 +3094,19 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             session_protocol,
             adopted: Vec::new(),
             exit_waits: 0,
+            health: Health::Healthy,
+            deteriorated: watch::Sender::new(false),
         }
     }
 
     #[must_use]
     pub fn warm(&self) -> watch::Receiver<u32> {
         self.warm.subscribe()
+    }
+
+    #[must_use]
+    pub fn deteriorated(&self) -> watch::Receiver<bool> {
+        self.deteriorated.subscribe()
     }
 
     #[must_use]
@@ -3141,6 +3152,29 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
     #[must_use]
     pub fn cancels(&self) -> Cancels {
         self.runner.cancels.clone()
+    }
+
+    fn observe(&mut self, reading: &Reading) {
+        let tripped = reading.tripped();
+        self.health = self.health.observe(reading.at, !tripped.is_empty());
+        let deteriorated = self.health.deteriorated();
+        if !self
+            .deteriorated
+            .send_if_modified(|was| std::mem::replace(was, deteriorated) != deteriorated)
+        {
+            return;
+        }
+        if deteriorated {
+            eprintln!(
+                "tumpel-supervisor: this host deteriorated: {tripped:?} held for {} s",
+                HOLD.as_secs()
+            );
+        } else {
+            eprintln!(
+                "tumpel-supervisor: this host is healthy again after {} s with no signal tripped",
+                CALM.as_secs()
+            );
+        }
     }
 
     fn publish(&self) {
@@ -3204,6 +3238,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                     Some(Input::SnapshotNotStored(snapshot_id)) => self.snapshot_not_stored(&snapshot_id)?,
                     Some(Input::AnswersLost) => self.answers_lost()?,
                     Some(Input::Welcomed(protocol)) => self.welcomed(protocol).await?,
+                    Some(Input::Reading(reading)) => self.observe(&reading),
                     None => break,
                 },
                 Some(setup) = setups.recv() => self.setup_command(setup),
