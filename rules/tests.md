@@ -1,6 +1,6 @@
 # Tests
 
-1. Rust tests run with `cargo test --workspace` (`npm test`).
+1. Rust tests run with `cargo test --workspace --profile ci` (`just test`).
 2. CI runs the full suite on every pull request.
 3. A test proves behaviour that is hard to get right without it: a parser, a limit, an ordering, a state machine.
 4. Every bug fix ships with a regression test that fails before the fix and passes after it.

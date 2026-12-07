@@ -8,5 +8,5 @@
 6. Parse external input with serde into a typed struct at the boundary. Never pass a `serde_json::Value` past it.
 7. Use the API types from `tumpel-api`. Never hand-write one. Change them in tumpel/protocol, release it, then bump the exact `tumpel-api` pin here.
 8. Silence a lint with `#[expect(lint, reason = "...")]` on the narrowest item. Only generated code carries `#[allow]`.
-9. `npm run clippy` (pedantic, warnings as errors) and `npm run fmt:check` pass. `npm run fix` formats.
+9. `just clippy` (pedantic, warnings as errors) and `npm run fmt:check` pass. `just fmt` formats.
 10. Every type the supervisor decodes from the control plane tolerates a field an older control plane lacks: the field is optional or defaulted, or the change bumps the channel protocol. `src/update/tests.rs` decodes the oldest release manifest the supervisor accepts.
