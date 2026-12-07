@@ -3925,7 +3925,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         Ok(())
     }
 
-    fn answer_holds(&self, holds: Vec<ChannelBoxHold>) -> Result<(), String> {
+    fn answer_holds(&mut self, holds: Vec<ChannelBoxHold>) -> Result<(), String> {
         let mut running: Vec<(String, EntityId)> = self
             .runner
             .standing
@@ -3953,6 +3953,17 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                     session_id: hold.session_id,
                     box_id: hold.box_id,
                 });
+                continue;
+            }
+            let warm = self
+                .slots
+                .get_mut(hold.session_id.as_str())
+                .filter(|slot| slot.paused)
+                .and_then(|slot| slot.live.as_mut())
+                .filter(|live| live.box_id == hold.box_id);
+            if let (None, Some(live)) = (hold.turn, warm) {
+                live.dirty = !hold.snapshot_current;
+                self.runner.standing.put(live, None)?;
             }
         }
         Ok(())

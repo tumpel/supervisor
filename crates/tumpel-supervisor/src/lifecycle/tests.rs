@@ -3652,6 +3652,72 @@ async fn a_welcome_with_holds_answers_box_gone_only_for_a_readable_hold_without_
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_hold_with_a_current_snapshot_and_no_turn_adopts_a_dirty_off_box_clean_so_its_teardown_frees_the_index() {
+    let mut old = host("hold-current", 1, Harness::Echo, Boot::Works);
+    let mut turn = old.box_turn("turn-1", "session-1", "one", Vec::new(), 300);
+    turn.box_retention = BoxRetention::Off;
+    old.send(Command::Turn(Box::new(turn)));
+    old.settle_until("complete 1").await;
+    let mut standing = old.standing();
+    assert!(standing.boxes[0].dirty);
+    assert!(matches!(standing.boxes[0].state, SupervisorHandoverBoxState::Warm(_)));
+    old.keep_guest(&mut standing.boxes[0], 40);
+    old.runner.abort();
+    let mut new = old.crashed(standing, false);
+    let holds = serde_json::from_value(json!([
+        {"sessionId": "session-1", "boxId": "box-session-1", "boxRetention": "Off", "idleSeconds": 300, "snapshotCurrent": true}
+    ]))
+    .expect("BoxHolds");
+    new.commands.send(Input::Welcomed(47, Some(holds))).expect("send");
+    assert_eq!(new.settle(SETTLE).await, Vec::<String>::new());
+    assert!(!new.standing().boxes[0].dirty);
+    new.log();
+
+    new.teardown("session-1");
+    assert_eq!(
+        new.settle_until("box gone session-1 box-session-1").await,
+        ["box gone session-1 box-session-1"]
+    );
+    assert_eq!(new.log(), ["stop session-1"]);
+    new.turn("turn-2", "session-2", "two", Vec::new());
+    new.settle_until("complete 1").await;
+    assert_eq!(new.log()[0], "boot session-2 on tumpel0");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_hold_without_a_current_snapshot_keeps_a_dirty_off_box_dirty_so_its_teardown_keeps_the_vm() {
+    let mut old = host("hold-not-current", 1, Harness::Echo, Boot::Works);
+    let mut turn = old.box_turn("turn-1", "session-1", "one", Vec::new(), 300);
+    turn.box_retention = BoxRetention::Off;
+    old.send(Command::Turn(Box::new(turn)));
+    old.settle_until("complete 1").await;
+    let mut standing = old.standing();
+    old.keep_guest(&mut standing.boxes[0], 40);
+    old.runner.abort();
+    let mut new = old.crashed(standing, false);
+    let holds = serde_json::from_value(json!([
+        {"sessionId": "session-1", "boxId": "box-session-1", "boxRetention": "Off", "idleSeconds": 300, "snapshotCurrent": false}
+    ]))
+    .expect("BoxHolds");
+    new.commands.send(Input::Welcomed(47, Some(holds))).expect("send");
+    assert_eq!(new.settle(SETTLE).await, Vec::<String>::new());
+    new.log();
+
+    new.teardown("session-1");
+    let seen = new.settle(SETTLE).await;
+    assert!(
+        seen.len() == 1
+            && seen[0].starts_with(&format!(
+                "teardown failed {}",
+                ChannelBoxTeardownFailureReason::BoxDirty
+            )),
+        "{seen:?}"
+    );
+    assert_eq!(new.log(), Vec::<String>::new());
+    assert!(new.standing().boxes[0].dirty);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_reconnect_on_47_after_a_welcome_on_45_answers_a_stale_box_id_and_not_a_booting_box() {
     let mut old = host("welcome-45-then-47", 2, Harness::Echo, Boot::Slow);
     old.turn("turn-1", "session-1", "one", Vec::new());
