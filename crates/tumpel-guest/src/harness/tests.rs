@@ -12,8 +12,8 @@ use tumpel_api::types::{GuestHarnessProtocol, GuestTurnEndReason};
 use crate::forwarder::Forwarder;
 
 use super::{
-    answers_no_prompt, ends_turn, environment, exit_reason, home_path, launch, priced_by_anthropic, reuses, skips,
-    turn_arguments, turn_environment, without_list_price, HostWatch, Output,
+    answers_no_prompt, ends_turn, environment, exit_reason, home_path, launch, priced_by_anthropic, reuses,
+    setup_environment, skips, turn_arguments, turn_environment, without_list_price, HostWatch, Output,
 };
 
 fn start(model: &str, variables: &Value, files: &Value) -> GuestTurnStart {
@@ -186,6 +186,36 @@ fn a_changed_git_identity_restarts_the_harness() {
     renamed.git_author_name = "Another Worker".parse().expect("a display name");
     assert!(!reuses(Some(&running), &launch(&keys, &renamed)));
     assert!(reuses(Some(&running), &launch(&keys, &turn)));
+}
+
+#[test]
+fn prebuild_setup_gets_the_session_id_and_no_other_grant_variable() {
+    let turn = start(
+        "claude-sonnet",
+        &json!([
+            { "name": "TUMPEL_SESSION_ID", "value": "S1" },
+            { "name": "GITHUB_TOKEN", "value": "ghp" },
+            { "name": "NPM_TOKEN", "value": "npm" },
+        ]),
+        &json!([]),
+    );
+    let config: GuestHarness = serde_json::from_value(json!({
+        "harness": "ClaudeCode", "harnessVersion": "1", "protocol": "ClaudeStreamJson",
+        "command": ["claude"], "workingDirectory": "/root/workspace", "cloneSeconds": 120,
+        "environment": { "PATH": "/usr/bin:/bin", "HOME": "/root", "LANG": "C.UTF-8" },
+        "fixedVariables": [{ "name": "DISABLE_AUTOUPDATER", "value": "1" }],
+    }))
+    .expect("the test config matches GuestHarness");
+    assert_eq!(
+        setup_environment(&config, &turn),
+        [
+            ("PATH", "/usr/bin:/bin"),
+            ("HOME", "/root"),
+            ("LANG", "C.UTF-8"),
+            ("TUMPEL_SESSION_ID", "S1"),
+        ]
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+    );
 }
 
 #[test]
