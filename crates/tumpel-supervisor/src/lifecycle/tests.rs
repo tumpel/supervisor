@@ -50,6 +50,7 @@ pub(crate) enum Harness {
     SlowClone,
     SlowLine,
     HangsCloning,
+    Gated,
     RefusesClone,
 }
 
@@ -68,6 +69,8 @@ pub(crate) enum Boot {
     Extracts,
     StopsExtracting,
     LateRecord,
+    LaunchesSlowlyThenHangs,
+    HangsBeforeInstanceStart,
 }
 
 type Files = BTreeMap<Vec<u8>, (Entry, Vec<u8>)>;
@@ -120,6 +123,7 @@ struct MemoryGuest {
     mid_frame: Option<tokio::time::Instant>,
     session: String,
     ended: Ended,
+    line_gate: Arc<tokio::sync::Semaphore>,
 }
 
 fn message(value: serde_json::Value) -> GuestMessage {
@@ -143,6 +147,9 @@ impl MemoryGuest {
         if start.turn_id.starts_with("late") {
             note(&self.log, format!("start {}", *start.turn_id));
         }
+        for tool in &start.tools {
+            note(&self.log, format!("tool {} {}", tool.name, tool.content));
+        }
         self.lines = start.last_line_seq.0;
         self.ready_at = Some(tokio::time::Instant::now() + SLOW_CLONE);
         if self.harness == Harness::HangsCloning {
@@ -158,9 +165,12 @@ impl MemoryGuest {
             json!({ "type": "TurnRepositoryReady", "turnId": *start.turn_id }),
         ));
         let texts: Vec<&str> = match self.harness {
-            Harness::Echo | Harness::PlanRefusal { .. } | Harness::Reader | Harness::SlowClone | Harness::SlowLine => {
-                start.prompt.lines().collect()
-            }
+            Harness::Echo
+            | Harness::PlanRefusal { .. }
+            | Harness::Reader
+            | Harness::SlowClone
+            | Harness::SlowLine
+            | Harness::Gated => start.prompt.lines().collect(),
             Harness::StallsAfterFirstLine => start.prompt.lines().take(1).collect(),
             Harness::HangsCloning | Harness::Quota | Harness::RefusesClone | Harness::Silent => Vec::new(),
         };
@@ -205,7 +215,7 @@ impl MemoryGuest {
             })));
         } else if matches!(
             self.harness,
-            Harness::Echo | Harness::Reader | Harness::SlowClone | Harness::SlowLine
+            Harness::Echo | Harness::Reader | Harness::SlowClone | Harness::SlowLine | Harness::Gated
         ) {
             self.pending.push_back(message(json!({
                 "type": "TurnEnd", "turnId": *start.turn_id, "reason": "Completed", "lastLineSeq": self.lines, "detail": ""
@@ -232,6 +242,9 @@ impl Guest for MemoryGuest {
                 .get_or_insert_with(|| tokio::time::Instant::now() + SLOW_LINE);
             tokio::time::sleep_until(complete_at).await;
             self.mid_frame = None;
+        }
+        if let (true, Harness::Gated) = (later_line, self.harness) {
+            self.line_gate.acquire().await.expect("an open line gate").forget();
         }
         if let Some(message) = self.pending.pop_front() {
             return Ok(message);
@@ -287,6 +300,8 @@ struct MemoryMachine {
     console: String,
     ended: Ended,
     records: tokio::sync::watch::Sender<Vec<crate::lifecycle::RestoreRecord>>,
+    line_gate: Arc<tokio::sync::Semaphore>,
+    instance_started: Option<tokio::time::Instant>,
 }
 
 impl MemoryMachine {
@@ -302,6 +317,7 @@ impl MemoryMachine {
             mid_frame: None,
             session: self.session.clone(),
             ended: Arc::clone(&self.ended),
+            line_gate: Arc::clone(&self.line_gate),
         }
     }
 
@@ -327,6 +343,14 @@ impl Machine for MemoryMachine {
         _image: &crate::boot::Boot,
         restore: Option<&Path>,
     ) -> Result<(MemoryGuest, GuestHello), String> {
+        self.instance_started = None;
+        if self.boot == Boot::HangsBeforeInstanceStart {
+            std::future::pending::<()>().await;
+        }
+        if self.boot == Boot::LaunchesSlowlyThenHangs {
+            tokio::time::sleep(SLOW_LAUNCH).await;
+        }
+        self.instance_started = Some(tokio::time::Instant::now());
         let files = match restore {
             Some(path) => {
                 let archive = std::fs::read(path).expect("restore drive");
@@ -362,7 +386,10 @@ impl Machine for MemoryMachine {
             self.records.send_modify(|seen| seen.push((100, received)));
             note(&self.log, "record 100".to_string());
         }
-        if matches!(self.boot, Boot::Hangs | Boot::StopsExtracting | Boot::LateRecord) {
+        if matches!(
+            self.boot,
+            Boot::Hangs | Boot::StopsExtracting | Boot::LateRecord | Boot::LaunchesSlowlyThenHangs
+        ) {
             std::future::pending::<()>().await;
         }
         if self.boot == Boot::FailsBind {
@@ -423,6 +450,10 @@ impl Machine for MemoryMachine {
         self.console.clear();
     }
 
+    fn instance_started(&self) -> Option<tokio::time::Instant> {
+        self.instance_started
+    }
+
     fn restore_records(&self) -> tokio::sync::watch::Receiver<Vec<crate::lifecycle::RestoreRecord>> {
         self.records.subscribe()
     }
@@ -481,6 +512,7 @@ struct MemoryVmm {
     sizes: Sizes,
     ext4: Arc<Mutex<Option<PathBuf>>>,
     upper_gate: Arc<Mutex<Option<UpperGate>>>,
+    line_gate: Arc<tokio::sync::Semaphore>,
 }
 
 struct UpperGate {
@@ -541,6 +573,8 @@ impl Vmm for MemoryVmm {
             console: String::new(),
             ended: Arc::clone(&self.ended),
             records: tokio::sync::watch::Sender::new(Vec::new()),
+            line_gate: Arc::clone(&self.line_gate),
+            instance_started: None,
         })
     }
 
@@ -767,10 +801,10 @@ impl Store for MemoryStore {
         }
     }
 
-    async fn download(&self, url: &str, file: &Path) -> Result<(), TransferError> {
+    async fn download_bounded(&self, url: &str, file: &Path, max_bytes: Option<u64>) -> Result<(), TransferError> {
         self.hold_download(url).await;
         if let Some(http) = self.remote(url) {
-            return http.download(url, file).await;
+            return http.download_bounded(url, file, max_bytes).await;
         }
         if url == FETCHED_IMAGE_URL {
             tokio::time::sleep(self.3).await;
@@ -793,9 +827,10 @@ const BOX: Size = Size {
 };
 
 const SETTLE: Duration = Duration::from_millis(60);
-const SLOW_CLONE: Duration = Duration::from_millis(300);
+pub(crate) const SLOW_CLONE: Duration = Duration::from_millis(300);
 const SLOW_LINE: Duration = Duration::from_millis(300);
 const SLOW_BOOT: Duration = Duration::from_millis(50);
+const SLOW_LAUNCH: Duration = Duration::from_millis(100);
 const EXTRACT_STEP: Duration = Duration::from_millis(250);
 const LATE_RECORD: Duration = Duration::from_millis(300);
 const SLOW_CUT: Duration = Duration::from_millis(300);
@@ -874,13 +909,14 @@ pub(crate) struct Host {
     log: Log,
     seq: i64,
     clone_seconds: u32,
-    turn_seconds: NonZeroU32,
+    pub(crate) turn_seconds: NonZeroU32,
     idle_seconds: NonZeroU32,
     images: PathBuf,
     vmm: MemoryVmm,
     capacity: u32,
     settings: Settings,
-    sessions: tokio::sync::watch::Receiver<Vec<EntityId>>,
+    pub(crate) sessions: tokio::sync::watch::Receiver<Vec<EntityId>>,
+    pub(crate) turns: tokio::sync::watch::Receiver<Vec<EntityId>>,
     holdings: tokio::sync::watch::Receiver<Held>,
     deteriorated: tokio::sync::watch::Receiver<bool>,
     pub(crate) runner: tokio::task::JoinHandle<Result<(), String>>,
@@ -1209,6 +1245,7 @@ fn memory_vmm(staging: PathBuf, harness: Harness, boot: Boot) -> MemoryVmm {
         free_disk: Arc::new(Mutex::new(Ok(1 << 30))),
         ext4: Arc::default(),
         upper_gate: Arc::default(),
+        line_gate: Arc::new(tokio::sync::Semaphore::new(0)),
         sizes: Arc::default(),
     }
 }
@@ -1255,13 +1292,14 @@ fn start_host(
     lifecycle.runner.slice = slice;
     lifecycle.start(taken).expect("the lifecycle starts");
     let sessions = lifecycle.sessions();
+    let turns = lifecycle.turns();
     let holdings = lifecycle.holdings();
     let deteriorated = lifecycle.deteriorated();
     let cancels = lifecycle.cancels();
     let staging = lifecycle.staging();
     if let Some(protocol) = welcome {
         commands
-            .send(Input::Welcomed(protocol))
+            .send(Input::Welcomed(protocol, None))
             .expect("the lifecycle reads its inputs");
     }
     let (setups, setup_commands) = unbounded_channel();
@@ -1282,6 +1320,7 @@ fn start_host(
         capacity,
         settings,
         sessions,
+        turns,
         holdings,
         deteriorated,
         runner,
@@ -1347,7 +1386,7 @@ impl Host {
         self.successor_welcomed(handover, Some(tumpel_channel::CHANNEL_VERSION))
     }
 
-    fn successor_welcomed(self, handover: &SupervisorHandover, welcome: Option<u16>) -> Host {
+    pub(crate) fn successor_welcomed(self, handover: &SupervisorHandover, welcome: Option<u16>) -> Host {
         let text = serde_json::to_string(handover).expect("the handover is JSON");
         let record = serde_json::from_str(&text).expect("the handover reads back as a SupervisorHandover");
         let Host {
@@ -1418,7 +1457,7 @@ impl Host {
     }
 
     fn welcome(&self, protocol: u16) {
-        self.commands.send(Input::Welcomed(protocol)).expect("send");
+        self.commands.send(Input::Welcomed(protocol, None)).expect("send");
     }
 
     fn setup(&self, offer: serde_json::Value) {
@@ -1601,6 +1640,7 @@ impl Host {
             last_line_seq: Sequence(0),
             snapshots,
             persona_files: Vec::new(),
+            tools: Vec::new(),
             repository: "https://github.com/acme/app.git".try_into().expect("repository"),
             git_author_name: "Tumpel Agent".try_into().expect("author name"),
             git_author_email: "agent@tumpel.invalid".try_into().expect("author email"),
@@ -1726,6 +1766,10 @@ impl Host {
 
     pub(crate) fn log(&self) -> Vec<String> {
         std::mem::take(&mut *self.log.lock().expect("log"))
+    }
+
+    pub(crate) fn line_gate(&self) -> Arc<tokio::sync::Semaphore> {
+        Arc::clone(&self.vmm.line_gate)
     }
 }
 
@@ -3343,12 +3387,27 @@ async fn a_box_handed_to_a_new_supervisor_is_charged_the_memory_it_booted_with()
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_turn_mid_flight_is_handed_to_the_new_supervisor_and_completes_there() {
+async fn a_turn_with_tools_is_handed_to_the_new_supervisor_without_restarting_it() {
     let mut old = host("handover-turn", 2, Harness::SlowClone, Boot::Works);
-    old.turn("turn-1", "session-1", "one", Vec::new());
+    old.store
+        .0
+        .lock()
+        .expect("store")
+        .insert(PERSONA_FILE_URL.to_string(), b"hello world".to_vec());
+    let mut turn = old.box_turn("turn-1", "session-1", "one", Vec::new(), 300);
+    turn.files_dir = old.vmm.staging.join("persona-files");
+    let staged = turn.files_dir.join(turn.turn_id.as_str());
+    turn.tools = vec![serde_json::from_value(json!({
+        "name": "build", "toolVersion": 1,
+        "digest": "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9",
+        "sizeBytes": 11, "downloadUrl": PERSONA_FILE_URL, "downloadExpiresAt": in_seconds(300),
+    }))
+    .expect("tool descriptor")];
+    old.send(Command::Turn(Box::new(turn)));
     assert_eq!(old.settle_until("claim turn-1").await, ["claim turn-1"]);
     tokio::time::sleep(SLOW_CLONE / 2).await;
-    old.log();
+    assert!(old.log().iter().any(|entry| entry == "tool build aGVsbG8gd29ybGQ="));
+    assert!(!staged.exists());
     let answer = old.ask_handover();
     old.turn("turn-2", "session-2", "two", Vec::new());
     let handover = answer.await.expect("the boxes are handed over");
@@ -3626,6 +3685,159 @@ async fn a_handed_box_whose_process_ended_fails_its_turn_and_frees_its_tap() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_welcome_with_holds_answers_box_gone_only_for_a_readable_hold_without_a_running_box() {
+    use tracing_subscriber::layer::SubscriberExt;
+    let logs = crate::test_logs::UpdateLogs::default();
+    let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(logs.clone()));
+    let mut old = host("welcome-holds", 1, Harness::Echo, Boot::Works);
+    old.turn("turn-1", "session-1", "one", Vec::new());
+    old.settle_until("complete 1").await;
+    let handover = old.ask_handover().await.expect("the boxes are handed over");
+    let mut new = old.successor_welcomed(&handover, None);
+    let holds = serde_json::from_value(json!([
+        {"sessionId": "session-1", "boxId": "box-session-1", "boxRetention": "Warm", "idleSeconds": 600, "snapshotCurrent": true},
+        {"sessionId": "session-2", "boxId": "box-gone", "boxRetention": "Warm", "idleSeconds": 600, "snapshotCurrent": true},
+        {"sessionId": "session-3", "boxId": "box-unread", "boxRetention": "Hibernate", "idleSeconds": 600, "snapshotCurrent": true}
+    ]))
+    .expect("BoxHolds");
+    new.commands.send(Input::Welcomed(47, Some(holds))).expect("send");
+    assert_eq!(new.settle(SETTLE).await, ["box gone session-2 box-gone"]);
+    assert_eq!(*logs.0.lock().expect("logs"), [tumpel_channel::UPDATE_REQUIRED]);
+    new.turn("turn-2", "session-1", "two", Vec::new());
+    assert_eq!(
+        new.settle_until("complete 1").await,
+        ["claim turn-2", "line 1 two", "complete 1"]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_hold_with_a_current_snapshot_and_no_turn_adopts_a_dirty_off_box_clean_so_its_teardown_frees_the_index() {
+    let mut old = host("hold-current", 1, Harness::Echo, Boot::Works);
+    let mut turn = old.box_turn("turn-1", "session-1", "one", Vec::new(), 300);
+    turn.box_retention = BoxRetention::Off;
+    old.send(Command::Turn(Box::new(turn)));
+    old.settle_until("complete 1").await;
+    let mut standing = old.standing();
+    assert!(standing.boxes[0].dirty);
+    assert!(matches!(standing.boxes[0].state, SupervisorHandoverBoxState::Warm(_)));
+    old.keep_guest(&mut standing.boxes[0], 40);
+    old.runner.abort();
+    let mut new = old.crashed(standing, false);
+    let holds = serde_json::from_value(json!([
+        {"sessionId": "session-1", "boxId": "box-session-1", "boxRetention": "Off", "idleSeconds": 300, "snapshotCurrent": true}
+    ]))
+    .expect("BoxHolds");
+    new.commands.send(Input::Welcomed(47, Some(holds))).expect("send");
+    assert_eq!(new.settle(SETTLE).await, Vec::<String>::new());
+    assert!(!new.standing().boxes[0].dirty);
+    new.log();
+
+    new.teardown("session-1");
+    assert_eq!(
+        new.settle_until("box gone session-1 box-session-1").await,
+        ["box gone session-1 box-session-1"]
+    );
+    assert_eq!(new.log(), ["stop session-1"]);
+    new.turn("turn-2", "session-2", "two", Vec::new());
+    new.settle_until("complete 1").await;
+    assert_eq!(new.log()[0], "boot session-2 on tumpel0");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_hold_without_a_current_snapshot_keeps_a_dirty_off_box_dirty_so_its_teardown_keeps_the_vm() {
+    let mut old = host("hold-not-current", 1, Harness::Echo, Boot::Works);
+    let mut turn = old.box_turn("turn-1", "session-1", "one", Vec::new(), 300);
+    turn.box_retention = BoxRetention::Off;
+    old.send(Command::Turn(Box::new(turn)));
+    old.settle_until("complete 1").await;
+    let mut standing = old.standing();
+    old.keep_guest(&mut standing.boxes[0], 40);
+    old.runner.abort();
+    let mut new = old.crashed(standing, false);
+    let holds = serde_json::from_value(json!([
+        {"sessionId": "session-1", "boxId": "box-session-1", "boxRetention": "Off", "idleSeconds": 300, "snapshotCurrent": false}
+    ]))
+    .expect("BoxHolds");
+    new.commands.send(Input::Welcomed(47, Some(holds))).expect("send");
+    assert_eq!(new.settle(SETTLE).await, Vec::<String>::new());
+    new.log();
+
+    new.teardown("session-1");
+    let seen = new.settle(SETTLE).await;
+    assert!(
+        seen.len() == 1
+            && seen[0].starts_with(&format!(
+                "teardown failed {}",
+                ChannelBoxTeardownFailureReason::BoxDirty
+            )),
+        "{seen:?}"
+    );
+    assert_eq!(new.log(), Vec::<String>::new());
+    assert!(new.standing().boxes[0].dirty);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_hold_without_a_current_snapshot_records_a_clean_auto_box_dirty_so_neither_teardown_nor_idle_stops_it() {
+    let mut host = host("hold-dirties-clean", 1, Harness::Echo, Boot::Works);
+    host.idle_seconds = NonZeroU32::new(300).expect("five minutes");
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    host.settle_until("complete 1").await;
+    host.snapshot("session-1");
+    assert_eq!(host.settle_until("snapshot done").await, ["snapshot done"]);
+    host.settle(SETTLE).await;
+    assert!(!host.standing().boxes[0].dirty);
+    let holds = serde_json::from_value(json!([
+        {"sessionId": "session-1", "boxId": "box-session-1", "boxRetention": "Auto", "idleSeconds": 300, "snapshotCurrent": false}
+    ]))
+    .expect("BoxHolds");
+    host.commands.send(Input::Welcomed(47, Some(holds))).expect("send");
+    assert_eq!(host.settle(SETTLE).await, Vec::<String>::new());
+    assert!(host.standing().boxes[0].dirty);
+    host.log();
+
+    host.teardown("session-1");
+    let seen = host.settle(SETTLE).await;
+    assert!(
+        seen.len() == 1
+            && seen[0].starts_with(&format!(
+                "teardown failed {}",
+                ChannelBoxTeardownFailureReason::BoxDirty
+            )),
+        "{seen:?}"
+    );
+    assert_eq!(host.settle(Duration::from_mins(10)).await, Vec::<String>::new());
+    assert_eq!(host.log(), Vec::<String>::new());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reconnect_on_47_after_a_welcome_on_45_answers_a_stale_box_id_and_not_a_booting_box() {
+    let mut old = host("welcome-45-then-47", 2, Harness::Echo, Boot::Slow);
+    old.turn("turn-1", "session-1", "one", Vec::new());
+    old.settle_until("complete 1").await;
+    let handover = old.ask_handover().await.expect("the boxes are handed over");
+    let mut new = old.successor_welcomed(&handover, None);
+    new.commands.send(Input::Welcomed(45, None)).expect("send");
+    assert_eq!(new.settle(SETTLE).await, Vec::<String>::new());
+    new.turn("turn-2", "session-2", "two", Vec::new());
+    let holds = serde_json::from_value(json!([
+        {"sessionId": "session-1", "boxId": "box-session-1", "boxRetention": "Warm", "idleSeconds": 600, "snapshotCurrent": true},
+        {"sessionId": "session-1", "boxId": "box-stale", "boxRetention": "Warm", "idleSeconds": 600, "snapshotCurrent": true},
+        {"sessionId": "session-2", "boxId": "box-session-2", "boxRetention": "Warm", "idleSeconds": 600, "snapshotCurrent": true}
+    ]))
+    .expect("BoxHolds");
+    new.commands.send(Input::Welcomed(47, Some(holds))).expect("send");
+    assert_eq!(
+        new.settle_until("complete 1").await,
+        [
+            "box gone session-1 box-stale",
+            "claim turn-2",
+            "line 1 two",
+            "complete 1"
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_warm_box_handed_over_takes_the_next_turn_without_a_boot() {
     let mut old = host("handover-warm", 1, Harness::Echo, Boot::Works);
     old.turn("turn-1", "session-1", "one", Vec::new());
@@ -3819,6 +4031,41 @@ async fn a_turn_that_runs_out_its_budget_names_its_failure_and_keeps_its_box_unt
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_boot_that_launches_slowly_then_never_says_hello_names_the_instance_start_split() {
+    let mut host = host("slow-launch-hangs", 1, Harness::Echo, Boot::LaunchesSlowlyThenHangs);
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    let mut seen = until_logged(&mut host, "boot session-1 on tumpel0").await;
+    seen.extend(host.settle(Duration::from_millis(198)).await);
+    assert_eq!(seen, ["claim turn-1"]);
+    assert_eq!(
+        host.settle(Duration::from_millis(3)).await,
+        [format!(
+            "failed {}: box box-session-1 sent InstanceStart 0.1 s into its boot and its guest ran 0.2 s without saying GuestHello; send the turn again. Console: [ boot console ]",
+            TurnFailureReason::BoxBootFailed
+        )]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_boot_that_never_reaches_instance_start_still_fails_at_the_budget() {
+    let mut host = host(
+        "hangs-before-instance-start",
+        1,
+        Harness::Echo,
+        Boot::HangsBeforeInstanceStart,
+    );
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    assert_eq!(host.settle(Duration::from_millis(290)).await, ["claim turn-1"]);
+    assert_eq!(
+        host.settle(Duration::from_millis(20)).await,
+        [format!(
+            "failed {}: box box-session-1 did not reach InstanceStart within 0.3 s of booting; send the turn again. Console: ",
+            TurnFailureReason::BoxBootFailed
+        )]
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_boot_that_runs_out_its_budget_fails_box_boot_failed_and_returns_the_tap() {
     let mut host = host("budget-boot", 1, Harness::Echo, Boot::Hangs);
     host.turn("turn-1", "session-1", "one", Vec::new());
@@ -3828,7 +4075,7 @@ async fn a_boot_that_runs_out_its_budget_fails_box_boot_failed_and_returns_the_t
     assert_eq!(
         host.settle(Duration::from_millis(3)).await,
         [format!(
-            "failed {}: box box-session-1 did not say GuestHello within 0 s of booting; send the turn again. Console: [ boot console ]",
+            "failed {}: box box-session-1 sent InstanceStart 0.0 s into its boot and its guest ran 0.3 s without saying GuestHello; send the turn again. Console: [ boot console ]",
             TurnFailureReason::BoxBootFailed
         )]
     );
@@ -3890,7 +4137,7 @@ async fn a_line_after_the_error_result_keeps_the_turn_failed() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_plan_refusal_reports_its_reset_only_on_a_channel_that_supports_it() {
+async fn a_plan_refusal_reports_its_reset_on_the_channel_the_supervisor_offers_and_not_below_48() {
     let claude = include_str!("../../../tumpel-guest/src/usage/fixtures/claude-plan-refused.jsonl");
     let codex = include_str!("../../../tumpel-guest/src/usage/fixtures/codex-plan-refused.jsonl");
     let claude_reset = Some("2026-12-06T23:58:20+00:00");
@@ -3899,8 +4146,8 @@ async fn a_plan_refusal_reports_its_reset_only_on_a_channel_that_supports_it() {
     let codex_detail = "You’ve hit your usage limit";
     for (name, version, protocol, lines, end_reason, guest_reset, detail, reason, channel_reset) in [
         (
-            "claude-48",
-            48,
+            "claude-newest",
+            tumpel_channel::CHANNEL_VERSION,
             GuestHarnessProtocol::ClaudeStreamJson,
             claude,
             "Completed",
@@ -3921,8 +4168,8 @@ async fn a_plan_refusal_reports_its_reset_only_on_a_channel_that_supports_it() {
             None,
         ),
         (
-            "codex-48",
-            48,
+            "codex-newest",
+            tumpel_channel::CHANNEL_VERSION,
             GuestHarnessProtocol::CodexExecJson,
             codex,
             "HarnessExited",
@@ -5044,6 +5291,7 @@ fn host_in_slice(name: &str, boot: Boot, slice: &Path) -> Host {
         free_disk: Arc::new(Mutex::new(Ok(1 << 30))),
         ext4: Arc::default(),
         upper_gate: Arc::default(),
+        line_gate: Arc::new(tokio::sync::Semaphore::new(0)),
         sizes: Arc::default(),
     };
     start_host(
@@ -5252,7 +5500,7 @@ async fn a_layered_restore_that_stops_extracting_fails_box_boot_failed_one_boot_
     assert_eq!(
         host.settle(Duration::from_millis(3)).await,
         [format!(
-            "failed {}: box box-session-1 did not say GuestHello within 0 s after it extracted 2037760 of 3151360 bytes of its restore archive (3 entries); send the turn again. Console: [ boot console ]",
+            "failed {}: box box-session-1 sent InstanceStart 0.0 s into its boot and its guest ran 0.8 s without saying GuestHello, after it extracted 2037760 of 3151360 bytes of its restore archive (3 entries); send the turn again. Console: [ boot console ]",
             TurnFailureReason::BoxBootFailed
         )]
     );
@@ -5282,7 +5530,7 @@ async fn a_record_received_before_the_deadline_moves_it_when_both_are_ready_at_o
     assert_eq!(
         host.settle(Duration::from_millis(2)).await,
         [format!(
-            "failed {}: box box-session-1 did not say GuestHello within 0 s after it extracted 1013760 of 3151360 bytes of its restore archive (3 entries); send the turn again. Console: [ boot console ]",
+            "failed {}: box box-session-1 sent InstanceStart 0.0 s into its boot and its guest ran 0.6 s without saying GuestHello, after it extracted 1013760 of 3151360 bytes of its restore archive (3 entries); send the turn again. Console: [ boot console ]",
             TurnFailureReason::BoxBootFailed
         )]
     );

@@ -16,20 +16,20 @@ use tokio::task::{AbortHandle, JoinHandle};
 use tokio::time::{timeout, timeout_at, Instant};
 use tracing::Instrument;
 use tumpel_api::types::{
-    BoxBudgets, BoxRetention, ChannelBoxGone, ChannelBoxGoneType, ChannelBoxTeardownFailed,
+    BoxBudgets, BoxRetention, ChannelBoxGone, ChannelBoxGoneType, ChannelBoxHold, ChannelBoxTeardownFailed,
     ChannelBoxTeardownFailedType, ChannelBoxTeardownFailureReason, ChannelChunkPlacement, ChannelDispatchGrant,
     ChannelHostMessage, ChannelPack, ChannelPersonaFileDownload, ChannelRestoreChunks, ChannelRestoreChunksType,
     ChannelRestoreDownloads, ChannelSnapshotChunkCheck, ChannelSnapshotChunkCheckType, ChannelSnapshotDone,
     ChannelSnapshotDoneType, ChannelSnapshotDownload, ChannelSnapshotFailed, ChannelSnapshotFailedType,
     ChannelSnapshotFailureReason, ChannelSnapshotIndexAsk, ChannelSnapshotIndexAskType, ChannelSnapshotPackUploads,
     ChannelSnapshotPacks, ChannelSnapshotPacksType, ChannelSnapshotRequest, ChannelSnapshotUploadsRenew,
-    ChannelSnapshotUploadsRenewType, ChannelTurnClaim, ChannelTurnClaimType, ChannelTurnComplete,
+    ChannelSnapshotUploadsRenewType, ChannelToolDownload, ChannelTurnClaim, ChannelTurnClaimType, ChannelTurnComplete,
     ChannelTurnCompleteType, ChannelTurnCompleteWarning, ChannelTurnFailed, ChannelTurnFailedType,
     ChannelTurnImageFetching, ChannelTurnImageFetchingType, ChannelTurnLines, ChannelTurnLinesType,
     ChannelTurnRepositoryCloneFailed, ChannelTurnRepositoryCloneFailedType, ChannelTurnRepositoryReady,
     ChannelTurnRepositoryReadyType, CredentialText, DisplayName, EmailAddress, EntityId, GuestHarnessProtocol,
-    GuestHello, GuestInput, GuestMessage, GuestPersonaFile, GuestProtocol, GuestTurnCancel, GuestTurnCancelType,
-    GuestTurnLine, GuestTurnStart, GuestTurnStartPrebuildCommitSha, GuestTurnStartType, ModelName, Prompt,
+    GuestHello, GuestInput, GuestMessage, GuestProtocol, GuestTurnCancel, GuestTurnCancelType, GuestTurnLine,
+    GuestTurnStart, GuestTurnStartPrebuildCommitSha, GuestTurnStartType, ModelName, Prompt,
     RepositoryCloneFailureCause, RepositoryUrl, Sequence, Sha256Digest, SupervisorHandover, SupervisorHandoverBox,
     SupervisorHandoverBoxState, SupervisorHandoverCommand, SupervisorHandoverDiscard, SupervisorHandoverDiscardKind,
     SupervisorHandoverMachine, SupervisorHandoverSnapshot, SupervisorHandoverSnapshotKind, SupervisorHandoverTeardown,
@@ -45,6 +45,7 @@ use crate::firecracker::BOX_SLICE;
 use crate::harness_result::{error_result, exit_result, turn_end};
 use crate::images;
 use crate::layers::LayerCache;
+use crate::persona_files::Attachments;
 use crate::pool::{mib, restore_charge_mib, Charge, Disk, Held, PoolExhausted, Size, Tally, Tap, TapPool};
 use crate::pressure::{Health, Reading, CALM, HOLD};
 use crate::snapshot::{
@@ -166,6 +167,7 @@ pub trait Machine: Send + 'static {
     fn drive(&self) -> PathBuf;
     fn stop(self) -> impl Future<Output = Stopped> + Send;
     fn console_tail(&self) -> String;
+    fn instance_started(&self) -> Option<Instant>;
     fn clear_console(&mut self);
     fn restore_records(&self) -> watch::Receiver<Vec<RestoreRecord>>;
     fn hand_over(self, guest: Self::Guest) -> Result<SupervisorHandoverMachine, String>;
@@ -258,6 +260,7 @@ pub struct BoxTurn {
     pub last_line_seq: Sequence,
     pub snapshots: Vec<ChannelSnapshotDownload>,
     pub persona_files: Vec<ChannelPersonaFileDownload>,
+    pub tools: Vec<ChannelToolDownload>,
     pub repository: RepositoryUrl,
     pub git_author_name: DisplayName,
     pub git_author_email: EmailAddress,
@@ -446,20 +449,38 @@ fn boot_deadline<M: Machine>(
     }
 }
 
-fn stalled(box_id: &EntityId, budget: Duration, image: &Boot, record: u64, sizes: Option<(u64, u64)>) -> String {
-    let seconds = budget.as_secs();
-    match (image, sizes) {
-        (_, None) => format!("box {} did not say GuestHello within {seconds} s of booting; send the turn again", **box_id),
-        (Boot::Full(_), Some((archived, entries))) => format!(
-            "box {} did not say GuestHello within {seconds} s of booting with a restore archive of {archived} bytes in {entries} entries; send the turn again",
+fn stalled(
+    box_id: &EntityId,
+    budget: Duration,
+    split: Option<(Duration, Duration)>,
+    image: &Boot,
+    record: u64,
+    sizes: Option<(u64, u64)>,
+) -> String {
+    let seconds = budget.as_secs_f64();
+    let late = match split {
+        Some((launch, guest)) => format!(
+            "box {} sent InstanceStart {:.1} s into its boot and its guest ran {:.1} s without saying GuestHello",
+            **box_id,
+            launch.as_secs_f64(),
+            guest.as_secs_f64()
+        ),
+        None => format!(
+            "box {} did not reach InstanceStart within {seconds:.1} s of booting",
             **box_id
         ),
+    };
+    let restore = match (image, sizes) {
+        (_, None) => String::new(),
+        (Boot::Full(_), Some((archived, entries))) => {
+            format!(" with a restore archive of {archived} bytes in {entries} entries")
+        }
         (Boot::Layered(_), Some((archived, entries))) => format!(
-            "box {} did not say GuestHello within {seconds} s after it extracted {} of {archived} bytes of its restore archive ({entries} entries); send the turn again",
-            **box_id,
+            ", after it extracted {} of {archived} bytes of its restore archive ({entries} entries)",
             record.saturating_sub(1).saturating_mul(RESTORE_RECORD_BYTES)
         ),
-    }
+    };
+    format!("{late}{restore}; send the turn again")
 }
 
 async fn booted_or_stalled<G>(
@@ -1361,8 +1382,14 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         })
     }
 
-    async fn files(&self, turn: &BoxTurn) -> Option<Vec<GuestPersonaFile>> {
-        match crate::persona_files::fetch(&*self.store, &turn.files_dir.join(&*turn.turn_id), &turn.persona_files).await
+    async fn attachments(&self, turn: &BoxTurn) -> Option<Attachments> {
+        match crate::persona_files::fetch(
+            &*self.store,
+            &turn.files_dir.join(&*turn.turn_id),
+            &turn.persona_files,
+            &turn.tools,
+        )
+        .await
         {
             Ok(files) => Some(files),
             Err(detail) => {
@@ -1419,7 +1446,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         live.box_retention = turn.box_retention.clone();
         live.idle = Duration::from_secs(u64::from(turn.idle_seconds.get()));
         let mut claiming = self.claim(turn);
-        let files = match claiming.during(self.files(turn)).await {
+        let files = match claiming.during(self.attachments(turn)).await {
             Ok(Some(files)) => files,
             Ok(None) => return Outcome::Kept(live),
             Err(()) => {
@@ -1494,7 +1521,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
 
     async fn cold_turn(&self, tap: Tap, turn: &BoxTurn) -> Outcome<V::Machine> {
         let mut claiming = self.claim(turn);
-        let files = match claiming.during(self.files(turn)).await {
+        let files = match claiming.during(self.attachments(turn)).await {
             Ok(Some(files)) => files,
             Ok(None) => return Outcome::Gone(tap, Ok(())),
             Err(()) => {
@@ -1550,8 +1577,10 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         let sizes = restore.as_ref().map(|_| (archived, entries));
         let (budget, records) = boot_deadline(self.settings.budgets.boot, &image, &machine, sizes);
         let oom_kills = self.oom_baseline();
+        let began = Instant::now();
         let booting = boot_or_exit(&mut machine, &image, restore.as_deref());
         let started = claiming.during(booted_or_stalled(booting, records, budget)).await;
+        let split = machine.instance_started().map(|at| (at - began, Instant::now() - at));
         let counted = match &started {
             Ok(Ok(Booted::Exited)) => self.oom_counted(oom_kills),
             _ => None,
@@ -1584,7 +1613,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
                 "the Firecracker process of box {} ended while it booted; send the turn again",
                 *turn.box_id
             ),
-            (Err(record), _) => stalled(&turn.box_id, budget, &image, record, sizes),
+            (Err(record), _) => stalled(&turn.box_id, budget, split, &image, record, sizes),
         };
         self.boot_failed(machine, tap, turn, failed, counted).await
     }
@@ -1612,11 +1641,11 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         &self,
         live: LiveBox<V::Machine>,
         turn: &BoxTurn,
-        files: Vec<GuestPersonaFile>,
+        attachments: Attachments,
         claiming: Claiming,
     ) -> Outcome<V::Machine> {
         let Err(error) = self.standing.put(&live, Some(&turn.turn_id)) else {
-            return self.run_turn(live, turn, files, claiming).await;
+            return self.run_turn(live, turn, attachments, claiming).await;
         };
         let (tap, tail, stopped) = stop_box(&self.standing, live, BoxEnd::NotRecorded).await;
         turn_failed(
@@ -2139,7 +2168,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         &self,
         mut live: LiveBox<V::Machine>,
         turn: &BoxTurn,
-        files: Vec<GuestPersonaFile>,
+        attachments: Attachments,
         mut claiming: Claiming,
     ) -> Outcome<V::Machine> {
         let start = turn
@@ -2149,7 +2178,8 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             .transpose()
             .map(|prebuild_commit_sha| GuestTurnStart {
                 credential: turn.credential.clone(),
-                files,
+                files: attachments.files,
+                tools: attachments.tools,
                 git_author_email: turn.git_author_email.clone(),
                 git_author_name: turn.git_author_name.clone(),
                 last_line_seq: turn.last_line_seq.clone(),
@@ -2957,7 +2987,7 @@ pub enum Input {
     SnapshotFailed(EntityId),
     SnapshotNotStored(EntityId),
     AnswersLost,
-    Welcomed(u16),
+    Welcomed(u16, Option<Vec<ChannelBoxHold>>),
     Reading(Reading),
 }
 
@@ -3237,7 +3267,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                     Some(Input::SnapshotFailed(snapshot_id)) => self.snapshot_failed(&snapshot_id)?,
                     Some(Input::SnapshotNotStored(snapshot_id)) => self.snapshot_not_stored(&snapshot_id)?,
                     Some(Input::AnswersLost) => self.answers_lost()?,
-                    Some(Input::Welcomed(protocol)) => self.welcomed(protocol).await?,
+                    Some(Input::Welcomed(protocol, holds)) => self.welcomed(protocol, holds).await?,
                     Some(Input::Reading(reading)) => self.observe(&reading),
                     None => break,
                 },
@@ -4012,10 +4042,60 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         Ok(())
     }
 
-    async fn welcomed(&mut self, protocol: u16) -> Result<(), String> {
+    async fn welcomed(&mut self, protocol: u16, holds: Option<Vec<ChannelBoxHold>>) -> Result<(), String> {
         self.session_protocol.send_replace(Some(protocol));
+        if let Some(holds) = holds {
+            self.answer_holds(holds)?;
+        }
         for session in std::mem::take(&mut self.adopted) {
             self.drain(session).await?;
+        }
+        Ok(())
+    }
+
+    fn answer_holds(&mut self, holds: Vec<ChannelBoxHold>) -> Result<(), String> {
+        let mut running: Vec<(String, EntityId)> = self
+            .runner
+            .standing
+            .boxes
+            .lock()
+            .map_err(|_| "the record of running boxes was poisoned by a panic".to_string())?
+            .values()
+            .map(|record| (record.session_id.to_string(), record.box_id.clone()))
+            .collect();
+        running.extend(
+            self.slots
+                .iter()
+                .filter_map(|(session, slot)| slot.box_id().map(|box_id| (session.clone(), box_id.clone()))),
+        );
+        for hold in holds {
+            if matches!(hold.box_retention, BoxRetention::Unrecognised(_)) {
+                tumpel_channel::update_required();
+                continue;
+            }
+            if !running
+                .iter()
+                .any(|(session, box_id)| session == hold.session_id.as_str() && *box_id == hold.box_id)
+            {
+                self.box_gone(TeardownOrder {
+                    session_id: hold.session_id,
+                    box_id: hold.box_id,
+                });
+                continue;
+            }
+            let warm = self
+                .slots
+                .get_mut(hold.session_id.as_str())
+                .filter(|slot| slot.paused)
+                .and_then(|slot| slot.live.as_mut())
+                .filter(|live| live.box_id == hold.box_id);
+            if let (None, Some(live)) = (hold.turn, warm) {
+                let dirty = !hold.snapshot_current;
+                if live.dirty != dirty {
+                    live.dirty = dirty;
+                    self.runner.standing.put(live, None)?;
+                }
+            }
         }
         Ok(())
     }

@@ -105,7 +105,7 @@ pub fn error_result(protocol: &GuestHarnessProtocol, line: &str) -> Option<(Turn
         GuestHarnessProtocol::PromptOnStdin => opencode_error(&value),
         GuestHarnessProtocol::CodexExecJson => codex_error(&value),
         GuestHarnessProtocol::GeminiStreamJson => gemini_error(&value),
-        GuestHarnessProtocol::ShellLines => None,
+        GuestHarnessProtocol::VibeStreaming | GuestHarnessProtocol::ShellLines => None,
         GuestHarnessProtocol::Unrecognised(_) => {
             tumpel_channel::update_required();
             None

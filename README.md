@@ -52,13 +52,13 @@ A failed run is rerun as it is and releases the same version. A rerun reuses the
 ## Development
 
 ```sh
-npm install
-npm run check
-npm test
-npm run supervisor:build
+just install
+just check
+just test
+just supervisor-build
 ```
 
-`npm run supervisor:build` needs `mksquashfs` (squashfs-tools). The tests behind the `host-tests` feature need KVM and run by hand.
+`just supervisor-build` needs `mksquashfs` (squashfs-tools). The tests behind the `host-tests` feature need KVM and run by hand with `just host-test`.
 
 ## Licence
 

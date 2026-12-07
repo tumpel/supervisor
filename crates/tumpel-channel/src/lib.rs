@@ -8,11 +8,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tumpel_api::frozen::v43;
 use tumpel_api::types::{
-    ChannelControlEnvelope, ChannelControlFrame, ChannelControlMessage, ChannelFrameRateLimited, ChannelFrameRefused,
-    ChannelHello, ChannelHelloType, ChannelHostHeartbeat, ChannelHostHeartbeatType, ChannelHostMessage,
-    ChannelProtocol, ChannelSnapshotDone, ChannelSnapshotFailed, ChannelStoredHostFrame, ChannelStoredHostFrameType,
-    ChannelTurnFailed, ChannelTurnFailedType, ChannelTurnLines, ChannelWelcome, EntityId, HostDiskRoom,
-    HostReportedHealth, HostUsage, MetricBatch, Sequence, SupervisorChannelState, TurnFailureReason,
+    ChannelBoxHold, ChannelControlEnvelope, ChannelControlFrame, ChannelControlMessage, ChannelFrameRateLimited,
+    ChannelFrameRefused, ChannelHello, ChannelHelloType, ChannelHostHeartbeat, ChannelHostHeartbeatType,
+    ChannelHostMessage, ChannelProtocol, ChannelSnapshotDone, ChannelSnapshotFailed, ChannelStoredHostFrame,
+    ChannelStoredHostFrameType, ChannelTurnFailed, ChannelTurnFailedType, ChannelTurnLines, ChannelWelcome, EntityId,
+    GuestProtocol, GuestProtocolRange, HostDiskRoom, HostReportedHealth, HostUsage, MetricBatch, Sequence,
+    SupervisorChannelState, TurnFailureReason,
 };
 
 pub const HEARTBEAT_DEADLINE: Duration = Duration::from_secs(30);
@@ -286,7 +287,8 @@ impl RateLimit {
     }
 }
 
-pub const CHANNEL_VERSION: u16 = 45;
+pub const CHANNEL_VERSION: u16 = 49;
+const TOOL_OFFER_PROTOCOL: u16 = 49;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SnapshotAnswer {
@@ -372,7 +374,7 @@ impl fmt::Display for Key {
 pub enum Event {
     None,
     Challenged(String),
-    Welcomed,
+    Welcomed(Option<Vec<ChannelBoxHold>>),
     Heartbeat,
     ReleasePublished,
     FrameRefused {
@@ -729,7 +731,12 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
             channel_protocol_oldest: NonZeroU32::new(u32::from(ChannelProtocol::OLDEST)),
             disk_available_mib: usage.disk.disk_available_mib,
             disk_floor_mib: usage.disk.disk_floor_mib,
-            guest_protocol: None,
+            guest_protocol: Some(GuestProtocolRange {
+                guest_protocol_oldest: NonZeroU32::new(u32::from(GuestProtocol::OLDEST))
+                    .ok_or_else(|| protocol("oldest guest protocol is 0"))?,
+                guest_protocol_version: NonZeroU32::new(u32::from(GuestProtocol::VERSION))
+                    .ok_or_else(|| protocol("newest guest protocol is 0"))?,
+            }),
             held_turn_ids: self.held_turns(held_turn_ids),
             host_id: self.host_id.clone(),
             protocol_version: NonZeroU32::new(u32::from(self.offering))
@@ -765,8 +772,7 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
         if self.phase == Phase::Closed {
             return Ok(Event::None);
         }
-        let envelope: ChannelControlEnvelope = serde_json::from_str(text)
-            .map_err(|error| protocol(format!("the message matches no channel envelope: {error}")))?;
+        let envelope = decode_envelope(text, self.phase == Phase::Open && self.version < TOOL_OFFER_PROTOCOL)?;
         let outcome = self.handle(envelope);
         if outcome.is_err() {
             self.phase = Phase::Closed;
@@ -787,7 +793,7 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
             (Phase::AwaitingChallenge, other) => {
                 Err(protocol(format!("expected Challenge first, got {}", kind(&other))))
             }
-            (Phase::AwaitingWelcome, ChannelControlEnvelope::Welcome(welcome)) => self.welcomed(&welcome),
+            (Phase::AwaitingWelcome, ChannelControlEnvelope::Welcome(welcome)) => self.welcomed(welcome),
             (Phase::Open, ChannelControlEnvelope::ControlFrame(frame)) => self.accept(frame),
             (Phase::AwaitingWelcome | Phase::Open, ChannelControlEnvelope::Heartbeat(_)) => Ok(Event::Heartbeat),
             (Phase::Open, ChannelControlEnvelope::ReleasePublished(_)) => Ok(Event::ReleasePublished),
@@ -802,7 +808,7 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
         }
     }
 
-    fn welcomed(&mut self, welcome: &ChannelWelcome) -> Result<Event, ChannelError> {
+    fn welcomed(&mut self, welcome: ChannelWelcome) -> Result<Event, ChannelError> {
         let named = welcome.protocol_version.get();
         self.version = u16::try_from(named)
             .ok()
@@ -817,7 +823,7 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
         self.store.save(&self.state)?;
         self.withheld = self.state.unacked.first().map(|first| first.seq.0);
         self.phase = Phase::Open;
-        Ok(Event::Welcomed)
+        Ok(Event::Welcomed(welcome.holds))
     }
 
     fn drop_acked(&mut self, ack: i64) -> Result<(), ChannelError> {
@@ -934,6 +940,27 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
         }
         Ok(Event::Message(Box::new(frame.message)))
     }
+}
+
+fn decode_envelope(text: &str, before_tools: bool) -> Result<ChannelControlEnvelope, ChannelError> {
+    let bad = |error| protocol(format!("the message matches no channel envelope: {error}"));
+    if !before_tools {
+        return serde_json::from_str(text).map_err(bad);
+    }
+    let mut envelope: Value = serde_json::from_str(text).map_err(bad)?;
+    if let Some(offer) = envelope
+        .as_object_mut()
+        .filter(|frame| frame.get("type").is_some_and(|kind| kind == "Frame"))
+        .and_then(|frame| frame.get_mut("message"))
+        .and_then(Value::as_object_mut)
+        .filter(|message| message.get("type").is_some_and(|kind| kind == "TurnOffer"))
+    {
+        if offer.contains_key("tools") {
+            return Err(protocol("a TurnOffer before channel 49 carried a tools field"));
+        }
+        offer.insert("tools".to_string(), Value::Array(Vec::new()));
+    }
+    serde_json::from_value(envelope).map_err(bad)
 }
 
 fn kind(envelope: &ChannelControlEnvelope) -> &'static str {

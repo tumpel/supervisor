@@ -148,7 +148,7 @@ fn offer(seq: i64, credential: &str) -> String {
             },
             "lastLineSeq": 0,
             "snapshots": [],
-            "personaFiles": [],
+            "personaFiles": [], "tools": [],
             "image": {
                 "kind": "Full",
                 "imageDigest": "b".repeat(64),
@@ -189,7 +189,7 @@ fn open(channel: &mut HostChannel<Disk, Recorder>, wire: &mut Wire) {
 
 fn open_at(channel: &mut HostChannel<Disk, Recorder>, wire: &mut Wire, version: u16) {
     let quiet = json!({"type": "Welcome", "hostId": "host-1", "protocolVersion": version});
-    let Ok(Event::Welcomed) = welcome(channel, wire, &quiet) else {
+    let Ok(Event::Welcomed(_)) = welcome(channel, wire, &quiet) else {
         panic!("the welcome opens the channel");
     };
     channel.release(usize::MAX, wire).expect("release");
@@ -280,7 +280,7 @@ fn hello_signs_the_documented_bytes() {
     assert_eq!(
         wire.sent(),
         [
-            json!({"type": "Hello", "hostId": "host-1", "protocolVersion": crate::CHANNEL_VERSION, "channelProtocolOldest": ChannelProtocol::OLDEST, "supervisorVersion": "0.1.0", "signature": "c2lnbmF0dXJl", "boxCapacity": 8, "diskAvailableMib": 52_000, "diskFloorMib": 16_384, "usage": {"loadAverage": 0.5, "memoryAvailableMib": 4096, "diskBudgetMib": 70_000, "diskHeldMib": 2000, "memoryBudgetMib": 30_000, "memoryHeldMib": 6144}, "heldTurnIds": [], "received": 0, "resendFrom": 1})
+            json!({"type": "Hello", "hostId": "host-1", "protocolVersion": crate::CHANNEL_VERSION, "channelProtocolOldest": ChannelProtocol::OLDEST, "supervisorVersion": "0.1.0", "signature": "c2lnbmF0dXJl", "boxCapacity": 8, "diskAvailableMib": 52_000, "diskFloorMib": 16_384, "usage": {"loadAverage": 0.5, "memoryAvailableMib": 4096, "diskBudgetMib": 70_000, "diskHeldMib": 2000, "memoryBudgetMib": 30_000, "memoryHeldMib": 6144}, "heldTurnIds": [], "received": 0, "resendFrom": 1, "guestProtocol": {"guestProtocolOldest": tumpel_api::types::GuestProtocol::OLDEST, "guestProtocolVersion": 16}})
         ]
     );
     assert_eq!(channel.phase(), Phase::AwaitingWelcome);
@@ -775,17 +775,19 @@ fn a_channel_that_negotiates_down_to_43_sends_its_hello_and_heartbeat_without_th
         ]
     );
 
-    channel.disconnect();
-    assert_eq!(channel.step_down(), Some(44));
-    channel.connect();
     let challenge = json!({"type": "Challenge", "nonce": NONCE}).to_string();
-    let Ok(Event::Challenged(nonce)) = channel.receive(&challenge) else {
-        panic!("the challenge asks for a Hello");
-    };
-    channel
-        .hello(&nonce, capacity(), usage(), Vec::new(), &mut wire)
-        .expect("hello");
-    assert_eq!(wire.sent()[0]["protocolVersion"], json!(44));
+    for version in (44..crate::CHANNEL_VERSION).rev() {
+        channel.disconnect();
+        assert_eq!(channel.step_down(), Some(version));
+        channel.connect();
+        let Ok(Event::Challenged(nonce)) = channel.receive(&challenge) else {
+            panic!("the challenge asks for a Hello");
+        };
+        channel
+            .hello(&nonce, capacity(), usage(), Vec::new(), &mut wire)
+            .expect("hello");
+        assert_eq!(wire.sent()[0]["protocolVersion"], json!(version));
+    }
 
     channel.disconnect();
     assert_eq!(channel.step_down(), Some(43));
@@ -799,7 +801,7 @@ fn a_channel_that_negotiates_down_to_43_sends_its_hello_and_heartbeat_without_th
     assert_eq!(
         wire.sent(),
         [
-            json!({"type": "Hello", "hostId": "host-1", "protocolVersion": 43, "channelProtocolOldest": ChannelProtocol::OLDEST, "supervisorVersion": "0.1.0", "signature": "c2lnbmF0dXJl", "boxCapacity": 8, "usage": usage_json, "heldTurnIds": [], "resendFrom": 1})
+            json!({"type": "Hello", "hostId": "host-1", "protocolVersion": 43, "channelProtocolOldest": ChannelProtocol::OLDEST, "supervisorVersion": "0.1.0", "signature": "c2lnbmF0dXJl", "boxCapacity": 8, "usage": usage_json, "heldTurnIds": [], "resendFrom": 1, "guestProtocol": {"guestProtocolOldest": tumpel_api::types::GuestProtocol::OLDEST, "guestProtocolVersion": 16}})
         ]
     );
 }
@@ -851,7 +853,7 @@ fn a_control_plane_that_takes_every_frame_but_sends_nothing_fails_none_over_twel
         control.read(&mut wire);
         assert!(matches!(
             control.reconnect(&mut channel, &mut wire),
-            Ok(Event::Welcomed)
+            Ok(Event::Welcomed(_))
         ));
         assert_eq!(
             wire.sent(),
@@ -879,7 +881,7 @@ fn a_control_plane_that_closes_after_every_welcome_is_reconnected_with_growing_g
         gaps.push(wait.as_secs());
         assert!(matches!(
             control.reconnect(&mut channel, &mut wire),
-            Ok(Event::Welcomed)
+            Ok(Event::Welcomed(_))
         ));
         control.read(&mut wire);
     }
@@ -900,7 +902,7 @@ fn a_frame_the_control_plane_never_acks_is_resent_unchanged_after_every_welcome_
     for _ in 0..15 {
         assert!(matches!(
             control.reconnect(&mut channel, &mut wire),
-            Ok(Event::Welcomed)
+            Ok(Event::Welcomed(_))
         ));
         let frame = first_unacked(&mut wire);
         resent.push((frame["seq"].clone(), frame["message"]["type"].clone()));
@@ -917,7 +919,7 @@ fn a_frame_the_control_plane_never_acks_is_resent_unchanged_after_every_welcome_
     for _ in 0..15 {
         assert!(matches!(
             control.reconnect(&mut channel, &mut wire),
-            Ok(Event::Welcomed)
+            Ok(Event::Welcomed(_))
         ));
         let frame = first_unacked(&mut wire);
         resent.push((frame["seq"].clone(), frame["message"]["type"].clone()));
@@ -928,12 +930,12 @@ fn a_frame_the_control_plane_never_acks_is_resent_unchanged_after_every_welcome_
     control.taking = true;
     assert!(matches!(
         control.reconnect(&mut channel, &mut wire),
-        Ok(Event::Welcomed)
+        Ok(Event::Welcomed(_))
     ));
     control.read(&mut wire);
     assert!(matches!(
         control.reconnect(&mut channel, &mut wire),
-        Ok(Event::Welcomed)
+        Ok(Event::Welcomed(_))
     ));
     assert_eq!(control.taken, [(1, "SnapshotDone".to_string())]);
     let saved = disk.0.borrow().clone().expect("saved state");
@@ -1091,7 +1093,7 @@ fn a_backlog_saved_before_a_restart_is_held_at_the_welcome_and_goes_out_paced() 
     );
     let mut wire = Wire::default();
     let quiet = json!({"type": "Welcome", "hostId": "host-1", "protocolVersion": crate::CHANNEL_VERSION});
-    let Ok(Event::Welcomed) = welcome(&mut channel, &mut wire, &quiet) else {
+    let Ok(Event::Welcomed(_)) = welcome(&mut channel, &mut wire, &quiet) else {
         panic!("the welcome opens the channel");
     };
     assert!(
@@ -1188,7 +1190,7 @@ fn a_socket_closed_mid_turn_keeps_the_turn_held_and_resends_its_unacked_output_a
     let [hello] = wire.sent().try_into().expect("one hello");
     assert_eq!(hello["heldTurnIds"], json!(["turn-1"]));
     let welcome_43 = json!({"type": "Welcome", "hostId": "host-1", "protocolVersion": 43});
-    let Ok(Event::Welcomed) = channel.receive(&welcome_43.to_string()) else {
+    let Ok(Event::Welcomed(_)) = channel.receive(&welcome_43.to_string()) else {
         panic!("the welcome opens the channel");
     };
     assert_eq!(wire.sent(), Vec::<Value>::new(), "the welcome sends nothing by itself");
@@ -1229,7 +1231,7 @@ fn twenty_failed_reconnects_wait_thirty_seconds_apart_and_keep_every_unacked_fra
     assert_eq!(wire.sent(), Vec::<Value>::new());
     assert_eq!(unacked_seqs(&disk), [1, 2]);
 
-    let Ok(Event::Welcomed) = control.reconnect(&mut channel, &mut wire) else {
+    let Ok(Event::Welcomed(_)) = control.reconnect(&mut channel, &mut wire) else {
         panic!("the twenty-first reconnect is welcomed");
     };
     let resent: Vec<Value> = sent_frames(&mut wire)
@@ -1460,7 +1462,7 @@ fn a_cumulative_ack_drops_every_frame_up_to_its_seq_and_a_welcome_on_the_oldest_
     assert_eq!(say_hello(&mut channel, &mut wire)["resendFrom"], json!(3));
     let acked = json!({"type": "Welcome", "hostId": "host-1", "protocolVersion": ChannelProtocol::OLDEST, "ack": 3})
         .to_string();
-    let Ok(Event::Welcomed) = channel.receive(&acked) else {
+    let Ok(Event::Welcomed(_)) = channel.receive(&acked) else {
         panic!("the welcome opens the channel");
     };
     channel.release(usize::MAX, &mut wire).expect("release");
@@ -1747,7 +1749,7 @@ async fn unfamiliar_envelopes_leave_the_handshake_and_known_notifications_workin
             &json!({"type":"Welcome","hostId":"host-1","protocolVersion":crate::CHANNEL_VERSION,"extra":true})
                 .to_string()
         ),
-        Ok(Event::Welcomed)
+        Ok(Event::Welcomed(_))
     ));
     for known in [
         json!({"type":"Heartbeat","sentAt":"2026-11-23T12:00:00Z","extra":true}),
@@ -1830,7 +1832,7 @@ async fn unfamiliar_turn_values_are_acked_without_starting_them_and_known_offers
         "type":"TurnOffer","turnId":"turn-1","sessionId":"session-1","boxId":"box-1",
         "repository":"https://example.test/repo.git","harness":"ClaudeCode","harnessVersion":"1","model":"model","prompt":"hello",
         "credential":{"credentialHandoverId":"grant-1","expiresAt":"2026-11-23T12:00:00Z","variables":[],"connectors":[]},
-        "lastLineSeq":0,"snapshots":[],"personaFiles":[],
+        "lastLineSeq":0,"snapshots":[],"personaFiles":[],"tools":[],
         "image":{"kind":"Full","imageDigest":"b".repeat(64),"kernelDigest":"c".repeat(64),"manifestDigest":"d".repeat(64),"imageUrl":"https://example.test/image","kernelUrl":"https://example.test/kernel","manifestUrl":"https://example.test/manifest","downloadExpiresAt":"2026-11-23T12:00:00Z","fetchSeconds":60},
         "gitAuthorName":"Agent","gitAuthorEmail":"agent@example.test","boxRetention":"Auto","turnSeconds":60,"idleSeconds":60
     });
@@ -1909,4 +1911,54 @@ async fn unfamiliar_setup_values_leave_known_setup_work_available() {
         assert_eq!(channel.state().received.0, 2);
         assert_eq!(*logs.0.lock().expect("logs"), [super::UPDATE_REQUIRED]);
     }
+}
+
+#[test]
+fn an_offer_after_negotiating_down_to_48_keeps_the_old_wire_and_advances_the_cursor() {
+    let disk = Disk::default();
+    let mut channel = channel(&disk, &Recorder::default());
+    let mut wire = Wire::default();
+    open(&mut channel, &mut wire);
+    channel.disconnect();
+    open_at(&mut channel, &mut wire, 48);
+
+    let mut older: Value = serde_json::from_str(&offer(1, "original")).expect("offer");
+    older["message"]
+        .as_object_mut()
+        .expect("message object")
+        .remove("tools");
+    let frozen: tumpel_api::frozen::v48::types::ChannelControlEnvelope =
+        serde_json::from_value(older.clone()).expect("the version 48 offer");
+    assert_eq!(serde_json::to_value(frozen).expect("old envelope writes"), older);
+    let Ok(Event::Message(message)) = channel.receive(&older.to_string()) else {
+        panic!("the older offer is delivered");
+    };
+    let ChannelControlMessage::TurnOffer(accepted) = *message else {
+        panic!("the delivered message is a turn offer");
+    };
+    assert_eq!(accepted.tools, Vec::<tumpel_api::types::ChannelToolDownload>::new());
+    assert_eq!(disk.0.borrow().as_ref().expect("state").received.0, 1);
+    assert!(matches!(channel.receive(&older.to_string()), Ok(Event::None)));
+    assert!(matches!(channel.receive(&frame(2, 0, "snap-2")), Ok(Event::Message(_))));
+}
+
+#[test]
+fn a_tool_offer_on_49_preserves_the_download_descriptors() {
+    let disk = Disk::default();
+    let mut channel = channel(&disk, &Recorder::default());
+    let mut wire = Wire::default();
+    open_at(&mut channel, &mut wire, 49);
+    let mut offered: Value = serde_json::from_str(&offer(1, "grant")).expect("offer");
+    let tools = json!([{
+        "name":"build", "toolVersion":2, "digest":"e".repeat(64), "sizeBytes":32,
+        "downloadUrl":"https://r2.example.test/tool", "downloadExpiresAt":"2026-11-14T12:00:00+01:00"
+    }]);
+    offered["message"]["tools"] = tools.clone();
+    let Ok(Event::Message(message)) = channel.receive(&offered.to_string()) else {
+        panic!("the tool offer is delivered");
+    };
+    let ChannelControlMessage::TurnOffer(accepted) = *message else {
+        panic!("the delivered message is a turn offer");
+    };
+    assert_eq!(serde_json::to_value(accepted.tools).expect("tools encode"), tools);
 }
