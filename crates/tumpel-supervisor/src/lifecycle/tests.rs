@@ -4013,7 +4013,7 @@ async fn a_boot_that_launches_slowly_then_never_says_hello_names_the_instance_st
     assert_eq!(
         host.settle(Duration::from_millis(3)).await,
         [format!(
-            "failed {}: box box-session-1 sent InstanceStart 0.1 s into its boot and its guest ran 0.2 s without saying GuestHello, within a budget of 0.3 s; send the turn again. Console: [ boot console ]",
+            "failed {}: box box-session-1 sent InstanceStart 0.1 s into its boot and its guest ran 0.2 s without saying GuestHello; send the turn again. Console: [ boot console ]",
             TurnFailureReason::BoxBootFailed
         )]
     );
@@ -4048,7 +4048,7 @@ async fn a_boot_that_runs_out_its_budget_fails_box_boot_failed_and_returns_the_t
     assert_eq!(
         host.settle(Duration::from_millis(3)).await,
         [format!(
-            "failed {}: box box-session-1 sent InstanceStart 0.0 s into its boot and its guest ran 0.3 s without saying GuestHello, within a budget of 0.3 s; send the turn again. Console: [ boot console ]",
+            "failed {}: box box-session-1 sent InstanceStart 0.0 s into its boot and its guest ran 0.3 s without saying GuestHello; send the turn again. Console: [ boot console ]",
             TurnFailureReason::BoxBootFailed
         )]
     );
@@ -5458,7 +5458,7 @@ async fn a_layered_restore_that_stops_extracting_fails_box_boot_failed_one_boot_
     assert_eq!(
         host.settle(Duration::from_millis(3)).await,
         [format!(
-            "failed {}: box box-session-1 sent InstanceStart 0.0 s into its boot and its guest ran 0.8 s without saying GuestHello, within a budget of 0.3 s, after it extracted 2037760 of 3151360 bytes of its restore archive (3 entries); send the turn again. Console: [ boot console ]",
+            "failed {}: box box-session-1 sent InstanceStart 0.0 s into its boot and its guest ran 0.8 s without saying GuestHello, after it extracted 2037760 of 3151360 bytes of its restore archive (3 entries); send the turn again. Console: [ boot console ]",
             TurnFailureReason::BoxBootFailed
         )]
     );
@@ -5488,7 +5488,7 @@ async fn a_record_received_before_the_deadline_moves_it_when_both_are_ready_at_o
     assert_eq!(
         host.settle(Duration::from_millis(2)).await,
         [format!(
-            "failed {}: box box-session-1 sent InstanceStart 0.0 s into its boot and its guest ran 0.6 s without saying GuestHello, within a budget of 0.3 s, after it extracted 1013760 of 3151360 bytes of its restore archive (3 entries); send the turn again. Console: [ boot console ]",
+            "failed {}: box box-session-1 sent InstanceStart 0.0 s into its boot and its guest ran 0.6 s without saying GuestHello, after it extracted 1013760 of 3151360 bytes of its restore archive (3 entries); send the turn again. Console: [ boot console ]",
             TurnFailureReason::BoxBootFailed
         )]
     );

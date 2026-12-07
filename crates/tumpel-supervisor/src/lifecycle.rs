@@ -448,12 +448,15 @@ fn stalled(
     let seconds = budget.as_secs_f64();
     let late = match split {
         Some((launch, guest)) => format!(
-            "box {} sent InstanceStart {:.1} s into its boot and its guest ran {:.1} s without saying GuestHello, within a budget of {seconds:.1} s",
+            "box {} sent InstanceStart {:.1} s into its boot and its guest ran {:.1} s without saying GuestHello",
             **box_id,
             launch.as_secs_f64(),
             guest.as_secs_f64()
         ),
-        None => format!("box {} did not reach InstanceStart within {seconds:.1} s of booting", **box_id),
+        None => format!(
+            "box {} did not reach InstanceStart within {seconds:.1} s of booting",
+            **box_id
+        ),
     };
     let restore = match (image, sizes) {
         (_, None) => String::new(),
