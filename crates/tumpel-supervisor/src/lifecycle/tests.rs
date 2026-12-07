@@ -5586,3 +5586,122 @@ async fn readings_deteriorate_the_host_after_ten_tripped_seconds_and_recover_aft
         .expect("the lifecycle runs");
     assert!(!*host.deteriorated.borrow_and_update());
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_deteriorated_host_refuses_a_queued_a_warm_and_a_cold_turn_and_a_handover_still_refuses_as_updating() {
+    let mut host = host("deteriorated-turns", 2, Harness::StallsAfterFirstLine, Boot::Works);
+    host.turn("turn-1", "session-1", "one\ntwo", Vec::new());
+    assert_eq!(host.settle_until("line 1 one").await, ["claim turn-1", "line 1 one"]);
+    host.turn("turn-2", "session-1", "queued", Vec::new());
+    let start = tokio::time::Instant::now();
+    for second in 0..=10 {
+        host.commands
+            .send(Input::Reading(Reading {
+                at: start + Duration::from_secs(second),
+                memory_available_mib: 5000,
+                memory_total_mib: 10_000,
+                swap_in_pages_per_second: 0,
+                memory_full_avg10: 12.0,
+                disk: Disk {
+                    total_mib: 100_000,
+                    free_mib: 50_000,
+                    written_mib: 0,
+                },
+            }))
+            .expect("the lifecycle reads");
+    }
+    tokio::time::timeout(SETTLE, host.deteriorated.changed())
+        .await
+        .expect("ten tripped seconds deteriorate the host")
+        .expect("the lifecycle runs");
+
+    host.cancel("turn-1");
+    let cancelled = format!(
+        "failed {}: the host cancelled the turn The box's console printed nothing during the turn. with credential file refreshed",
+        TurnFailureReason::Cancelled
+    );
+    let queued = format!(
+        "failed {}: this host is under memory or disk pressure and took no turn turn-2; the control plane offers it again once this host is healthy",
+        TurnFailureReason::HostDegraded
+    );
+    assert_eq!(host.settle_until(&queued).await, [cancelled, queued]);
+
+    host.turn("turn-3", "session-1", "warm", Vec::new());
+    host.turn("turn-4", "session-2", "cold", Vec::new());
+    let warm = format!(
+        "failed {}: this host is under memory or disk pressure and took no turn turn-3; the control plane offers it again once this host is healthy",
+        TurnFailureReason::HostDegraded
+    );
+    let cold = format!(
+        "failed {}: this host is under memory or disk pressure and took no turn turn-4; the control plane offers it again once this host is healthy",
+        TurnFailureReason::HostDegraded
+    );
+    assert_eq!(host.settle_until(&cold).await, [warm, cold]);
+    assert_eq!(
+        host.log(),
+        [
+            "boot session-1 on tumpel0",
+            "cancel turn-1",
+            "reconnect session-1",
+            "pause session-1"
+        ],
+        "no refused turn resumes or boots a box"
+    );
+
+    let _handover = host.ask_handover();
+    host.turn("turn-5", "session-2", "handing", Vec::new());
+    let updating = format!(
+        "failed {}: this host is handing its boxes to a new supervisor binary and took no turn turn-5; the control plane offers it to another host",
+        TurnFailureReason::HostUpdating
+    );
+    assert_eq!(host.settle_until(&updating).await, [updating]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_deteriorated_host_refuses_a_setup_box_and_names_the_pressure() {
+    let mut host = host("deteriorated-setup", 2, Harness::Echo, Boot::Works);
+    let start = tokio::time::Instant::now();
+    for second in 0..=10 {
+        host.commands
+            .send(Input::Reading(Reading {
+                at: start + Duration::from_secs(second),
+                memory_available_mib: 5000,
+                memory_total_mib: 10_000,
+                swap_in_pages_per_second: 0,
+                memory_full_avg10: 12.0,
+                disk: Disk {
+                    total_mib: 100_000,
+                    free_mib: 50_000,
+                    written_mib: 0,
+                },
+            }))
+            .expect("the lifecycle reads");
+    }
+    tokio::time::timeout(SETTLE, host.deteriorated.changed())
+        .await
+        .expect("ten tripped seconds deteriorate the host")
+        .expect("the lifecycle runs");
+
+    host.setup(json!({
+        "type": "ClaudeSetupBoxOffer",
+        "claudeSetupId": "setup-1",
+        "tenantId": "tenant-1",
+        "boxId": "box-setup-1",
+        "harnessVersion": "1",
+        "image": host.setup_image(),
+        "tokenUrl": "https://api.example.test/v1/claude-setups/setup-1/token",
+        "tokenCredential": "t".repeat(43),
+        "expiresAt": in_seconds(900).to_rfc3339(),
+        "urlSeconds": 300,
+        "codeSeconds": 600
+    }));
+
+    assert_eq!(
+        host.settle(SETTLE).await,
+        [format!(
+            "setup failed {}: this host is under memory or disk pressure and took no setup box; start the Claude setup again once the host is back online",
+            tumpel_api::types::ClaudeSetupFailureReason::NoHostOnline
+        )]
+    );
+    assert!(host.log().is_empty(), "a refused setup boots no box");
+}
