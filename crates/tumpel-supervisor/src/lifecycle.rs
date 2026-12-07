@@ -64,7 +64,6 @@ const CHECKS_IN_FLIGHT: usize = 8;
 const CHUNKS: &str = "chunks";
 const HANDOVER_REPORT_ALLOWANCE: Duration = Duration::from_secs(60);
 const CANCEL_END: Duration = Duration::from_secs(10);
-const DISK_CHECK: Duration = Duration::from_secs(1);
 const RESTORE_BYTES_PER_SECOND: u64 = 32 * 1024 * 1024;
 const RESTORE_ENTRIES_PER_SECOND: u64 = 2_000;
 const OVERLAY_BYTES_PER_INODE: u64 = 16 * 1024;
@@ -1052,12 +1051,6 @@ fn remove_file(path: &Path) -> Result<(), String> {
     }
 }
 
-fn disk_checks() -> tokio::time::Interval {
-    let mut checks = tokio::time::interval(DISK_CHECK);
-    checks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    checks
-}
-
 fn cancel_unanswered(turn_id: &EntityId) -> Failure {
     Failure::turn(
         TurnFailureReason::Cancelled,
@@ -1128,16 +1121,6 @@ async fn cancel<M: Machine>(live: &mut LiveBox<M>, turn_id: &EntityId, state: &m
             format!("handing the cancel of turn {} to the guest failed: {error}.", **turn_id),
         )
     })
-}
-
-fn evicted(turn_id: &EntityId, signals: &str) -> Failure {
-    Failure::turn(
-        TurnFailureReason::HostDegraded,
-        format!(
-            "this host deteriorated ({signals}), so it stopped turn {} and its box; the work since the turn started is lost, so send the turn again.",
-            **turn_id
-        ),
-    )
 }
 
 fn gone_order<M: Machine>(live: &LiveBox<M>) -> TeardownOrder {
@@ -1959,14 +1942,6 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         .await
     }
 
-    fn host_disk_full(&self) -> Result<Option<String>, String> {
-        self.vmm.disk(&[]).map(|disk| disk.full()).map_err(|error| {
-            format!(
-                "reading the host's free disk failed: {error}; check the disk under the supervisor's data directory"
-            )
-        })
-    }
-
     async fn restore_root(&self, snapshot: &ChannelSnapshotDownload, file: &Path, named: &str) -> Result<(), String> {
         let expires = snapshot.download_expires_at;
         let download = transfer::<GaveUp, _, _, Unrenewable>(
@@ -2021,21 +1996,6 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         disk.stages(self.reserves.mib(), self.staging.mib(), charge_mib)
             .map_err(|detail| format!("caching and packing the snapshot's {bytes} new bytes: {detail}; the next turn's snapshot tries again"))?;
         Ok(self.staging.charge(charge_mib))
-    }
-
-    fn disk_failure(&self) -> Option<Failure> {
-        match self.host_disk_full() {
-            Ok(full) => full.map(|full| {
-                Failure::turn(
-                    TurnFailureReason::BoxDiskFull,
-                    format!("The turn stopped before the host disk filled under the box: {full}."),
-                )
-            }),
-            Err(error) => Some(Failure::turn(
-                TurnFailureReason::HostDegraded,
-                format!("The turn stopped because {error}."),
-            )),
-        }
     }
 
     async fn restore_snapshot(&self, turn: &BoxTurn, tap: &Tap) -> Result<Option<Restored>, RestoreFailure> {
@@ -2458,7 +2418,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         let clone = Duration::from_secs(u64::from(live.image.harness().clone_seconds.get()));
         let protocol = live.image.harness().protocol.clone();
         let ((mut cloning, mut first_output), mut parking) = (phases, self.parking.clone());
-        let (mut cancelling, mut disk_check) = (false, disk_checks());
+        let mut cancelling = false;
         loop {
             let waiting_for_first = !state.seen_line && state.first_line < state.end;
             let deadline = if waiting_for_first { state.first_line } else { state.end };
@@ -2466,7 +2426,13 @@ impl<V: Vmm, S: Store> Runner<V, S> {
                 biased;
                 stop = self.cancels.cancelled(turn_id), if !cancelling => match stop {
                     Stop::Cancelled => None,
-                    Stop::Evicted(signals) => return Followed::Ended(Err(evicted(turn_id, &signals))),
+                    Stop::Evicted(signals) => return Followed::Ended(Err(Failure::turn(
+                        TurnFailureReason::HostDegraded,
+                        format!(
+                            "this host deteriorated ({signals}), so it stopped turn {} and its box; the work since the turn started is lost, so send the turn again.",
+                            **turn_id
+                        ),
+                    ))),
                 },
                 Ok(_) = parking.wait_for(|parking| *parking), if live.guest.between_frames() => {
                     if live.guest.between_frames() {
@@ -2474,10 +2440,6 @@ impl<V: Vmm, S: Store> Runner<V, S> {
                     }
                     continue;
                 }
-                _ = disk_check.tick() => match self.disk_failure() {
-                    Some(failure) => return Followed::Ended(Err(failure)),
-                    None => continue,
-                },
                 received = timeout_at(deadline, live.guest.receive()) => Some(received),
             };
             let Some(received) = received else {
