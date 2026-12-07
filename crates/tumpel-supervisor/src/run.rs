@@ -4,7 +4,6 @@ use futures_util::future::{Fuse, FusedFuture};
 use futures_util::{FutureExt, SinkExt, StreamExt};
 use ring::signature::Ed25519KeyPair;
 use std::collections::BTreeMap;
-use std::convert::Infallible;
 use std::future::Future;
 use std::num::NonZeroU32;
 use std::os::fd::OwnedFd;
@@ -520,7 +519,7 @@ fn start_boxes(
     Ok((usage, idle, runner, to_lifecycle))
 }
 
-async fn readings(proc_dir: &Path, data_dir: &Path, lifecycle: &UnboundedSender<Input>) -> Result<Infallible, Failure> {
+async fn readings(proc_dir: &Path, data_dir: &Path, lifecycle: &UnboundedSender<Input>) -> Result<(), Failure> {
     let unreadable = |error: anyhow::Error| fail(SupervisorFailure::UsageUnreadable, format!("{error:#}"));
     let mut ticks = tokio::time::interval(SAMPLE);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -529,16 +528,15 @@ async fn readings(proc_dir: &Path, data_dir: &Path, lifecycle: &UnboundedSender<
     loop {
         let at = ticks.tick().await;
         let now = swapped_in_pages(proc_dir).map_err(unreadable)?;
-        let seconds = at.duration_since(last).as_secs().max(1);
-        let reading =
-            Reading::read(proc_dir, data_dir, at, now.saturating_sub(swapped) / seconds).map_err(unreadable)?;
+        let milliseconds = u64::try_from(at.duration_since(last).as_millis())
+            .unwrap_or(u64::MAX)
+            .max(1);
+        let rate = now.saturating_sub(swapped).saturating_mul(1000) / milliseconds;
+        let reading = Reading::read(proc_dir, data_dir, at, rate).map_err(unreadable)?;
         (last, swapped) = (at, now);
-        lifecycle.send(Input::Reading(reading)).map_err(|_| {
-            fail(
-                SupervisorFailure::ChannelStateLost,
-                "the box runner stopped taking host readings; systemd restarts the supervisor, which takes the running boxes over",
-            )
-        })?;
+        if lifecycle.send(Input::Reading(reading)).is_err() {
+            return Ok(());
+        }
     }
 }
 
@@ -1826,12 +1824,15 @@ mod tests {
             std::fs::remove_file(proc_dir.join("pressure/memory")).expect("the pressure file is removed");
         };
 
-        let (Err(failure), ()) = tokio::join!(readings(&proc_dir, &proc_dir, &lifecycle.commands), removed);
+        let (sampled, ()) = tokio::join!(readings(&proc_dir, &proc_dir, &lifecycle.commands), removed);
 
+        let Err(failure) = sampled else {
+            panic!("a missing pressure file ends the readings");
+        };
         assert!(failure.detail.contains("pressure/memory"), "{}", failure.detail);
         let (out, _from_box) = unbounded_channel();
-        let mut serving = Box::pin(async move { Err(failure) }.fuse());
-        let exit = (&mut serving).await;
+        let mut serving = Box::pin(std::future::pending::<Result<Stopped, Failure>>().fuse());
+        let exit = Err(failure);
         assert!(keeps_boxes(&exit));
         let settled = hand_over(&commands, &host.layout, &out, &host.updates, serving.as_mut(), exit).await;
         assert!(matches!(

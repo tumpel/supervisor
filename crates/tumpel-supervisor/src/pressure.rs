@@ -34,11 +34,19 @@ impl Health {
     }
 
     #[must_use]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "task 10 of #177 stops a victim when a stop is due")
+    )]
     pub fn due(self, now: Instant) -> bool {
         matches!(self, Self::Tripped(since) if now.duration_since(since) >= HOLD)
     }
 
     #[must_use]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "task 10 of #177 stops a victim when a stop is due")
+    )]
     pub fn acted(self, now: Instant) -> Self {
         match self {
             Self::Tripped(_) => Self::Tripped(now),
