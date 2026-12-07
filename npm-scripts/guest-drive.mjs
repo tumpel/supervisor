@@ -7,7 +7,11 @@ import { fileURLToPath } from "node:url";
 import { BaseLayout } from "@tumpel/schemas";
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
-const TARGET = process.env.TUMPEL_TARGET ?? "x86_64-unknown-linux-gnu";
+const TARGET = process.env.TUMPEL_TARGET;
+if (!TARGET) {
+  console.error("guest:drive: TUMPEL_TARGET is not set; run this through just guest-drive");
+  process.exit(1);
+}
 const GUEST_BIN = process.env.TUMPEL_GUEST_BIN ?? join(ROOT, "target", TARGET, "release", "tumpel-guest");
 const OUT = join(ROOT, ".tmp", "guest-drive");
 const DRIVE = join(OUT, `${TARGET}.squashfs`);
