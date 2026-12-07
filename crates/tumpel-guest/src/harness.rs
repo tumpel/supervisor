@@ -40,6 +40,7 @@ const CODEX_THREAD_FILE: &str = "/var/lib/tumpel/codex-thread";
 const CODEX_USAGE_FILE: &str = "/var/lib/tumpel/codex-usage.json";
 const WRITTEN_FILE: &str = "/var/lib/tumpel/persona-files.json";
 const SETUP_PROGRAM: &str = "/opt/tumpel/prebuild.mjs";
+const SESSION_ID: &str = "TUMPEL_SESSION_ID";
 const GH_DIR: &str = "/var/lib/tumpel/bin";
 const GH_WRAPPER: &str = "/var/lib/tumpel/bin/gh";
 const BOX_DISK: &str = "/";
@@ -167,6 +168,16 @@ fn image_environment(config: &GuestHarness) -> Vec<(String, String)> {
         .into_iter()
         .map(|(name, value)| (name.to_string(), value.clone()))
         .collect()
+}
+
+fn setup_environment(config: &GuestHarness, start: &GuestTurnStart) -> Vec<(String, String)> {
+    let session = start
+        .credential
+        .variables
+        .iter()
+        .filter(|variable| variable.name.as_str() == SESSION_ID)
+        .map(|variable| (variable.name.to_string(), variable.value.to_string()));
+    image_environment(config).into_iter().chain(session).collect()
 }
 
 fn owner_tokens(start: &GuestTurnStart) -> bool {
@@ -840,7 +851,7 @@ impl GuestState {
     fn spawn_setup(&self, start: &GuestTurnStart) -> Result<Harness, String> {
         let mut command = Command::new(SETUP_PROGRAM);
         command.arg("run");
-        self.start_process(command, image_environment(&self.config), true, start)
+        self.start_process(command, setup_environment(&self.config, start), true, start)
     }
 
     fn start_process(
