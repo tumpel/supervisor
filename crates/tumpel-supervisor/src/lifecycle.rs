@@ -1514,7 +1514,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         let began = Instant::now();
         let booting = boot_or_exit(&mut machine, &image, restore.as_deref());
         let started = claiming.during(booted_or_stalled(booting, records, budget)).await;
-        let ended = Instant::now();
+        let split = machine.instance_started().map(|at| (at - began, Instant::now() - at));
         let counted = match &started {
             Ok(Ok(Booted::Exited)) => self.oom_counted(oom_kills),
             _ => None,
@@ -1547,10 +1547,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
                 "the Firecracker process of box {} ended while it booted; send the turn again",
                 *turn.box_id
             ),
-            (Err(record), _) => {
-                let split = machine.instance_started().map(|at| (at - began, ended - at));
-                stalled(&turn.box_id, budget, split, &image, record, sizes)
-            }
+            (Err(record), _) => stalled(&turn.box_id, budget, split, &image, record, sizes),
         };
         self.boot_failed(machine, tap, turn, failed, counted).await
     }
