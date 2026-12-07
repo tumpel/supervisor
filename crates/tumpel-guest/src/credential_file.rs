@@ -41,8 +41,6 @@ pub struct CredentialRedaction {
 }
 
 impl CredentialRedaction {
-    /// # Errors
-    /// Fails if the credential tokens cannot be encoded or the matcher cannot be built.
     pub fn new(grant: &tumpel_api::types::ChannelDispatchGrant) -> Result<Self, String> {
         let mut patterns = Vec::new();
         let mut labels = Vec::new();
@@ -64,7 +62,16 @@ impl CredentialRedaction {
             };
             for variable in &grant.variables {
                 let name = variable.name.as_str();
-                if name == "API_KEY" || name.ends_with("_API_KEY") || name.ends_with("_TOKEN") {
+                if name == "TUMPEL_GITHUB_TOKENS" {
+                    for (_, token) in variable
+                        .value
+                        .split_whitespace()
+                        .filter_map(|pair| pair.split_once('='))
+                    {
+                        add(token, name)?;
+                    }
+                } else if matches!(name, "API_KEY" | "TOKEN") || name.ends_with("_API_KEY") || name.ends_with("_TOKEN")
+                {
                     add(&variable.value, name)?;
                 }
             }

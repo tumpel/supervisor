@@ -986,6 +986,7 @@ fn stream_json_redacts_tokens_and_preserves_ordinary_values() {
             {"name":"API_KEY","value":"key-\"quoted\""},
             {"name":"CI","value":"true"},
             {"name":"TOOL_SETTINGS","value":"process\nstart"},
+            {"name":"TUMPEL_GITHUB_TOKENS","value":"owner=repo-token"},
         ]),
         &json!([]),
     );
@@ -1003,7 +1004,7 @@ fn stream_json_redacts_tokens_and_preserves_ordinary_values() {
     let text = json!({
         "type": "assistant",
         "ok": true,
-        "output": "process start: Bearer key-\"quoted\" and file-token",
+        "output": "process start: Bearer key-\"quoted\", file-token and repo-token",
     })
     .to_string();
     let mut bytes = Vec::new();
@@ -1018,7 +1019,7 @@ fn stream_json_redacts_tokens_and_preserves_ordinary_values() {
         json!({
             "type": "assistant",
             "ok": true,
-            "output": "process start: Bearer [redacted API_KEY] and [redacted CREDENTIAL_FILE]",
+            "output": "process start: Bearer [redacted API_KEY], [redacted CREDENTIAL_FILE] and [redacted TUMPEL_GITHUB_TOKENS]",
         })
     );
 }
