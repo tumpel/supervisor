@@ -2021,7 +2021,7 @@ mod tests {
         let mut standing = old.standing();
         old.keep_guest(&mut standing.boxes[0], 40);
         old.runner.abort();
-        old.after_crash_on_socket(standing)
+        old.crashed(standing, true)
     }
 
     fn off_turn(
@@ -2032,7 +2032,6 @@ mod tests {
         let mut turn = lifecycle.box_turn(turn_id, session_id, "one", Vec::new(), 300);
         turn.box_retention = tumpel_api::types::BoxRetention::Off;
         turn.turn_seconds = NonZeroU32::new(3600).expect("an hour");
-        turn.idle_seconds = NonZeroU32::new(604_800).expect("a week");
         crate::lifecycle::Command::Turn(Box::new(turn))
     }
 
@@ -2075,14 +2074,15 @@ mod tests {
             restarted(&mut host);
             let store = new.store.clone();
             let (listener, url) = listening().await;
-            let teardown = json!({"type": "BoxTeardown", "sessionId": "session-1", "boxId": "box-session-1"});
+            let other = json!({"type": "BoxTeardown", "sessionId": "session-1", "boxId": "box-other"});
             let (hello, read) = served(&mut host, &mut new, &url, async {
                 let mut peer = Peer::welcome(&listener, store).await;
                 peer.send(&request).await;
                 let mut read = peer.until("SnapshotDone").await;
                 peer.ack(&done["seq"]).await;
-                peer.send(&teardown).await;
+                peer.send(&other).await;
                 read.extend(peer.until("BoxGone").await);
+                peer.ack(&read.last().expect("the decoy's BoxGone")["seq"]).await;
                 let hello = peer.hello.clone();
                 peer.hang_up().await;
                 (hello, read)
@@ -2094,7 +2094,27 @@ mod tests {
                 read[0]["seq"], done["seq"],
                 "the SnapshotDone is the old one, sent again"
             );
-            assert_eq!(read[1]["message"]["boxId"], "box-session-1");
+            assert_eq!(read[1]["message"]["boxId"], "box-other");
+            let standing = new.standing();
+            let [kept] = standing.boxes.as_slice() else {
+                panic!("one box is on record: {:?}", standing.boxes.len());
+            };
+            assert_eq!(kept.box_id.as_str(), "box-session-1");
+            assert!(!kept.dirty, "the Ack marked the box clean");
+
+            let store = new.store.clone();
+            let (listener, url) = listening().await;
+            let teardown = json!({"type": "BoxTeardown", "sessionId": "session-1", "boxId": "box-session-1"});
+            let gone = served(&mut host, &mut new, &url, async {
+                let mut peer = Peer::welcome(&listener, store).await;
+                peer.send(&teardown).await;
+                let gone = peer.until("BoxGone").await;
+                peer.hang_up().await;
+                gone
+            })
+            .await;
+            assert_eq!(kinds(&gone), ["BoxGone"]);
+            assert_eq!(gone[0]["message"]["boxId"], "box-session-1");
             assert!(new.log().contains(&"stop session-1".to_string()));
 
             new.send(off_turn(&new, "turn-2", "session-2"));
@@ -2140,6 +2160,7 @@ mod tests {
             })
             .await;
             assert_eq!(kinds(&read), ["SnapshotDone", "BoxTeardownFailed"]);
+            assert_eq!(read[0]["seq"], done["seq"]);
             assert_eq!(read[1]["message"]["reason"], "BoxDirty");
             assert!(!new.log().contains(&"stop session-1".to_string()));
         })

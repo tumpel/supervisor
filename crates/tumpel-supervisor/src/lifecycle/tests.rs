@@ -1371,7 +1371,7 @@ impl Host {
         handed.machine.guest_fd = fd;
     }
 
-    fn after_crash(&self, standing: SupervisorHandover) -> Host {
+    pub(crate) fn crashed(&self, standing: SupervisorHandover, on_socket: bool) -> Host {
         let vmm = MemoryVmm {
             log: Arc::default(),
             ..self.vmm.clone()
@@ -1383,27 +1383,9 @@ impl Host {
             self.settings,
             self.clone_seconds,
             Some((standing, Taken::Crashed)),
-            Some(tumpel_channel::CHANNEL_VERSION),
+            (!on_socket).then_some(tumpel_channel::CHANNEL_VERSION),
             None,
-            false,
-        )
-    }
-
-    pub(crate) fn after_crash_on_socket(&self, standing: SupervisorHandover) -> Host {
-        let vmm = MemoryVmm {
-            log: Arc::default(),
-            ..self.vmm.clone()
-        };
-        start_host(
-            vmm,
-            self.store.clone(),
-            self.capacity,
-            self.settings,
-            self.clone_seconds,
-            Some((standing, Taken::Crashed)),
-            None,
-            None,
-            true,
+            on_socket,
         )
     }
 
@@ -2736,7 +2718,7 @@ async fn a_snapshot_not_stored_after_a_crash_leaves_the_next_snapshot_reusing_no
     let not_stored = snapshot_after_turn(&mut old, "turn-2", "two").await.snapshot_id;
     let mut standing = old.standing();
     old.keep_guest(&mut standing.boxes[0], 40);
-    let mut new = old.after_crash(standing);
+    let mut new = old.crashed(standing, false);
     drop(old);
     new.commands.send(Input::SnapshotNotStored(not_stored)).expect("send");
     let next = snapshot_after_turn(&mut new, "turn-3", "three").await;
@@ -3493,7 +3475,7 @@ async fn a_supervisor_started_after_a_crash_keeps_every_box_and_fails_only_the_c
     assert_eq!(standing.boxes.len(), 2, "both running boxes are on record");
     old.keep_guest(&mut standing.boxes[0], 40);
     old.keep_guest(&mut standing.boxes[1], 41);
-    let mut new = old.after_crash(standing);
+    let mut new = old.crashed(standing, false);
     let cut = format!(
         "failed {}: the supervisor stopped unexpectedly during turn turn-2, so the turn ended; its box is kept, so send the turn again",
         TurnFailureReason::HarnessExited
@@ -3550,7 +3532,7 @@ async fn a_host_with_no_record_of_boxes_starts_without_the_systemd_user_manager_
     );
     let standing = first.standing();
     assert_eq!(standing.boxes.len(), 0);
-    let next = first.after_crash(standing);
+    let next = first.crashed(standing, false);
     tokio::time::sleep(Duration::from_millis(1)).await;
     assert_eq!(next.log(), ["keep boxes [] and stop the rest"]);
 }
@@ -3565,7 +3547,7 @@ async fn a_box_on_record_that_cannot_be_reattached_after_a_crash_is_stopped_with
     let mut standing = old.standing();
     old.keep_guest(&mut standing.boxes[0], 40);
     standing.boxes[1].machine.guest_fd = 41;
-    let new = old.after_crash(standing);
+    let new = old.crashed(standing, false);
     tokio::time::sleep(Duration::from_millis(1)).await;
     assert_eq!(
         new.log(),
@@ -4071,7 +4053,7 @@ async fn a_box_snapshotted_late_keeps_its_idle_deadline_across_a_crash() {
     old.settle(SETTLE).await;
     let mut standing = old.standing();
     old.keep_guest(&mut standing.boxes[0], 40);
-    let mut new = old.after_crash(standing);
+    let mut new = old.crashed(standing, false);
     drop(old);
     assert_eq!(new.settle(Duration::from_mins(4)).await, Vec::<String>::new());
     assert_eq!(
