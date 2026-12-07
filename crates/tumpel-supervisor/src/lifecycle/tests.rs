@@ -37,6 +37,10 @@ use crate::test_http::{backed_off, Fault, ObjectServer, Seen, BUCKET};
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Harness {
     Echo,
+    PlanRefusal {
+        end_reason: &'static str,
+        resets_at: Option<&'static str>,
+    },
     Quota,
     Reader,
     Silent,
@@ -149,7 +153,9 @@ impl MemoryGuest {
             json!({ "type": "TurnRepositoryReady", "turnId": *start.turn_id }),
         ));
         let texts: Vec<&str> = match self.harness {
-            Harness::Echo | Harness::Reader | Harness::SlowClone | Harness::SlowLine => start.prompt.lines().collect(),
+            Harness::Echo | Harness::PlanRefusal { .. } | Harness::Reader | Harness::SlowClone | Harness::SlowLine => {
+                start.prompt.lines().collect()
+            }
             Harness::StallsAfterFirstLine => start.prompt.lines().take(1).collect(),
             Harness::HangsCloning | Harness::Quota | Harness::RefusesClone | Harness::Silent => Vec::new(),
         };
@@ -186,6 +192,11 @@ impl MemoryGuest {
                     { "metric": "turn.tokens", "unit": "{token}", "kind": "Turn", "description": "Tokens", "value": 12.0, "dimensions": { "tokenKind": "Input" } },
                     { "metric": "turn.cost", "unit": "uUSD", "kind": "Turn", "description": "Cost", "value": 233.0, "dimensions": {} }
                 ]
+            })));
+        } else if let Harness::PlanRefusal { end_reason, resets_at } = self.harness {
+            self.pending.push_back(message(json!({
+                "type": "TurnEnd", "turnId": *start.turn_id, "reason": end_reason, "lastLineSeq": self.lines,
+                "detail": "", "planLimitResetsAt": resets_at
             })));
         } else if matches!(
             self.harness,
@@ -3868,6 +3879,81 @@ async fn a_line_after_the_error_result_keeps_the_turn_failed() {
         "{seen:?}"
     );
     assert!(last.contains("API Error: 500"), "{last}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_plan_refusal_reports_its_reset_only_on_a_channel_that_supports_it() {
+    let claude = include_str!("../../../tumpel-guest/src/usage/fixtures/claude-plan-refused.jsonl");
+    let codex = include_str!("../../../tumpel-guest/src/usage/fixtures/codex-plan-refused.jsonl");
+    let claude_reset = Some("2026-12-06T23:58:20+00:00");
+    let codex_reset = Some("2026-12-06T22:58:20+00:00");
+    let claude_detail = "You've hit your 5-hour limit";
+    let codex_detail = "You’ve hit your usage limit";
+    for (name, version, protocol, lines, end_reason, guest_reset, detail, reason, channel_reset) in [
+        (
+            "claude-48",
+            48,
+            GuestHarnessProtocol::ClaudeStreamJson,
+            claude,
+            "Completed",
+            claude_reset,
+            claude_detail,
+            TurnFailureReason::PlanLimitReached,
+            claude_reset,
+        ),
+        (
+            "claude-47",
+            47,
+            GuestHarnessProtocol::ClaudeStreamJson,
+            claude,
+            "Completed",
+            claude_reset,
+            claude_detail,
+            TurnFailureReason::HarnessReportedError,
+            None,
+        ),
+        (
+            "codex-48",
+            48,
+            GuestHarnessProtocol::CodexExecJson,
+            codex,
+            "HarnessExited",
+            codex_reset,
+            codex_detail,
+            TurnFailureReason::PlanLimitReached,
+            codex_reset,
+        ),
+    ] {
+        let mut host = host(
+            name,
+            1,
+            Harness::PlanRefusal {
+                end_reason,
+                resets_at: guest_reset,
+            },
+            Boot::Works,
+        );
+        host.welcome(version);
+        host.turn_speaking(&protocol, "turn-1", "session-1", lines);
+        let failure = tokio::time::timeout(settings().budgets.snapshot, async {
+            loop {
+                match host.received.recv().await.expect("the channel stays open") {
+                    ChannelHostMessage::TurnFailed(failure) => break failure,
+                    ChannelHostMessage::TurnComplete(_) => panic!("a plan refusal completed the turn"),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("the channel reports the refused turn");
+        assert_eq!(failure.reason, reason, "{name}");
+        assert_eq!(
+            failure.resets_at.map(|reset| reset.to_rfc3339()).as_deref(),
+            channel_reset,
+            "{name}"
+        );
+        assert!(failure.detail.contains(detail), "{name}: {}", failure.detail);
+    }
 }
 
 #[tokio::test]

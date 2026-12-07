@@ -877,6 +877,7 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
                 } else {
                     TurnFailureReason::SnapshotUnreadable
                 },
+                resets_at: None,
                 turn_id: key.id.clone(),
                 type_: ChannelTurnFailedType::TurnFailed,
             };
