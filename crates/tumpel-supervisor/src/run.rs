@@ -1876,57 +1876,116 @@ mod tests {
         );
     }
 
-    async fn welcomed(
-        listener: &tokio::net::TcpListener,
-    ) -> (
-        tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
-        serde_json::Value,
-    ) {
-        let (stream, _) = listener.accept().await.expect("connection");
-        let mut socket = tokio_tungstenite::accept_async(stream).await.expect("websocket");
-        let challenge = json!({"type": "Challenge", "nonce": "n".repeat(43)});
-        socket
-            .send(Message::text(challenge.to_string()))
-            .await
-            .expect("challenge");
-        let hello = socket.next().await.expect("hello").expect("hello");
-        let hello = serde_json::from_str(hello.to_text().expect("a text hello")).expect("a JSON hello");
-        let welcome =
-            json!({"type": "Welcome", "hostId": "host-1", "protocolVersion": tumpel_channel::CHANNEL_VERSION});
-        socket.send(Message::text(welcome.to_string())).await.expect("welcome");
-        (socket, hello)
+    struct Peer {
+        socket: tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+        store: crate::lifecycle::tests::MemoryStore,
+        hello: serde_json::Value,
+        next: i64,
     }
 
-    async fn host_frame(
-        socket: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
-        kind: &str,
-    ) -> serde_json::Value {
-        loop {
-            let message = socket.next().await.expect("the host stays connected").expect("a frame");
-            let wire: serde_json::Value =
-                serde_json::from_str(message.to_text().expect("a text frame")).expect("a JSON frame");
-            if wire["message"]["type"] == kind {
-                return wire;
+    impl Peer {
+        async fn welcome(listener: &tokio::net::TcpListener, store: crate::lifecycle::tests::MemoryStore) -> Self {
+            let (stream, _) = listener.accept().await.expect("connection");
+            let mut socket = tokio_tungstenite::accept_async(stream).await.expect("websocket");
+            let challenge = json!({"type": "Challenge", "nonce": "n".repeat(43)});
+            socket
+                .send(Message::text(challenge.to_string()))
+                .await
+                .expect("challenge");
+            let hello = socket.next().await.expect("hello").expect("hello");
+            let hello: serde_json::Value =
+                serde_json::from_str(hello.to_text().expect("a text hello")).expect("a JSON hello");
+            let welcome =
+                json!({"type": "Welcome", "hostId": "host-1", "protocolVersion": tumpel_channel::CHANNEL_VERSION});
+            socket.send(Message::text(welcome.to_string())).await.expect("welcome");
+            let next = hello["received"].as_i64().expect("the Hello names received") + 1;
+            Self {
+                socket,
+                store,
+                hello,
+                next,
             }
         }
+
+        async fn send(&mut self, message: &serde_json::Value) {
+            self.socket
+                .send(frame(self.next, message))
+                .await
+                .expect("a control frame");
+            self.next += 1;
+        }
+
+        async fn ack(&mut self, seq: &serde_json::Value) {
+            let ack = json!({"type": "Ack", "seq": seq});
+            self.socket.send(Message::text(ack.to_string())).await.expect("the ack");
+        }
+
+        fn answer(&self, message: ChannelHostMessage) -> Option<serde_json::Value> {
+            use crate::lifecycle::tests::{check_answer, claim_answer, index_answer, packs_answer};
+            let mut index = self.store.2.lock().expect("index");
+            let answer = match message {
+                ChannelHostMessage::SnapshotChunkCheck(check) => check_answer(&index, &check),
+                ChannelHostMessage::SnapshotIndexAsk(ask) => index_answer(&self.store, &index, &ask),
+                ChannelHostMessage::SnapshotPacks(packs) => packs_answer(&self.store, &mut index, &packs),
+                ChannelHostMessage::TurnClaim(claim) => claim_answer(claim.turn_id),
+                _ => return None,
+            };
+            Some(
+                match answer {
+                    Answer::ChunkCheckHeld(held) => serde_json::to_value(held),
+                    Answer::IndexUpload(upload) => serde_json::to_value(upload),
+                    Answer::PackUploads(uploads) => serde_json::to_value(uploads),
+                    Answer::Claimed(claimed) => serde_json::to_value(claimed),
+                    _ => panic!("the peer answers each ask it reads"),
+                }
+                .expect("a control message"),
+            )
+        }
+
+        async fn until(&mut self, kind: &str) -> Vec<serde_json::Value> {
+            let mut read = Vec::new();
+            loop {
+                let message = self
+                    .socket
+                    .next()
+                    .await
+                    .expect("the host stays connected")
+                    .expect("a frame");
+                let wire: serde_json::Value =
+                    serde_json::from_str(message.to_text().expect("a text frame")).expect("a JSON frame");
+                if wire["type"] != "Frame" {
+                    continue;
+                }
+                let found = wire["message"]["type"] == kind;
+                let message = serde_json::from_value(wire["message"].clone()).expect("a host message");
+                read.push(wire);
+                if let Some(answer) = self.answer(message) {
+                    self.send(&answer).await;
+                }
+                if found {
+                    return read;
+                }
+            }
+        }
+
+        async fn hang_up(mut self) {
+            self.socket.close(None).await.expect("close");
+            while self.socket.next().await.is_some() {}
+        }
     }
 
-    async fn closed(socket: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>) -> Vec<serde_json::Value> {
-        let mut frames = Vec::new();
-        while let Ok(Some(Ok(message))) = tokio::time::timeout(Duration::from_secs(1), socket.next()).await {
-            frames.extend(serde_json::from_str::<serde_json::Value>(message.to_text().unwrap_or("null")).ok());
-        }
-        socket.close(None).await.expect("close");
-        while socket.next().await.is_some() {}
-        frames.retain(|wire| wire["type"] == "Frame");
+    fn kinds(frames: &[serde_json::Value]) -> Vec<&str> {
         frames
+            .iter()
+            .map(|wire| wire["message"]["type"].as_str().expect("a typed message"))
+            .collect()
     }
 
     async fn served<T>(
         host: &mut Wired,
         lifecycle: &mut crate::lifecycle::tests::Host,
         url: &str,
-        control_plane: impl std::future::Future<Output = T>,
+        peer: impl std::future::Future<Output = T>,
     ) -> T {
         let (commands, from_run) = unbounded_channel();
         tokio::spawn(boxes(
@@ -1937,13 +1996,6 @@ mod tests {
             lifecycle.commands.clone(),
             unbounded_channel().0,
         ));
-        let (out, mut from_box) = unbounded_channel();
-        let received = &mut lifecycle.received;
-        let forward = async move {
-            while let Some(message) = received.recv().await {
-                out.send(message).expect("the session reads the box's messages");
-            }
-        };
         let mut limit = RateLimit::default();
         let serving = Box::pin(session(
             &mut host.channel,
@@ -1951,18 +2003,12 @@ mod tests {
             Duration::from_secs(30),
             &host.usage,
             &commands,
-            &mut from_box,
+            &mut lifecycle.received,
             &host.updates,
             &mut limit,
         ));
-        tokio::time::timeout(Duration::from_secs(30), async {
-            tokio::select! {
-                (_, answer) = async { tokio::join!(serving, control_plane) } => answer,
-                () = forward => panic!("the lifecycle stopped"),
-            }
-        })
-        .await
-        .expect("the connection ends")
+        let (_, answer) = tokio::join!(serving, peer);
+        answer
     }
 
     async fn listening() -> (tokio::net::TcpListener, String) {
@@ -1971,184 +2017,254 @@ mod tests {
         (listener, url)
     }
 
-    fn after_crash(old: crate::lifecycle::tests::Host) -> crate::lifecycle::tests::Host {
+    fn after_crash(old: &crate::lifecycle::tests::Host) -> crate::lifecycle::tests::Host {
         let mut standing = old.standing();
         old.keep_guest(&mut standing.boxes[0], 40);
-        let new = old.after_crash(standing);
-        drop(old);
-        new.accepting.store(false, std::sync::atomic::Ordering::SeqCst);
-        new
+        old.runner.abort();
+        old.after_crash_on_socket(standing)
     }
 
-    #[tokio::test]
-    async fn a_snapshot_done_unacked_across_a_restart_marks_the_box_clean_on_the_ack_of_its_resend() {
-        use crate::lifecycle::tests::{Boot, Harness};
-        let mut old = crate::lifecycle::tests::host("run-done-unacked", 1, Harness::Echo, Boot::Works);
-        old.accepting.store(false, std::sync::atomic::Ordering::SeqCst);
-        old.turn("turn-1", "session-1", "one", Vec::new());
-        old.settle_until("complete 1").await;
-        let request = old.snapshot_request(1, "session-1", 60);
-        let mut host = host("done-unacked");
-        let (listener, url) = listening().await;
-        let first = served(&mut host, &mut old, &url, async {
-            let (mut socket, _) = welcomed(&listener).await;
-            socket.send(frame(1, &request)).await.expect("the request");
-            let done = host_frame(&mut socket, "SnapshotDone").await;
-            socket.send(frame(2, &request)).await.expect("the repeat");
-            (done, closed(&mut socket).await)
-        })
-        .await;
-        let (done, after_repeat) = first;
-        assert_eq!(after_repeat, Vec::<serde_json::Value>::new(), "the repeat runs nothing");
-
-        let mut new = after_crash(old);
-        restarted(&mut host);
-        let (listener, url) = listening().await;
-        let (hello, resent) = served(&mut host, &mut new, &url, async {
-            let (mut socket, hello) = welcomed(&listener).await;
-            socket.send(frame(3, &request)).await.expect("the request sent again");
-            let resent = host_frame(&mut socket, "SnapshotDone").await;
-            let ack = json!({"type": "Ack", "seq": resent["seq"]});
-            socket.send(Message::text(ack.to_string())).await.expect("the ack");
-            let mut frames = closed(&mut socket).await;
-            frames.push(resent);
-            (hello, frames)
-        })
-        .await;
-        assert_eq!(hello["received"], json!(2));
-        assert!(
-            resent.iter().all(|wire| wire["seq"].as_i64() <= done["seq"].as_i64()),
-            "the restarted host sends nothing new: {resent:?}"
-        );
-        new.settle(Duration::from_millis(100)).await;
-        assert!(!new.standing().boxes[0].dirty, "the ack marked the box clean");
-
-        let (listener, url) = listening().await;
-        let teardown = json!({"type": "BoxTeardown", "sessionId": "session-1", "boxId": "box-session-1"});
-        let gone = served(&mut host, &mut new, &url, async {
-            let (mut socket, _) = welcomed(&listener).await;
-            socket.send(frame(4, &teardown)).await.expect("the teardown");
-            let gone = host_frame(&mut socket, "BoxGone").await;
-            closed(&mut socket).await;
-            gone
-        })
-        .await;
-        assert_eq!(gone["message"]["boxId"], "box-session-1");
-        new.log();
-        new.turn("turn-2", "session-2", "two", Vec::new());
-        new.settle_until("complete 1").await;
-        assert_eq!(new.log()[0], "boot session-2 on tumpel0");
+    fn off_turn(
+        lifecycle: &crate::lifecycle::tests::Host,
+        turn_id: &str,
+        session_id: &str,
+    ) -> crate::lifecycle::Command {
+        let mut turn = lifecycle.box_turn(turn_id, session_id, "one", Vec::new(), 300);
+        turn.box_retention = tumpel_api::types::BoxRetention::Off;
+        turn.turn_seconds = NonZeroU32::new(3600).expect("an hour");
+        turn.idle_seconds = NonZeroU32::new(604_800).expect("a week");
+        crate::lifecycle::Command::Turn(Box::new(turn))
     }
 
-    #[tokio::test]
-    async fn a_snapshot_failed_unacked_across_a_restart_leaves_the_box_dirty_and_nothing_pending() {
-        use crate::lifecycle::tests::{Boot, Harness};
-        let mut old = crate::lifecycle::tests::host("run-failed-unacked", 1, Harness::Echo, Boot::Works);
-        old.turn("turn-1", "session-1", "one", Vec::new());
-        old.settle_until("complete 1").await;
-        let request = old.snapshot_request(1, "session-1", -60);
-        let mut host = host("failed-unacked");
+    async fn snapshotted_off_box(
+        host: &mut Wired,
+        old: &mut crate::lifecycle::tests::Host,
+        request: &serde_json::Value,
+        answer: &str,
+    ) -> serde_json::Value {
+        old.send(off_turn(old, "turn-1", "session-1"));
+        let store = old.store.clone();
         let (listener, url) = listening().await;
-        let failed = served(&mut host, &mut old, &url, async {
-            let (mut socket, _) = welcomed(&listener).await;
-            socket.send(frame(1, &request)).await.expect("the request");
-            let failed = host_frame(&mut socket, "SnapshotFailed").await;
-            closed(&mut socket).await;
-            failed
+        served(host, old, &url, async {
+            let mut peer = Peer::welcome(&listener, store).await;
+            peer.until("TurnComplete").await;
+            peer.send(request).await;
+            let read = peer.until(answer).await;
+            let last = read.last().expect("the answer").clone();
+            let before = last["seq"].as_i64().expect("a seq") - 1;
+            peer.ack(&json!(before)).await;
+            peer.hang_up().await;
+            last
         })
-        .await;
-        assert_eq!(failed["message"]["reason"], "UploadExpired");
-
-        let mut new = after_crash(old);
-        restarted(&mut host);
-        let (listener, url) = listening().await;
-        let resent = served(&mut host, &mut new, &url, async {
-            let (mut socket, _) = welcomed(&listener).await;
-            socket.send(frame(2, &request)).await.expect("the request sent again");
-            let resent = host_frame(&mut socket, "SnapshotFailed").await;
-            let ack = json!({"type": "Ack", "seq": resent["seq"]});
-            socket.send(Message::text(ack.to_string())).await.expect("the ack");
-            let mut frames = closed(&mut socket).await;
-            frames.push(resent);
-            frames
-        })
-        .await;
-        assert!(
-            resent.iter().all(|wire| wire["seq"].as_i64() <= failed["seq"].as_i64()),
-            "the restarted host sends nothing new: {resent:?}"
-        );
-        new.settle(Duration::from_millis(100)).await;
-        assert!(new.standing().boxes[0].dirty, "a failed snapshot leaves the box dirty");
-
-        let (listener, url) = listening().await;
-        let teardown = json!({"type": "BoxTeardown", "sessionId": "session-1", "boxId": "box-session-1"});
-        let refused = served(&mut host, &mut new, &url, async {
-            let (mut socket, _) = welcomed(&listener).await;
-            socket.send(frame(3, &teardown)).await.expect("the teardown");
-            let refused = host_frame(&mut socket, "BoxTeardownFailed").await;
-            closed(&mut socket).await;
-            refused
-        })
-        .await;
-        assert_eq!(refused["message"]["reason"], "BoxDirty");
-        let handover = tokio::time::timeout(Duration::from_secs(5), new.ask_handover())
-            .await
-            .expect("no snapshot holds the handover open")
-            .expect("the boxes are handed over");
-        assert!(handover.boxes[0].dirty);
+        .await
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
+    async fn a_snapshot_done_unacked_across_a_restart_marks_the_off_box_clean_on_the_ack_of_its_resend() {
+        use crate::lifecycle::tests::{host_on_socket, Boot, Harness};
+        tokio::time::timeout(Duration::from_hours(24), async {
+            let mut old = host_on_socket("run-done-unacked", 1, Harness::Echo, Boot::Works);
+            let mut host = host("done-unacked");
+            let request = old.snapshot_request(1, "session-1", 60);
+            let done = snapshotted_off_box(&mut host, &mut old, &request, "SnapshotDone").await;
+            let received = std::fs::read_to_string(host.dir.join(CHANNEL_FILE)).expect("channel.json");
+            let received =
+                serde_json::from_str::<serde_json::Value>(&received).expect("channel.json")["received"].clone();
+
+            let mut new = after_crash(&old);
+            restarted(&mut host);
+            let store = new.store.clone();
+            let (listener, url) = listening().await;
+            let teardown = json!({"type": "BoxTeardown", "sessionId": "session-1", "boxId": "box-session-1"});
+            let (hello, read) = served(&mut host, &mut new, &url, async {
+                let mut peer = Peer::welcome(&listener, store).await;
+                peer.send(&request).await;
+                let mut read = peer.until("SnapshotDone").await;
+                peer.ack(&done["seq"]).await;
+                peer.send(&teardown).await;
+                read.extend(peer.until("BoxGone").await);
+                let hello = peer.hello.clone();
+                peer.hang_up().await;
+                (hello, read)
+            })
+            .await;
+            assert_eq!(hello["received"], received);
+            assert_eq!(kinds(&read), ["SnapshotDone", "BoxGone"]);
+            assert_eq!(
+                read[0]["seq"], done["seq"],
+                "the SnapshotDone is the old one, sent again"
+            );
+            assert_eq!(read[1]["message"]["boxId"], "box-session-1");
+            assert!(new.log().contains(&"stop session-1".to_string()));
+
+            new.send(off_turn(&new, "turn-2", "session-2"));
+            let store = new.store.clone();
+            let (listener, url) = listening().await;
+            served(&mut host, &mut new, &url, async {
+                let mut peer = Peer::welcome(&listener, store).await;
+                peer.until("TurnComplete").await;
+                peer.hang_up().await;
+            })
+            .await;
+            assert_eq!(new.log()[0], "boot session-2 on tumpel0");
+        })
+        .await
+        .expect("the restart ends within its bound");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_request_repeated_after_a_restart_for_another_box_associates_nothing() {
+        use crate::lifecycle::tests::{host_on_socket, Boot, Harness};
+        tokio::time::timeout(Duration::from_hours(24), async {
+            let mut old = host_on_socket("run-other-box", 1, Harness::Echo, Boot::Works);
+            let mut host = host("other-box");
+            let request = old.snapshot_request(1, "session-1", 60);
+            let done = snapshotted_off_box(&mut host, &mut old, &request, "SnapshotDone").await;
+
+            let mut new = after_crash(&old);
+            restarted(&mut host);
+            let store = new.store.clone();
+            let (listener, url) = listening().await;
+            let mut other = request.clone();
+            other["boxId"] = json!("box-other");
+            let teardown = json!({"type": "BoxTeardown", "sessionId": "session-1", "boxId": "box-session-1"});
+            let read = served(&mut host, &mut new, &url, async {
+                let mut peer = Peer::welcome(&listener, store).await;
+                peer.send(&other).await;
+                let mut read = peer.until("SnapshotDone").await;
+                peer.ack(&done["seq"]).await;
+                peer.send(&teardown).await;
+                read.extend(peer.until("BoxTeardownFailed").await);
+                peer.hang_up().await;
+                read
+            })
+            .await;
+            assert_eq!(kinds(&read), ["SnapshotDone", "BoxTeardownFailed"]);
+            assert_eq!(read[1]["message"]["reason"], "BoxDirty");
+            assert!(!new.log().contains(&"stop session-1".to_string()));
+        })
+        .await
+        .expect("the restart ends within its bound");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_snapshot_failed_unacked_across_a_restart_is_retired_by_its_ack_and_leaves_the_box_dirty() {
+        use crate::lifecycle::tests::{host_on_socket, Boot, Harness};
+        tokio::time::timeout(Duration::from_hours(24), async {
+            let mut old = host_on_socket("run-failed-unacked", 1, Harness::Echo, Boot::Works);
+            let mut host = host("failed-unacked");
+            let request = old.snapshot_request(1, "session-1", -60);
+            let failed = snapshotted_off_box(&mut host, &mut old, &request, "SnapshotFailed").await;
+            assert_eq!(failed["message"]["reason"], "UploadExpired");
+
+            let mut new = after_crash(&old);
+            restarted(&mut host);
+            let store = new.store.clone();
+            let (listener, url) = listening().await;
+            let teardown = json!({"type": "BoxTeardown", "sessionId": "session-1", "boxId": "box-session-1"});
+            let read = served(&mut host, &mut new, &url, async {
+                let mut peer = Peer::welcome(&listener, store).await;
+                peer.send(&request).await;
+                let mut read = peer.until("SnapshotFailed").await;
+                peer.ack(&failed["seq"]).await;
+                peer.send(&teardown).await;
+                read.extend(peer.until("BoxTeardownFailed").await);
+                peer.hang_up().await;
+                read
+            })
+            .await;
+            assert_eq!(kinds(&read), ["SnapshotFailed", "BoxTeardownFailed"]);
+            assert_eq!(
+                read[0]["seq"], failed["seq"],
+                "the SnapshotFailed is the old one, sent again"
+            );
+            assert_eq!(read[1]["message"]["reason"], "BoxDirty");
+            let saved = std::fs::read_to_string(host.dir.join(CHANNEL_FILE)).expect("channel.json");
+            let saved: serde_json::Value = serde_json::from_str(&saved).expect("channel.json reads back");
+            assert!(
+                saved["unacked"]
+                    .as_array()
+                    .expect("unacked frames")
+                    .iter()
+                    .all(|wire| wire["message"]["type"] != "SnapshotFailed"),
+                "{saved}"
+            );
+
+            let asked = tokio::time::Instant::now();
+            let handover = new.ask_handover().await.expect("the boxes are handed over");
+            assert_eq!(tokio::time::Instant::now(), asked, "nothing holds the handover open");
+            assert!(handover.boxes[0].dirty);
+        })
+        .await
+        .expect("the restart ends within its bound");
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_request_received_before_a_crash_and_sent_again_runs_and_is_answered() {
-        use crate::lifecycle::tests::{Boot, Harness};
-        let mut old = crate::lifecycle::tests::host("run-request-lost", 1, Harness::Echo, Boot::Works);
-        old.turn("turn-1", "session-1", "one", Vec::new());
-        old.settle_until("complete 1").await;
-        let request = old.snapshot_request(1, "session-1", 60);
-        let mut host = host("request-lost");
-        let (listener, url) = listening().await;
-        let (commands, _lost_with_the_process) = unbounded_channel();
-        let (_out, mut from_box) = unbounded_channel();
-        let mut limit = RateLimit::default();
-        let serving = Box::pin(session(
-            &mut host.channel,
-            &url,
-            Duration::from_secs(30),
-            &host.usage,
-            &commands,
-            &mut from_box,
-            &host.updates,
-            &mut limit,
-        ));
-        let control_plane = async {
-            let (mut socket, _) = welcomed(&listener).await;
-            socket.send(frame(1, &request)).await.expect("the request");
-            closed(&mut socket).await;
-        };
-        let (ended, ()) = tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(serving, control_plane) })
-            .await
-            .expect("the connection ends");
-        assert!(matches!(ended, Ok(Ended::Dropped { .. })));
-        let saved = std::fs::read_to_string(host.dir.join(CHANNEL_FILE)).expect("channel.json");
-        let saved: serde_json::Value = serde_json::from_str(&saved).expect("channel.json reads back");
-        assert_eq!(
-            (saved["received"].clone(), saved["unacked"].clone()),
-            (json!(1), json!([]))
-        );
+        use crate::lifecycle::tests::{host_on_socket, Boot, Harness};
+        tokio::time::timeout(Duration::from_hours(24), async {
+            let mut old = host_on_socket("run-request-lost", 1, Harness::Echo, Boot::Works);
+            old.send(off_turn(&old, "turn-1", "session-1"));
+            let request = old.snapshot_request(1, "session-1", 60);
+            let mut host = host("request-lost");
+            let store = old.store.clone();
+            let (listener, url) = listening().await;
+            let turned = served(&mut host, &mut old, &url, async {
+                let mut peer = Peer::welcome(&listener, store).await;
+                let read = peer.until("TurnComplete").await;
+                peer.ack(&read.last().expect("the turn's end")["seq"]).await;
+                peer.hang_up().await;
+            });
+            turned.await;
+            let (commands, _lost_with_the_process) = unbounded_channel();
+            let (_out, mut from_box) = unbounded_channel();
+            let mut limit = RateLimit::default();
+            let store = old.store.clone();
+            let (listener, url) = listening().await;
+            let serving = Box::pin(session(
+                &mut host.channel,
+                &url,
+                Duration::from_secs(30),
+                &host.usage,
+                &commands,
+                &mut from_box,
+                &host.updates,
+                &mut limit,
+            ));
+            let peer = async {
+                let mut peer = Peer::welcome(&listener, store).await;
+                peer.send(&request).await;
+                let received = peer.next - 1;
+                peer.hang_up().await;
+                received
+            };
+            let (ended, received) = tokio::join!(serving, peer);
+            assert!(matches!(ended, Ok(Ended::Dropped { .. })));
+            let saved = std::fs::read_to_string(host.dir.join(CHANNEL_FILE)).expect("channel.json");
+            let saved: serde_json::Value = serde_json::from_str(&saved).expect("channel.json reads back");
+            assert_eq!(
+                (saved["received"].clone(), saved["unacked"].clone()),
+                (json!(received), json!([]))
+            );
 
-        let mut new = after_crash(old);
-        restarted(&mut host);
-        let (listener, url) = listening().await;
-        let (hello, done) = served(&mut host, &mut new, &url, async {
-            let (mut socket, hello) = welcomed(&listener).await;
-            socket.send(frame(2, &request)).await.expect("the request sent again");
-            let done = host_frame(&mut socket, "SnapshotDone").await;
-            closed(&mut socket).await;
-            (hello, done)
+            let mut new = after_crash(&old);
+            restarted(&mut host);
+            let store = new.store.clone();
+            let (listener, url) = listening().await;
+            let (hello, read) = served(&mut host, &mut new, &url, async {
+                let mut peer = Peer::welcome(&listener, store).await;
+                peer.send(&request).await;
+                let read = peer.until("SnapshotDone").await;
+                let hello = peer.hello.clone();
+                peer.hang_up().await;
+                (hello, read)
+            })
+            .await;
+            assert_eq!(hello["received"], json!(received));
+            assert_eq!(read.last().expect("the answer")["message"]["snapshotId"], "snapshot-1");
         })
-        .await;
-        assert_eq!(hello["received"], json!(1));
-        assert_eq!(done["message"]["snapshotId"], "snapshot-1");
+        .await
+        .expect("the restart ends within its bound");
     }
 
     #[test]

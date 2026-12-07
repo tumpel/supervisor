@@ -20,7 +20,7 @@ use tumpel_api::types::{
     SupervisorHandoverCommand, SupervisorHandoverMachine, SupervisorHandoverSnapshot, SupervisorHandoverSnapshotKind,
     SupervisorHandoverTeardown, SupervisorHandoverTeardownKind, TurnFailureReason,
 };
-use tumpel_channel::{Ask, Key, SnapshotAnswer};
+use tumpel_channel::{Ask, Key};
 
 use super::{
     oom_sentence, restore_budget, BoxTurn, Budgets, Command, Guest, Input, Lifecycle, Machine, ScannedBoxes, Settings,
@@ -630,7 +630,7 @@ impl Vmm for MemoryVmm {
 }
 
 #[derive(Default)]
-struct Index {
+pub(crate) struct Index {
     chunks: HashMap<String, ChannelChunkPlacement>,
     refuse_checks: bool,
     refuse_index_asks: bool,
@@ -644,10 +644,10 @@ struct Index {
 type Remote = Arc<Mutex<Option<(Arc<HttpStore>, String)>>>;
 
 #[derive(Default, Clone)]
-struct MemoryStore(
+pub(crate) struct MemoryStore(
     Arc<Mutex<HashMap<String, Vec<u8>>>>,
     Log,
-    Arc<Mutex<Index>>,
+    pub(crate) Arc<Mutex<Index>>,
     Duration,
     Remote,
     Option<(String, Arc<(Notify, Notify)>)>,
@@ -854,7 +854,7 @@ pub(crate) struct Host {
     setups: UnboundedSender<SetupCommand>,
     pub(crate) cancels: Cancels,
     pub(crate) received: UnboundedReceiver<ChannelHostMessage>,
-    store: MemoryStore,
+    pub(crate) store: MemoryStore,
     log: Log,
     seq: i64,
     clone_seconds: u32,
@@ -866,7 +866,7 @@ pub(crate) struct Host {
     settings: Settings,
     sessions: tokio::sync::watch::Receiver<Vec<EntityId>>,
     holdings: tokio::sync::watch::Receiver<Held>,
-    runner: tokio::task::JoinHandle<Result<(), String>>,
+    pub(crate) runner: tokio::task::JoinHandle<Result<(), String>>,
     staging: Tally,
     answering: Arc<AtomicBool>,
     pub(crate) accepting: Arc<AtomicBool>,
@@ -881,6 +881,20 @@ fn staging(name: &str) -> PathBuf {
         std::fs::remove_dir_all(&dir).expect("clearing the last run");
     }
     dir
+}
+
+pub(crate) fn host_on_socket(name: &str, capacity: u32, harness: Harness, boot: Boot) -> Host {
+    start_host(
+        memory_vmm(staging(name), harness, boot),
+        MemoryStore::default(),
+        capacity,
+        settings(),
+        120,
+        None,
+        None,
+        None,
+        true,
+    )
 }
 
 pub(crate) fn host(name: &str, capacity: u32, harness: Harness, boot: Boot) -> Host {
@@ -903,7 +917,7 @@ fn pack_url(digest: &str) -> String {
     format!("{BUCKET}/packs/{digest}")
 }
 
-fn claim_answer(turn_id: EntityId) -> Answer {
+pub(crate) fn claim_answer(turn_id: EntityId) -> Answer {
     if turn_id.starts_with("withdrawn") {
         return Answer::Withdrawn(ChannelTurnWithdrawn {
             turn_id,
@@ -932,7 +946,7 @@ fn channel(mut from_lifecycle: UnboundedReceiver<ChannelHostMessage>) -> Unbound
     sent
 }
 
-fn check_answer(index: &Index, check: &ChannelSnapshotChunkCheck) -> Answer {
+pub(crate) fn check_answer(index: &Index, check: &ChannelSnapshotChunkCheck) -> Answer {
     if index.refuse_checks {
         let key = Key {
             ask: Ask::SnapshotChunkCheck,
@@ -953,7 +967,7 @@ fn check_answer(index: &Index, check: &ChannelSnapshotChunkCheck) -> Answer {
     })
 }
 
-fn index_answer(store: &MemoryStore, index: &Index, ask: &ChannelSnapshotIndexAsk) -> Answer {
+pub(crate) fn index_answer(store: &MemoryStore, index: &Index, ask: &ChannelSnapshotIndexAsk) -> Answer {
     if index.refuse_index_asks {
         return Answer::Refused(Key::index(&ask.snapshot_id), "message.type: Invalid option".to_string());
     }
@@ -968,7 +982,7 @@ fn index_answer(store: &MemoryStore, index: &Index, ask: &ChannelSnapshotIndexAs
     )
 }
 
-fn packs_answer(store: &MemoryStore, index: &mut Index, packs: &ChannelSnapshotPacks) -> Answer {
+pub(crate) fn packs_answer(store: &MemoryStore, index: &mut Index, packs: &ChannelSnapshotPacks) -> Answer {
     for pack in &packs.packs {
         index
             .packs
@@ -1161,6 +1175,7 @@ fn host_on(
         None,
         Some(tumpel_channel::CHANNEL_VERSION),
         None,
+        false,
     )
 }
 
@@ -1191,6 +1206,7 @@ fn start_host(
     taken: Option<(SupervisorHandover, Taken)>,
     welcome: Option<u16>,
     slice: Option<PathBuf>,
+    socket: bool,
 ) -> Host {
     let log = Arc::clone(&vmm.log);
     let images = vmm.staging.join("images");
@@ -1207,14 +1223,18 @@ fn start_host(
     let accepting = Arc::new(AtomicBool::new(true));
     let (commands, from_host) = unbounded_channel();
     let answers = lifecycle.answers();
-    let received = control_plane(
-        store.clone(),
-        answers.clone(),
-        Arc::clone(&log),
-        Arc::clone(&answering),
-        channel(from_lifecycle),
-    );
-    let received = acking(received, Arc::clone(&accepting), commands.clone());
+    let received = if socket {
+        from_lifecycle
+    } else {
+        let received = control_plane(
+            store.clone(),
+            answers.clone(),
+            Arc::clone(&log),
+            Arc::clone(&answering),
+            channel(from_lifecycle),
+        );
+        acking(received, Arc::clone(&accepting), commands.clone())
+    };
     lifecycle.runner.slice = slice;
     lifecycle.start(taken).expect("the lifecycle starts");
     let sessions = lifecycle.sessions();
@@ -1328,6 +1348,7 @@ impl Host {
             Some((record, Taken::Handed)),
             welcome,
             None,
+            false,
         )
     }
 
@@ -1350,7 +1371,7 @@ impl Host {
         handed.machine.guest_fd = fd;
     }
 
-    pub(crate) fn after_crash(&self, standing: SupervisorHandover) -> Host {
+    fn after_crash(&self, standing: SupervisorHandover) -> Host {
         let vmm = MemoryVmm {
             log: Arc::default(),
             ..self.vmm.clone()
@@ -1364,6 +1385,25 @@ impl Host {
             Some((standing, Taken::Crashed)),
             Some(tumpel_channel::CHANNEL_VERSION),
             None,
+            false,
+        )
+    }
+
+    pub(crate) fn after_crash_on_socket(&self, standing: SupervisorHandover) -> Host {
+        let vmm = MemoryVmm {
+            log: Arc::default(),
+            ..self.vmm.clone()
+        };
+        start_host(
+            vmm,
+            self.store.clone(),
+            self.capacity,
+            self.settings,
+            self.clone_seconds,
+            Some((standing, Taken::Crashed)),
+            None,
+            None,
+            true,
         )
     }
 
@@ -1372,7 +1412,7 @@ impl Host {
         self.successor(&handover)
     }
 
-    fn send(&self, command: Command) {
+    pub(crate) fn send(&self, command: Command) {
         self.commands.send(Input::Command(command)).expect("send");
     }
 
@@ -1535,7 +1575,7 @@ impl Host {
         order
     }
 
-    fn box_turn(
+    pub(crate) fn box_turn(
         &self,
         turn_id: &str,
         session_id: &str,
@@ -1615,13 +1655,7 @@ impl Host {
         })
     }
 
-    fn snapshot_order(
-        &self,
-        seq: i64,
-        session_id: &str,
-        box_id: &str,
-        answered: Option<SnapshotAnswer>,
-    ) -> SnapshotOrder {
+    fn snapshot_order(&self, seq: i64, session_id: &str, box_id: &str) -> SnapshotOrder {
         SnapshotOrder {
             snapshot_id: format!("snapshot-{seq}").try_into().expect("snapshot id"),
             session_id: session_id.try_into().expect("session id"),
@@ -1629,7 +1663,7 @@ impl Host {
             snapshot_seq: Sequence(seq),
             upload_url: self.store.signed(format!("https://store.example/{session_id}/{seq}")),
             upload_expires_at: in_seconds(60),
-            answered,
+            answered: None,
         }
     }
 
@@ -1642,7 +1676,7 @@ impl Host {
         let url = format!("https://store.example/{session_id}/{}", self.seq);
         let order = SnapshotOrder {
             upload_expires_at: in_seconds(expires_in),
-            ..self.snapshot_order(self.seq, session_id, &format!("box-{session_id}"), None)
+            ..self.snapshot_order(self.seq, session_id, &format!("box-{session_id}"))
         };
         self.store.2.lock().expect("index").root = Some(url.clone());
         self.send(Command::Snapshot(order));
@@ -1656,7 +1690,7 @@ impl Host {
         .expect("download")
     }
 
-    pub(crate) async fn settle(&mut self, wait: Duration) -> Vec<String> {
+    async fn settle(&mut self, wait: Duration) -> Vec<String> {
         tokio::time::sleep(wait).await;
         let mut seen = Vec::new();
         while let Ok(message) = self.received.try_recv() {
@@ -2572,12 +2606,7 @@ async fn a_snapshot_request_repeated_while_it_runs_runs_once_and_the_next_snapsh
         .expect("the box's drive")
         .insert(b"root/0-stable".to_vec(), file(noise(4 * 1024 * 1024, 7)));
     let order = host.snapshot("session-1");
-    host.send(Command::Snapshot(host.snapshot_order(
-        1,
-        "session-1",
-        "box-session-1",
-        None,
-    )));
+    host.send(Command::Snapshot(host.snapshot_order(1, "session-1", "box-session-1")));
     let first = sent_by_snapshot(&mut host, order.snapshot_id).await;
     tokio::time::sleep(settings().budgets.snapshot).await;
     assert!(host.received.try_recv().is_err(), "the repeat sent nothing");
@@ -2587,28 +2616,6 @@ async fn a_snapshot_request_repeated_while_it_runs_runs_once_and_the_next_snapsh
     assert!(next.checked.is_disjoint(&first.checked), "{:?}", next.checked);
     assert!(!next.reused.is_empty());
     assert!(next.reused.is_subset(&first.written));
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_request_repeated_after_a_restart_for_a_box_the_slot_does_not_run_associates_nothing() {
-    let mut old = host("repeat-other-box", 1, Harness::Echo, Boot::Works);
-    old.turn("turn-1", "session-1", "one", Vec::new());
-    old.settle_until("complete 1").await;
-    let mut standing = old.standing();
-    old.keep_guest(&mut standing.boxes[0], 40);
-    let mut new = old.after_crash(standing);
-    drop(old);
-    new.settle(SETTLE).await;
-
-    let mut repeat = new.snapshot_order(1, "session-1", "box-other", None);
-    repeat.answered = Some(SnapshotAnswer::Done);
-    new.send(Command::Snapshot(repeat));
-    assert_eq!(new.settle(settings().budgets.snapshot).await, Vec::<String>::new());
-    new.commands
-        .send(Input::SnapshotAccepted("snapshot-1".try_into().expect("snapshot id")))
-        .expect("send");
-    new.settle(SETTLE).await;
-    assert_dirty(&mut new).await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -4957,6 +4964,7 @@ fn host_in_slice(name: &str, boot: Boot, slice: &Path) -> Host {
         None,
         Some(tumpel_channel::CHANNEL_VERSION),
         Some(slice.to_path_buf()),
+        false,
     )
 }
 
