@@ -57,6 +57,7 @@ fn turn(image: &GuestImageManifest, turn_id: &str, prompt: &str, last_line_seq: 
         last_line_seq: Sequence(last_line_seq),
         snapshots: Vec::new(),
         persona_files: Vec::new(),
+        tools: Vec::new(),
         repository: "https://github.com/octocat/Hello-World.git"
             .try_into()
             .expect("repository"),

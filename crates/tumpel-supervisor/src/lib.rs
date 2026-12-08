@@ -14,6 +14,7 @@ pub mod layers;
 mod lifecycle;
 mod persona_files;
 mod pool;
+mod pressure;
 mod report;
 mod run;
 mod snapshot;

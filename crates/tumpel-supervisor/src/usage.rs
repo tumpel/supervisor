@@ -8,9 +8,7 @@ use tumpel_api::types::{HostArchitecture, HostDiskRoom, HostUsage};
 use crate::firecracker::OVERLAY_DRIVE;
 use crate::pool::{Disk, Held};
 
-const MEMINFO: &str = "/proc/meminfo";
-const LOADAVG: &str = "/proc/loadavg";
-const STAT: &str = "/proc/stat";
+pub(crate) const PROC: &str = "/proc";
 
 pub fn architecture() -> Result<HostArchitecture> {
     match std::env::consts::ARCH {
@@ -25,21 +23,22 @@ pub fn cpu_count() -> Result<NonZeroU32> {
     NonZeroU32::new(u32::try_from(count.get()).unwrap_or(u32::MAX)).ok_or_else(|| anyhow!("the host reports no CPUs"))
 }
 
-fn read_meminfo() -> Result<String> {
-    std::fs::read_to_string(MEMINFO).with_context(|| format!("reading {MEMINFO} for the host's memory failed"))
+pub(crate) fn read(path: &Path, what: &str) -> Result<String> {
+    std::fs::read_to_string(path).with_context(|| format!("reading {} for {what} failed", path.display()))
 }
 
-fn meminfo_kib(meminfo: &str, field: &str) -> Result<u64> {
+pub(crate) fn meminfo_kib(meminfo: &str, field: &str) -> Result<u64> {
     meminfo
         .lines()
         .find_map(|line| line.strip_prefix(field)?.strip_prefix(':'))
         .and_then(|rest| rest.trim().trim_end_matches("kB").trim().parse::<u64>().ok())
-        .ok_or_else(|| anyhow!("{MEMINFO} has no {field} line in kB"))
+        .ok_or_else(|| anyhow!("meminfo has no {field} line in kB"))
 }
 
 pub fn memory_bytes() -> Result<NonZeroU64> {
-    NonZeroU64::new(meminfo_kib(&read_meminfo()?, "MemTotal")? * 1024)
-        .ok_or_else(|| anyhow!("{MEMINFO} reports no memory"))
+    let meminfo = read(&Path::new(PROC).join("meminfo"), "the host's memory")?;
+    NonZeroU64::new(meminfo_kib(&meminfo, "MemTotal")? * 1024)
+        .ok_or_else(|| anyhow!("{PROC}/meminfo reports no memory"))
 }
 
 fn written_mib(sessions: &Path, drives: &[String]) -> Result<u64> {
@@ -89,7 +88,7 @@ fn load_averages(loadavg: &str) -> Result<[f64; 3]> {
         .filter(|load| load.is_finite() && *load >= 0.0)
         .collect();
     <[f64; 3]>::try_from(loads).map_err(|_| {
-        anyhow!("{LOADAVG} does not start with the one, five and fifteen minute load averages: {loadavg:?}")
+        anyhow!("{PROC}/loadavg does not start with the one, five and fifteen minute load averages: {loadavg:?}")
     })
 }
 
@@ -120,7 +119,7 @@ fn cpu_times(stat: &str) -> Result<CpuTimes> {
                 .collect()
         });
     let [user, nice, system, idle, iowait, irq, softirq, steal] =
-        <[u64; 8]>::try_from(ticks).map_err(|_| anyhow!("{STAT} has no cpu line with eight tick counts"))?;
+        <[u64; 8]>::try_from(ticks).map_err(|_| anyhow!("{PROC}/stat has no cpu line with eight tick counts"))?;
     let busy = user + nice + system + irq + softirq + steal;
     Ok(CpuTimes {
         busy,
@@ -161,12 +160,12 @@ fn stats(boxes_warm: u32, disk: Disk, staging_mib: u64, held: &Held, procs: [&st
 }
 
 pub fn sample(boxes_warm: u32, data_dir: &Path, staging_mib: u64, held: &Held) -> Result<HostStats> {
-    let loadavg =
-        std::fs::read_to_string(LOADAVG).with_context(|| format!("reading {LOADAVG} for the host's load failed"))?;
-    let stat =
-        std::fs::read_to_string(STAT).with_context(|| format!("reading {STAT} for the host's CPU time failed"))?;
+    let proc_dir = Path::new(PROC);
+    let meminfo = read(&proc_dir.join("meminfo"), "the host's memory")?;
+    let loadavg = read(&proc_dir.join("loadavg"), "the host's load")?;
+    let stat = read(&proc_dir.join("stat"), "the host's CPU time")?;
     let disk = disk(data_dir, &held.drives)?;
-    stats(boxes_warm, disk, staging_mib, held, [&read_meminfo()?, &loadavg, &stat])
+    stats(boxes_warm, disk, staging_mib, held, [&meminfo, &loadavg, &stat])
 }
 
 #[cfg(test)]

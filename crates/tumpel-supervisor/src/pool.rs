@@ -101,17 +101,6 @@ impl Disk {
         (self.free_mib + self.written_mib).saturating_sub(self.headroom_mib())
     }
 
-    #[must_use]
-    pub fn full(&self) -> Option<String> {
-        (self.free_mib < self.headroom_mib()).then(|| {
-            format!(
-                "the host's disk has {} MiB free, under the {} MiB it keeps free; free disk on the host",
-                self.free_mib,
-                self.headroom_mib()
-            )
-        })
-    }
-
     pub fn stages(&self, held_mib: u64, staged_mib: u64, charge_mib: u64) -> Result<(), String> {
         if held_mib + staged_mib + charge_mib + self.headroom_mib() <= self.free_mib {
             return Ok(());
@@ -593,23 +582,6 @@ mod tests {
             4096,
             "a box disk smaller than the reserve keeps only its own size"
         );
-    }
-
-    #[test]
-    fn a_host_disk_under_its_headroom_is_full_and_names_both_sizes() {
-        let disk = Disk {
-            total_mib: 40_000,
-            free_mib: 8191,
-            written_mib: 0,
-        };
-        assert_eq!(
-            disk.full(),
-            Some(
-                "the host's disk has 8191 MiB free, under the 8192 MiB it keeps free; free disk on the host"
-                    .to_string()
-            )
-        );
-        assert_eq!(Disk { free_mib: 8192, ..disk }.full(), None);
     }
 
     #[test]

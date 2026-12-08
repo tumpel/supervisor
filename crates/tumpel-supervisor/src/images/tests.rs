@@ -210,7 +210,12 @@ impl Store for Unreachable {
         std::future::ready(Err(TransferError::Refused(format!("PUT {url} is not served"))))
     }
 
-    fn download(&self, url: &str, _: &Path) -> impl Future<Output = Result<(), TransferError>> + Send {
+    fn download_bounded(
+        &self,
+        url: &str,
+        _: &Path,
+        _max_bytes: Option<u64>,
+    ) -> impl Future<Output = Result<(), TransferError>> + Send {
         std::future::ready(Err(TransferError::Refused(format!("GET {url} is not served"))))
     }
 
