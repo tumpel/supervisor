@@ -424,17 +424,27 @@ impl Store for Bucket {
         std::future::ready(Err(TransferError::Refused(format!("PUT {url} is not served"))))
     }
 
-    fn download(
+    fn download_bounded(
         &self,
         url: &str,
         file: &std::path::Path,
+        max_bytes: Option<u64>,
     ) -> impl std::future::Future<Output = Result<(), TransferError>> + Send {
-        std::future::ready(match self.0.get(url) {
-            Some(object) => std::fs::copy(object, file)
+        std::future::ready((|| {
+            let object = self
+                .0
+                .get(url)
+                .ok_or_else(|| TransferError::Refused(format!("GET {url} answered 404 Not Found")))?;
+            let size = std::fs::metadata(object)
+                .map_err(|error| TransferError::Unreadable(error.to_string()))?
+                .len();
+            if max_bytes.is_some_and(|max| size > max) {
+                return Err(TransferError::Refused(format!("GET {url} exceeds the download limit")));
+            }
+            std::fs::copy(object, file)
                 .map(drop)
-                .map_err(|error| TransferError::Refused(error.to_string())),
-            None => Err(TransferError::Refused(format!("GET {url} answered 404 Not Found"))),
-        })
+                .map_err(|error| TransferError::Unreadable(error.to_string()))
+        })())
     }
 
     fn download_range(
@@ -516,6 +526,7 @@ fn layered_turn(
         last_line_seq: Sequence(last_line_seq),
         snapshots: Vec::new(),
         persona_files: Vec::new(),
+        tools: Vec::new(),
         repository: "https://github.com/octocat/Hello-World.git"
             .try_into()
             .expect("repository"),
