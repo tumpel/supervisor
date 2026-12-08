@@ -921,7 +921,7 @@ fn held(pid: libc::pid_t, sessions: &Path, layers: &LayerCache) -> Result<Held, 
                 .components()
                 .next()
                 .map(|session| session.as_os_str().to_string_lossy().into_owned());
-        } else if path.parent() == Some(layers.images.as_path()) && extension == Some("ext4") {
+        } else if path.parent() == Some(layers.images.as_path()) && matches!(extension, Some("ext4" | "squashfs")) {
             held.image = stem;
         } else if path.parent() == Some(layers.dir.as_path()) && extension == Some("squashfs") {
             held.layer = stem;
@@ -1251,7 +1251,7 @@ impl FirecrackerBox {
                 );
                 let harness = &layered.layer.manifest.harness;
                 Ok(Layout {
-                    rootfs: present(self.images.join(format!("{}.ext4", *base.image_digest)), &fix)?,
+                    rootfs: present(images::base_path(&self.images, &base.image_digest)?, &fix)?,
                     kernel: present(self.images.join(format!("{}.vmlinux", *base.kernel_digest)), &fix)?,
                     drives: vec![
                         (

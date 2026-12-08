@@ -16,6 +16,8 @@ use crate::boot::Holds;
 use crate::snapshot::hex;
 use crate::store::Store;
 
+const SQUASHFS_MAGIC: &[u8; 4] = b"hsqs";
+
 #[derive(Debug)]
 pub struct Refusal {
     pub reason: TurnFailureReason,
@@ -131,7 +133,9 @@ pub fn stage(cache: &Path, order: &ImageOrder) -> Result<Staged, Refusal> {
     stage_parts(cache, order.digest(), &order.download.kernel_digest).map_err(|detail| order.failed(detail))
 }
 
-fn sha256_file(path: &Path) -> Result<String, String> {
+/// # Errors
+/// Fails when the file cannot be opened or read.
+pub fn sha256_file(path: &Path) -> Result<String, String> {
     let mut file = std::fs::File::open(path).map_err(|error| format!("opening {}: {error}", path.display()))?;
     let mut context = Context::new(&SHA256);
     let mut buffer = vec![0_u8; 1 << 20];
@@ -242,6 +246,7 @@ fn manifests(cache: &Path) -> Result<Manifests, String> {
             manifests.bases.push(manifest);
         } else {
             remove(&path.with_extension("ext4"))?;
+            remove(&path.with_extension("squashfs"))?;
             remove(&path)?;
         }
     }
@@ -269,7 +274,7 @@ fn unreferenced(name: &str, images: &HashSet<&str>, kernels: &HashSet<&str>) -> 
             .iter()
             .any(|extension| staged.strip_suffix(extension).is_some_and(is_digest));
     }
-    if let Some(image) = name.strip_suffix(".ext4") {
+    if let Some(image) = name.strip_suffix(".ext4").or_else(|| name.strip_suffix(".squashfs")) {
         return is_digest(image) && !images.contains(image);
     }
     name.strip_suffix(".vmlinux")
@@ -278,7 +283,30 @@ fn unreferenced(name: &str, images: &HashSet<&str>, kernels: &HashSet<&str>) -> 
 
 fn drop_image(cache: &Path, image_digest: &str) -> Result<(), String> {
     remove(&cache.join(format!("{image_digest}.ext4")))?;
+    remove(&cache.join(format!("{image_digest}.squashfs")))?;
     remove(&cache.join(format!("{image_digest}.json")))
+}
+
+pub(crate) fn base_path(cache: &Path, digest: &str) -> Result<PathBuf, String> {
+    let squashfs = cache.join(format!("{digest}.squashfs"));
+    let cached = squashfs
+        .try_exists()
+        .map_err(|error| format!("looking up {}: {error}", squashfs.display()))?;
+    if cached {
+        return Ok(squashfs);
+    }
+    Ok(cache.join(format!("{digest}.ext4")))
+}
+
+fn base_name(image: &Path, digest: &str) -> Result<String, String> {
+    let mut head = Vec::with_capacity(4);
+    std::fs::File::open(image)
+        .and_then(|file| file.take(4).read_to_end(&mut head))
+        .map_err(|error| format!("reading {}: {error}", image.display()))?;
+    if head == SQUASHFS_MAGIC {
+        return Ok(format!("{digest}.squashfs"));
+    }
+    Ok(format!("{digest}.ext4"))
 }
 
 pub(crate) fn supersede(cache: &Path, harness: &str, held: &BTreeSet<String>) -> Result<(), String> {
@@ -299,7 +327,7 @@ pub(crate) fn supersede(cache: &Path, harness: &str, held: &BTreeSet<String>) ->
                 .iter()
                 .map(|base| (base.image_digest.as_str(), base.kernel_digest.as_str())),
         );
-    sweep(cache, digests)
+    drop_unreferenced(cache, digests)
 }
 
 fn prune_bases(
@@ -312,23 +340,30 @@ fn prune_bases(
         .bases
         .into_iter()
         .partition(|other| other.image_digest != manifest.image_digest && !held.contains(other.image_digest.as_str()));
-    for other in &replaced {
-        drop_image(cache, &other.image_digest)?;
+    let (unheld, held_images): (Vec<_>, Vec<_>) = others
+        .images
+        .into_iter()
+        .partition(|image| !held.contains(image.image_digest.as_str()));
+    for other in replaced
+        .iter()
+        .map(|base| &base.image_digest)
+        .chain(unheld.iter().map(|image| &image.image_digest))
+    {
+        drop_image(cache, other)?;
     }
     let digests = kept
         .iter()
         .chain(std::iter::once(manifest))
         .map(|kept| (kept.image_digest.as_str(), kept.kernel_digest.as_str()))
         .chain(
-            others
-                .images
+            held_images
                 .iter()
                 .map(|image| (image.image_digest.as_str(), image.kernel_digest.as_str())),
         );
-    sweep(cache, digests)
+    drop_unreferenced(cache, digests)
 }
 
-fn sweep<'a>(cache: &Path, digests: impl Iterator<Item = (&'a str, &'a str)>) -> Result<(), String> {
+fn drop_unreferenced<'a>(cache: &Path, digests: impl Iterator<Item = (&'a str, &'a str)>) -> Result<(), String> {
     let (images, kernels): (HashSet<&str>, HashSet<&str>) = digests.unzip();
     let entries = std::fs::read_dir(cache).map_err(|error| format!("reading {}: {error}", cache.display()))?;
     for entry in entries {
@@ -533,7 +568,7 @@ fn place_base(cache: &Path, order: &BaseOrder, staged: &Staged, holds: &Holds) -
     let manifest = read_base_manifest(order, staged)?;
     let others = manifests(cache)?;
     let digest = order.digest();
-    rename(&staged.image, &cache.join(format!("{digest}.ext4")))?;
+    rename(&staged.image, &cache.join(base_name(&staged.image, digest)?))?;
     if let Some(kernel) = &staged.kernel {
         rename(kernel, &cache.join(format!("{}.vmlinux", *download.kernel_digest)))?;
     }

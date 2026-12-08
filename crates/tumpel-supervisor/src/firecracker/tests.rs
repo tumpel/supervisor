@@ -531,7 +531,7 @@ fn cache_images(images: &Path, full: &str, base: &str, layer: &str) {
         ),
     )
     .expect("the full manifest");
-    std::fs::write(images.join(format!("{base}.ext4")), b"base").expect("the base image");
+    std::fs::write(images.join(format!("{base}.squashfs")), b"base").expect("the base image");
     std::fs::write(
         images.join(format!("{base}.json")),
         format!(
@@ -565,7 +565,7 @@ fn a_scan_tells_each_running_box_its_index_process_session_image_and_size() {
         Path::new("/dev/null"),
     ]);
     let layered_box = scan.holding(&[
-        &images.join(format!("{base}.ext4")),
+        &images.join(format!("{base}.squashfs")),
         &images.join("layers").join(format!("{layer}.squashfs")),
         &overlay(&data, "session-five", 128),
     ]);
