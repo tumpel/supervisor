@@ -55,9 +55,17 @@ jobs:
         run: just lint
 
       - if: steps.changes.outputs.code == 'true'
-        name: Run Biome, the comments and secrets checks, clippy and rustfmt
+        name: Run lint, check release pins and check Rust formatting
         run: just check
 
       - if: steps.changes.outputs.code == 'true'
-        name: Run the unit and lifecycle tests
+        name: Run Clippy
+        run: cargo clippy --workspace --all-targets --features tumpel-supervisor/host-tests --profile ci -- -D warnings
+
+      - if: steps.changes.outputs.code == 'true'
+        name: Run the release script tests
         run: just test
+
+      - if: steps.changes.outputs.code == 'true'
+        name: Run the unit and lifecycle tests
+        run: cargo test --workspace --profile ci
