@@ -17,10 +17,7 @@ pins:
 fmt-check:
     cargo fmt --all --check
 
-clippy:
-    cargo clippy --workspace --all-targets --features tumpel-supervisor/host-tests --profile ci -- -D warnings
-
-check: lint pins fmt-check clippy
+check: lint pins fmt-check
 
 fmt:
     npx biome check --write .
@@ -28,7 +25,6 @@ fmt:
 
 test:
     node --test npm-scripts/release.test.mjs
-    cargo test --workspace --profile ci
 
 host-test:
     cargo test -p tumpel-supervisor --features host-tests --profile ci -- --test-threads=1

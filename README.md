@@ -55,10 +55,11 @@ A failed run is rerun as it is and releases the same version. A rerun reuses the
 just install
 just check
 just test
-just supervisor-build
 ```
 
-`just supervisor-build` needs `mksquashfs` (squashfs-tools). The tests behind the `host-tests` feature need KVM and run by hand with `just host-test`.
+Push a branch and read the Rust check results on the pull request. The release workflow builds the static guest and supervisor.
+
+The KVM host tests require a CI runner with KVM, a TAP device, test images and a dedicated systemd user manager that runs no supervisor. The standard PR job runs the workspace tests and checks the host tests with Clippy.
 
 ## Licence
 
