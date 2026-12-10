@@ -1,5 +1,6 @@
 #![cfg(feature = "host-tests")]
 
+use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -23,12 +24,12 @@ fn home() -> PathBuf {
 }
 
 #[cfg(test)]
-fn turn(image: &GuestImageManifest, turn_id: &str, prompt: &str, last_line_seq: i64) -> Input {
+fn turn(image: &GuestImageManifest, turn_id: &str, box_id: &str, prompt: &str, last_line_seq: i64) -> Input {
     let expires_at = (chrono::Utc::now() + chrono::Duration::minutes(5)).to_rfc3339();
     Input::Command(Command::Turn(Box::new(BoxTurn {
         turn_id: turn_id.try_into().expect("turn id"),
         session_id: "host-test-session".try_into().expect("session id"),
-        box_id: "host-test-box".try_into().expect("box id"),
+        box_id: box_id.try_into().expect("box id"),
         image: BootOrder::Full(ImageOrder {
             download: serde_json::from_value(json!({
                 "kind": "Full",
@@ -106,7 +107,11 @@ async fn until_complete(received: &mut UnboundedReceiver<ChannelHostMessage>) ->
 }
 
 #[tokio::test]
-async fn a_shell_box_runs_a_turn_pauses_resumes_warm_and_its_drive_reads_back() {
+#[expect(
+    clippy::too_many_lines,
+    reason = "the host test walks one session through warm, retained and evicted boots in order"
+)]
+async fn a_shell_box_resumes_warm_and_cold_boots_from_a_retained_overlay_or_fresh_after_eviction() {
     if std::env::var("TUMPEL_KVM").as_deref() != Ok("1") {
         eprintln!(
             "skipped: set TUMPEL_KVM=1 and TUMPEL_IMAGE_MANIFEST on a host with /dev/kvm and the TAP device tumpel0"
@@ -162,6 +167,7 @@ async fn a_shell_box_runs_a_turn_pauses_resumes_warm_and_its_drive_reads_back() 
         .send(turn(
             &image,
             "turn-1",
+            "host-test-box",
             "echo one\necho probe > /root/probe\necho \"$TUMPEL_PROBE\"",
             0,
         ))
@@ -180,11 +186,15 @@ async fn a_shell_box_runs_a_turn_pauses_resumes_warm_and_its_drive_reads_back() 
 
     tokio::time::sleep(Duration::from_millis(200)).await;
     let drive = data.join("sessions").join("host-test-session").join("overlay.ext4");
-    let upper = Ext4Upper::load(&drive).expect("the paused box's drive reads as ext4");
-    assert!(upper.scan().expect("scan").contains_key(b"root/probe".as_slice()));
+    {
+        let upper = Ext4Upper::load(&drive).expect("the paused box's drive reads as ext4");
+        assert!(upper.scan().expect("scan").contains_key(b"root/probe".as_slice()));
+    }
 
     let started = Instant::now();
-    commands.send(turn(&image, "turn-2", "echo four", 2)).expect("send");
+    commands
+        .send(turn(&image, "turn-2", "host-test-box", "echo four", 2))
+        .expect("send");
     assert_eq!(
         until_complete(&mut received).await,
         ["claim turn-2", "ready turn-2", "line 3 four", "complete 3"]
@@ -196,6 +206,56 @@ async fn a_shell_box_runs_a_turn_pauses_resumes_warm_and_its_drive_reads_back() 
         cold.as_millis(),
         warm.as_millis()
     );
+
+    let session_dir = data.join("sessions").join("host-test-session");
+    let retained = data.join("retained-session");
+    std::fs::rename(&session_dir, &retained).expect("retaining the suspended session's overlay");
+    commands
+        .send(discard("host-test-session", "host-test-box"))
+        .expect("send");
+    until_gone(&mut received, "host-test-session").await;
+    std::fs::rename(&retained, &session_dir).expect("restoring the retained overlay's path");
+    let retained_inode = std::fs::metadata(&drive).expect("the retained overlay").ino();
+
+    commands
+        .send(turn(&image, "turn-3", "host-test-box-2", "cat /root/probe", 3))
+        .expect("send");
+    assert_eq!(
+        until_complete(&mut received).await,
+        ["claim turn-3", "ready turn-3", "line 4 probe", "complete 4"]
+    );
+    assert_eq!(
+        std::fs::metadata(&drive)
+            .expect("the overlay the next box booted")
+            .ino(),
+        retained_inode
+    );
+
+    std::fs::rename(&session_dir, &retained).expect("retaining the next suspended session's overlay");
+    commands
+        .send(discard("host-test-session", "host-test-box-2"))
+        .expect("send");
+    until_gone(&mut received, "host-test-session").await;
+    std::fs::remove_file(retained.join("overlay.ext4")).expect("evicting the retained overlay");
+    std::fs::rename(&retained, &session_dir).expect("restoring the evicted session's path");
+
+    commands
+        .send(turn(
+            &image,
+            "turn-4",
+            "host-test-box-3",
+            "if [ -e /root/probe ]; then echo stale; else echo fresh; fi",
+            4,
+        ))
+        .expect("send");
+    assert_eq!(
+        until_complete(&mut received).await,
+        ["claim turn-4", "ready turn-4", "line 5 fresh", "complete 5"]
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let upper = Ext4Upper::load(&drive).expect("the fresh box's drive reads as ext4");
+    assert!(!upper.scan().expect("scan").contains_key(b"root/probe".as_slice()));
+
     drop(commands);
     running
         .await
@@ -305,7 +365,7 @@ async fn crashing_supervisor() {
     let (commands, from_test) = unbounded_channel();
     let _running = tokio::spawn(lifecycle.run(from_test, unbounded_channel().1));
     commands
-        .send(turn(&image, "turn-1", "sleep 60\necho too late", 0))
+        .send(turn(&image, "turn-1", "host-test-box", "sleep 60\necho too late", 0))
         .expect("send");
     while let Some(message) = received.recv().await {
         if matches!(message, ChannelHostMessage::TurnRepositoryReady(_)) {
@@ -381,7 +441,9 @@ async fn a_supervisor_started_after_a_crash_takes_over_a_box_mid_turn_and_runs_i
     let (commands, from_test) = unbounded_channel();
     let running = tokio::spawn(taker.run(from_test, unbounded_channel().1));
     let started = Instant::now();
-    commands.send(turn(&image, "turn-2", "echo two", 0)).expect("send");
+    commands
+        .send(turn(&image, "turn-2", "host-test-box", "echo two", 0))
+        .expect("send");
     let seen = until_complete(&mut received).await;
     assert_eq!(seen.first().map(String::as_str), Some("claim turn-2"));
     assert!(seen.iter().any(|line| line.ends_with(" two")), "{seen:?}");
@@ -543,10 +605,10 @@ fn layered_turn(
 }
 
 #[cfg(test)]
-fn discard(session: &str) -> Input {
+fn discard(session: &str, box_id: &str) -> Input {
     Input::Command(Command::Discard(TeardownOrder {
         session_id: session.try_into().expect("session id"),
-        box_id: format!("{session}-box").try_into().expect("box id"),
+        box_id: box_id.try_into().expect("box id"),
     }))
 }
 
@@ -799,7 +861,9 @@ async fn an_ext4_base_box_outlives_the_switch_to_a_squashfs_base_and_a_handover_
     assert!(opened(pids["ext4-session"]).contains(&format!("{ext4_digest}.ext4")));
     assert!(opened(pids["squashfs-session"]).contains(&format!("{squashfs}.squashfs")));
 
-    commands.send(discard("squashfs-session")).expect("send");
+    commands
+        .send(discard("squashfs-session", "squashfs-session-box"))
+        .expect("send");
     until_gone(&mut received, "squashfs-session").await;
     commands
         .send(layered_turn(
@@ -826,7 +890,9 @@ async fn an_ext4_base_box_outlives_the_switch_to_a_squashfs_base_and_a_handover_
     assert!(while_held.contains(&format!("{ext4_digest}.json")), "{while_held:?}");
 
     stored(&systemd, &mut descriptors);
-    commands.send(discard("ext4-session")).expect("send");
+    commands
+        .send(discard("ext4-session", "ext4-session-box"))
+        .expect("send");
     until_gone(&mut received, "ext4-session").await;
     commands
         .send(layered_turn(

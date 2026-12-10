@@ -1307,10 +1307,14 @@ impl Machine for FirecrackerBox {
         );
         create_private_dir(&self.session)?;
         let overlay = self.drive();
-        remove(&overlay)?;
-        create_private_file(&overlay)
-            .and_then(|file| file.set_len(self.overlay_bytes))
-            .map_err(|error| format!("creating the overlay drive {}: {error}", overlay.display()))?;
+        if !overlay
+            .try_exists()
+            .map_err(|error| format!("checking for the retained overlay drive {}: {error}", overlay.display()))?
+        {
+            create_private_file(&overlay)
+                .and_then(|file| file.set_len(self.overlay_bytes))
+                .map_err(|error| format!("creating the overlay drive {}: {error}", overlay.display()))?;
+        }
         self.clear_console();
         self.records.expect(match restore {
             Some(restore) => std::fs::metadata(restore)
