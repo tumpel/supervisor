@@ -281,7 +281,7 @@ fn hello_signs_the_documented_bytes() {
     assert_eq!(
         wire.sent(),
         [
-            json!({"type": "Hello", "hostId": "host-1", "protocolVersion": crate::CHANNEL_VERSION, "channelProtocolOldest": ChannelProtocol::OLDEST, "supervisorVersion": "0.1.0", "signature": "c2lnbmF0dXJl", "boxCapacity": 8, "diskAvailableMib": 52_000, "diskFloorMib": 16_384, "usage": {"loadAverage": 0.5, "memoryAvailableMib": 4096, "diskBudgetMib": 70_000, "diskHeldMib": 2000, "memoryBudgetMib": 30_000, "memoryHeldMib": 6144}, "heldTurnIds": [], "received": 0, "resendFrom": 1, "guestProtocol": {"guestProtocolOldest": tumpel_api::types::GuestProtocol::OLDEST, "guestProtocolVersion": 16}})
+            json!({"type": "Hello", "hostId": "host-1", "protocolVersion": crate::CHANNEL_VERSION, "channelProtocolOldest": ChannelProtocol::OLDEST, "supervisorVersion": "0.1.0", "signature": "c2lnbmF0dXJl", "boxCapacity": 8, "diskAvailableMib": 52_000, "diskFloorMib": 16_384, "usage": {"loadAverage": 0.5, "memoryAvailableMib": 4096, "diskBudgetMib": 70_000, "diskHeldMib": 2000, "memoryBudgetMib": 30_000, "memoryHeldMib": 6144}, "heldTurnIds": [], "received": 0, "resendFrom": 1, "guestProtocol": {"guestProtocolOldest": tumpel_api::types::GuestProtocol::OLDEST, "guestProtocolVersion": tumpel_api::types::GuestProtocol::VERSION}})
         ]
     );
     assert_eq!(channel.phase(), Phase::AwaitingWelcome);
@@ -834,7 +834,7 @@ fn a_channel_that_negotiates_down_to_43_sends_its_hello_and_heartbeat_without_th
     assert_eq!(
         wire.sent(),
         [
-            json!({"type": "Hello", "hostId": "host-1", "protocolVersion": 43, "channelProtocolOldest": ChannelProtocol::OLDEST, "supervisorVersion": "0.1.0", "signature": "c2lnbmF0dXJl", "boxCapacity": 8, "usage": usage_json, "heldTurnIds": [], "resendFrom": 1, "guestProtocol": {"guestProtocolOldest": tumpel_api::types::GuestProtocol::OLDEST, "guestProtocolVersion": 16}})
+            json!({"type": "Hello", "hostId": "host-1", "protocolVersion": 43, "channelProtocolOldest": ChannelProtocol::OLDEST, "supervisorVersion": "0.1.0", "signature": "c2lnbmF0dXJl", "boxCapacity": 8, "usage": usage_json, "heldTurnIds": [], "resendFrom": 1, "guestProtocol": {"guestProtocolOldest": tumpel_api::types::GuestProtocol::OLDEST, "guestProtocolVersion": tumpel_api::types::GuestProtocol::VERSION}})
         ]
     );
 }
