@@ -327,14 +327,32 @@ fn await_creds(terminal: &mut Terminal, from: usize, path: &str, budget: Duratio
 fn antigravity_expiry(file: &str) -> Result<Option<String>, String> {
     let stored: serde_json::Value =
         serde_json::from_str(file).map_err(|_| "Antigravity wrote an unreadable credential file".to_string())?;
-    if !stored
+    if stored
         .pointer("/token/refresh_token")
         .and_then(serde_json::Value::as_str)
-        .is_some_and(|token| !token.is_empty())
+        .is_none_or(str::is_empty)
     {
         return Err("Antigravity wrote no refresh token".to_string());
     }
     Ok(None)
+}
+
+fn antigravity_signed_in(terminal: &mut Terminal, from: usize, deadline: Instant) -> Result<Option<Minted>, String> {
+    Ok(Some(match terminal.wait_for_exit(Some(deadline))? {
+        Some(true) => return Ok(None),
+        Some(false)
+            if terminal.text[from..]
+                .lines()
+                .any(|line| line.starts_with(r#"couldn't log in: token exchange failed: oauth2: "invalid_grant""#)) =>
+        {
+            Minted::Refused("Google rejected the authorization code.".to_string())
+        }
+        Some(false) => Minted::Exited,
+        None => {
+            while terminal.read(Duration::ZERO) == Ok(true) {}
+            Minted::TimedOut(printed_lines(terminal.text.get(from..).unwrap_or_default()))
+        }
+    }))
 }
 
 fn mint_timed_out(name: &str, seconds: NonZeroU32, lines: &[String]) -> String {
@@ -544,35 +562,18 @@ pub fn run(
         .master
         .write_all(b"\r")
         .map_err(|error| format!("pressing Enter in {program}: {error}"))?;
+    let left = deadline.saturating_duration_since(Instant::now());
     let minted = if antigravity {
-        match terminal.wait_for_exit(Some(deadline))? {
-            Some(true) => {
-                drop(terminal);
-                let path = format!("{home}/.gemini/antigravity-cli/antigravity-oauth-token");
-                return stored(stream, start, store_login_file(start, &path, name, antigravity_expiry));
-            }
-            Some(false)
-                if terminal.text[from..].lines().any(|line| {
-                    line.starts_with(r#"couldn't log in: token exchange failed: oauth2: "invalid_grant""#)
-                }) =>
-            {
-                Minted::Refused("Google rejected the authorization code.".to_string())
-            }
-            Some(false) => Minted::Exited,
-            None => {
-                while terminal.read(Duration::ZERO) == Ok(true) {}
-                Minted::TimedOut(printed_lines(terminal.text.get(from..).unwrap_or_default()))
-            }
-        }
+        let Some(minted) = antigravity_signed_in(&mut terminal, from, deadline)? else {
+            drop(terminal);
+            let path = format!("{home}/.gemini/antigravity-cli/antigravity-oauth-token");
+            return stored(stream, start, store_login_file(start, &path, name, antigravity_expiry));
+        };
+        minted
     } else if gemini {
-        await_creds(
-            &mut terminal,
-            from,
-            &creds,
-            deadline.saturating_duration_since(Instant::now()),
-        )
+        await_creds(&mut terminal, from, &creds, left)
     } else {
-        await_token(&mut terminal, from, deadline.saturating_duration_since(Instant::now()))
+        await_token(&mut terminal, from, left)
     };
     drop(terminal);
     let token = match minted {
