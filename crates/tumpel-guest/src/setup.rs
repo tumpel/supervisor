@@ -559,7 +559,10 @@ pub fn run(
                 Minted::Refused("Google rejected the authorization code.".to_string())
             }
             Some(false) => Minted::Exited,
-            None => Minted::TimedOut(Vec::new()),
+            None => {
+                while terminal.read(Duration::ZERO) == Ok(true) {}
+                Minted::TimedOut(printed_lines(terminal.text.get(from..).unwrap_or_default()))
+            }
         }
     } else if gemini {
         await_creds(
