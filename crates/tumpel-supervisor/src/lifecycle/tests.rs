@@ -862,6 +862,8 @@ fn describe(message: ChannelHostMessage) -> Option<String> {
         | ChannelHostMessage::RestoreChunks(_)
         | ChannelHostMessage::SupervisorUpdateStep(_)
         | ChannelHostMessage::SupervisorUpdateFailed(_)
+        | ChannelHostMessage::BoxSuspended(_)
+        | ChannelHostMessage::SuspendedDiskEvicted(_)
         | ChannelHostMessage::Unrecognised(_) => return None,
         ChannelHostMessage::TurnImageFetching(fetching) => format!("fetching {}", *fetching.image_digest),
         ChannelHostMessage::TurnLines(lines) => format!(

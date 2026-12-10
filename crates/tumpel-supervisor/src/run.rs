@@ -1188,7 +1188,7 @@ fn closed_by_peer(frame: Option<&CloseFrame>, progressed: bool) -> Result<Ended,
 
 fn box_command(message: ChannelControlMessage, channel: &Channel) -> Result<Option<BoxCommand>, String> {
     Ok(Some(match message {
-        ChannelControlMessage::Unrecognised(_) => {
+        ChannelControlMessage::BoxSuspend(_) | ChannelControlMessage::Unrecognised(_) => {
             tumpel_channel::update_required();
             return Ok(None);
         }

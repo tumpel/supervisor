@@ -104,6 +104,7 @@ pub fn arguments(
         | GuestHarnessProtocol::PromptOnStdin
         | GuestHarnessProtocol::VibeStreaming
         | GuestHarnessProtocol::GeminiStreamJson
+        | GuestHarnessProtocol::AntigravityStreamJson
         | GuestHarnessProtocol::ShellLines => Vec::new(),
         GuestHarnessProtocol::Unrecognised(_) => {
             tumpel_guest::update_required();
@@ -194,6 +195,7 @@ pub fn variables(
         | GuestHarnessProtocol::CodexExecJson
         | GuestHarnessProtocol::PiRpc
         | GuestHarnessProtocol::GeminiStreamJson
+        | GuestHarnessProtocol::AntigravityStreamJson
         | GuestHarnessProtocol::ShellLines => Vec::new(),
         GuestHarnessProtocol::Unrecognised(_) => {
             tumpel_guest::update_required();
@@ -273,7 +275,9 @@ fn harness_configs(protocol: &GuestHarnessProtocol) -> &'static [&'static str] {
         GuestHarnessProtocol::PromptOnStdin => &[".config/opencode/opencode.json", ".config/opencode/opencode.jsonc"],
         GuestHarnessProtocol::PiRpc => &[PI_CONFIG],
         GuestHarnessProtocol::VibeStreaming => &[".vibe/config.toml"],
-        GuestHarnessProtocol::GeminiStreamJson | GuestHarnessProtocol::ShellLines => &[],
+        GuestHarnessProtocol::GeminiStreamJson
+        | GuestHarnessProtocol::AntigravityStreamJson
+        | GuestHarnessProtocol::ShellLines => &[],
         GuestHarnessProtocol::Unrecognised(_) => {
             tumpel_guest::update_required();
             &[]

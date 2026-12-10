@@ -28,6 +28,8 @@ const DETAIL_TAIL: usize = 2048;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const CODEX: &str = "Codex";
 const GEMINI: &str = "Gemini";
+const ANTIGRAVITY: &str = "Antigravity";
+const ANTIGRAVITY_LOGIN: [&str; 2] = ["acp", "--login"];
 const GEMINI_SETTINGS: &str = r#"{"security":{"auth":{"selectedType":"oauth-personal"}}}"#;
 const NO_BROWSER: [(&str, &str); 1] = [("NO_BROWSER", "true")];
 const CODEX_LOGIN: [&str; 4] = ["-c", "cli_auth_credentials_store=\"file\"", "login", "--device-auth"];
@@ -61,13 +63,44 @@ impl Terminal {
         }
     }
 
-    fn exited_cleanly(&self) -> Result<bool, String> {
+    fn wait_for_exit(&mut self, deadline: Option<Instant>) -> Result<Option<bool>, String> {
+        let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, self.child.id(), 0) };
+        if raw < 0 {
+            return Err(last_error("opening the sign-in process descriptor"));
+        }
+        let raw = i32::try_from(raw).map_err(|error| format!("opening the sign-in process descriptor: {error}"))?;
+        let process = unsafe { OwnedFd::from_raw_fd(raw) };
+        let mut event = libc::pollfd {
+            fd: process.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let timeout = deadline.map_or(-1, |end| {
+            i32::try_from(end.saturating_duration_since(Instant::now()).as_millis()).unwrap_or(i32::MAX)
+        });
+        match unsafe { libc::poll(&raw mut event, 1, timeout) } {
+            0 => return Ok(None),
+            -1 => return Err(last_error("waiting for the sign-in CLI to exit")),
+            _ => {}
+        }
+        if deadline.is_some_and(|end| Instant::now() >= end) {
+            return Ok(None);
+        }
         let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-        let flags = libc::WEXITED | libc::WNOWAIT;
+        let flags = libc::WEXITED | libc::WNOWAIT | libc::WNOHANG;
         if unsafe { libc::waitid(libc::P_PID, self.child.id(), &raw mut info, flags) } != 0 {
             return Err(last_error("waiting for the sign-in CLI to exit"));
         }
-        Ok(info.si_code == libc::CLD_EXITED && unsafe { info.si_status() } == 0)
+        if unsafe { info.si_pid() } == 0 {
+            return Err("the sign-in process descriptor became readable before the CLI exited".to_string());
+        }
+        let success = info.si_code == libc::CLD_EXITED && unsafe { info.si_status() } == 0;
+        if !success {
+            let until = Instant::now() + SETTLE;
+            let until = deadline.map_or(until, |end| until.min(end));
+            while Instant::now() < until && self.read(until.saturating_duration_since(Instant::now())) == Ok(true) {}
+        }
+        Ok(Some(success))
     }
 
     fn tail(&self) -> String {
@@ -291,6 +324,34 @@ fn await_creds(terminal: &mut Terminal, from: usize, path: &str, budget: Duratio
     }
 }
 
+fn antigravity_expiry(file: &str) -> Result<Option<String>, String> {
+    let stored: serde_json::Value =
+        serde_json::from_str(file).map_err(|_| "Antigravity wrote an unreadable credential file".to_string())?;
+    if stored
+        .pointer("/token/refresh_token")
+        .and_then(serde_json::Value::as_str)
+        .is_none_or(str::is_empty)
+    {
+        return Err("Antigravity wrote no refresh token".to_string());
+    }
+    Ok(None)
+}
+
+fn antigravity_signed_in(terminal: &mut Terminal, from: usize, deadline: Instant) -> Result<Option<Minted>, String> {
+    Ok(Some(match terminal.wait_for_exit(Some(deadline))? {
+        Some(true) => return Ok(None),
+        Some(false)
+            if terminal.text[from..]
+                .lines()
+                .any(|line| line.starts_with(r#"couldn't log in: token exchange failed: oauth2: "invalid_grant""#)) =>
+        {
+            Minted::Refused("Google rejected the authorization code.".to_string())
+        }
+        Some(false) => Minted::Exited,
+        None => Minted::TimedOut(Vec::new()),
+    }))
+}
+
 fn mint_timed_out(name: &str, seconds: NonZeroU32, lines: &[String]) -> String {
     let printed = if lines.is_empty() {
         format!("{name} printed nothing after the code")
@@ -324,6 +385,19 @@ fn store(start: &GuestClaudeSetupStart, token: &str, expires_at: Option<&str>) -
         start.token_url,
         redacted(tail(&body, DETAIL_TAIL))
     ))
+}
+
+fn store_login_file(
+    start: &GuestClaudeSetupStart,
+    path: &str,
+    name: &str,
+    expiry: impl FnOnce(&str) -> Result<Option<String>, String>,
+) -> Result<(), String> {
+    let file = std::fs::read_to_string(path)
+        .map_err(|error| format!("{name} signed in but its credential file is unreadable: {error}"))?;
+    std::fs::remove_file(path).map_err(|error| format!("removing the {name} credential file: {error}"))?;
+    let expires_at = expiry(&file)?;
+    store(start, &file, expires_at.as_deref())
 }
 
 fn stored(stream: &mut File, start: &GuestClaudeSetupStart, written: Result<(), String>) -> Result<(), String> {
@@ -397,9 +471,7 @@ fn codex(
             user_code: Some(user_code),
         },
     )?;
-    while terminal.read(SETTLE).is_ok() {}
-    let signed_in = terminal.exited_cleanly()?;
-    if !signed_in {
+    if terminal.wait_for_exit(None)? != Some(true) {
         let detail = format!(
             "codex login --device-auth exited without signing in: {}; start the Codex sign-in again and enter the new code",
             terminal.tail()
@@ -408,14 +480,15 @@ fn codex(
     }
     drop(terminal);
     let path = auth_file(config);
-    let written = std::fs::read_to_string(&path)
-        .map_err(|error| format!("Codex signed in but {path} is unreadable: {error}"))
-        .and_then(|text| {
-            let expires_at = access_token_expiry(&text).map_err(|detail| format!("Codex signed in but {detail}"))?;
-            store(start, &text, Some(&expires_at))
-        });
-    let _ = std::fs::remove_file(&path);
-    stored(stream, start, written)
+    stored(
+        stream,
+        start,
+        store_login_file(start, &path, "Codex", |text| {
+            access_token_expiry(text)
+                .map(Some)
+                .map_err(|detail| format!("Codex signed in but {detail}"))
+        }),
+    )
 }
 
 pub fn run(
@@ -429,8 +502,11 @@ pub fn run(
         return codex(start, config, confinement, stream);
     }
     let gemini = config.harness.as_str() == GEMINI;
+    let antigravity = config.harness.as_str() == ANTIGRAVITY;
     let (name, program, arguments, variables): (_, _, &[&str], &[(&str, &str)]) = if gemini {
         ("Gemini CLI", "gemini", &[], &NO_BROWSER)
+    } else if antigravity {
+        ("Antigravity", "agy acp --login", &ANTIGRAVITY_LOGIN, &[])
     } else {
         ("Claude Code", "claude setup-token", &CLAUDE_LOGIN, &[])
     };
@@ -467,23 +543,34 @@ pub fn run(
     let Some(code) = await_code(stream, decoder)? else {
         return Ok(());
     };
-    while terminal.read(Duration::ZERO) == Ok(true) {}
+    let budget = Duration::from_secs(u64::from(code.mint_budget_seconds.get()));
+    let deadline = Instant::now() + budget;
+    while Instant::now() < deadline && terminal.read(Duration::ZERO) == Ok(true) {}
     let from = terminal.text.len();
     terminal
         .master
         .write_all(code.code.as_bytes())
         .map_err(|error| format!("typing the code into {program}: {error}"))?;
-    let settled_by = Instant::now() + ECHO_SETTLE_LIMIT;
-    while Instant::now() < settled_by && terminal.read(SETTLE) == Ok(true) {}
+    let settled_by = (Instant::now() + ECHO_SETTLE_LIMIT).min(deadline);
+    while Instant::now() < settled_by
+        && terminal.read(SETTLE.min(settled_by.saturating_duration_since(Instant::now()))) == Ok(true)
+    {}
     terminal
         .master
         .write_all(b"\r")
         .map_err(|error| format!("pressing Enter in {program}: {error}"))?;
-    let budget = Duration::from_secs(u64::from(code.mint_budget_seconds.get()));
-    let minted = if gemini {
-        await_creds(&mut terminal, from, &creds, budget)
+    let left = deadline.saturating_duration_since(Instant::now());
+    let minted = if antigravity {
+        let Some(minted) = antigravity_signed_in(&mut terminal, from, deadline)? else {
+            drop(terminal);
+            let path = format!("{home}/.gemini/antigravity-cli/antigravity-oauth-token");
+            return stored(stream, start, store_login_file(start, &path, name, antigravity_expiry));
+        };
+        minted
+    } else if gemini {
+        await_creds(&mut terminal, from, &creds, left)
     } else {
-        await_token(&mut terminal, from, budget)
+        await_token(&mut terminal, from, left)
     };
     drop(terminal);
     let token = match minted {
@@ -497,7 +584,7 @@ pub fn run(
             return fail(stream, start, GuestClaudeSetupFailureReason::MintTimedOut, detail);
         }
         Minted::Exited => {
-            let detail = format!("{name} exited without printing a token; start the Claude setup again");
+            let detail = format!("{name} exited without signing in; start a new sign-in");
             return fail(stream, start, GuestClaudeSetupFailureReason::ClaudeCodeExited, detail);
         }
     };

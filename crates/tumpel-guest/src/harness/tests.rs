@@ -12,8 +12,9 @@ use tumpel_api::types::{GuestHarnessProtocol, GuestTurnEndReason};
 use crate::forwarder::Forwarder;
 
 use super::{
-    answers_no_prompt, ends_turn, environment, exit_reason, home_path, launch, priced_by_anthropic, reuses,
-    setup_environment, skips, turn_arguments, turn_environment, without_list_price, HostWatch, Output,
+    answers_no_prompt, ends_turn, environment, exit_reason, harness_session, home_path, launch, priced_by_anthropic,
+    prompt_input, reuses, setup_environment, skips, turn_arguments, turn_environment, without_list_price, HostWatch,
+    Output,
 };
 
 fn start(model: &str, variables: &Value, files: &Value) -> GuestTurnStart {
@@ -385,6 +386,25 @@ fn a_codex_turn_whose_credential_names_no_provider_does_not_start() {
     let error =
         turn_arguments(&CODEX, &codex_turn(&json!([])), false, None, &forwarder()).expect_err("no Codex provider");
     assert!(error.contains("names no Codex model provider"), "{error}");
+}
+
+#[test]
+fn an_antigravity_turn_sends_an_event_and_resumes_the_recorded_conversation() {
+    let protocol = GuestHarnessProtocol::AntigravityStreamJson;
+    let forwarder = forwarder();
+    let turn = start("gemini-3.8-flash", &json!([]), &json!([]));
+    let result = json!({ "event": "result", "result": { "conversation_id": "conversation-1" } });
+    assert_eq!(
+        turn_arguments(&protocol, &turn, true, harness_session(&protocol, &result), &forwarder)
+            .expect("Antigravity arguments"),
+        ["--model", "gemini-3.8-flash", "--conversation", "conversation-1"],
+    );
+    let line = prompt_input(&protocol, false, "line one\nline two", "");
+    assert_eq!(line.lines().count(), 1);
+    assert_eq!(
+        serde_json::from_str::<Value>(&line).expect("Antigravity input event"),
+        json!({ "event": "user", "message": { "content": "line one\nline two" } }),
+    );
 }
 
 const GEMINI: GuestHarnessProtocol = GuestHarnessProtocol::GeminiStreamJson;

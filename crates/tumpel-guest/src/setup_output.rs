@@ -1,6 +1,9 @@
 pub const TOKEN_PREFIX: &str = "sk-ant-oat";
 const REFUSAL: &str = "OAuth error";
-const GOOGLE_SIGN_IN: &str = "https://accounts.google.com/o/oauth2/v2/auth";
+const GOOGLE_SIGN_IN: [&str; 2] = [
+    "https://accounts.google.com/o/oauth2/v2/auth?",
+    "https://accounts.google.com/o/oauth2/auth?",
+];
 const GOOGLE_REFUSAL: &str = "Failed to authenticate with authorization code";
 const RETRY: &str = "Press Enter to retry";
 const ECHO: &str = "Paste code here";
@@ -67,7 +70,7 @@ pub fn sign_in_url(text: &str) -> Option<String> {
             .unwrap_or(candidate.len());
         if end < candidate.len() {
             let url = candidate[..end].trim_end_matches(['.', ',', ')', ']']);
-            if url.contains("/oauth/authorize") || url.starts_with(GOOGLE_SIGN_IN) {
+            if url.contains("/oauth/authorize") || GOOGLE_SIGN_IN.iter().any(|prefix| url.starts_with(prefix)) {
                 return Some(url.to_string());
             }
         }

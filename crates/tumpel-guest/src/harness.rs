@@ -38,6 +38,7 @@ const HOST_POLL_MILLISECONDS: i32 = 200;
 const LINE_SEQ_FILE: &str = "/var/lib/tumpel/line-seq";
 const STARTED_FILE: &str = "/var/lib/tumpel/harness-started";
 const CODEX_THREAD_FILE: &str = "/var/lib/tumpel/codex-thread";
+const ANTIGRAVITY_CONVERSATION_FILE: &str = "/var/lib/tumpel/antigravity-conversation";
 const VIBE_SESSION_FILE: &str = "/var/lib/tumpel/vibe-session";
 const CODEX_USAGE_FILE: &str = "/var/lib/tumpel/codex-usage.json";
 const WRITTEN_FILE: &str = "/var/lib/tumpel/persona-files.json";
@@ -438,6 +439,7 @@ fn per_turn(protocol: &GuestHarnessProtocol) -> bool {
             | GuestHarnessProtocol::VibeStreaming
             | GuestHarnessProtocol::CodexExecJson
             | GuestHarnessProtocol::GeminiStreamJson
+            | GuestHarnessProtocol::AntigravityStreamJson
     )
 }
 
@@ -451,6 +453,7 @@ fn session_file(protocol: &GuestHarnessProtocol) -> Option<&'static str> {
     match protocol {
         GuestHarnessProtocol::CodexExecJson => Some(CODEX_THREAD_FILE),
         GuestHarnessProtocol::VibeStreaming => Some(VIBE_SESSION_FILE),
+        GuestHarnessProtocol::AntigravityStreamJson => Some(ANTIGRAVITY_CONVERSATION_FILE),
         GuestHarnessProtocol::ClaudeStreamJson
         | GuestHarnessProtocol::PiRpc
         | GuestHarnessProtocol::PromptOnStdin
@@ -464,6 +467,13 @@ fn harness_session<'a>(protocol: &GuestHarnessProtocol, line: &'a Value) -> Opti
     match protocol {
         GuestHarnessProtocol::CodexExecJson => codex_thread(line),
         GuestHarnessProtocol::VibeStreaming => line.get("sessionId").and_then(Value::as_str),
+        GuestHarnessProtocol::AntigravityStreamJson => match line.get("event").and_then(Value::as_str) {
+            Some("init") => line.get("conversation_id"),
+            Some("result") => line.pointer("/result/conversation_id"),
+            _ => None,
+        }
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty()),
         GuestHarnessProtocol::ClaudeStreamJson
         | GuestHarnessProtocol::PiRpc
         | GuestHarnessProtocol::PromptOnStdin
@@ -564,6 +574,14 @@ fn turn_arguments(
             }
             arguments
         }
+        GuestHarnessProtocol::AntigravityStreamJson => {
+            let mut arguments = vec!["--model".to_string(), model];
+            arguments.extend(start.credential.arguments.iter().map(ToString::to_string));
+            if let Some(conversation) = session {
+                arguments.extend(["--conversation".to_string(), conversation.to_string()]);
+            }
+            arguments
+        }
         GuestHarnessProtocol::GeminiStreamJson => {
             let mut arguments = vec!["--model".to_string(), model];
             if started {
@@ -623,7 +641,8 @@ fn skips(protocol: &GuestHarnessProtocol, line: &str) -> bool {
         GuestHarnessProtocol::ShellLines
         | GuestHarnessProtocol::PromptOnStdin
         | GuestHarnessProtocol::VibeStreaming
-        | GuestHarnessProtocol::GeminiStreamJson => false,
+        | GuestHarnessProtocol::GeminiStreamJson
+        | GuestHarnessProtocol::AntigravityStreamJson => false,
     }
 }
 
@@ -1252,6 +1271,9 @@ fn prompt_input(protocol: &GuestHarnessProtocol, setup: bool, prompt: &str, mark
         _ if setup => String::new(),
         GuestHarnessProtocol::ClaudeStreamJson => format!("{}\n", user_message(prompt)),
         GuestHarnessProtocol::PiRpc => pi_prompt(prompt),
+        GuestHarnessProtocol::AntigravityStreamJson => {
+            format!("{}\n", json!({ "event": "user", "message": { "content": prompt } }))
+        }
         GuestHarnessProtocol::ShellLines => format!("{prompt}\nprintf '%s\\n' '{marker}'\n"),
         GuestHarnessProtocol::PromptOnStdin
         | GuestHarnessProtocol::VibeStreaming

@@ -452,6 +452,20 @@ fn gemini(value: Value) -> Option<Usage> {
     })
 }
 
+fn antigravity(value: &Value) -> Option<Usage> {
+    let usage = value.pointer("/result/usage")?;
+    let cache_read = usage.get("cache_read_tokens")?.as_u64()?;
+    Some(Usage {
+        tokens: Tokens {
+            input: usage.get("input_tokens")?.as_u64()?.saturating_sub(cache_read),
+            output: usage.get("output_tokens")?.as_u64()?,
+            cache_read,
+            cache_write: 0,
+        },
+        cost: Cost::NotReported,
+    })
+}
+
 pub struct Spend {
     protocol: GuestHarnessProtocol,
     usage: Option<Usage>,
@@ -476,7 +490,12 @@ impl Spend {
         let Ok(value) = serde_json::from_str::<Value>(line) else {
             return;
         };
-        let Some(kind) = value.get("type").and_then(Value::as_str) else {
+        let discriminator = if self.protocol == GuestHarnessProtocol::AntigravityStreamJson {
+            "event"
+        } else {
+            "type"
+        };
+        let Some(kind) = value.get(discriminator).and_then(Value::as_str) else {
             return;
         };
         let claude_info = match (&self.protocol, kind) {
@@ -505,6 +524,7 @@ impl Spend {
             (GuestHarnessProtocol::PromptOnStdin, "step_finish") => open_code(value),
             (GuestHarnessProtocol::CodexExecJson, "turn.completed") => codex(value),
             (GuestHarnessProtocol::GeminiStreamJson, "result") => gemini(value),
+            (GuestHarnessProtocol::AntigravityStreamJson, "result") => antigravity(&value),
             _ => None,
         };
         let Some(read) = usage else {
