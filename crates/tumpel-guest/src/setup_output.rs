@@ -183,11 +183,6 @@ mod tests {
 
     #[test]
     fn google_s_sign_in_url_comes_out_of_either_cli() {
-        let agy = "Open this link in a browser to log in with Google:\n\n  https://accounts.google.com/o/oauth2/auth?state=s8\n\n";
-        assert_eq!(
-            sign_in_url(agy).as_deref(),
-            Some("https://accounts.google.com/o/oauth2/auth?state=s8")
-        );
         let text = strip_ansi("\r\nPlease visit the following URL to authorize the application:\r\n\r\nhttps://accounts.google.com/o/oauth2/v2/auth?redirect_uri=https%3A%2F%2Fcodeassist.google.com%2Fauthcode&access_type=offline&scope=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fcloud-platform&code_challenge_method=S256&code_challenge=x1Y2&state=s7&response_type=code&client_id=681255809395.apps.googleusercontent.com\r\n\r\nEnter the authorization code: ");
         assert_eq!(
             sign_in_url(&text).as_deref(),

@@ -147,6 +147,48 @@ printf '%s' '{"token":{"refresh_token":"fake"}}' > "$HOME/.gemini/antigravity-cl
 }
 
 #[test]
+fn antigravity_keeps_the_mint_deadline_after_the_cli_closes_its_terminal() {
+    let home = home(
+        "antigravity-closed-terminal",
+        &format!("{PROMPT}exec <&- >&- 2>&-\nexec /bin/sleep 3\n"),
+    );
+    let sent = setup(
+        &home,
+        "http://127.0.0.1:9/token",
+        1,
+        "Antigravity",
+        "AntigravityStreamJson",
+    );
+    assert_eq!(sent[1]["reason"], "MintTimedOut");
+}
+
+#[test]
+fn antigravity_distinguishes_a_rejected_code_from_a_failed_login_process() {
+    for (name, output, reason) in [
+        (
+            "bad-code",
+            r#"couldn't log in: token exchange failed: oauth2: "invalid_grant" "Malformed auth code.""#,
+            "CodeRejected",
+        ),
+        (
+            "provider-down",
+            "couldn't log in: token exchange failed: connection reset",
+            "ClaudeCodeExited",
+        ),
+    ] {
+        let home = home(name, &format!("{PROMPT}cat <<'EOF'\n{output}\nEOF\nexit 1\n"));
+        let sent = setup(
+            &home,
+            "http://127.0.0.1:9/token",
+            5,
+            "Antigravity",
+            "AntigravityStreamJson",
+        );
+        assert_eq!(sent[1]["reason"], reason);
+    }
+}
+
+#[test]
 fn oauth_creds_without_a_refresh_token_fail_the_setup() {
     let home = home(
         "no-refresh-token",

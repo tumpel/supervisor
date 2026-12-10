@@ -105,21 +105,9 @@ pub fn error_result(protocol: &GuestHarnessProtocol, line: &str) -> Option<(Turn
         GuestHarnessProtocol::PromptOnStdin => opencode_error(&value),
         GuestHarnessProtocol::CodexExecJson => codex_error(&value),
         GuestHarnessProtocol::GeminiStreamJson => gemini_error(&value),
-        GuestHarnessProtocol::AntigravityStreamJson => {
-            if value.get("event").and_then(Value::as_str) != Some("result")
-                || value.pointer("/result/status").and_then(Value::as_str) != Some("ERROR")
-            {
-                return None;
-            }
-            let error = value.pointer("/result/error").and_then(Value::as_str)?;
-            Some(classify(
-                error,
-                error.starts_with("authentication failed")
-                    || error.starts_with("Authentication required")
-                    || error.contains("API_KEY_INVALID"),
-            ))
-        }
-        GuestHarnessProtocol::VibeStreaming | GuestHarnessProtocol::ShellLines => None,
+        GuestHarnessProtocol::AntigravityStreamJson
+        | GuestHarnessProtocol::VibeStreaming
+        | GuestHarnessProtocol::ShellLines => None,
         GuestHarnessProtocol::Unrecognised(_) => {
             tumpel_channel::update_required();
             None
