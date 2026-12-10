@@ -348,10 +348,7 @@ fn antigravity_signed_in(terminal: &mut Terminal, from: usize, deadline: Instant
             Minted::Refused("Google rejected the authorization code.".to_string())
         }
         Some(false) => Minted::Exited,
-        None => {
-            while terminal.read(Duration::ZERO) == Ok(true) {}
-            Minted::TimedOut(printed_lines(terminal.text.get(from..).unwrap_or_default()))
-        }
+        None => Minted::TimedOut(Vec::new()),
     }))
 }
 
