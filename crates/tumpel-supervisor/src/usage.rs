@@ -148,6 +148,7 @@ fn stats(boxes_warm: u32, disk: Disk, staging_mib: u64, held: &Held, procs: [&st
             disk_held_mib: i64::try_from(disk.written_mib + held.disk_reserved_mib).unwrap_or(i64::MAX),
             memory_budget_mib: i64::try_from(held.memory_budget_mib).unwrap_or(i64::MAX),
             memory_held_mib: i64::try_from(held.memory_held_mib).unwrap_or(i64::MAX),
+            suspended_disk_mib: None,
         },
         disk_room: HostDiskRoom {
             disk_available_mib: i64::try_from(disk.free_mib.saturating_sub(staging_mib)).unwrap_or(i64::MAX),

@@ -65,6 +65,7 @@ fn usage() -> Usage {
             disk_held_mib: 2000,
             memory_budget_mib: 30_000,
             memory_held_mib: 6144,
+            suspended_disk_mib: None,
         },
         disk: HostDiskRoom {
             disk_available_mib: 52_000,
@@ -1762,6 +1763,7 @@ async fn unfamiliar_envelopes_leave_the_handshake_and_known_notifications_workin
                     disk_held_mib: 0,
                     memory_budget_mib: 1,
                     memory_held_mib: 0,
+                    suspended_disk_mib: None,
                 },
                 disk: HostDiskRoom {
                     disk_available_mib: 1,

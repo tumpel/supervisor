@@ -1,6 +1,9 @@
 pub const TOKEN_PREFIX: &str = "sk-ant-oat";
 const REFUSAL: &str = "OAuth error";
-const GOOGLE_SIGN_IN: &str = "https://accounts.google.com/o/oauth2/v2/auth";
+const GOOGLE_SIGN_IN: [&str; 2] = [
+    "https://accounts.google.com/o/oauth2/v2/auth?",
+    "https://accounts.google.com/o/oauth2/auth?",
+];
 const GOOGLE_REFUSAL: &str = "Failed to authenticate with authorization code";
 const RETRY: &str = "Press Enter to retry";
 const ECHO: &str = "Paste code here";
@@ -67,7 +70,7 @@ pub fn sign_in_url(text: &str) -> Option<String> {
             .unwrap_or(candidate.len());
         if end < candidate.len() {
             let url = candidate[..end].trim_end_matches(['.', ',', ')', ']']);
-            if url.contains("/oauth/authorize") || url.starts_with(GOOGLE_SIGN_IN) {
+            if url.contains("/oauth/authorize") || GOOGLE_SIGN_IN.iter().any(|prefix| url.starts_with(prefix)) {
                 return Some(url.to_string());
             }
         }
@@ -179,7 +182,12 @@ mod tests {
     }
 
     #[test]
-    fn google_s_sign_in_url_comes_out_of_the_gemini_output() {
+    fn google_s_sign_in_url_comes_out_of_either_cli() {
+        let agy = "Open this link in a browser to log in with Google:\n\n  https://accounts.google.com/o/oauth2/auth?state=s8\n\n";
+        assert_eq!(
+            sign_in_url(agy).as_deref(),
+            Some("https://accounts.google.com/o/oauth2/auth?state=s8")
+        );
         let text = strip_ansi("\r\nPlease visit the following URL to authorize the application:\r\n\r\nhttps://accounts.google.com/o/oauth2/v2/auth?redirect_uri=https%3A%2F%2Fcodeassist.google.com%2Fauthcode&access_type=offline&scope=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fcloud-platform&code_challenge_method=S256&code_challenge=x1Y2&state=s7&response_type=code&client_id=681255809395.apps.googleusercontent.com\r\n\r\nEnter the authorization code: ");
         assert_eq!(
             sign_in_url(&text).as_deref(),

@@ -77,7 +77,7 @@ impl CredentialRedaction {
             }
             if let Some(file) = &grant.credential_file {
                 if let Ok(value) = serde_json::from_str::<serde_json::Value>(&file.value) {
-                    for credentials in [&value, &value["tokens"], &value["claudeAiOauth"]] {
+                    for credentials in [&value, &value["token"], &value["tokens"], &value["claudeAiOauth"]] {
                         for key in [
                             "access_token",
                             "refresh_token",

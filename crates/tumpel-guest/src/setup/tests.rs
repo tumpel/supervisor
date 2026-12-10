@@ -20,9 +20,9 @@ fn home(name: &str, script: &str) -> PathBuf {
     let home = std::env::temp_dir().join(format!("tumpel-setup-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&home);
     std::fs::create_dir_all(&home).expect("the test home is created");
-    let gemini = home.join("gemini");
-    std::fs::write(&gemini, format!("#!/bin/sh\n{script}")).expect("the fake gemini is written");
-    std::fs::set_permissions(&gemini, std::fs::Permissions::from_mode(0o755)).expect("the fake gemini is executable");
+    let login = home.join("login");
+    std::fs::write(&login, format!("#!/bin/sh\n{script}")).expect("the login script is written");
+    std::fs::set_permissions(&login, std::fs::Permissions::from_mode(0o755)).expect("the login script is executable");
     home
 }
 
@@ -54,10 +54,10 @@ fn token_url() -> (String, std::thread::JoinHandle<Value>) {
     (format!("http://127.0.0.1:{port}/token"), posted)
 }
 
-fn setup(home: &Path, token_url: &str, mint_budget_seconds: u32) -> Vec<Value> {
+fn setup(home: &Path, token_url: &str, mint_budget_seconds: u32, harness: &str, protocol: &str) -> Vec<Value> {
     let config: GuestHarness = serde_json::from_value(json!({
-        "harness": "Gemini", "harnessVersion": "0.71.1", "protocol": "GeminiStreamJson",
-        "command": [home.join("gemini")], "workingDirectory": home, "cloneSeconds": 120,
+        "harness": harness, "harnessVersion": "1.0.0", "protocol": protocol,
+        "command": [home.join("login")], "workingDirectory": home, "cloneSeconds": 120,
         "environment": { "PATH": "/usr/bin:/bin", "HOME": home, "LANG": "C.UTF-8" },
         "fixedVariables": [{ "name": "GOOGLE_GENAI_USE_GCA", "value": "true" }],
     }))
@@ -101,7 +101,7 @@ fn a_gemini_sign_in_types_the_code_and_posts_oauth_creds_without_an_expiry() {
         &format!("printf '%s\\n' \"NO_BROWSER=$NO_BROWSER\" \"$(cat \"$HOME/.gemini/settings.json\")\" > \"$HOME/seen\"\n{PROMPT}printf '%s\\n' \"$code\" >> \"$HOME/seen\"\nprintf '%s' '{{\"access_token\":\"ya29.a\",\"refresh_token\":\"1//r\",\"expiry_date\":1795000000000}}' > \"$HOME/.gemini/oauth_creds.json\"\nexec sleep 60\n"),
     );
     let (url, posted) = token_url();
-    let sent = setup(&home, &url, 30);
+    let sent = setup(&home, &url, 30, "Gemini", "GeminiStreamJson");
     assert_eq!(
         sent,
         vec![
@@ -120,12 +120,39 @@ fn a_gemini_sign_in_types_the_code_and_posts_oauth_creds_without_an_expiry() {
 }
 
 #[test]
+fn antigravity_passes_the_code_to_acp_login_and_posts_the_cli_file_after_exit() {
+    let home = home(
+        "antigravity-login",
+        r#"test "$*" = "acp --login" || exit 1
+printf '%s\n' 'Open this link in a browser to log in with Google:' '  https://accounts.google.com/o/oauth2/auth?state=s8' 'Then paste the authorization code'
+read code
+test "$code" = '4/0Ab-code' || exit 1
+mkdir -p "$HOME/.gemini/antigravity-cli"
+printf '%s' '{"token":{"refresh_token":"fake"}}' > "$HOME/.gemini/antigravity-cli/antigravity-oauth-token"
+"#,
+    );
+    let (url, posted) = token_url();
+    assert_eq!(
+        setup(&home, &url, 30, "Antigravity", "AntigravityStreamJson"),
+        [
+            json!({ "type": "ClaudeSetupUrl", "signInUrl": "https://accounts.google.com/o/oauth2/auth?state=s8" }),
+            json!({ "type": "ClaudeSetupStored" }),
+        ],
+    );
+    assert_eq!(
+        posted.join().expect("the credential was posted"),
+        json!({ "tenantId": "tenant-1", "value": r#"{"token":{"refresh_token":"fake"}}"# }),
+    );
+    assert!(!home.join(".gemini/antigravity-cli/antigravity-oauth-token").exists());
+}
+
+#[test]
 fn oauth_creds_without_a_refresh_token_fail_the_setup() {
     let home = home(
         "no-refresh-token",
         &format!("{PROMPT}printf '%s' '{{\"access_token\":\"ya29.a\"}}' > \"$HOME/.gemini/oauth_creds.json\"\nexec sleep 60\n"),
     );
-    let sent = setup(&home, "http://127.0.0.1:9/token", 1);
+    let sent = setup(&home, "http://127.0.0.1:9/token", 1, "Gemini", "GeminiStreamJson");
     assert_eq!(sent[1]["type"], "ClaudeSetupFailed");
     assert_eq!(sent[1]["reason"], "MintTimedOut");
 }
@@ -136,7 +163,7 @@ fn a_rejected_code_fails_the_setup_and_stops_gemini_with_its_relaunched_child() 
         "rejected",
         &format!("echo $$ > \"$HOME/pid\"\ntrap '' HUP\nsleep 60 &\necho $! > \"$HOME/child\"\n{PROMPT}echo 'Failed to authenticate with authorization code: invalid_grant'\nexec sleep 60\n"),
     );
-    let sent = setup(&home, "http://127.0.0.1:9/token", 30);
+    let sent = setup(&home, "http://127.0.0.1:9/token", 30, "Gemini", "GeminiStreamJson");
     assert_eq!(sent[1]["type"], "ClaudeSetupFailed");
     assert_eq!(sent[1]["reason"], "CodeRejected");
     let pid = std::fs::read_to_string(home.join("pid")).expect("the fake gemini wrote its pid");

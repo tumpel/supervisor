@@ -28,6 +28,8 @@ const DETAIL_TAIL: usize = 2048;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const CODEX: &str = "Codex";
 const GEMINI: &str = "Gemini";
+const ANTIGRAVITY: &str = "Antigravity";
+const ANTIGRAVITY_LOGIN: [&str; 2] = ["acp", "--login"];
 const GEMINI_SETTINGS: &str = r#"{"security":{"auth":{"selectedType":"oauth-personal"}}}"#;
 const NO_BROWSER: [(&str, &str); 1] = [("NO_BROWSER", "true")];
 const CODEX_LOGIN: [&str; 4] = ["-c", "cli_auth_credentials_store=\"file\"", "login", "--device-auth"];
@@ -291,6 +293,37 @@ fn await_creds(terminal: &mut Terminal, from: usize, path: &str, budget: Duratio
     }
 }
 
+fn await_antigravity(terminal: &mut Terminal, path: &str, budget: Duration) -> Result<Minted, String> {
+    let deadline = Instant::now() + budget;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok(Minted::TimedOut(Vec::new()));
+        }
+        if terminal.read(left).is_err() {
+            break;
+        }
+    }
+    if !terminal.exited_cleanly()? {
+        return Ok(Minted::Refused(
+            "the Antigravity login command exited with an unsuccessful status".to_string(),
+        ));
+    }
+    let file = std::fs::read_to_string(path)
+        .map_err(|error| format!("Antigravity signed in but its credential file is unreadable: {error}"))?;
+    let stored: serde_json::Value = serde_json::from_str(&file)
+        .map_err(|_| "Antigravity wrote an unreadable credential file; start the sign-in again".to_string())?;
+    if !stored
+        .pointer("/token/refresh_token")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|token| !token.is_empty())
+    {
+        return Err("Antigravity wrote no refresh token; start the sign-in again".to_string());
+    }
+    std::fs::remove_file(path).map_err(|error| format!("removing the Antigravity credential file: {error}"))?;
+    Ok(Minted::Token(file))
+}
+
 fn mint_timed_out(name: &str, seconds: NonZeroU32, lines: &[String]) -> String {
     let printed = if lines.is_empty() {
         format!("{name} printed nothing after the code")
@@ -429,8 +462,11 @@ pub fn run(
         return codex(start, config, confinement, stream);
     }
     let gemini = config.harness.as_str() == GEMINI;
+    let antigravity = config.harness.as_str() == ANTIGRAVITY;
     let (name, program, arguments, variables): (_, _, &[&str], &[(&str, &str)]) = if gemini {
         ("Gemini CLI", "gemini", &[], &NO_BROWSER)
+    } else if antigravity {
+        ("Antigravity", "agy acp --login", &ANTIGRAVITY_LOGIN, &[])
     } else {
         ("Claude Code", "claude setup-token", &CLAUDE_LOGIN, &[])
     };
@@ -482,6 +518,12 @@ pub fn run(
     let budget = Duration::from_secs(u64::from(code.mint_budget_seconds.get()));
     let minted = if gemini {
         await_creds(&mut terminal, from, &creds, budget)
+    } else if antigravity {
+        let path = format!("{home}/.gemini/antigravity-cli/antigravity-oauth-token");
+        match await_antigravity(&mut terminal, &path, budget) {
+            Ok(minted) => minted,
+            Err(detail) => return fail(stream, start, GuestClaudeSetupFailureReason::TokenNotStored, detail),
+        }
     } else {
         await_token(&mut terminal, from, budget)
     };
