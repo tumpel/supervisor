@@ -1013,6 +1013,8 @@ pub async fn run(
         config.host_id.clone(),
         env!("TUMPEL_RELEASE_VERSION").to_string(),
     );
+    store_unsent(&mut channel, &mut from_box)?;
+    let _ = lifecycle.send(Input::LostSuspendedStored);
     let (restart, mut restarted) = unbounded_channel();
     let updates = Updates {
         updater: Arc::new(Updater::new(
@@ -2166,6 +2168,11 @@ mod tests {
         url: &str,
         peer: impl std::future::Future<Output = T>,
     ) -> T {
+        assert!(
+            store_unsent(&mut host.channel, &mut lifecycle.received).is_ok(),
+            "storing unsent frames"
+        );
+        let _ = lifecycle.commands.send(Input::LostSuspendedStored);
         let (commands, from_run) = unbounded_channel();
         tokio::spawn(boxes(
             host.dir.clone(),
@@ -2679,5 +2686,77 @@ mod tests {
         })
         .await
         .expect("the channel suspend ends within its bound");
+    }
+
+    #[tokio::test]
+    async fn restart_reports_lost_suspended_disks_over_the_channel_and_counts_surviving_ones_in_hello() {
+        use crate::lifecycle::tests::{host_on_socket, Boot, Harness};
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let mut old = host_on_socket("run-suspended-restart", 2, Harness::Echo, Boot::Works);
+            let mut host = host("suspended-restart");
+            for (turn_id, session_id) in [("turn-1", "session-1"), ("turn-2", "session-2")] {
+                let overlay = old.overlay(session_id);
+                std::fs::create_dir_all(overlay.parent().expect("session dir")).expect("session dir");
+                std::fs::write(&overlay, vec![1u8; 4096]).expect("overlay");
+                let mut turn = old.box_turn(turn_id, session_id, "one", Vec::new(), 300);
+                turn.turn_seconds = NonZeroU32::new(3600).expect("an hour");
+                old.send(crate::lifecycle::Command::Turn(Box::new(turn)));
+            }
+
+            let snap1 = old.snapshot_request(1, "session-1", 60);
+            let snap2 = old.snapshot_request(2, "session-2", 60);
+            let suspend1 = json!({"type": "BoxSuspend", "sessionId": "session-1", "boxId": "box-session-1"});
+            let suspend2 = json!({"type": "BoxSuspend", "sessionId": "session-2", "boxId": "box-session-2"});
+            let store = old.store.clone();
+            let (listener, url) = listening().await;
+            served(&mut host, &mut old, &url, async {
+                let mut peer = Peer::welcome(&listener, store).await;
+                peer.until("TurnComplete").await;
+                peer.until("TurnComplete").await;
+                for (snap, suspend) in [(&snap1, &suspend1), (&snap2, &suspend2)] {
+                    peer.send(snap).await;
+                    let done = peer.until("SnapshotDone").await;
+                    peer.ack(&done.last().expect("SnapshotDone")["seq"]).await;
+                    peer.send(suspend).await;
+                    let suspended = peer.until("BoxSuspended").await;
+                    peer.ack(&suspended.last().expect("BoxSuspended")["seq"]).await;
+                }
+                peer.hang_up().await;
+            })
+            .await;
+
+            std::fs::remove_file(old.overlay("session-2")).expect("losing session-2 overlay before restart");
+            let held_overlay = host.dir.join("sessions/session-1/overlay.ext4");
+            std::fs::create_dir_all(held_overlay.parent().expect("sessions dir")).expect("sessions dir");
+            std::fs::write(&held_overlay, vec![1u8; 3 * 1024 * 1024]).expect("surviving suspended drive");
+
+            let standing = old.standing();
+            old.runner.abort();
+            let crashed_before_outbox = old.crashed(standing.clone(), true);
+            crashed_before_outbox.runner.abort();
+
+            let mut new = old.crashed(standing, true);
+            restarted(&mut host);
+            host.usage.holdings = new.holdings.clone();
+
+            let store = new.store.clone();
+            let (listener, url) = listening().await;
+            let (hello, read) = served(&mut host, &mut new, &url, async {
+                let mut peer = Peer::welcome(&listener, store).await;
+                let read = peer.until("BoxGone").await;
+                peer.ack(&read.last().expect("BoxGone")["seq"]).await;
+                let hello = peer.hello.clone();
+                peer.hang_up().await;
+                (hello, read)
+            })
+            .await;
+
+            assert_eq!(hello["usage"]["diskHeldMib"], json!(3));
+            assert_eq!(kinds(&read), ["BoxGone"]);
+            assert_eq!(read[0]["message"]["sessionId"], "session-2");
+            assert_eq!(read[0]["message"]["boxId"], "box-session-2");
+        })
+        .await
+        .expect("the channel restart ends within its bound");
     }
 }

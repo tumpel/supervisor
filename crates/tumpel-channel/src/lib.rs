@@ -37,6 +37,7 @@ pub fn update_required() {
 }
 
 const DISK_ROOM_PROTOCOL: u16 = 44;
+const SUSPENDED_DISK_PROTOCOL: u16 = 52;
 
 const HELLO_CONTEXT: &[u8] = b"tumpel-channel-hello-v1";
 
@@ -421,6 +422,15 @@ fn encode(report: &impl Serialize, kind: &str) -> Result<String, ChannelError> {
     serde_json::to_string(report).map_err(|error| protocol(format!("encoding a {kind}: {error}")))
 }
 
+fn usage_for(mut usage: HostUsage, version: u16) -> HostUsage {
+    if version < SUSPENDED_DISK_PROTOCOL {
+        if let Some(suspended) = usage.suspended_disk_mib.take() {
+            usage.disk_held_mib = usage.disk_held_mib.saturating_add(suspended);
+        }
+    }
+    usage
+}
+
 fn encode_spoken<Older: Serialize + DeserializeOwned>(
     report: &impl Serialize,
     kind: &str,
@@ -709,7 +719,7 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
             sent_at: now,
             telemetry,
             type_: ChannelHostHeartbeatType::Heartbeat,
-            usage: usage.host,
+            usage: usage_for(usage.host, self.version),
         };
         port.send(encode_spoken::<v43::types::ChannelHostHeartbeat>(
             &heartbeat,
@@ -763,7 +773,7 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
                 .try_into()
                 .map_err(|error| protocol(format!("supervisor version: {error}")))?,
             type_: ChannelHelloType::Hello,
-            usage: usage.host,
+            usage: usage_for(usage.host, self.offering),
         };
         port.send(encode_spoken::<v43::types::ChannelHello>(
             &hello,

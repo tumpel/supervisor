@@ -83,7 +83,7 @@ impl Reading {
             swap_in_pages_per_second,
             memory_full_avg10: memory_full_avg10(proc_dir)
                 .context("run the host on a Linux kernel with pressure stall information enabled")?,
-            disk: disk(data_dir, &[])?,
+            disk: disk(data_dir, &[], &[])?,
         })
     }
 
@@ -340,6 +340,7 @@ mod tests {
                 total_mib: 100_000,
                 free_mib,
                 written_mib: 0,
+                suspended_mib: 0,
             },
         };
         assert_eq!(reading(10_000).tripped(), Vec::<Signal>::new());

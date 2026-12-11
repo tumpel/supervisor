@@ -29,6 +29,7 @@ const ROOMY: Disk = Disk {
     total_mib: 1 << 30,
     free_mib: 1 << 29,
     written_mib: 0,
+    suspended_mib: 0,
 };
 
 fn sleeper() -> libc::pid_t {

@@ -1003,7 +1003,7 @@ impl Vmm for Firecracker {
     }
 
     fn disk(&self, drives: &[String]) -> Result<Disk, String> {
-        crate::usage::disk(&self.data, drives).map_err(|error| format!("{error:#}"))
+        crate::usage::disk(&self.data, drives, &[]).map_err(|error| format!("{error:#}"))
     }
 
     fn discard(&self, handed: &SupervisorHandoverMachine) {
