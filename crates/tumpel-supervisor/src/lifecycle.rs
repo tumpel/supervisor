@@ -4452,12 +4452,11 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         self.pool.release(tap);
         stopped?;
         self.prune(session);
-        match disk_bytes(&drive)? {
-            Some(disk_bytes) => self.box_suspended(order, disk_bytes),
-            None => {
-                self.free_disk(session)?;
-                self.box_gone(order);
-            }
+        if let Some(disk_bytes) = disk_bytes(&drive)? {
+            self.box_suspended(order, disk_bytes);
+        } else {
+            self.free_disk(session)?;
+            self.box_gone(order);
         }
         Ok(())
     }

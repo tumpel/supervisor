@@ -1291,7 +1291,7 @@ async fn a_layered_auto_box_suspends_at_idle_seconds_and_on_box_suspend_keeping_
         !std::path::Path::new(&format!("/proc/{pid}")).exists(),
         "idle suspend stops the Firecracker process"
     );
-    assert!(recorded_boxes().boxes.is_empty(), "idle suspend clears boxes.json");
+    assert_eq!(recorded_boxes().boxes, [], "idle suspend clears boxes.json");
     let kept = std::fs::metadata(&drive).expect("idle suspend keeps overlay.ext4");
     assert_eq!((kept.dev(), kept.ino()), identity);
 
@@ -1335,7 +1335,7 @@ async fn a_layered_auto_box_suspends_at_idle_seconds_and_on_box_suspend_keeping_
         !std::path::Path::new(&format!("/proc/{pid}")).exists(),
         "BoxSuspend stops the Firecracker process"
     );
-    assert!(recorded_boxes().boxes.is_empty(), "BoxSuspend clears boxes.json");
+    assert_eq!(recorded_boxes().boxes, [], "BoxSuspend clears boxes.json");
     let kept = std::fs::metadata(&drive).expect("BoxSuspend keeps overlay.ext4");
     assert_eq!((kept.dev(), kept.ino()), identity);
 

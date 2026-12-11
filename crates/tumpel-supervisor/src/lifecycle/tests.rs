@@ -4349,7 +4349,7 @@ async fn an_auto_box_idle_at_channel_52_suspends_keeps_its_overlay_and_wakes_fro
         [format!("box suspended session-1 box-session-1 {expected}")]
     );
     assert_eq!(host.log(), ["stop session-1"]);
-    assert!(host.standing().boxes.is_empty());
+    assert_eq!(host.standing().boxes, []);
     assert_eq!(std::fs::read(&overlay).expect("retained overlay"), vec![7u8; 4096]);
 
     host.turn("turn-2", "session-1", "two", vec![first]);
