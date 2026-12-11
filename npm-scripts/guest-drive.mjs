@@ -46,8 +46,10 @@ harness=$(argument tumpel.harness)
 [ -n "$harness" ] || fail harness "the kernel command line names no tumpel.harness=<harness>/<version>"
 prebuild=$(argument tumpel.prebuild)
 restore=$(argument tumpel.restore)
+retained=$(argument tumpel.retained)
 run scratch mount -t tmpfs -o mode=0755 tmpfs /run
 if ! mount -t ext4 -o noatime /dev/vdb /overlay 2>/dev/null; then
+  [ -z "$retained" ] || fail overlay "the retained box disk does not mount as ext4; repair the host disk or explicitly evict the retained disk before sending the turn again"
   run overlay mkfs.ext4 -q -F -I 256 -E lazy_itable_init=1,lazy_journal_init=1,nodiscard /dev/vdb
   run overlay mount -t ext4 -o noatime,noinit_itable /dev/vdb /overlay
   mkdir -p /overlay/upper

@@ -2893,6 +2893,68 @@ async fn a_restore_missing_a_chunk_fails_the_turn_snapshot_unreadable() {
     assert!(!second.vmm.staging.join("session-1").exists());
 }
 
+#[tokio::test]
+async fn a_failed_wake_preserves_the_retained_overlay_until_an_explicit_discard() {
+    let mut host = host("retained-boot-failure", 1, Harness::Echo, Boot::FailsBind);
+    let session = host.vmm.staging.join("session-1");
+    std::fs::create_dir_all(&session).expect("the retained session directory");
+    let overlay = session.join("overlay");
+    std::fs::write(&overlay, b"retained").expect("the retained overlay");
+
+    for turn_id in ["turn-1", "turn-2"] {
+        host.turn(turn_id, "session-1", "one", Vec::new());
+        let seen = host.settle_until_starts("failed ").await;
+        assert!(
+            seen.last()
+                .is_some_and(|line| line.starts_with(&format!("failed {}", TurnFailureReason::BoxBootFailed))),
+            "{seen:?}"
+        );
+        assert_eq!(
+            std::fs::read(&overlay).expect("the failed wake retains its overlay"),
+            b"retained"
+        );
+    }
+
+    host.discard("session-1");
+    assert_eq!(
+        host.settle_until("box gone session-1 box-session-1").await,
+        ["box gone session-1 box-session-1"]
+    );
+    assert!(
+        !session.exists(),
+        "an explicit discard removes the retained session directory"
+    );
+}
+
+#[tokio::test]
+async fn a_retained_overlay_wakes_without_downloading_an_offered_snapshot() {
+    let mut host = host("retained-skips-snapshot", 1, Harness::Echo, Boot::Works);
+    let session = host.vmm.staging.join("session-1");
+    std::fs::create_dir_all(&session).expect("the retained session directory");
+    let overlay = session.join("overlay");
+    std::fs::write(&overlay, b"retained").expect("the retained overlay");
+    let snapshot = serde_json::from_value(json!({
+        "snapshotId": "snapshot-1",
+        "snapshotSeq": 1,
+        "storageKey": "tenant/session-1/1",
+        "downloadUrl": "https://store.example/session-1/expired",
+        "downloadExpiresAt": "2000-01-01T00:00:00Z"
+    }))
+    .expect("an expired snapshot offer");
+
+    host.turn("turn-1", "session-1", "one", vec![snapshot]);
+
+    assert_eq!(
+        host.settle_until("complete 1").await,
+        ["claim turn-1", "line 1 one", "complete 1"]
+    );
+    assert_eq!(
+        host.log(),
+        ["boot session-1 on tumpel0", "reconnect session-1", "pause session-1"]
+    );
+    assert_eq!(std::fs::read(&overlay).expect("the retained overlay"), b"retained");
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_refused_claim_stops_a_cold_turn_while_its_restore_root_is_held() {
     let mut first = host("refused-claim-source", 1, Harness::Echo, Boot::Works);
