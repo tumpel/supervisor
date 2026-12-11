@@ -989,12 +989,13 @@ fn taken(
     Ok(taken)
 }
 
-pub(crate) async fn box_pool(layout: &Layout, box_size: Size) -> Result<TapPool, RunFailure> {
+pub(crate) async fn box_pool(layout: &Layout, box_size: Size, box_capacity: NonZeroU32) -> Result<TapPool, RunFailure> {
     let total_mib = usage::memory_bytes()
         .map_err(|error| fail(SupervisorFailure::UsageUnreadable, format!("{error:#}")))?
         .get()
         / (1024 * 1024);
     let mut pool = TapPool::new(memory_budget_mib(total_mib), box_size);
+    pool.limit_devices(box_capacity);
     refresh_unit(layout, pool.budget_mib())
         .await
         .map_err(RunFailure::Startup)?;
@@ -1018,7 +1019,7 @@ pub async fn run(
     let (out, mut from_box) = unbounded_channel();
     let started = start().map_err(stop_if_refused)?;
     started.layout.clear_candidate().map_err(RunFailure::Startup)?;
-    let pool = box_pool(&started.layout, started.box_size).await?;
+    let pool = box_pool(&started.layout, started.box_size, started.runtime.box_capacity).await?;
     let taken = taken(&started.layout, &out, handed, received)?;
     let dir = dir::supervisor_dir();
     guest_drive::write(Path::new(&*started.runtime.image_cache_dir))
