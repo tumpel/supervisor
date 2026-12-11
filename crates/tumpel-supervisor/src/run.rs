@@ -1173,23 +1173,32 @@ fn dropped(progressed: bool, reason: impl Into<String>) -> Ended {
     }
 }
 
+fn frame_dropped(
+    commands: &UnboundedSender<BoxCommand>,
+    seq: i64,
+    reason: String,
+    key: Option<Key>,
+) -> Result<(), Failure> {
+    eprintln!("tumpel-supervisor: frame {seq} was not stored: {reason}; dropped it from channel.json");
+    if let Some(key) = key {
+        commands
+            .send(BoxCommand::Answer(Answer::Refused(key, reason)))
+            .map_err(|_| fail(SupervisorFailure::ProtocolError, "the box task stopped; restart the supervisor"))?;
+    }
+    Ok(())
+}
+
 fn closed(
     channel: &mut Channel,
     commands: &UnboundedSender<BoxCommand>,
     frame: Option<&CloseFrame>,
 ) -> Result<Ended, Failure> {
     if let Some(frame) = frame.filter(|frame| u16::from(frame.code) == ChannelCloseCode::STORE_FAILED) {
-        if let Event::FrameRefused { reason, key, .. } = channel
+        if let Event::FrameRefused { seq, reason, key } = channel
             .store_failed(&frame.reason)
             .map_err(|error| store_lost(&error))?
         {
-            eprintln!("tumpel-supervisor: {reason}; dropped it from channel.json");
-            if key.is_some_and(|key| commands.send(BoxCommand::Answer(Answer::Refused(key, reason))).is_err()) {
-                return Err(fail(
-                    SupervisorFailure::ProtocolError,
-                    "the box task stopped; restart the supervisor",
-                ));
-            }
+            frame_dropped(commands, seq, reason, key)?;
             accepted(channel, commands)?;
         }
     }
@@ -1331,9 +1340,8 @@ async fn session(
                                 Err(error) => Some(Err(fail(SupervisorFailure::ProtocolError, error))),
                             },
                             Ok(Event::FrameRefused { seq, reason, key }) => {
-                                eprintln!("tumpel-supervisor: FrameRefused: the control plane refused frame {seq} and counted it received: {reason}; dropped it from channel.json");
-                                if key.is_some_and(|key| commands.send(BoxCommand::Answer(Answer::Refused(key, reason))).is_err()) {
-                                    Some(Err(fail(SupervisorFailure::ProtocolError, "the box task stopped; restart the supervisor")))
+                                if let Err(failure) = frame_dropped(commands, seq, reason, key) {
+                                    Some(Err(failure))
                                 } else {
                                     channel.transmit_due(Instant::now(), &mut outbox).err().map(|error| Err(store_lost(&error)))
                                 }

@@ -9,11 +9,10 @@ use serde_json::Value;
 use tumpel_api::frozen::v43;
 use tumpel_api::types::{
     ChannelBoxHold, ChannelControlEnvelope, ChannelControlFrame, ChannelControlMessage, ChannelFrameRateLimited,
-    ChannelFrameRefused, ChannelFrameRefusedType, ChannelHello, ChannelHelloType, ChannelHostHeartbeat,
-    ChannelHostHeartbeatType, ChannelHostMessage, ChannelProtocol, ChannelSnapshotDone, ChannelSnapshotFailed,
-    ChannelStoredHostFrame, ChannelStoredHostFrameType, ChannelTurnFailed, ChannelTurnFailedType, ChannelTurnLines,
-    ChannelWelcome, EntityId, GuestProtocol, GuestProtocolRange, HostDiskRoom, HostReportedHealth, HostUsage,
-    MetricBatch, Sequence, SupervisorChannelState, TurnFailureReason,
+    ChannelHello, ChannelHelloType, ChannelHostHeartbeat, ChannelHostHeartbeatType, ChannelHostMessage, ChannelProtocol, ChannelSnapshotDone, ChannelSnapshotFailed, ChannelStoredHostFrame,
+    ChannelStoredHostFrameType, ChannelTurnFailed, ChannelTurnFailedType, ChannelTurnLines, ChannelWelcome, Detail,
+    EntityId, GuestProtocol, GuestProtocolRange, HostDiskRoom, HostReportedHealth, HostUsage, MetricBatch, Sequence,
+    SupervisorChannelState, TurnFailureReason,
 };
 
 pub const HEARTBEAT_DEADLINE: Duration = Duration::from_secs(30);
@@ -410,7 +409,7 @@ pub struct HostChannel<S: Store, K: Signer> {
     batch_started: Option<Instant>,
     accepted: Vec<EntityId>,
     failed: Vec<EntityId>,
-    unstored: (i64, u32),
+    unstored: Option<(Sequence, u32)>,
 }
 
 fn snapshot_done(message: &Value) -> Option<EntityId> {
@@ -467,7 +466,7 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
             version: CHANNEL_VERSION,
             sealed,
             batch_started: None,
-            unstored: (0, 0),
+            unstored: None,
         }
     }
 
@@ -809,7 +808,7 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
             (Phase::Open, ChannelControlEnvelope::ControlFrame(frame)) => self.accept(frame),
             (Phase::AwaitingWelcome | Phase::Open, ChannelControlEnvelope::Heartbeat(_)) => Ok(Event::Heartbeat),
             (Phase::Open, ChannelControlEnvelope::ReleasePublished(_)) => Ok(Event::ReleasePublished),
-            (Phase::Open, ChannelControlEnvelope::FrameRefused(refused)) => self.refused(refused),
+            (Phase::Open, ChannelControlEnvelope::FrameRefused(refused)) => self.refused(refused.seq, refused.reason),
             (Phase::Open, ChannelControlEnvelope::FrameRateLimited(limited)) => Ok(self.rate_limited(limited)),
             (Phase::Open, ChannelControlEnvelope::Ack(ack)) => {
                 self.drop_acked(ack.seq.0)?;
@@ -861,31 +860,33 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
         let Some(oldest) = self.state.unacked.first() else {
             return Ok(Event::None);
         };
-        let seq = oldest.seq.0;
-        let count = if self.unstored.0 == seq { self.unstored.1 + 1 } else { 1 };
-        self.unstored = (seq, count);
+        let seq = oldest.seq;
+        let count = match self.unstored {
+            Some((counted, count)) if counted == seq => count + 1,
+            _ => 1,
+        };
+        self.unstored = Some((seq, count));
         if count < STORE_FAILED_CLOSES {
             return Ok(Event::None);
         }
-        let kind = oldest.message["type"].as_str().unwrap_or("unknown");
-        let reason = format!("FrameUnstored: the control plane closed with StoreFailed {count} times on seq {seq}, a {kind} frame: {reason}");
-        self.refused(ChannelFrameRefused {
-            reason: reason
-                .as_str()
-                .try_into()
-                .map_err(|error| protocol(format!("dropping unstored frame {seq}: {error}")))?,
-            seq: Sequence(seq),
-            type_: ChannelFrameRefusedType::FrameRefused,
-        })
+        let kind = oldest.message["type"]
+            .as_str()
+            .ok_or_else(|| protocol(format!("the oldest unacked frame at seq {} has no type", seq.0)))?;
+        let reason = format!("FrameUnstored: the control plane closed with StoreFailed {count} times on seq {}, a {kind} frame: {reason}", seq.0);
+        let detail = reason
+            .as_str()
+            .try_into()
+            .map_err(|error| protocol(format!("dropping unstored frame {}: {error}", seq.0)))?;
+        self.refused(seq, detail)
     }
 
-    fn refused(&mut self, refused: ChannelFrameRefused) -> Result<Event, ChannelError> {
+    fn refused(&mut self, seq: Sequence, reason: Detail) -> Result<Event, ChannelError> {
         self.progressed = true;
         let message = self
             .state
             .unacked
             .iter()
-            .position(|own| own.seq == refused.seq)
+            .position(|own| own.seq == seq)
             .map_or(Value::Null, |index| self.state.unacked.remove(index).message);
         let (key, snapshot) = match message["type"].as_str() {
             Some("TurnClaim") => {
@@ -893,7 +894,7 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
                 (turn_id.as_ref().map(Key::claim), None)
             }
             Some("SnapshotDone" | "SnapshotChunks" | "SnapshotPacks") => {
-                self.push(snapshot_failed(&message, refused.reason.as_str())?);
+                self.push(snapshot_failed(&message, reason.as_str())?);
                 (None, snapshot_id(&message))
             }
             Some("RestoreChunks") => (Key::restore(&message), None),
@@ -908,8 +909,7 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
         {
             let failed = ChannelTurnFailed {
                 credential_file: None,
-                detail: refused
-                    .reason
+                detail: reason
                     .as_str()
                     .try_into()
                     .map_err(|error| protocol(format!("reporting the refusal of {key}: {error}")))?,
@@ -928,8 +928,8 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
         self.store.save(&self.state)?;
         self.failed.extend(snapshot);
         Ok(Event::FrameRefused {
-            seq: refused.seq.0,
-            reason: String::from(refused.reason),
+            seq: seq.0,
+            reason: String::from(reason),
             key,
         })
     }
