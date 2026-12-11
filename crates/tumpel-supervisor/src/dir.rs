@@ -139,3 +139,29 @@ impl Store for ChannelFile {
         write_private(&self.0, &text).map_err(|error| ChannelError::Store(format!("{}: {error}", self.0.display())))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use serde_json::json;
+    use tumpel_api::types::BoxDiskLimit;
+
+    use super::{default_runtime, runtime_with_defaults};
+
+    #[test]
+    fn runtime_defaults_set_overlay_mib_to_131072_and_keep_max_at_262144() {
+        let runtime = default_runtime().expect("default runtime");
+        assert_eq!(runtime.overlay_mib, 131_072);
+        assert_eq!(i64::from(runtime.overlay_mib), BoxDiskLimit::DEFAULT_MIB);
+        let max = BoxDiskLimit::try_from(BoxDiskLimit::MAX_MIB).expect("max box disk limit");
+        assert_eq!(i64::from(max), 262_144);
+
+        let path = Path::new("runtime.json");
+        let filled = runtime_with_defaults(path, &json!({})).expect("runtime with defaults");
+        assert_eq!(filled.overlay_mib, 131_072);
+
+        let kept = runtime_with_defaults(path, &json!({ "overlayMib": 262_144 })).expect("runtime keeping overlayMib");
+        assert_eq!(kept.overlay_mib, 262_144);
+    }
+}

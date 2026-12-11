@@ -850,3 +850,28 @@ async fn the_console_reader_keeps_the_highest_restore_record_within_the_archive(
     records.expect(0);
     assert!(seen.borrow().is_empty());
 }
+
+#[test]
+fn a_default_131072_mib_overlay_stays_sparse_and_reports_zero_written_mib() {
+    use std::os::unix::fs::MetadataExt;
+
+    let vmm = firecracker("sparse-default-overlay");
+    let session = EntityId::try_from("sparse-default").expect("session id");
+    let dir = vmm.data.join("sessions").join(session.as_str());
+    std::fs::create_dir_all(&dir).expect("session directory");
+    let drive = dir.join(super::OVERLAY_DRIVE);
+    let default_mib = u64::try_from(tumpel_api::types::BoxDiskLimit::DEFAULT_MIB).expect("positive default mib");
+    assert_eq!(default_mib, 131_072);
+    let bytes = default_mib * 1024 * 1024;
+    super::create_private_file(&drive)
+        .and_then(|file| file.set_len(bytes))
+        .expect("sparse overlay");
+
+    let metadata = std::fs::metadata(&drive).expect("overlay metadata");
+    assert_eq!(metadata.len(), bytes);
+    assert_eq!(metadata.blocks(), 0);
+    assert_eq!(vmm.booted_disk(&session), Ok(NonZeroU32::new(131_072).expect("131072")));
+    let sampled = crate::usage::disk(&vmm.data, &[session.to_string()], &[]).expect("usage disk");
+    assert_eq!(sampled.written_mib, 0);
+    std::fs::remove_dir_all(&vmm.data).expect("cleaning up sparse overlay test data");
+}
