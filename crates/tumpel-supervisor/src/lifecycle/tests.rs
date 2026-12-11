@@ -4095,7 +4095,7 @@ async fn a_queued_suspend_behind_a_running_turn_survives_a_crash_and_answers_box
         "{seen:?}"
     );
     assert!(new.standing().boxes[0].dirty);
-    assert!(new.standing().boxes[0].queued.is_empty());
+    assert_eq!(new.standing().boxes[0].queued, Vec::<SupervisorHandoverCommand>::new());
 }
 
 #[tokio::test(start_paused = true)]
