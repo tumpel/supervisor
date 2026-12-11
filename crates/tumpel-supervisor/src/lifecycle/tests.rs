@@ -6664,28 +6664,7 @@ async fn restart_keeps_surviving_suspended_disks_and_reports_lost_ones_as_box_go
     );
 }
 
-#[tokio::test(start_paused = true)]
-async fn upgrading_without_suspended_json_tracks_evidenced_disks_drops_orphans_and_reports_later_loss() {
-    let mut old = host("upgrade-without-registry", 2, Harness::Echo, Boot::Works);
-    old.welcome(52);
-    old.turn("turn-live", "session-live", "one", Vec::new());
-    old.settle_until("complete 1").await;
-    let handover = old.ask_handover().await.expect("handover");
-
-    let retained_overlay = old.overlay("session-suspended");
-    std::fs::create_dir_all(retained_overlay.parent().expect("dir")).expect("dir");
-    std::fs::write(&retained_overlay, vec![9u8; 4096]).expect("pre-upgrade overlay");
-    let retained_in_sessions = old.vmm.staging.join("sessions/session-suspended/overlay.ext4");
-    std::fs::create_dir_all(retained_in_sessions.parent().expect("sessions dir")).expect("sessions dir");
-    std::fs::write(&retained_in_sessions, vec![9u8; 4096]).expect("pre-upgrade overlay in sessions");
-
-    let orphan_overlay = old.overlay("orphan");
-    std::fs::create_dir_all(orphan_overlay.parent().expect("orphan dir")).expect("orphan dir");
-    std::fs::write(&orphan_overlay, vec![7u8; 4096]).expect("nonempty orphan overlay");
-    let orphan_in_sessions = old.vmm.staging.join("sessions/orphan/overlay.ext4");
-    std::fs::create_dir_all(orphan_in_sessions.parent().expect("orphan sessions dir")).expect("orphan sessions dir");
-    std::fs::write(&orphan_in_sessions, vec![7u8; 4096]).expect("nonempty orphan overlay in sessions");
-
+fn write_pre_upgrade_channel(dir: &Path) {
     let channel_state: SupervisorChannelState = serde_json::from_value(json!({
         "received": 0,
         "sent": 3,
@@ -6725,7 +6704,31 @@ async fn upgrading_without_suspended_json_tracks_evidenced_disks_drops_orphans_a
         ]
     }))
     .expect("channel state");
-    dir::write_json(&old.vmm.staging.join(dir::CHANNEL_FILE), &channel_state).expect("pre-upgrade channel.json");
+    dir::write_json(&dir.join(dir::CHANNEL_FILE), &channel_state).expect("pre-upgrade channel.json");
+}
+
+#[tokio::test(start_paused = true)]
+async fn upgrading_without_suspended_json_tracks_evidenced_disks_drops_orphans_and_reports_later_loss() {
+    let mut old = host("upgrade-without-registry", 2, Harness::Echo, Boot::Works);
+    old.welcome(52);
+    old.turn("turn-live", "session-live", "one", Vec::new());
+    old.settle_until("complete 1").await;
+    let handover = old.ask_handover().await.expect("handover");
+
+    let retained_overlay = old.overlay("session-suspended");
+    let retained_in_sessions = old.vmm.staging.join("sessions/session-suspended/overlay.ext4");
+    let orphan_overlay = old.overlay("orphan");
+    let orphan_in_sessions = old.vmm.staging.join("sessions/orphan/overlay.ext4");
+    for (path, fill) in [
+        (&retained_overlay, 9u8),
+        (&retained_in_sessions, 9u8),
+        (&orphan_overlay, 7u8),
+        (&orphan_in_sessions, 7u8),
+    ] {
+        std::fs::create_dir_all(path.parent().expect("overlay dir")).expect("overlay dir");
+        std::fs::write(path, vec![fill; 4096]).expect("overlay");
+    }
+    write_pre_upgrade_channel(&old.vmm.staging);
 
     let registry = old.vmm.staging.join("suspended.json");
     if registry.exists() {
