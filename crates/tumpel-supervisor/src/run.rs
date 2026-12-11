@@ -2168,7 +2168,10 @@ mod tests {
         url: &str,
         peer: impl std::future::Future<Output = T>,
     ) -> T {
-        store_unsent(&mut host.channel, &mut lifecycle.received).expect("storing unsent frames");
+        assert!(
+            store_unsent(&mut host.channel, &mut lifecycle.received).is_ok(),
+            "storing unsent frames"
+        );
         let _ = lifecycle.commands.send(Input::LostSuspendedStored);
         let (commands, from_run) = unbounded_channel();
         tokio::spawn(boxes(
