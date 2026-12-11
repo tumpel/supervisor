@@ -929,7 +929,11 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
         }
         self.store.save(&self.state)?;
         self.failed.extend(snapshot);
-        Ok(Event::FrameRefused { seq: seq.0, reason, key })
+        Ok(Event::FrameRefused {
+            seq: seq.0,
+            reason,
+            key,
+        })
     }
 
     fn rate_limited(&mut self, limited: ChannelFrameRateLimited) -> Event {
