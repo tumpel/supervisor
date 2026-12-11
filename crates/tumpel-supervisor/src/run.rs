@@ -2637,10 +2637,10 @@ mod tests {
         );
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn box_suspend_over_the_channel_stops_the_box_keeps_its_overlay_and_answers_box_suspended() {
         use crate::lifecycle::tests::{host_on_socket, Boot, Harness};
-        tokio::time::timeout(Duration::from_hours(24), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             let mut lifecycle = host_on_socket("run-box-suspend", 1, Harness::Echo, Boot::Works);
             let mut host = host("box-suspend");
             let overlay = lifecycle.overlay("session-1");
