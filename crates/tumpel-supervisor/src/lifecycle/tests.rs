@@ -7065,6 +7065,7 @@ fn proc_fixture(name: &str) -> PathBuf {
 async fn tick_reading(host: &Host, proc_dir: &Path) {
     tokio::time::advance(Duration::from_secs(1)).await;
     let mut reading = Reading::read(proc_dir, &host.vmm.staging, tokio::time::Instant::now(), 0).expect("reading");
+    assert!(reading.disk.total_mib > 0);
     reading.disk = host.vmm.disk(&[]).expect("bounded disk");
     host.commands
         .send(Input::Reading(reading))
@@ -7077,7 +7078,6 @@ async fn disk_low_evicts_suspended_disks_in_lru_order_one_per_reading_until_it_c
     host.welcome(52);
     let proc_dir = proc_fixture("disk-low-evict-lru-proc");
     let data_dir = host.vmm.staging.clone();
-    let empty_sample = Reading::read(&proc_dir, &data_dir, tokio::time::Instant::now(), 0).expect("empty sample");
 
     let sessions: Vec<String> = (1u32..=12).map(|index| format!("session-{index:02}")).collect();
     let mut expected = BTreeMap::new();
@@ -7124,20 +7124,20 @@ async fn disk_low_evicts_suspended_disks_in_lru_order_one_per_reading_until_it_c
     *host.vmm.bounded_disk_mib.lock().expect("bounded") = Some(100);
     let filler = data_dir.join("filler.bin");
     write_synced(&filler, 69, 7);
-    let filled_sample = Reading::read(&proc_dir, &data_dir, tokio::time::Instant::now(), 0).expect("filled sample");
-    assert!(filled_sample.disk.free_mib < empty_sample.disk.free_mib);
+    assert_eq!(host.vmm.disk(&[]).expect("filled disk").free_mib, 7);
     for evicted in ["session-01", "session-03"] {
         tick_reading(&host, &proc_dir).await;
         let want = format!("suspended disk evicted {evicted} box-{evicted} {}", expected[evicted]);
         assert_eq!(host.settle(SETTLE).await, [want]);
         assert!(!host.overlay(evicted).exists());
     }
+    assert_eq!(host.vmm.disk(&[]).expect("cleared disk").free_mib, 11);
     tick_reading(&host, &proc_dir).await;
     assert_eq!(host.settle(SETTLE).await, Vec::<String>::new());
     assert_eq!(host.holdings.borrow().suspended_drives.len(), 10);
 
     write_synced(&filler, 91, 9);
-    let before_reclaim = Reading::read(&proc_dir, &data_dir, tokio::time::Instant::now(), 0).expect("full sample");
+    assert_eq!(host.vmm.disk(&[]).expect("full disk").free_mib, 0);
     let rest: Vec<String> = (4u32..=12)
         .map(|index| format!("session-{index:02}"))
         .chain(["session-02".to_string()])
@@ -7148,8 +7148,7 @@ async fn disk_low_evicts_suspended_disks_in_lru_order_one_per_reading_until_it_c
         assert_eq!(host.settle(SETTLE).await, [want]);
         assert!(!host.overlay(&evicted).exists());
     }
-    let reclaimed = Reading::read(&proc_dir, &data_dir, tokio::time::Instant::now(), 0).expect("reclaimed sample");
-    assert!(reclaimed.disk.free_mib > before_reclaim.disk.free_mib);
+    assert_eq!(host.vmm.disk(&[]).expect("reclaimed disk").free_mib, 9);
     assert_eq!(host.holdings.borrow().suspended_drives, Vec::<String>::new());
     tick_reading(&host, &proc_dir).await;
     assert_eq!(host.settle(SETTLE).await, Vec::<String>::new());
