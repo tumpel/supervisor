@@ -3339,7 +3339,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         self.health = self.health.observe(reading.at, !tripped.is_empty());
         if self.mode == Mode::TakingTurns {
             let evicted_suspended =
-                if tripped.contains(&Signal::DiskLow) && !self.last_evicted_at.is_some_and(|at| reading.at <= at) {
+                if tripped.contains(&Signal::DiskLow) && self.last_evicted_at.is_none_or(|at| reading.at > at) {
                     self.evict_suspended_disk()?
                 } else {
                     false
@@ -3508,7 +3508,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                     Some(Input::Welcomed(protocol, holds)) => self.welcomed(protocol, holds).await?,
                     Some(Input::LostSuspendedStored) => self.confirm_lost_suspended()?,
                     Some(Input::EvictionStored(session_id, box_id)) => {
-                        self.confirm_eviction_stored(&session_id, &box_id)?
+                        self.confirm_eviction_stored(&session_id, &box_id)?;
                     }
                     Some(Input::Reading(reading)) => self.observe(&reading)?,
                     None => break,
@@ -3710,6 +3710,27 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         }
     }
 
+    fn handover_state(&self, slot: &mut Slot<V::Machine>) -> SupervisorHandoverBoxState {
+        match slot.parked.take() {
+            Some(parked) => SupervisorHandoverBoxState::Turn(SupervisorHandoverTurn {
+                first_line_milliseconds: milliseconds(parked.left.first_line),
+                turn_milliseconds: milliseconds(parked.left.turn),
+                kind: SupervisorHandoverTurnKind::Turn,
+                repository_ready: parked.left.repository_ready,
+                seen_line: parked.left.seen_line,
+                error: parked.left.error.map(|(reason, detail)| SupervisorHandoverTurnError {
+                    detail: reported("the parked turn's failure detail", &detail),
+                    reason,
+                }),
+                cancelled: self.runner.cancels.contains(&parked.turn_id).then_some(true),
+                turn_id: parked.turn_id,
+            }),
+            None => SupervisorHandoverBoxState::Warm(SupervisorHandoverWarm {
+                kind: SupervisorHandoverWarmKind::Warm,
+            }),
+        }
+    }
+
     fn finish_handover(&mut self) -> Result<(), String> {
         let Some((reply, timer)) = self.handing.take() else {
             return Ok(());
@@ -3729,24 +3750,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 self.answer_lost(&session, queue);
                 continue;
             };
-            let state = match slot.parked.take() {
-                Some(parked) => SupervisorHandoverBoxState::Turn(SupervisorHandoverTurn {
-                    first_line_milliseconds: milliseconds(parked.left.first_line),
-                    turn_milliseconds: milliseconds(parked.left.turn),
-                    kind: SupervisorHandoverTurnKind::Turn,
-                    repository_ready: parked.left.repository_ready,
-                    seen_line: parked.left.seen_line,
-                    error: parked.left.error.map(|(reason, detail)| SupervisorHandoverTurnError {
-                        detail: reported("the parked turn's failure detail", &detail),
-                        reason,
-                    }),
-                    cancelled: self.runner.cancels.contains(&parked.turn_id).then_some(true),
-                    turn_id: parked.turn_id,
-                }),
-                None => SupervisorHandoverBoxState::Warm(SupervisorHandoverWarm {
-                    kind: SupervisorHandoverWarmKind::Warm,
-                }),
-            };
+            let state = self.handover_state(&mut slot);
             let idle = slot
                 .idle_end
                 .map_or(live.idle, |end| end.saturating_duration_since(Instant::now()));

@@ -7135,7 +7135,7 @@ async fn disk_low_evicts_suspended_disks_in_lru_order_one_per_reading_until_it_c
     assert_eq!(host.holdings.borrow().suspended_drives.len(), 10);
 
     write_synced(&filler, 91, 9);
-    let fuller = Reading::read(&proc_dir, &data_dir, tokio::time::Instant::now(), 0).expect("fuller sample");
+    let before_reclaim = Reading::read(&proc_dir, &data_dir, tokio::time::Instant::now(), 0).expect("full sample");
     let rest: Vec<String> = (4u32..=12)
         .map(|index| format!("session-{index:02}"))
         .chain(["session-02".to_string()])
@@ -7147,7 +7147,7 @@ async fn disk_low_evicts_suspended_disks_in_lru_order_one_per_reading_until_it_c
         assert!(!host.overlay(&evicted).exists());
     }
     let reclaimed = Reading::read(&proc_dir, &data_dir, tokio::time::Instant::now(), 0).expect("reclaimed sample");
-    assert!(reclaimed.disk.free_mib > fuller.disk.free_mib);
+    assert!(reclaimed.disk.free_mib > before_reclaim.disk.free_mib);
     assert_eq!(host.holdings.borrow().suspended_drives, Vec::<String>::new());
     tick_reading(&host, &proc_dir).await;
     assert_eq!(host.settle(SETTLE).await, Vec::<String>::new());
@@ -7257,13 +7257,13 @@ async fn restart_finishes_pending_eviction_and_replays_suspended_disk_evicted_un
         "suspended disk evicted session-1 box-session-1 {}",
         expected["session-1"]
     );
-    assert_eq!(old.settle(SETTLE).await, [frame.clone()]);
+    assert_eq!(old.settle(SETTLE).await, [frame.as_str()]);
     assert!(!old.overlay("session-1").exists());
 
     let standing = old.standing();
     old.runner.abort();
     let mut restarted = old.crashed(standing.clone(), false);
-    assert_eq!(restarted.settle(SETTLE).await, [frame.clone()]);
+    assert_eq!(restarted.settle(SETTLE).await, [frame.as_str()]);
     assert_eq!(
         restarted.holdings.borrow().suspended_drives,
         vec!["session-2".to_string()]
