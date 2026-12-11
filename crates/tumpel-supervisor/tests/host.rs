@@ -6,7 +6,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
-use tumpel_api::types::{BoxRetention, ChannelHostMessage, GuestImageManifest, Sequence, SupervisorRuntime};
+use tumpel_api::types::{
+    BoxRetention, ChannelHostMessage, GuestImageManifest, Sequence, SupervisorRuntime, TurnFailureReason,
+};
 use tumpel_supervisor::{
     restored_descriptors, sha256_file, take_notify_socket, BootOrder, BoxTurn, Budgets, Command, Ext4Upper,
     Firecracker, HttpStore, ImageOrder, Input, Lifecycle, Settings, Size, Store, Taken, TapPool, TeardownOrder,
@@ -1021,6 +1023,45 @@ async fn a_layered_box_reads_its_retained_file_on_wake_and_starts_without_it_aft
     until_gone(&mut received, session).await;
     stored(&systemd, &mut descriptors);
     assert!(!drive.exists(), "the retained disk is gone before the fresh wake");
+
+    let unreadable = "unreadable-retained-session";
+    let unreadable_drive = data.join("sessions").join(unreadable).join("overlay.ext4");
+    std::fs::create_dir_all(unreadable_drive.parent().expect("the unreadable session directory"))
+        .expect("the unreadable retained session directory");
+    let unreadable_bytes = b"retained bytes that are not an ext4 filesystem";
+    std::fs::write(&unreadable_drive, unreadable_bytes).expect("the unreadable retained overlay");
+    commands
+        .send(layered_turn(
+            "wake-unreadable",
+            unreadable,
+            &base_manifest,
+            &source_layer,
+            "echo must-not-run",
+            0,
+        ))
+        .expect("send the unreadable retained wake");
+    let failed = loop {
+        let message = tokio::time::timeout(Duration::from_mins(1), received.recv())
+            .await
+            .expect("the unreadable retained wake fails within 60 s")
+            .expect("the channel stays open");
+        match message {
+            ChannelHostMessage::TurnClaim(_) => {}
+            ChannelHostMessage::TurnFailed(failed) => break failed,
+            other => panic!("the unreadable retained disk must fail its boot: {other:?}"),
+        }
+    };
+    assert_eq!(failed.reason, TurnFailureReason::BoxBootFailed);
+    assert_eq!(
+        std::fs::read(&unreadable_drive).expect("the failed retained wake leaves its disk readable"),
+        unreadable_bytes
+    );
+    stored(&systemd, &mut descriptors);
+    commands
+        .send(discard(unreadable))
+        .expect("remove the unreadable retained disk");
+    until_gone(&mut received, unreadable).await;
+    stored(&systemd, &mut descriptors);
 
     commands
         .send(layered_turn(
