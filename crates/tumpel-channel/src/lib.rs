@@ -9,11 +9,11 @@ use serde_json::Value;
 use tumpel_api::frozen::v43;
 use tumpel_api::types::{
     ChannelBoxHold, ChannelControlEnvelope, ChannelControlFrame, ChannelControlMessage, ChannelFrameRateLimited,
-    ChannelFrameRefused, ChannelHello, ChannelHelloType, ChannelHostHeartbeat, ChannelHostHeartbeatType,
-    ChannelHostMessage, ChannelProtocol, ChannelSnapshotDone, ChannelSnapshotFailed, ChannelStoredHostFrame,
-    ChannelStoredHostFrameType, ChannelTurnFailed, ChannelTurnFailedType, ChannelTurnLines, ChannelWelcome, EntityId,
-    GuestProtocol, GuestProtocolRange, HostDiskRoom, HostReportedHealth, HostUsage, MetricBatch, Sequence,
-    SupervisorChannelState, TurnFailureReason,
+    ChannelFrameRefused, ChannelFrameRefusedType, ChannelHello, ChannelHelloType, ChannelHostHeartbeat,
+    ChannelHostHeartbeatType, ChannelHostMessage, ChannelProtocol, ChannelSnapshotDone, ChannelSnapshotFailed,
+    ChannelStoredHostFrame, ChannelStoredHostFrameType, ChannelTurnFailed, ChannelTurnFailedType, ChannelTurnLines,
+    ChannelWelcome, EntityId, GuestProtocol, GuestProtocolRange, HostDiskRoom, HostReportedHealth, HostUsage,
+    MetricBatch, Sequence, SupervisorChannelState, TurnFailureReason,
 };
 
 pub const HEARTBEAT_DEADLINE: Duration = Duration::from_secs(30);
@@ -24,6 +24,7 @@ const ASSUMED_FRAMES_PER_MINUTE: u32 = 600;
 pub const TURN_LINES_MAX_LINES: usize = 200;
 pub const TURN_LINES_MAX_BYTES: usize = 256_000;
 pub const TURN_LINES_WAIT: Duration = Duration::from_secs(2);
+pub const STORE_FAILED_CLOSES: u32 = 10;
 
 pub const UPDATE_REQUIRED: &str =
     "the control plane sent something this supervisor doesn't recognise; update the supervisor";
@@ -409,6 +410,7 @@ pub struct HostChannel<S: Store, K: Signer> {
     batch_started: Option<Instant>,
     accepted: Vec<EntityId>,
     failed: Vec<EntityId>,
+    unstored: (i64, u32),
 }
 
 fn snapshot_done(message: &Value) -> Option<EntityId> {
@@ -465,6 +467,7 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
             version: CHANNEL_VERSION,
             sealed,
             batch_started: None,
+            unstored: (0, 0),
         }
     }
 
@@ -850,6 +853,30 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
         self.accepted.extend(accepted);
         self.state.unacked.retain(|own| own.seq.0 > ack);
         Ok(())
+    }
+
+    /// # Errors
+    /// Fails when the dropped frame's follow-ups cannot be built or the state cannot be saved.
+    pub fn store_failed(&mut self, reason: &str) -> Result<Event, ChannelError> {
+        let Some(oldest) = self.state.unacked.first() else {
+            return Ok(Event::None);
+        };
+        let seq = oldest.seq.0;
+        let count = if self.unstored.0 == seq { self.unstored.1 + 1 } else { 1 };
+        self.unstored = (seq, count);
+        if count < STORE_FAILED_CLOSES {
+            return Ok(Event::None);
+        }
+        let kind = oldest.message["type"].as_str().unwrap_or("unknown");
+        let reason = format!("FrameUnstored: the control plane closed with StoreFailed {count} times on seq {seq}, a {kind} frame: {reason}");
+        self.refused(ChannelFrameRefused {
+            reason: reason
+                .as_str()
+                .try_into()
+                .map_err(|error| protocol(format!("dropping unstored frame {seq}: {error}")))?,
+            seq: Sequence(seq),
+            type_: ChannelFrameRefusedType::FrameRefused,
+        })
     }
 
     fn refused(&mut self, refused: ChannelFrameRefused) -> Result<Event, ChannelError> {
