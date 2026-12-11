@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::fs;
+use std::io;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -16,13 +17,13 @@ struct TestDir {
 }
 
 impl TestDir {
-    fn new(name: &str) -> Self {
+    fn new(name: &str) -> io::Result<Self> {
         let root = std::env::temp_dir().join(format!("tumpel-enrol-{}-{name}", std::process::id()));
         if root.exists() {
-            fs::remove_dir_all(&root).expect("clearing a previous test run");
+            fs::remove_dir_all(&root)?;
         }
-        fs::create_dir_all(&root).expect("creating test directory");
-        Self { root }
+        fs::create_dir_all(&root)?;
+        Ok(Self { root })
     }
 }
 
@@ -32,44 +33,55 @@ impl Drop for TestDir {
     }
 }
 
-async fn read_enrol_request(stream: &mut TcpStream) -> (String, HostEnrol) {
+async fn read_enrol_request(stream: &mut TcpStream) -> io::Result<(String, HostEnrol)> {
     let mut buffer = Vec::new();
     let head_end = loop {
         if let Some(at) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
             break at + 4;
         }
         let mut chunk = [0_u8; 4096];
-        let read = stream.read(&mut chunk).await.expect("reading enrolment request head");
-        assert!(read > 0, "the client closed before sending the enrolment request head");
+        let read = stream.read(&mut chunk).await?;
+        if read == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "the client closed before sending the enrolment request head",
+            ));
+        }
         buffer.extend_from_slice(&chunk[..read]);
     };
-    let head = String::from_utf8(buffer[..head_end].to_vec()).expect("UTF-8 request head");
+    let head = String::from_utf8(buffer[..head_end].to_vec()).map_err(io::Error::other)?;
     let mut lines = head.split("\r\n");
-    let request_line = lines.next().expect("HTTP request line").to_string();
+    let request_line = lines
+        .next()
+        .ok_or_else(|| io::Error::other("missing HTTP request line"))?
+        .to_string();
     let headers: HashMap<String, String> = lines
         .filter_map(|line| line.split_once(':'))
         .map(|(name, value)| (name.trim().to_ascii_lowercase(), value.trim().to_string()))
         .collect();
-    let length: usize = headers
-        .get("content-length")
-        .map_or(0, |value| value.parse().expect("content-length"));
+    let length: usize = match headers.get("content-length") {
+        Some(value) => value.parse().map_err(io::Error::other)?,
+        None => 0,
+    };
     let mut body = buffer[head_end..].to_vec();
     while body.len() < length {
         let mut chunk = [0_u8; 4096];
-        let read = stream.read(&mut chunk).await.expect("reading enrolment request body");
-        assert!(
-            read > 0,
-            "the client closed before sending the full enrolment request body"
-        );
+        let read = stream.read(&mut chunk).await?;
+        if read == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "the client closed before sending the full enrolment request body",
+            ));
+        }
         body.extend_from_slice(&chunk[..read]);
     }
-    let request: HostEnrol = serde_json::from_slice(&body[..length]).expect("HostEnrol request body");
-    (request_line, request)
+    let request: HostEnrol = serde_json::from_slice(&body[..length]).map_err(io::Error::other)?;
+    Ok((request_line, request))
 }
 
 #[tokio::test]
 async fn enrol_writes_runtime_defaults_with_131072_mib_overlay() {
-    let dir = TestDir::new("default-overlay");
+    let dir = TestDir::new("default-overlay").expect("test directory");
     let state = dir.root.join("state");
     let home = dir.root.join("home");
     fs::create_dir_all(&home).expect("creating home directory");
@@ -83,7 +95,7 @@ async fn enrol_writes_runtime_defaults_with_131072_mib_overlay() {
 
     let server = tokio::spawn(async move {
         let (mut stream, _) = control_plane.accept().await.expect("enrolment connection");
-        let (request_line, request) = read_enrol_request(&mut stream).await;
+        let (request_line, request) = read_enrol_request(&mut stream).await.expect("enrolment request");
         assert!(request_line.starts_with("POST /v1/hosts/enrol "), "{request_line}");
         assert_eq!(request.enrolment_token.as_str(), "test-enrolment-token");
         let reply = json!({
