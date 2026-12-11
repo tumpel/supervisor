@@ -6981,12 +6981,12 @@ async fn fresh_start_without_boxes_json_still_reconciles_suspended_json() {
     assert_eq!(fresh.holdings.borrow().suspended_drives, vec!["session-1".to_string()]);
 }
 
-fn write_synced(path: &Path, mib: usize, fill: u8) {
+fn write_synced(path: &Path, mib: usize, byte: u8) {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).expect("parent dir");
     }
     let mut file = std::fs::File::create(path).expect("file");
-    std::io::Write::write_all(&mut file, &vec![fill; mib * 1024 * 1024]).expect("writing bytes");
+    std::io::Write::write_all(&mut file, &vec![byte; mib * 1024 * 1024]).expect("writing bytes");
     file.sync_all().expect("syncing bytes");
 }
 
@@ -7057,7 +7057,7 @@ async fn disk_low_evicts_suspended_disks_in_lru_order_one_per_reading_until_it_c
             .expect("the lifecycle reads");
     };
 
-    tokio::time::advance(Duration::from_secs(86_400)).await;
+    tokio::time::advance(Duration::from_hours(24)).await;
     for _ in 0..3 {
         observe();
     }
@@ -7138,7 +7138,7 @@ async fn disk_low_orders_eviction_by_last_turn_even_when_a_shorter_idle_suspends
         matches!(newer.as_slice(), [frame] if frame.starts_with("box suspended session-newer box-session-newer ")),
         "{newer:?}"
     );
-    let older = host.settle(Duration::from_secs(540)).await;
+    let older = host.settle(Duration::from_mins(9)).await;
     assert!(
         matches!(older.as_slice(), [frame] if frame.starts_with("box suspended session-older box-session-older ")),
         "{older:?}"
