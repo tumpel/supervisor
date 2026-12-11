@@ -25,13 +25,14 @@ use tumpel_api::types::{
     ChannelSnapshotChunkCheckType, ChannelSnapshotDone, ChannelSnapshotDoneType, ChannelSnapshotDownload,
     ChannelSnapshotFailed, ChannelSnapshotFailedType, ChannelSnapshotFailureReason, ChannelSnapshotIndexAsk,
     ChannelSnapshotIndexAskType, ChannelSnapshotPackUploads, ChannelSnapshotPacks, ChannelSnapshotPacksType,
-    ChannelSnapshotRequest, ChannelSnapshotUploadsRenew, ChannelSnapshotUploadsRenewType, ChannelToolDownload,
-    ChannelTurnClaim, ChannelTurnClaimType, ChannelTurnComplete, ChannelTurnCompleteType, ChannelTurnCompleteWarning,
-    ChannelTurnFailed, ChannelTurnFailedType, ChannelTurnImageFetching, ChannelTurnImageFetchingType, ChannelTurnLines,
-    ChannelTurnLinesType, ChannelTurnRepositoryCloneFailed, ChannelTurnRepositoryCloneFailedType,
-    ChannelTurnRepositoryReady, ChannelTurnRepositoryReadyType, CredentialText, DisplayName, EmailAddress, EntityId,
-    GuestHarnessProtocol, GuestHello, GuestInput, GuestMessage, GuestProtocol, GuestTurnCancel, GuestTurnCancelType,
-    GuestTurnLine, GuestTurnStart, GuestTurnStartPrebuildCommitSha, GuestTurnStartType, ModelName, Prompt,
+    ChannelSnapshotRequest, ChannelSnapshotUploadsRenew, ChannelSnapshotUploadsRenewType, ChannelSuspendedDiskEvicted,
+    ChannelSuspendedDiskEvictedType, ChannelToolDownload, ChannelTurnClaim, ChannelTurnClaimType, ChannelTurnComplete,
+    ChannelTurnCompleteType, ChannelTurnCompleteWarning, ChannelTurnFailed, ChannelTurnFailedType,
+    ChannelTurnImageFetching, ChannelTurnImageFetchingType, ChannelTurnLines, ChannelTurnLinesType,
+    ChannelTurnRepositoryCloneFailed, ChannelTurnRepositoryCloneFailedType, ChannelTurnRepositoryReady,
+    ChannelTurnRepositoryReadyType, CredentialText, DisplayName, EmailAddress, EntityId, GuestHarnessProtocol,
+    GuestHello, GuestInput, GuestMessage, GuestProtocol, GuestTurnCancel, GuestTurnCancelType, GuestTurnLine,
+    GuestTurnStart, GuestTurnStartPrebuildCommitSha, GuestTurnStartType, ModelName, Prompt,
     RepositoryCloneFailureCause, RepositoryUrl, Sequence, Sha256Digest, SupervisorChannelState, SupervisorHandover,
     SupervisorHandoverBox, SupervisorHandoverBoxState, SupervisorHandoverCommand, SupervisorHandoverDiscard,
     SupervisorHandoverDiscardKind, SupervisorHandoverMachine, SupervisorHandoverSnapshot,
@@ -51,7 +52,7 @@ use crate::images;
 use crate::layers::LayerCache;
 use crate::persona_files::Attachments;
 use crate::pool::{mib, restore_charge_mib, Charge, Disk, Held, PoolExhausted, Size, Tally, Tap, TapPool};
-use crate::pressure::{Health, Reading, CALM, HOLD};
+use crate::pressure::{Health, Reading, Signal, CALM, HOLD};
 use crate::snapshot::{
     assemble, cut_stream, decode_layout, decode_root, fetches, fresh, lacking, pack_parts, restore_parts, stage_stream,
     unpack, write_restore, write_stream, Base, ChunkCache, Fetch, IndexFile, Kind, Layout, PackFile, Place, Places,
@@ -937,6 +938,7 @@ struct Slot<M: Machine> {
     queue: VecDeque<Command>,
     idle: Option<AbortHandle>,
     idle_end: Option<Instant>,
+    last_used_at: Option<DateTime<FixedOffset>>,
     snapshot: Option<Awaited>,
     snapshots: Vec<EntityId>,
     not_stored: bool,
@@ -1006,6 +1008,7 @@ impl<M: Machine> Default for Slot<M> {
             queue: VecDeque::new(),
             idle: None,
             idle_end: None,
+            last_used_at: None,
             snapshot: None,
             snapshots: Vec::new(),
             not_stored: false,
@@ -1195,6 +1198,18 @@ fn box_suspended(out: &UnboundedSender<ChannelHostMessage>, order: TeardownOrder
             disk_bytes,
             session_id: order.session_id,
             type_: ChannelBoxSuspendedType::BoxSuspended,
+        },
+    );
+}
+
+fn suspended_disk_evicted(out: &UnboundedSender<ChannelHostMessage>, order: TeardownOrder, disk_bytes: i64) {
+    emit(
+        out,
+        ChannelSuspendedDiskEvicted {
+            box_id: order.box_id,
+            disk_bytes,
+            session_id: order.session_id,
+            type_: ChannelSuspendedDiskEvictedType::SuspendedDiskEvicted,
         },
     );
 }
@@ -3148,6 +3163,7 @@ pub struct Lifecycle<V: Vmm, S: Store> {
     suspended_path: PathBuf,
     suspended: BTreeMap<String, SuspendedDisk>,
     pending_lost: Vec<SuspendedDisk>,
+    last_used_at: Option<DateTime<FixedOffset>>,
     events: UnboundedSender<Event<V::Machine>>,
     finished: Option<UnboundedReceiver<Event<V::Machine>>>,
     warm: watch::Sender<u32>,
@@ -3216,6 +3232,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             suspended_path,
             suspended: BTreeMap::new(),
             pending_lost: Vec::new(),
+            last_used_at: None,
             events,
             finished: Some(finished),
             warm: watch::Sender::new(0),
@@ -3293,13 +3310,21 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         self.runner.cancels.clone()
     }
 
-    fn observe(&mut self, reading: &Reading) {
+    fn observe(&mut self, reading: &Reading) -> Result<(), String> {
         let tripped = reading.tripped();
         self.health = self.health.observe(reading.at, !tripped.is_empty());
-        if self.mode == Mode::TakingTurns && self.health.due(reading.at) {
-            if let Some(victim) = victim(&self.slots) {
-                self.evict(victim, reading.named());
-                self.health = self.health.acted(reading.at);
+        if self.mode == Mode::TakingTurns {
+            let evicted_suspended = if tripped.contains(&Signal::DiskLow) {
+                self.evict_suspended_disk(&reading.named())?
+            } else {
+                false
+            };
+            let only_disk = evicted_suspended && tripped.as_slice() == [Signal::DiskLow];
+            if !only_disk && self.health.due(reading.at) {
+                if let Some(victim) = victim(&self.slots) {
+                    self.evict(victim, reading.named());
+                    self.health = self.health.acted(reading.at);
+                }
             }
         }
         let deteriorated = self.health.deteriorated();
@@ -3307,7 +3332,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             .deteriorated
             .send_if_modified(|was| std::mem::replace(was, deteriorated) != deteriorated)
         {
-            return;
+            return Ok(());
         }
         if deteriorated {
             eprintln!(
@@ -3320,6 +3345,49 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 CALM.as_secs()
             );
         }
+        Ok(())
+    }
+
+    fn lru_suspended(&self) -> Option<String> {
+        self.suspended
+            .iter()
+            .filter(|(session, _)| !self.slots.contains_key(session.as_str()))
+            .min_by(|(session_a, disk_a), (session_b, disk_b)| {
+                disk_a
+                    .last_used_at
+                    .cmp(&disk_b.last_used_at)
+                    .then_with(|| session_a.cmp(session_b))
+            })
+            .map(|(session, _)| session.clone())
+    }
+
+    fn evict_suspended_disk(&mut self, signals: &str) -> Result<bool, String> {
+        while let Some(session) = self.lru_suspended() {
+            let Some(disk) = self.suspended.get(&session).cloned() else {
+                return Ok(false);
+            };
+            let drive = self.runner.vmm.staging(&disk.session_id)?.join(OVERLAY_DRIVE);
+            let order = TeardownOrder {
+                session_id: disk.session_id,
+                box_id: disk.box_id,
+            };
+            if let Some(bytes) = disk_bytes(&drive)? {
+                self.free_disk(&session)?;
+                eprintln!(
+                    "tumpel-supervisor: disk pressure ({signals}) evicted retained suspended disk of session {} box {} ({bytes} bytes)",
+                    *order.session_id, *order.box_id
+                );
+                self.suspended_disk_evicted(order, bytes);
+                return Ok(true);
+            }
+            eprintln!(
+                "tumpel-supervisor: retained suspended disk of session {} box {} was already missing under disk pressure; reporting BoxGone",
+                *order.session_id, *order.box_id
+            );
+            self.free_disk(&session)?;
+            self.box_gone(order);
+        }
+        Ok(false)
     }
 
     fn evict(&mut self, victim: Victim, signals: String) {
@@ -3398,7 +3466,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                     Some(Input::AnswersLost) => self.answers_lost()?,
                     Some(Input::Welcomed(protocol, holds)) => self.welcomed(protocol, holds).await?,
                     Some(Input::LostSuspendedStored) => self.confirm_lost_suspended()?,
-                    Some(Input::Reading(reading)) => self.observe(&reading),
+                    Some(Input::Reading(reading)) => self.observe(&reading)?,
                     None => break,
                 },
                 Some(setup) = setups.recv() => self.setup_command(setup),
@@ -3761,13 +3829,28 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         dir::write_json(&self.suspended_path, &record).map_err(|error| format!("{error:#}"))
     }
 
-    fn record_suspended(&mut self, order: &TeardownOrder) -> Result<(), String> {
+    fn next_used_at(&mut self) -> DateTime<FixedOffset> {
+        let at = now();
+        let next = match self.last_used_at {
+            Some(previous) if at <= previous => previous + chrono::TimeDelta::nanoseconds(1),
+            _ => at,
+        };
+        self.last_used_at = Some(next);
+        next
+    }
+
+    fn record_suspended(
+        &mut self,
+        order: &TeardownOrder,
+        last_used_at: Option<DateTime<FixedOffset>>,
+    ) -> Result<(), String> {
+        let last_used_at = last_used_at.unwrap_or_else(|| self.next_used_at());
         self.suspended.insert(
             order.session_id.to_string(),
             SuspendedDisk {
                 session_id: order.session_id.clone(),
                 box_id: order.box_id.clone(),
-                last_used_at: now(),
+                last_used_at,
             },
         );
         self.pending_lost.retain(|lost| lost.session_id != order.session_id);
@@ -3868,6 +3951,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         }
         self.suspended = kept;
         self.pending_lost = lost;
+        self.last_used_at = self.suspended.values().map(|disk| disk.last_used_at).max();
         if changed {
             self.save_suspended()?;
         }
@@ -4232,7 +4316,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             if let Some(armed) = slot.idle.take() {
                 armed.abort();
             }
-            (slot.idle_end, slot.snapshot, slot.evicted) = (None, None, None);
+            (slot.idle_end, slot.last_used_at, slot.snapshot, slot.evicted) = (None, None, None, None);
             let live = slot.take_live()?;
             slot.paused = false;
             slot.busy = true;
@@ -4444,6 +4528,10 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         box_suspended(&self.runner.out, order, disk_bytes);
     }
 
+    fn suspended_disk_evicted(&self, order: TeardownOrder, disk_bytes: i64) {
+        suspended_disk_evicted(&self.runner.out, order, disk_bytes);
+    }
+
     fn box_dirty(&self, order: TeardownOrder) {
         emit(
             &self.runner.out,
@@ -4527,7 +4615,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 self.prune(&session);
                 if let Some(disk_bytes) = disk_bytes(&drive)? {
                     if !self.suspended.contains_key(&session) {
-                        self.record_suspended(&order)?;
+                        self.record_suspended(&order, None)?;
                     }
                     self.box_suspended(order, disk_bytes);
                     return Ok(());
@@ -4602,6 +4690,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             armed.abort();
         }
         slot.idle_end = None;
+        slot.last_used_at = None;
         slot.paused = false;
         let Some(live) = slot.take_live() else {
             return Ok(None);
@@ -4625,12 +4714,13 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
     }
 
     async fn suspend(&mut self, session: &str, end: BoxEnd, order: TeardownOrder) -> Result<(), String> {
+        let last_used_at = self.slots.get(session).and_then(|slot| slot.last_used_at);
         let Some(drive) = self.stop_live(session, end).await? else {
             return Ok(());
         };
         self.prune(session);
         if let Some(disk_bytes) = disk_bytes(&drive)? {
-            self.record_suspended(&order)?;
+            self.record_suspended(&order, last_used_at)?;
             self.box_suspended(order, disk_bytes);
         } else {
             self.free_disk(session)?;
@@ -4741,6 +4831,8 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
     }
 
     async fn finished(&mut self, session: String, work: Work, outcome: Outcome<V::Machine>) -> Result<(), String> {
+        let used_at = (matches!(work, Work::Turn) && matches!(outcome, Outcome::Kept(_) | Outcome::SnapshotFailed(_)))
+            .then(|| self.next_used_at());
         let slot = self.slots.entry(session.clone()).or_default();
         slot.busy = false;
         slot.task = None;
@@ -4761,6 +4853,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 if matches!(work, Work::Turn) {
                     slot.paused = true;
                     slot.idle_end = Some(Instant::now() + live.idle);
+                    slot.last_used_at = used_at;
                     self.runner.standing.idle_until(&session, slot.idle_end);
                 }
                 slot.live = Some(live);

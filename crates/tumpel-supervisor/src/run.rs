@@ -2759,4 +2759,85 @@ mod tests {
         .await
         .expect("the channel restart ends within its bound");
     }
+
+    #[tokio::test]
+    async fn disk_low_reports_suspended_disk_evicted_over_the_channel_in_lru_order_until_it_clears() {
+        use crate::lifecycle::tests::{host_on_socket, Boot, Harness};
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let mut lifecycle = host_on_socket("run-disk-low-evict", 1, Harness::Echo, Boot::Works);
+            let mut host = host("disk-low-evict");
+            let sessions = ["session-1", "session-2", "session-3"];
+            let mut steps = Vec::new();
+            for (index, session_id) in sessions.iter().enumerate() {
+                let overlay = lifecycle.overlay(session_id);
+                std::fs::create_dir_all(overlay.parent().expect("session dir")).expect("session dir");
+                std::fs::write(&overlay, vec![u8::try_from(index + 1).expect("byte"); 4096]).expect("overlay");
+                let mut turn = lifecycle.box_turn(&format!("turn-{}", index + 1), session_id, "one", Vec::new(), 300);
+                turn.turn_seconds = NonZeroU32::new(3600).expect("an hour");
+                let snap = lifecycle.snapshot_request(i64::try_from(index + 1).expect("seq"), session_id, 60);
+                let suspend =
+                    json!({"type": "BoxSuspend", "sessionId": session_id, "boxId": format!("box-{session_id}")});
+                steps.push((turn, snap, suspend));
+            }
+            let commands = lifecycle.commands.clone();
+            let store = lifecycle.store.clone();
+            let (listener, url) = listening().await;
+            let (first, second) = served(&mut host, &mut lifecycle, &url, async {
+                let mut peer = Peer::welcome(&listener, store).await;
+                for (turn, snap, suspend) in steps {
+                    commands
+                        .send(Input::Command(crate::lifecycle::Command::Turn(Box::new(turn))))
+                        .expect("turn");
+                    peer.until("TurnComplete").await;
+                    peer.send(&snap).await;
+                    let done = peer.until("SnapshotDone").await;
+                    peer.ack(&done.last().expect("SnapshotDone")["seq"]).await;
+                    peer.send(&suspend).await;
+                    let suspended = peer.until("BoxSuspended").await;
+                    peer.ack(&suspended.last().expect("BoxSuspended")["seq"]).await;
+                }
+                let start = tokio::time::Instant::now();
+                let reading = |second: u64, free_mib: u64| {
+                    Input::Reading(Reading {
+                        at: start + Duration::from_secs(second),
+                        memory_available_mib: 5000,
+                        memory_total_mib: 10_000,
+                        swap_in_pages_per_second: 0,
+                        memory_full_avg10: 0.0,
+                        disk: crate::pool::Disk {
+                            total_mib: 100_000,
+                            free_mib,
+                            written_mib: 0,
+                            suspended_mib: 0,
+                        },
+                    })
+                };
+                commands.send(reading(0, 9_000)).expect("disk low 1");
+                let first = peer.until("SuspendedDiskEvicted").await;
+                peer.ack(&first.last().expect("evicted 1")["seq"]).await;
+                commands.send(reading(1, 9_000)).expect("disk low 2");
+                let second = peer.until("SuspendedDiskEvicted").await;
+                peer.ack(&second.last().expect("evicted 2")["seq"]).await;
+                commands.send(reading(2, 10_000)).expect("disk cleared");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                peer.hang_up().await;
+                (first, second)
+            })
+            .await;
+
+            assert_eq!(kinds(&first), ["SuspendedDiskEvicted"]);
+            assert_eq!(first[0]["message"]["sessionId"], "session-1");
+            assert_eq!(first[0]["message"]["boxId"], "box-session-1");
+            assert!(first[0]["message"]["diskBytes"].as_i64().is_some_and(|b| b > 0));
+            assert_eq!(kinds(&second), ["SuspendedDiskEvicted"]);
+            assert_eq!(second[0]["message"]["sessionId"], "session-2");
+            assert_eq!(second[0]["message"]["boxId"], "box-session-2");
+            assert!(second[0]["message"]["diskBytes"].as_i64().is_some_and(|b| b > 0));
+            assert!(!lifecycle.overlay("session-1").exists());
+            assert!(!lifecycle.overlay("session-2").exists());
+            assert!(lifecycle.overlay("session-3").exists());
+        })
+        .await
+        .expect("the channel eviction ends within its bound");
+    }
 }
