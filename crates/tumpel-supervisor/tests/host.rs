@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 use tumpel_api::types::{
-    BoxRetention, ChannelHostMessage, GuestImageManifest, Sequence, SupervisorRuntime, TurnFailureReason,
+    BoxRetention, ChannelBoxHold, ChannelHostMessage, GuestImageManifest, Sequence, SupervisorRuntime,
+    TurnFailureReason,
 };
 use tumpel_supervisor::{
     restored_descriptors, sha256_file, take_notify_socket, BootOrder, BoxTurn, Budgets, Command, Ext4Upper,
@@ -554,6 +555,54 @@ fn discard(session: &str) -> Input {
 }
 
 #[cfg(test)]
+fn suspend(session: &str) -> Input {
+    Input::Command(Command::Suspend(TeardownOrder {
+        session_id: session.try_into().expect("session id"),
+        box_id: format!("{session}-box").try_into().expect("box id"),
+    }))
+}
+
+#[cfg(test)]
+fn with_idle(input: Input, idle_seconds: u32) -> Input {
+    match input {
+        Input::Command(Command::Turn(mut turn)) => {
+            turn.idle_seconds = std::num::NonZeroU32::new(idle_seconds).expect("positive idle seconds");
+            Input::Command(Command::Turn(turn))
+        }
+        other => other,
+    }
+}
+
+#[cfg(test)]
+fn clean_hold(session: &str, idle_seconds: u32) -> Input {
+    let hold: ChannelBoxHold = serde_json::from_value(json!({
+        "sessionId": session,
+        "boxId": format!("{session}-box"),
+        "boxRetention": "Auto",
+        "idleSeconds": idle_seconds,
+        "snapshotCurrent": true
+    }))
+    .expect("box hold");
+    Input::Welcomed(52, Some(vec![hold]))
+}
+
+#[cfg(test)]
+async fn until_suspended(received: &mut UnboundedReceiver<ChannelHostMessage>, session: &str) -> i64 {
+    let message = tokio::time::timeout(Duration::from_mins(1), received.recv())
+        .await
+        .expect("a message within 60 s")
+        .expect("the channel stays open");
+    match message {
+        ChannelHostMessage::BoxSuspended(suspended)
+            if suspended.session_id.as_str() == session && suspended.box_id.as_str() == format!("{session}-box") =>
+        {
+            suspended.disk_bytes
+        }
+        other => panic!("suspending {session}: {other:?}"),
+    }
+}
+
+#[cfg(test)]
 async fn until_gone(received: &mut UnboundedReceiver<ChannelHostMessage>, session: &str) {
     let message = tokio::time::timeout(Duration::from_mins(1), received.recv())
         .await
@@ -867,7 +916,7 @@ async fn an_ext4_base_box_outlives_the_switch_to_a_squashfs_base_and_a_handover_
 #[tokio::test]
 #[expect(
     clippy::too_many_lines,
-    reason = "the retained and evicted wake commands stay beside their expected guest output"
+    reason = "the host test walks one layered Auto box through idle suspend, retained wake, BoxSuspend and disk removal in order"
 )]
 async fn a_layered_box_reads_its_retained_file_on_wake_and_starts_without_it_after_disk_removal() {
     assert_eq!(
@@ -950,6 +999,7 @@ async fn a_layered_box_reads_its_retained_file_on_wake_and_starts_without_it_aft
         memory_mib: std::num::NonZeroU32::new(512).expect("512"),
         disk_mib: std::num::NonZeroU32::new(1024).expect("1024"),
     };
+    let standing = data.join("boxes.json");
     let (out, mut received) = unbounded_channel();
     let lifecycle = Lifecycle::new(
         Firecracker::new(&runtime),
@@ -957,38 +1007,66 @@ async fn a_layered_box_reads_its_retained_file_on_wake_and_starts_without_it_aft
         settings,
         TapPool::new(1024, size),
         out,
-        data.join("boxes.json"),
+        standing.clone(),
     );
+    let mut warm = lifecycle.warm();
     let (commands, from_test) = unbounded_channel();
     let running = tokio::spawn(lifecycle.run(from_test, unbounded_channel().1));
     let mut descriptors = std::collections::BTreeMap::new();
     let session = "suspended-session";
     let drive = data.join("sessions").join(session).join("overlay.ext4");
+    let recorded_boxes = || -> tumpel_api::types::SupervisorHandover {
+        serde_json::from_str(&std::fs::read_to_string(&standing).expect("boxes.json")).expect("a SupervisorHandover")
+    };
+    let drive_bytes = || -> i64 {
+        let metadata = std::fs::metadata(&drive).expect("the retained overlay metadata");
+        let allocated = metadata.blocks().saturating_mul(512);
+        let bytes = if allocated > 0 { allocated } else { metadata.len() };
+        i64::try_from(bytes).expect("overlay bytes fit in i64")
+    };
 
     commands
-        .send(layered_turn(
-            "wake-write",
-            session,
-            &base_manifest,
-            &source_layer,
-            "printf retained > /root/probe\necho wrote",
-            0,
+        .send(with_idle(
+            layered_turn(
+                "wake-write",
+                session,
+                &base_manifest,
+                &source_layer,
+                "printf retained > /root/probe\necho wrote",
+                0,
+            ),
+            1,
         ))
         .expect("send the initial layered turn");
     assert_eq!(
         until_complete(&mut received).await,
         ["claim wake-write", "ready wake-write", "line 1 wrote", "complete 1"]
     );
+    tokio::time::timeout(Duration::from_secs(10), warm.wait_for(|count| *count == 1))
+        .await
+        .expect("the box pauses within 10 s")
+        .expect("the lifecycle stays open");
     stored(&systemd, &mut descriptors);
+    let pid = recorded_boxes().boxes[0].machine.process_id;
+    assert!(
+        std::path::Path::new(&format!("/proc/{pid}")).exists(),
+        "Firecracker is running before idle suspend"
+    );
     let identity = std::fs::metadata(&drive).expect("the first box writes its overlay");
     let identity = (identity.dev(), identity.ino());
-    let held = data.join("retained.ext4");
-    std::fs::rename(&drive, &held).expect("the suspended overlay stays on the host");
-    commands.send(discard(session)).expect("stop the first box");
-    until_gone(&mut received, session).await;
+
+    commands.send(clean_hold(session, 1)).expect("welcome clean hold");
+    let reported_bytes = until_suspended(&mut received, session).await;
     stored(&systemd, &mut descriptors);
-    std::fs::create_dir_all(drive.parent().expect("the session directory")).expect("the retained session directory");
-    std::fs::rename(&held, &drive).expect("the next offer finds the retained overlay");
+    assert!(reported_bytes > 0, "BoxSuspended reports written overlay bytes");
+    assert_eq!(reported_bytes, drive_bytes());
+    assert!(
+        !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+        "idle suspend stops the Firecracker process"
+    );
+    assert_eq!(recorded_boxes().boxes, [], "idle suspend clears boxes.json");
+    let kept = std::fs::metadata(&drive).expect("idle suspend keeps overlay.ext4");
+    assert_eq!((kept.dev(), kept.ino()), identity);
 
     commands
         .send(layered_turn(
@@ -1009,7 +1087,16 @@ async fn a_layered_box_reads_its_retained_file_on_wake_and_starts_without_it_aft
             "complete 2"
         ]
     );
+    tokio::time::timeout(Duration::from_secs(10), warm.wait_for(|count| *count == 1))
+        .await
+        .expect("the woken box pauses within 10 s")
+        .expect("the lifecycle stays open");
     stored(&systemd, &mut descriptors);
+    let pid = recorded_boxes().boxes[0].machine.process_id;
+    assert!(
+        std::path::Path::new(&format!("/proc/{pid}")).exists(),
+        "Firecracker is running before BoxSuspend"
+    );
     let woken = std::fs::metadata(&drive).expect("the retained wake has its overlay");
     assert_eq!(
         (woken.dev(), woken.ino()),
@@ -1017,9 +1104,21 @@ async fn a_layered_box_reads_its_retained_file_on_wake_and_starts_without_it_aft
         "the wake reuses the retained overlay file"
     );
 
-    commands
-        .send(discard(session))
-        .expect("remove the retained box and disk");
+    commands.send(clean_hold(session, 900)).expect("welcome clean hold");
+    commands.send(suspend(session)).expect("send BoxSuspend");
+    let reported_bytes = until_suspended(&mut received, session).await;
+    stored(&systemd, &mut descriptors);
+    assert!(reported_bytes > 0, "BoxSuspend reports written overlay bytes");
+    assert_eq!(reported_bytes, drive_bytes());
+    assert!(
+        !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+        "BoxSuspend stops the Firecracker process"
+    );
+    assert_eq!(recorded_boxes().boxes, [], "BoxSuspend clears boxes.json");
+    let kept = std::fs::metadata(&drive).expect("BoxSuspend keeps overlay.ext4");
+    assert_eq!((kept.dev(), kept.ino()), identity);
+
+    commands.send(discard(session)).expect("remove the retained overlay");
     until_gone(&mut received, session).await;
     stored(&systemd, &mut descriptors);
     assert!(!drive.exists(), "the retained disk is gone before the fresh wake");

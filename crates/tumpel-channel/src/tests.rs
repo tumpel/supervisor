@@ -1826,6 +1826,7 @@ async fn unfamiliar_commands_advance_the_cursor_and_every_known_command_keeps_it
         json!({"type":"RestoreDownloads","turnId":"turn-1","part":1,"packs":[],"downloadExpiresAt":"2026-11-23T12:00:00Z"}),
         json!({"type":"BoxTeardown","sessionId":"session-1","boxId":"box-1"}),
         json!({"type":"BoxDiscard","sessionId":"session-1","boxId":"box-1"}),
+        json!({"type":"BoxSuspend","sessionId":"session-1","boxId":"box-1"}),
         json!({"type":"ClaudeSetupBoxCode","claudeSetupId":"setup-1","boxId":"box-1","code":"code","mintBudgetSeconds":60}),
         json!({"type":"ClaudeSetupBoxDiscard","claudeSetupId":"setup-1","boxId":"box-1"}),
     ] {

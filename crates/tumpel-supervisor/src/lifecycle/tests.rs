@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::future::Future;
 use std::io::{Cursor, Read};
 use std::num::NonZeroU32;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -29,6 +30,7 @@ use super::{
 };
 use crate::boot::{BootOrder, Holds};
 use crate::exchange::{Answer, Answers, Cancels};
+use crate::firecracker::OVERLAY_DRIVE;
 use crate::images::ImageOrder;
 use crate::pool::{Disk, Held, Size, Tally, Tap, TapPool};
 use crate::pressure::Reading;
@@ -565,7 +567,7 @@ impl Vmm for MemoryVmm {
             boot: self.boot,
             session: session_id.to_string(),
             tap: tap.device(),
-            drive: self.staging.join(&**session_id).join("overlay"),
+            drive: self.staging.join(&**session_id).join(OVERLAY_DRIVE),
             drives: Arc::clone(&self.drives),
             log: Arc::clone(&self.log),
             hands: Arc::clone(&self.hands),
@@ -862,7 +864,6 @@ fn describe(message: ChannelHostMessage) -> Option<String> {
         | ChannelHostMessage::RestoreChunks(_)
         | ChannelHostMessage::SupervisorUpdateStep(_)
         | ChannelHostMessage::SupervisorUpdateFailed(_)
-        | ChannelHostMessage::BoxSuspended(_)
         | ChannelHostMessage::SuspendedDiskEvicted(_)
         | ChannelHostMessage::Unrecognised(_) => return None,
         ChannelHostMessage::TurnImageFetching(fetching) => format!("fetching {}", *fetching.image_digest),
@@ -892,6 +893,10 @@ fn describe(message: ChannelHostMessage) -> Option<String> {
             format!("snapshot failed {}: {}", failed.reason, failed.detail)
         }
         ChannelHostMessage::BoxGone(gone) => format!("box gone {} {}", *gone.session_id, *gone.box_id),
+        ChannelHostMessage::BoxSuspended(suspended) => format!(
+            "box suspended {} {} {}",
+            *suspended.session_id, *suspended.box_id, suspended.disk_bytes
+        ),
         ChannelHostMessage::BoxTeardownFailed(failed) => {
             format!("teardown failed {}: {}", failed.reason, failed.detail)
         }
@@ -1680,6 +1685,18 @@ impl Host {
             box_id: format!("box-{session_id}").try_into().expect("box id"),
         };
         self.send(Command::Teardown(order));
+    }
+
+    fn suspend(&self, session_id: &str) {
+        let order = TeardownOrder {
+            session_id: session_id.try_into().expect("session id"),
+            box_id: format!("box-{session_id}").try_into().expect("box id"),
+        };
+        self.send(Command::Suspend(order));
+    }
+
+    pub(crate) fn overlay(&self, session_id: &str) -> PathBuf {
+        self.vmm.staging.join(session_id).join(OVERLAY_DRIVE)
     }
 
     pub(crate) fn snapshot_request(&self, seq: i64, session_id: &str, expires_in: i64) -> serde_json::Value {
@@ -2898,7 +2915,7 @@ async fn a_failed_wake_preserves_the_retained_overlay_until_an_explicit_discard(
     let mut host = host("retained-boot-failure", 1, Harness::Echo, Boot::FailsBind);
     let session = host.vmm.staging.join("session-1");
     std::fs::create_dir_all(&session).expect("the retained session directory");
-    let overlay = session.join("overlay");
+    let overlay = session.join(OVERLAY_DRIVE);
     std::fs::write(&overlay, b"retained").expect("the retained overlay");
 
     for turn_id in ["turn-1", "turn-2"] {
@@ -2931,7 +2948,7 @@ async fn a_retained_overlay_wakes_without_downloading_an_offered_snapshot() {
     let mut host = host("retained-skips-snapshot", 1, Harness::Echo, Boot::Works);
     let session = host.vmm.staging.join("session-1");
     std::fs::create_dir_all(&session).expect("the retained session directory");
-    let overlay = session.join("overlay");
+    let overlay = session.join(OVERLAY_DRIVE);
     std::fs::write(&overlay, b"retained").expect("the retained overlay");
     let snapshot = serde_json::from_value(json!({
         "snapshotId": "snapshot-1",
@@ -3550,6 +3567,7 @@ async fn an_order_for_an_earlier_box_during_a_handover_is_answered_at_once_and_n
             Command::Teardown as fn(TeardownOrder) -> Command,
         ),
         ("handover-stale-discard", Command::Discard),
+        ("handover-stale-suspend", Command::Suspend),
     ] {
         let mut old = host(name, 1, Harness::SlowLine, Boot::Works);
         old.turn("turn-1", "session-1", "one\ntwo", Vec::new());
@@ -3963,6 +3981,124 @@ async fn a_warm_box_handed_over_with_a_queued_teardown_is_stopped_and_answers_bo
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_warm_box_handed_over_with_a_queued_suspend_is_stopped_and_answers_box_suspended() {
+    let mut old = host("handover-queued-suspend-warm", 1, Harness::Echo, Boot::Works);
+    let overlay = old.overlay("session-1");
+    std::fs::create_dir_all(overlay.parent().expect("session dir")).expect("session dir");
+    std::fs::write(&overlay, vec![3u8; 4096]).expect("overlay");
+    let metadata = std::fs::metadata(&overlay).expect("overlay metadata");
+    let allocated = metadata.blocks().saturating_mul(512);
+    let expected = if allocated > 0 { allocated } else { metadata.len() };
+
+    old.turn("turn-1", "session-1", "one", Vec::new());
+    old.settle_until("complete 1").await;
+    old.snapshot("session-1");
+    old.settle_until("snapshot done").await;
+    old.settle(SETTLE).await;
+    assert!(!old.standing().boxes[0].dirty);
+    old.log();
+
+    let mut handover = old.ask_handover().await.expect("the boxes are handed over");
+    handover.boxes[0]
+        .queued
+        .push(serde_json::from_value(json!({"kind": "Suspend"})).expect("suspend handover command"));
+    let mut new = old.successor(&handover);
+    let suspended = format!("box suspended session-1 box-session-1 {expected}");
+    assert_eq!(new.settle_until(&suspended).await, [suspended.as_str()]);
+    assert_eq!(
+        new.log(),
+        [
+            "hand over session-1",
+            "reattach session-1 on tumpel0",
+            "keep boxes [0] and stop the rest",
+            "stop session-1"
+        ]
+    );
+    assert!(overlay.exists(), "a handed-over BoxSuspend keeps overlay.ext4");
+    assert_eq!(new.standing().boxes.len(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_queued_suspend_behind_a_parked_turn_survives_handover_and_suspends_after_its_snapshot() {
+    let mut old = host("handover-queued-suspend-turn", 1, Harness::Gated, Boot::Works);
+    let overlay = old.overlay("session-1");
+    std::fs::create_dir_all(overlay.parent().expect("session dir")).expect("session dir");
+    std::fs::write(&overlay, vec![3u8; 4096]).expect("overlay");
+    let metadata = std::fs::metadata(&overlay).expect("overlay metadata");
+    let allocated = metadata.blocks().saturating_mul(512);
+    let expected = if allocated > 0 { allocated } else { metadata.len() };
+
+    old.turn("turn-1", "session-1", "one\ntwo", Vec::new());
+    assert_eq!(old.settle_until("line 1 one").await, ["claim turn-1", "line 1 one"]);
+    old.snapshot("session-1");
+    old.suspend("session-1");
+    old.settle(SETTLE).await;
+    let standing = old.standing();
+    assert_eq!(standing.boxes[0].queued.len(), 2);
+    assert_eq!(
+        standing.boxes[0].queued[1],
+        SupervisorHandoverCommand::Unrecognised(json!({"kind": "Suspend"}))
+    );
+
+    let gate = old.line_gate();
+    let handover = old.ask_handover().await.expect("the boxes are handed over");
+    assert_eq!(handover.boxes[0].queued.len(), 2);
+    assert_eq!(
+        handover.boxes[0].queued[1],
+        SupervisorHandoverCommand::Unrecognised(json!({"kind": "Suspend"}))
+    );
+
+    let mut new = old.successor(&handover);
+    assert_eq!(new.settle(SETTLE).await, Vec::<String>::new());
+    gate.add_permits(1);
+    let suspended = format!("box suspended session-1 box-session-1 {expected}");
+    assert_eq!(
+        new.settle_until(&suspended).await,
+        ["line 2 two", "complete 2", "snapshot done", suspended.as_str()]
+    );
+    assert!(new.log().contains(&"stop session-1".to_string()));
+    assert!(
+        overlay.exists(),
+        "a queued BoxSuspend keeps overlay.ext4 across handover"
+    );
+    assert_eq!(new.standing().boxes.len(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_queued_suspend_behind_a_running_turn_survives_a_crash_and_answers_box_dirty() {
+    let mut old = host("crash-queued-suspend", 1, Harness::Gated, Boot::Works);
+    old.turn("turn-1", "session-1", "one\ntwo", Vec::new());
+    assert_eq!(old.settle_until("line 1 one").await, ["claim turn-1", "line 1 one"]);
+    old.suspend("session-1");
+    old.settle(SETTLE).await;
+
+    let mut standing = old.standing();
+    assert_eq!(
+        standing.boxes[0].queued,
+        [SupervisorHandoverCommand::Unrecognised(json!({"kind": "Suspend"}))]
+    );
+    old.keep_guest(&mut standing.boxes[0], 40);
+    old.runner.abort();
+    let mut new = old.crashed(standing, false);
+    let seen = new.settle(SETTLE).await;
+    let cut = format!(
+        "failed {}: the supervisor stopped unexpectedly during turn turn-1, so the turn ended; its box is kept, so send the turn again",
+        TurnFailureReason::HarnessExited
+    );
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert_eq!(seen[0], cut);
+    assert!(
+        seen[1].starts_with(&format!(
+            "teardown failed {}:",
+            ChannelBoxTeardownFailureReason::BoxDirty
+        )),
+        "{seen:?}"
+    );
+    assert!(new.standing().boxes[0].dirty);
+    assert_eq!(new.standing().boxes[0].queued, Vec::<SupervisorHandoverCommand>::new());
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_snapshot_handed_over_in_the_queue_waits_for_the_control_plane_welcome() {
     let mut old = host("handover-queued-snapshot", 1, Harness::Echo, Boot::Works);
     old.turn("turn-1", "session-1", "one", Vec::new());
@@ -4307,6 +4443,193 @@ async fn a_snapshotted_box_idle_for_the_offered_idle_time_is_stopped_and_answers
     host.turn("turn-2", "session-1", "two", vec![first]);
     assert_eq!(host.settle(SETTLE).await, ["claim turn-2", "line 1 two", "complete 1"]);
     assert_eq!(host.log()[0], "restore session-1 root/turn-1");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_auto_box_idle_at_channel_52_suspends_keeps_its_overlay_and_wakes_from_it() {
+    let mut host = host("idle-suspend", 1, Harness::Echo, Boot::Works);
+    host.welcome(52);
+    host.idle_seconds = NonZeroU32::new(300).expect("five minutes");
+    let overlay = host.overlay("session-1");
+    std::fs::create_dir_all(overlay.parent().expect("session dir")).expect("session dir");
+    std::fs::write(&overlay, vec![7u8; 4096]).expect("overlay");
+    let expected = std::fs::metadata(&overlay).expect("overlay metadata").blocks() * 512;
+    let expected = if expected > 0 { expected } else { 4096 };
+
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    host.settle(SETTLE).await;
+    let first = host.snapshot("session-1");
+    assert_eq!(host.settle_until("snapshot done").await, ["snapshot done"]);
+    host.log();
+
+    assert_eq!(host.settle(Duration::from_mins(4)).await, Vec::<String>::new());
+    assert_eq!(
+        host.settle(Duration::from_mins(2)).await,
+        [format!("box suspended session-1 box-session-1 {expected}")]
+    );
+    assert_eq!(host.log(), ["stop session-1"]);
+    assert_eq!(host.standing().boxes, []);
+    assert_eq!(std::fs::read(&overlay).expect("retained overlay"), vec![7u8; 4096]);
+
+    host.turn("turn-2", "session-1", "two", vec![first]);
+    assert_eq!(host.settle(SETTLE).await, ["claim turn-2", "line 1 two", "complete 1"]);
+    assert_eq!(
+        host.log(),
+        ["boot session-1 on tumpel0", "reconnect session-1", "pause session-1"]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_box_suspend_stops_a_clean_box_keeps_its_overlay_and_answers_box_suspended() {
+    let mut host = host("box-suspend-clean", 1, Harness::Echo, Boot::Works);
+    host.welcome(52);
+    host.accepting.store(false, Ordering::SeqCst);
+    let overlay = host.overlay("session-1");
+    std::fs::create_dir_all(overlay.parent().expect("session dir")).expect("session dir");
+    std::fs::write(&overlay, vec![3u8; 8192]).expect("overlay");
+    let expected = std::fs::metadata(&overlay).expect("overlay metadata").blocks() * 512;
+    let expected = if expected > 0 { expected } else { 8192 };
+
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    host.settle(SETTLE).await;
+    let first = host.snapshot("session-1");
+    assert_eq!(host.settle_until("snapshot done").await, ["snapshot done"]);
+    host.log();
+
+    host.suspend("session-1");
+    assert_eq!(
+        host.settle(SETTLE).await,
+        [format!("box suspended session-1 box-session-1 {expected}")]
+    );
+    assert_eq!(host.log(), ["stop session-1"]);
+    assert!(overlay.exists());
+
+    host.commands
+        .send(Input::SnapshotAccepted(first.snapshot_id))
+        .expect("send");
+    assert_eq!(host.settle(SETTLE).await, Vec::<String>::new());
+
+    host.suspend("session-1");
+    assert_eq!(
+        host.settle(SETTLE).await,
+        [format!("box suspended session-1 box-session-1 {expected}")]
+    );
+    assert!(overlay.exists(), "a repeated BoxSuspend keeps the retained overlay");
+
+    host.teardown("session-1");
+    assert_eq!(host.settle(SETTLE).await, ["box gone session-1 box-session-1"]);
+    assert!(!overlay.exists(), "BoxTeardown deletes the retained overlay");
+
+    host.suspend("session-1");
+    assert_eq!(host.settle(SETTLE).await, ["box gone session-1 box-session-1"]);
+}
+
+#[tokio::test]
+async fn a_box_suspend_keeps_a_dirty_box_and_ignores_a_mismatched_box_id() {
+    let mut host = host("box-suspend-dirty", 1, Harness::Echo, Boot::Works);
+    host.welcome(52);
+    let overlay = host.overlay("session-1");
+    std::fs::create_dir_all(overlay.parent().expect("session dir")).expect("session dir");
+    std::fs::write(&overlay, vec![9u8; 4096]).expect("overlay");
+
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    host.settle(SETTLE).await;
+    host.log();
+
+    host.send(Command::Suspend(TeardownOrder {
+        session_id: "session-1".try_into().expect("session id"),
+        box_id: "box-other".try_into().expect("box id"),
+    }));
+    assert_eq!(host.settle(SETTLE).await, ["box gone session-1 box-other"]);
+    assert_eq!(host.log(), Vec::<String>::new());
+
+    host.suspend("session-1");
+    let seen = host.settle(SETTLE).await;
+    assert!(
+        matches!(seen.as_slice(), [failure] if failure.starts_with(&format!(
+            "teardown failed {}:",
+            ChannelBoxTeardownFailureReason::BoxDirty
+        ))),
+        "{seen:?}"
+    );
+    assert_eq!(host.log(), Vec::<String>::new());
+    assert!(host.standing().boxes[0].dirty);
+}
+
+#[tokio::test(start_paused = true)]
+async fn welcome_marking_a_paused_auto_box_clean_arms_its_idle_suspend() {
+    let mut host = host("welcome-clean-suspend", 1, Harness::Echo, Boot::Works);
+    host.idle_seconds = NonZeroU32::new(60).expect("one minute");
+    let overlay = host.overlay("session-1");
+    std::fs::create_dir_all(overlay.parent().expect("session dir")).expect("session dir");
+    std::fs::write(&overlay, vec![5u8; 4096]).expect("overlay");
+
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    host.settle(SETTLE).await;
+    host.log();
+
+    let hold = serde_json::from_value(json!({
+        "sessionId": "session-1",
+        "boxId": "box-session-1",
+        "boxRetention": "Auto",
+        "idleSeconds": 60,
+        "snapshotCurrent": true
+    }))
+    .expect("box hold");
+    host.commands
+        .send(Input::Welcomed(52, Some(vec![hold])))
+        .expect("welcome");
+    host.settle(SETTLE).await;
+    assert!(!host.standing().boxes[0].dirty);
+
+    let seen = host.settle(Duration::from_secs(61)).await;
+    assert!(
+        matches!(seen.as_slice(), [frame] if frame.starts_with("box suspended session-1 box-session-1 ")),
+        "{seen:?}"
+    );
+    assert_eq!(host.log(), ["stop session-1"]);
+    assert!(overlay.exists());
+}
+
+#[tokio::test(start_paused = true)]
+async fn pressure_eviction_of_an_idle_auto_box_at_channel_52_still_tears_down_with_box_gone() {
+    let mut host = host("evict-idle-52", 1, Harness::Echo, Boot::Works);
+    host.welcome(52);
+    host.idle_seconds = NonZeroU32::new(900).expect("fifteen minutes");
+    let overlay = host.overlay("session-1");
+    std::fs::create_dir_all(overlay.parent().expect("session dir")).expect("session dir");
+    std::fs::write(&overlay, vec![1u8; 4096]).expect("overlay");
+
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    host.settle(SETTLE).await;
+    host.snapshot("session-1");
+    assert_eq!(host.settle_until("snapshot done").await, ["snapshot done"]);
+    host.log();
+
+    let start = tokio::time::Instant::now();
+    for second in 0..=10 {
+        host.commands
+            .send(Input::Reading(Reading {
+                at: start + Duration::from_secs(second),
+                memory_available_mib: 5000,
+                memory_total_mib: 10_000,
+                swap_in_pages_per_second: 0,
+                memory_full_avg10: 12.0,
+                disk: Disk {
+                    total_mib: 100_000,
+                    free_mib: 50_000,
+                    written_mib: 0,
+                },
+            }))
+            .expect("the lifecycle reads");
+    }
+
+    assert_eq!(
+        host.settle_until("box gone session-1 box-session-1").await,
+        ["box gone session-1 box-session-1"]
+    );
+    assert_eq!(host.log(), ["stop session-1"]);
+    assert!(!overlay.exists());
 }
 
 #[tokio::test(start_paused = true)]

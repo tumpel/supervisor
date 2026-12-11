@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::future::Future;
 use std::io::BufWriter;
 use std::num::{NonZeroU32, NonZeroU64};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -16,20 +17,20 @@ use tokio::task::{AbortHandle, JoinHandle};
 use tokio::time::{timeout, timeout_at, Instant};
 use tracing::Instrument;
 use tumpel_api::types::{
-    BoxBudgets, BoxRetention, ChannelBoxGone, ChannelBoxGoneType, ChannelBoxHold, ChannelBoxTeardownFailed,
-    ChannelBoxTeardownFailedType, ChannelBoxTeardownFailureReason, ChannelChunkPlacement, ChannelDispatchGrant,
-    ChannelHostMessage, ChannelPack, ChannelPersonaFileDownload, ChannelRestoreChunks, ChannelRestoreChunksType,
-    ChannelRestoreDownloads, ChannelSnapshotChunkCheck, ChannelSnapshotChunkCheckType, ChannelSnapshotDone,
-    ChannelSnapshotDoneType, ChannelSnapshotDownload, ChannelSnapshotFailed, ChannelSnapshotFailedType,
-    ChannelSnapshotFailureReason, ChannelSnapshotIndexAsk, ChannelSnapshotIndexAskType, ChannelSnapshotPackUploads,
-    ChannelSnapshotPacks, ChannelSnapshotPacksType, ChannelSnapshotRequest, ChannelSnapshotUploadsRenew,
-    ChannelSnapshotUploadsRenewType, ChannelToolDownload, ChannelTurnClaim, ChannelTurnClaimType, ChannelTurnComplete,
-    ChannelTurnCompleteType, ChannelTurnCompleteWarning, ChannelTurnFailed, ChannelTurnFailedType,
-    ChannelTurnImageFetching, ChannelTurnImageFetchingType, ChannelTurnLines, ChannelTurnLinesType,
-    ChannelTurnRepositoryCloneFailed, ChannelTurnRepositoryCloneFailedType, ChannelTurnRepositoryReady,
-    ChannelTurnRepositoryReadyType, CredentialText, DisplayName, EmailAddress, EntityId, GuestHarnessProtocol,
-    GuestHello, GuestInput, GuestMessage, GuestProtocol, GuestTurnCancel, GuestTurnCancelType, GuestTurnLine,
-    GuestTurnStart, GuestTurnStartPrebuildCommitSha, GuestTurnStartType, ModelName, Prompt,
+    BoxBudgets, BoxRetention, ChannelBoxGone, ChannelBoxGoneType, ChannelBoxHold, ChannelBoxSuspended,
+    ChannelBoxSuspendedType, ChannelBoxTeardownFailed, ChannelBoxTeardownFailedType, ChannelBoxTeardownFailureReason,
+    ChannelChunkPlacement, ChannelDispatchGrant, ChannelHostMessage, ChannelPack, ChannelPersonaFileDownload,
+    ChannelRestoreChunks, ChannelRestoreChunksType, ChannelRestoreDownloads, ChannelSnapshotChunkCheck,
+    ChannelSnapshotChunkCheckType, ChannelSnapshotDone, ChannelSnapshotDoneType, ChannelSnapshotDownload,
+    ChannelSnapshotFailed, ChannelSnapshotFailedType, ChannelSnapshotFailureReason, ChannelSnapshotIndexAsk,
+    ChannelSnapshotIndexAskType, ChannelSnapshotPackUploads, ChannelSnapshotPacks, ChannelSnapshotPacksType,
+    ChannelSnapshotRequest, ChannelSnapshotUploadsRenew, ChannelSnapshotUploadsRenewType, ChannelToolDownload,
+    ChannelTurnClaim, ChannelTurnClaimType, ChannelTurnComplete, ChannelTurnCompleteType, ChannelTurnCompleteWarning,
+    ChannelTurnFailed, ChannelTurnFailedType, ChannelTurnImageFetching, ChannelTurnImageFetchingType, ChannelTurnLines,
+    ChannelTurnLinesType, ChannelTurnRepositoryCloneFailed, ChannelTurnRepositoryCloneFailedType,
+    ChannelTurnRepositoryReady, ChannelTurnRepositoryReadyType, CredentialText, DisplayName, EmailAddress, EntityId,
+    GuestHarnessProtocol, GuestHello, GuestInput, GuestMessage, GuestProtocol, GuestTurnCancel, GuestTurnCancelType,
+    GuestTurnLine, GuestTurnStart, GuestTurnStartPrebuildCommitSha, GuestTurnStartType, ModelName, Prompt,
     RepositoryCloneFailureCause, RepositoryUrl, Sequence, Sha256Digest, SupervisorHandover, SupervisorHandoverBox,
     SupervisorHandoverBoxState, SupervisorHandoverCommand, SupervisorHandoverDiscard, SupervisorHandoverDiscardKind,
     SupervisorHandoverMachine, SupervisorHandoverSnapshot, SupervisorHandoverSnapshotKind, SupervisorHandoverTeardown,
@@ -41,7 +42,7 @@ use tumpel_channel::{Ask, Key, SnapshotAnswer};
 use crate::boot::{self, Boot, BootOrder, Caches, Hold, Holds};
 use crate::bounded::{bounded, reported};
 use crate::exchange::{part_number, Answer, Answers, Cancels, Stop, Waiting, DIGESTS_PER_CHECK, DIGESTS_PER_PART};
-use crate::firecracker::BOX_SLICE;
+use crate::firecracker::{BOX_SLICE, OVERLAY_DRIVE};
 use crate::harness_result::{error_result, exit_result, turn_end};
 use crate::images;
 use crate::layers::LayerCache;
@@ -71,6 +72,8 @@ const RESTORE_BYTES_PER_SECOND: u64 = 32 * 1024 * 1024;
 const RESTORE_ENTRIES_PER_SECOND: u64 = 2_000;
 const OVERLAY_BYTES_PER_INODE: u64 = 16 * 1024;
 const STAGING_BLOCK: u64 = 4096;
+const SUSPEND_PROTOCOL: u16 = 52;
+const HANDOVER_SUSPEND_KIND: &str = "Suspend";
 pub(crate) const RESTORE_RECORD_BYTES: u64 = 10 * 1024;
 pub type RestoreRecord = (u64, Instant);
 
@@ -187,6 +190,7 @@ pub struct Stopped {
 pub(crate) enum BoxEnd {
     Discard,
     Teardown,
+    Suspend,
     NewBox,
     Idle,
     Evicted,
@@ -295,6 +299,7 @@ pub enum Command {
     Snapshot(SnapshotOrder),
     Teardown(TeardownOrder),
     Discard(TeardownOrder),
+    Suspend(TeardownOrder),
 }
 
 impl SnapshotOrder {
@@ -328,6 +333,9 @@ impl Command {
             Self::Discard(_) => Some(SupervisorHandoverCommand::Discard(SupervisorHandoverDiscard {
                 kind: SupervisorHandoverDiscardKind::Discard,
             })),
+            Self::Suspend(_) => Some(SupervisorHandoverCommand::Unrecognised(serde_json::json!({
+                "kind": HANDOVER_SUSPEND_KIND,
+            }))),
         })
     }
 
@@ -345,6 +353,11 @@ impl Command {
             box_id: box_id.clone(),
         };
         Some(match record {
+            SupervisorHandoverCommand::Unrecognised(value)
+                if value.get("kind").and_then(serde_json::Value::as_str) == Some(HANDOVER_SUSPEND_KIND) =>
+            {
+                Self::Suspend(order())
+            }
             SupervisorHandoverCommand::Unrecognised(_) => {
                 tumpel_channel::update_required();
                 return None;
@@ -367,7 +380,7 @@ impl Command {
         match self {
             Self::Turn(turn) => turn.session_id.to_string(),
             Self::Snapshot(order) => order.session_id.to_string(),
-            Self::Teardown(order) | Self::Discard(order) => order.session_id.to_string(),
+            Self::Teardown(order) | Self::Discard(order) | Self::Suspend(order) => order.session_id.to_string(),
         }
     }
 }
@@ -1177,6 +1190,35 @@ fn box_gone(out: &UnboundedSender<ChannelHostMessage>, order: TeardownOrder) {
             type_: ChannelBoxGoneType::BoxGone,
         },
     );
+}
+
+fn box_suspended(out: &UnboundedSender<ChannelHostMessage>, order: TeardownOrder, disk_bytes: i64) {
+    emit(
+        out,
+        ChannelBoxSuspended {
+            box_id: order.box_id,
+            disk_bytes,
+            session_id: order.session_id,
+            type_: ChannelBoxSuspendedType::BoxSuspended,
+        },
+    );
+}
+
+fn disk_bytes(drive: &Path) -> Result<Option<i64>, String> {
+    let metadata = match std::fs::metadata(drive) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(format!(
+                "reading the retained overlay drive {}: {error}",
+                drive.display()
+            ))
+        }
+    };
+    let allocated = metadata.blocks().saturating_mul(512);
+    let bytes = if allocated > 0 { allocated } else { metadata.len() };
+    let bytes = i64::try_from(bytes).unwrap_or(i64::MAX);
+    Ok((bytes > 0).then_some(bytes))
 }
 
 async fn stop_box<M: Machine>(standing: &Standing, live: LiveBox<M>, end: BoxEnd) -> (Tap, String, Result<(), String>) {
@@ -3528,7 +3570,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                         type_: ChannelSnapshotFailedType::SnapshotFailed,
                     },
                 ),
-                Command::Teardown(order) | Command::Discard(order) => self.box_gone(order),
+                Command::Teardown(order) | Command::Discard(order) | Command::Suspend(order) => self.box_gone(order),
             }
         }
     }
@@ -3828,7 +3870,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         let session = command.session();
         let slot = self.slots.entry(session.clone()).or_default();
         let command = match command {
-            Command::Teardown(order) | Command::Discard(order)
+            Command::Teardown(order) | Command::Discard(order) | Command::Suspend(order)
                 if slot.box_id().is_some_and(|box_id| box_id != &order.box_id) =>
             {
                 box_gone(&self.runner.out, order);
@@ -3899,6 +3941,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             }
             Command::Teardown(order) => self.start_teardown(session, order).await,
             Command::Discard(order) => self.start_discard(session, order).await,
+            Command::Suspend(order) => self.start_suspend(session, order).await,
         }
     }
 
@@ -4143,6 +4186,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 .iter()
                 .filter_map(|(session, slot)| slot.box_id().map(|box_id| (session.clone(), box_id.clone()))),
         );
+        let mut changed = Vec::new();
         for hold in holds {
             if matches!(hold.box_retention, BoxRetention::Unrecognised(_)) {
                 tumpel_channel::update_required();
@@ -4169,8 +4213,12 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 if live.dirty != dirty {
                     live.dirty = dirty;
                     self.runner.standing.put(live, None)?;
+                    changed.push(hold.session_id.to_string());
                 }
             }
+        }
+        for session in changed {
+            self.arm_idle(&session);
         }
         Ok(())
     }
@@ -4228,8 +4276,49 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         self.slots.get(session).and_then(|slot| slot.live.as_ref())
     }
 
+    fn can_suspend(&self) -> bool {
+        self.session_protocol
+            .borrow()
+            .is_some_and(|version| version >= SUSPEND_PROTOCOL)
+    }
+
     fn box_gone(&self, order: TeardownOrder) {
         box_gone(&self.runner.out, order);
+    }
+
+    fn box_suspended(&self, order: TeardownOrder, disk_bytes: i64) {
+        box_suspended(&self.runner.out, order, disk_bytes);
+    }
+
+    fn box_dirty(&self, order: TeardownOrder) {
+        emit(
+            &self.runner.out,
+            ChannelBoxTeardownFailed {
+                detail: reported(
+                    "the teardown failure detail",
+                    &format!(
+                        "box {} of session {} holds a turn that no snapshot holds yet, so the host keeps it; stop the session again to snapshot it first",
+                        *order.box_id, *order.session_id
+                    ),
+                ),
+                failed_at: now(),
+                reason: ChannelBoxTeardownFailureReason::BoxDirty,
+                session_id: order.session_id,
+                box_id: order.box_id,
+                type_: ChannelBoxTeardownFailedType::BoxTeardownFailed,
+            },
+        );
+    }
+
+    async fn accept_pending_snapshot(&mut self, session: &str, box_id: &EntityId) -> Result<(), String> {
+        if let Some(slot) = self.slots.get_mut(session).filter(|slot| {
+            matches!(slot.snapshot, Some(Awaited::Pending(_)))
+                && slot.live.as_ref().is_some_and(|live| live.box_id == *box_id)
+        }) {
+            slot.snapshot = Some(Awaited::Accepted);
+            self.clean(session).await?;
+        }
+        Ok(())
     }
 
     async fn start_discard(&mut self, session: String, order: TeardownOrder) -> Result<(), String> {
@@ -4244,13 +4333,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
     }
 
     async fn start_teardown(&mut self, session: String, order: TeardownOrder) -> Result<(), String> {
-        if let Some(slot) = self.slots.get_mut(&session).filter(|slot| {
-            matches!(slot.snapshot, Some(Awaited::Pending(_)))
-                && slot.live.as_ref().is_some_and(|live| live.box_id == order.box_id)
-        }) {
-            slot.snapshot = Some(Awaited::Accepted);
-            self.clean(&session).await?;
-        }
+        self.accept_pending_snapshot(&session, &order.box_id).await?;
         let Some(dirty) = self
             .live_box(&session)
             .filter(|live| live.box_id == order.box_id)
@@ -4264,29 +4347,39 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             return Ok(());
         };
         if dirty {
-            emit(
-                &self.runner.out,
-                ChannelBoxTeardownFailed {
-                    detail: reported(
-                        "the teardown failure detail",
-                        &format!(
-                            "box {} of session {} holds a turn that no snapshot holds yet, so the host keeps it; stop the session again to snapshot it first",
-                            *order.box_id, *order.session_id
-                        ),
-                    ),
-                    failed_at: now(),
-                    reason: ChannelBoxTeardownFailureReason::BoxDirty,
-                    session_id: order.session_id,
-                    box_id: order.box_id,
-                    type_: ChannelBoxTeardownFailedType::BoxTeardownFailed,
-                },
-            );
+            self.box_dirty(order);
             return Ok(());
         }
         self.teardown(&session, BoxEnd::Teardown).await?;
         self.prune(&session);
         self.box_gone(order);
         Ok(())
+    }
+
+    async fn start_suspend(&mut self, session: String, order: TeardownOrder) -> Result<(), String> {
+        self.accept_pending_snapshot(&session, &order.box_id).await?;
+        let Some(dirty) = self
+            .live_box(&session)
+            .filter(|live| live.box_id == order.box_id)
+            .map(|live| live.dirty)
+        else {
+            if self.live_box(&session).is_none() {
+                let drive = self.runner.vmm.staging(&order.session_id)?.join(OVERLAY_DRIVE);
+                self.prune(&session);
+                if let Some(disk_bytes) = disk_bytes(&drive)? {
+                    self.box_suspended(order, disk_bytes);
+                    return Ok(());
+                }
+            }
+            self.prune(&session);
+            self.box_gone(order);
+            return Ok(());
+        };
+        if dirty {
+            self.box_dirty(order);
+            return Ok(());
+        }
+        self.suspend(&session, BoxEnd::Suspend, order).await
     }
 
     fn claim(
@@ -4327,20 +4420,47 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             .map_err(|error| format!("DiskNotFreed: the box of session {session} ended, then {error}"))
     }
 
-    async fn teardown(&mut self, session: &str, end: BoxEnd) -> Result<(), String> {
+    async fn stop_live(&mut self, session: &str, end: BoxEnd) -> Result<Option<PathBuf>, String> {
         let Some(slot) = self.slots.get_mut(session) else {
-            return Ok(());
+            return Ok(None);
         };
+        if let Some(armed) = slot.idle.take() {
+            armed.abort();
+        }
+        slot.idle_end = None;
         slot.paused = false;
         let Some(live) = slot.take_live() else {
-            return Ok(());
+            return Ok(None);
         };
         slot.snapshots.clear();
+        self.runner.standing.idle_until(session, None);
+        let drive = live.machine.drive();
         let (tap, _, stopped) = stop_box(&self.runner.standing, live, end).await;
         self.pool.release(tap);
         stopped?;
+        Ok(Some(drive))
+    }
+
+    async fn teardown(&mut self, session: &str, end: BoxEnd) -> Result<(), String> {
+        if self.stop_live(session, end).await?.is_none() {
+            return Ok(());
+        }
         self.free_disk(session)?;
         self.prune(session);
+        Ok(())
+    }
+
+    async fn suspend(&mut self, session: &str, end: BoxEnd, order: TeardownOrder) -> Result<(), String> {
+        let Some(drive) = self.stop_live(session, end).await? else {
+            return Ok(());
+        };
+        self.prune(session);
+        if let Some(disk_bytes) = disk_bytes(&drive)? {
+            self.box_suspended(order, disk_bytes);
+        } else {
+            self.free_disk(session)?;
+            self.box_gone(order);
+        }
         Ok(())
     }
 
@@ -4425,20 +4545,23 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         if self.idle_box(session).map(|(idle, _)| idle) != Some(&box_id) {
             return Ok(());
         }
-        let end = match self.slots.get(session).and_then(|slot| slot.evicted.as_deref()) {
-            Some(signals) => {
-                eprintln!(
-                    "tumpel-supervisor: this host deteriorated ({signals}), so it stops the box of session {session}"
-                );
-                BoxEnd::Evicted
-            }
-            None => BoxEnd::Idle,
-        };
-        self.teardown(session, end).await?;
-        self.box_gone(TeardownOrder {
+        let order = TeardownOrder {
             session_id: held_session(session),
             box_id,
-        });
+        };
+        if let Some(signals) = self.slots.get(session).and_then(|slot| slot.evicted.as_deref()) {
+            eprintln!(
+                "tumpel-supervisor: this host deteriorated ({signals}), so it stops the box of session {session}"
+            );
+            self.teardown(session, BoxEnd::Evicted).await?;
+            self.box_gone(order);
+            return Ok(());
+        }
+        if self.can_suspend() {
+            return self.suspend(session, BoxEnd::Idle, order).await;
+        }
+        self.teardown(session, BoxEnd::Idle).await?;
+        self.box_gone(order);
         Ok(())
     }
 
