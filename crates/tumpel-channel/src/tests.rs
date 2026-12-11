@@ -1997,3 +1997,63 @@ fn a_tool_offer_on_49_preserves_the_download_descriptors() {
     };
     assert_eq!(serde_json::to_value(accepted.tools).expect("tools encode"), tools);
 }
+
+#[test]
+fn suspended_disk_mib_is_sent_on_channel_52_and_left_out_below_it() {
+    let sent_at = chrono::DateTime::parse_from_rfc3339("2026-11-18T10:00:00+01:00").expect("time");
+    let usage_with = |suspended: i64| {
+        let mut usage = usage();
+        usage.host.suspended_disk_mib = Some(suspended);
+        usage
+    };
+    let hello_usage = |offering: u16, suspended: i64| {
+        let disk = Disk::default();
+        let mut channel = channel(&disk, &Recorder::default());
+        channel.hello_version = offering;
+        let mut wire = Wire::default();
+        channel.connect();
+        let challenge = json!({"type": "Challenge", "nonce": NONCE}).to_string();
+        let Ok(Event::Challenged(nonce)) = channel.receive(&challenge) else {
+            panic!("the challenge asks for a Hello");
+        };
+        channel
+            .hello(&nonce, capacity(), usage_with(suspended), Vec::new(), &mut wire)
+            .expect("hello");
+        wire.sent()[0]["usage"].clone()
+    };
+    let heartbeat_usage = |version: u16, suspended: i64| {
+        let disk = Disk::default();
+        let mut channel = channel(&disk, &Recorder::default());
+        channel.hello_version = version;
+        let mut wire = Wire::default();
+        open_at(&mut channel, &mut wire, version);
+        wire.sent();
+        channel
+            .heartbeat(
+                sent_at,
+                usage_with(suspended),
+                HeldIds::default(),
+                HostReportedHealth::Healthy,
+                no_points,
+                &mut wire,
+            )
+            .expect("heartbeat");
+        wire.sent()[0]["usage"].clone()
+    };
+
+    assert_eq!(hello_usage(52, 4096)["suspendedDiskMib"], json!(4096));
+    assert_eq!(hello_usage(52, 0)["suspendedDiskMib"], json!(0));
+    assert_eq!(heartbeat_usage(52, 4096)["suspendedDiskMib"], json!(4096));
+    assert_eq!(heartbeat_usage(52, 0)["suspendedDiskMib"], json!(0));
+
+    for older in [51, 50, 43] {
+        assert!(
+            hello_usage(older, 4096).get("suspendedDiskMib").is_none(),
+            "Hello on channel {older} leaves out suspendedDiskMib"
+        );
+        assert!(
+            heartbeat_usage(older, 4096).get("suspendedDiskMib").is_none(),
+            "Heartbeat on channel {older} leaves out suspendedDiskMib"
+        );
+    }
+}

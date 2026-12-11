@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::Path;
@@ -41,7 +42,7 @@ pub fn memory_bytes() -> Result<NonZeroU64> {
         .ok_or_else(|| anyhow!("{PROC}/meminfo reports no memory"))
 }
 
-fn written_mib(sessions: &Path, drives: &[String]) -> Result<u64> {
+fn written_blocks<'a>(sessions: &Path, drives: impl IntoIterator<Item = &'a str>) -> Result<u64> {
     let mut blocks = 0;
     for drive in drives {
         let drive = sessions.join(drive).join(OVERLAY_DRIVE);
@@ -54,7 +55,22 @@ fn written_mib(sessions: &Path, drives: &[String]) -> Result<u64> {
             }
         }
     }
-    Ok(blocks * 512 / (1024 * 1024))
+    Ok(blocks)
+}
+
+fn written_mib<S: AsRef<str>>(sessions: &Path, drives: &[S], suspended: &[S]) -> Result<(u64, u64)> {
+    let live: BTreeSet<&str> = drives.iter().map(AsRef::as_ref).collect();
+    let suspended: BTreeSet<&str> = suspended
+        .iter()
+        .map(AsRef::as_ref)
+        .filter(|session| !live.contains(session))
+        .collect();
+    let live_blocks = written_blocks(sessions, live)?;
+    let suspended_blocks = written_blocks(sessions, suspended)?;
+    Ok((
+        live_blocks.saturating_add(suspended_blocks) / 2048,
+        suspended_blocks / 2048,
+    ))
 }
 
 pub fn prepare_data_dir(data_dir: &Path) -> Result<Disk> {
@@ -68,15 +84,17 @@ pub fn prepare_data_dir(data_dir: &Path) -> Result<Disk> {
                 data_dir.display()
             )
         })?;
-    disk(data_dir, &[])
+    disk(data_dir, &[], &[])
 }
 
-pub fn disk(data_dir: &Path, drives: &[String]) -> Result<Disk> {
+pub fn disk(data_dir: &Path, drives: &[String], suspended: &[String]) -> Result<Disk> {
     let space = tumpel_guest::disk::space(data_dir).map_err(|error| anyhow!(error))?;
+    let (written_mib, suspended_mib) = written_mib(&data_dir.join("sessions"), drives, suspended)?;
     Ok(Disk {
         total_mib: space.total_mib,
         free_mib: space.available_mib,
-        written_mib: written_mib(&data_dir.join("sessions"), drives)?,
+        written_mib,
+        suspended_mib,
     })
 }
 
@@ -148,7 +166,7 @@ fn stats(boxes_warm: u32, disk: Disk, staging_mib: u64, held: &Held, procs: [&st
             disk_held_mib: i64::try_from(disk.written_mib + held.disk_reserved_mib).unwrap_or(i64::MAX),
             memory_budget_mib: i64::try_from(held.memory_budget_mib).unwrap_or(i64::MAX),
             memory_held_mib: i64::try_from(held.memory_held_mib).unwrap_or(i64::MAX),
-            suspended_disk_mib: None,
+            suspended_disk_mib: Some(i64::try_from(disk.suspended_mib).unwrap_or(i64::MAX)),
         },
         disk_room: HostDiskRoom {
             disk_available_mib: i64::try_from(disk.free_mib.saturating_sub(staging_mib)).unwrap_or(i64::MAX),
@@ -165,16 +183,17 @@ pub fn sample(boxes_warm: u32, data_dir: &Path, staging_mib: u64, held: &Held) -
     let meminfo = read(&proc_dir.join("meminfo"), "the host's memory")?;
     let loadavg = read(&proc_dir.join("loadavg"), "the host's load")?;
     let stat = read(&proc_dir.join("stat"), "the host's CPU time")?;
-    let disk = disk(data_dir, &held.drives)?;
+    let disk = disk(data_dir, &held.drives, &held.suspended_drives)?;
     stats(boxes_warm, disk, staging_mib, held, [&meminfo, &loadavg, &stat])
 }
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroU32;
     use std::path::Path;
 
     use super::{cpu_times, disk, prepare_data_dir, stats, written_mib, Disk};
-    use crate::pool::Held;
+    use crate::pool::{Held, PoolExhausted, Size, TapPool};
 
     #[test]
     fn a_freshly_enrolled_host_without_a_data_directory_creates_it_and_reads_its_disk() {
@@ -183,7 +202,7 @@ mod tests {
             std::fs::remove_dir_all(parent).expect("clearing the last run");
         }
         assert!(
-            disk(&data, &[]).is_err(),
+            disk(&data, &[], &[]).is_err(),
             "a host that never booted a box has no data directory yet"
         );
         let prepared = prepare_data_dir(&data).expect("the supervisor creates its data directory at start");
@@ -193,22 +212,38 @@ mod tests {
                 & 0o777,
             0o700
         );
-        assert!(disk(&data, &[]).is_ok(), "the heartbeat reads its disk");
+        assert!(disk(&data, &[], &[]).is_ok(), "the heartbeat reads its disk");
     }
 
     #[test]
-    fn written_disk_counts_only_the_drives_of_boxes_the_pool_holds() {
+    fn written_disk_counts_live_and_retained_suspended_drives_and_ignores_orphans() {
         let sessions = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/usage-tests/sessions");
         if sessions.exists() {
             std::fs::remove_dir_all(&sessions).expect("clearing the last run");
         }
-        for session in ["held", "orphan"] {
+        for (session, mib) in [("held", 3usize), ("suspended", 4), ("orphan", 5)] {
             std::fs::create_dir_all(sessions.join(session)).expect("a session directory");
-            std::fs::write(sessions.join(session).join("overlay.ext4"), vec![1u8; 3 * 1024 * 1024]).expect("a drive");
+            std::fs::write(
+                sessions.join(session).join("overlay.ext4"),
+                vec![1u8; mib * 1024 * 1024],
+            )
+            .expect("a drive");
         }
         assert_eq!(
-            written_mib(&sessions, &["held".to_string(), "booting".to_string()]).expect("written"),
-            3
+            written_mib(&sessions, &["held", "booting"], &[]).expect("live written"),
+            (3, 0)
+        );
+        assert_eq!(
+            written_mib(&sessions, &["held", "booting"], &["suspended", "missing"]).expect("live and suspended"),
+            (7, 4)
+        );
+        assert_eq!(
+            written_mib(&sessions, &["held"], &["held", "suspended"]).expect("deduplicated"),
+            (7, 4)
+        );
+        assert_eq!(
+            written_mib(&sessions, &[], &["suspended"]).expect("suspended only"),
+            (4, 4)
         );
     }
 
@@ -221,9 +256,11 @@ mod tests {
             total_mib: 100_000,
             free_mib: 78_000,
             written_mib: 2000,
+            suspended_mib: 0,
         };
         let held = Held {
             drives: Vec::new(),
+            suspended_drives: Vec::new(),
             disk_reserved_mib: 8192,
             memory_budget_mib: 33_792,
             memory_held_mib: 6144,
@@ -237,8 +274,12 @@ mod tests {
         )
         .expect("stats");
         assert_eq!(
-            (sampled.usage.disk_budget_mib, sampled.usage.disk_held_mib),
-            (70_000, 10_192)
+            (
+                sampled.usage.disk_budget_mib,
+                sampled.usage.disk_held_mib,
+                sampled.usage.suspended_disk_mib
+            ),
+            (70_000, 10_192, Some(0))
         );
         assert_eq!(
             (sampled.usage.memory_budget_mib, sampled.usage.memory_held_mib),
@@ -255,6 +296,82 @@ mod tests {
         assert_eq!(sampled.memory_total_mib, 16_375_664 / 1024);
         assert!((sampled.usage.load_average - 10.01).abs() < f64::EPSILON);
         assert_eq!(sampled.loads, [10.01, 6.83, 4.95]);
+    }
+
+    #[test]
+    fn suspended_disks_count_in_written_disk_usage_and_the_floor_check() {
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/usage-tests/suspended-floor");
+        if data.exists() {
+            std::fs::remove_dir_all(&data).expect("clearing the last run");
+        }
+        let session = data.join("sessions/suspended");
+        std::fs::create_dir_all(&session).expect("a suspended session directory");
+        std::fs::write(session.join("overlay.ext4"), vec![1u8; 4 * 1024 * 1024]).expect("a suspended drive");
+
+        let measured = disk(&data, &[], &["suspended".to_string()]).expect("disk with suspended overlay");
+        assert_eq!((measured.written_mib, measured.suspended_mib), (4, 4));
+
+        let box_size = Size {
+            memory_mib: NonZeroU32::new(4096).expect("4096"),
+            disk_mib: NonZeroU32::new(32_768).expect("32768"),
+        };
+        let without_suspended = Disk {
+            total_mib: 100_000,
+            free_mib: 26_384,
+            written_mib: 0,
+            suspended_mib: 0,
+        };
+        let with_suspended = Disk {
+            total_mib: 100_000,
+            free_mib: 26_384 - measured.suspended_mib,
+            written_mib: measured.written_mib,
+            suspended_mib: measured.suspended_mib,
+        };
+        let held = Held {
+            drives: Vec::new(),
+            suspended_drives: vec!["suspended".to_string()],
+            disk_reserved_mib: 0,
+            memory_budget_mib: 33_792,
+            memory_held_mib: 0,
+        };
+        let sampled = stats(
+            0,
+            with_suspended,
+            0,
+            &held,
+            [include_str!("usage/meminfo"), include_str!("usage/loadavg"), STAT],
+        )
+        .expect("stats with suspended disk");
+        assert_eq!(
+            (
+                sampled.usage.disk_budget_mib,
+                sampled.usage.disk_held_mib,
+                sampled.usage.suspended_disk_mib
+            ),
+            (16_384, 4, Some(4))
+        );
+        assert_eq!(
+            (
+                sampled.disk_room.disk_available_mib,
+                sampled.disk_room.disk_floor_mib.get()
+            ),
+            (26_380, 18_192)
+        );
+
+        let mut pool = TapPool::new(33_792, box_size);
+        let tap = pool
+            .claim(box_size, without_suspended)
+            .expect("the host fits a box before suspended bytes cross the floor");
+        pool.release(tap);
+        assert_eq!(
+            pool.claim(box_size, with_suspended),
+            Err(PoolExhausted::Disk {
+                boxes: 0,
+                held_mib: 0,
+                disk: with_suspended,
+                requested_mib: box_size.disk_mib,
+            })
+        );
     }
 
     #[test]

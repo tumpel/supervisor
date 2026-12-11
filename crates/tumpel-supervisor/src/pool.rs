@@ -67,6 +67,7 @@ pub fn mib(value: i64) -> Option<NonZeroU32> {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Held {
     pub drives: Vec<String>,
+    pub suspended_drives: Vec<String>,
     pub disk_reserved_mib: u64,
     pub memory_budget_mib: u64,
     pub memory_held_mib: u64,
@@ -77,6 +78,7 @@ pub struct Disk {
     pub total_mib: u64,
     pub free_mib: u64,
     pub written_mib: u64,
+    pub suspended_mib: u64,
 }
 
 impl Disk {
@@ -378,6 +380,7 @@ mod tests {
         total_mib: 1 << 30,
         free_mib: 1 << 29,
         written_mib: 0,
+        suspended_mib: 0,
     };
 
     #[test]
@@ -549,6 +552,7 @@ mod tests {
             total_mib: 395_700,
             free_mib: 344_398,
             written_mib: 9059,
+            suspended_mib: 0,
         };
         assert_eq!(sparse.budget_mib(), 313_887);
         let taps: Vec<_> = (0..10)
@@ -559,6 +563,7 @@ mod tests {
             total_mib: 395_700,
             free_mib: 129_682,
             written_mib: 230_000,
+            suspended_mib: 0,
         };
         assert_eq!(
             pool.claim(BOX, full),
@@ -590,6 +595,7 @@ mod tests {
             total_mib: 40_000,
             free_mib: 24_575,
             written_mib: 0,
+            suspended_mib: 0,
         };
         assert_eq!((small.headroom_mib(), small.floor_mib().get()), (8192, 16_384));
         let mut pool = TapPool::new(1_048_576, BOX);
@@ -616,6 +622,7 @@ mod tests {
             total_mib: 395_700,
             free_mib: 0,
             written_mib: 0,
+            suspended_mib: 0,
         };
         assert_eq!((large.headroom_mib(), large.floor_mib().get()), (39_570, 47_762));
     }

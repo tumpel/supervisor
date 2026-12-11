@@ -624,6 +624,7 @@ impl Vmm for MemoryVmm {
             total_mib: 100_000,
             free_mib: self.free_disk.lock().expect("free disk").clone()?,
             written_mib: 0,
+            suspended_mib: 0,
         })
     }
 
@@ -924,7 +925,7 @@ pub(crate) struct Host {
     settings: Settings,
     pub(crate) sessions: tokio::sync::watch::Receiver<Vec<EntityId>>,
     pub(crate) turns: tokio::sync::watch::Receiver<Vec<EntityId>>,
-    holdings: tokio::sync::watch::Receiver<Held>,
+    pub(crate) holdings: tokio::sync::watch::Receiver<Held>,
     deteriorated: tokio::sync::watch::Receiver<bool>,
     pub(crate) runner: tokio::task::JoinHandle<Result<(), String>>,
     staging: Tally,
@@ -4619,6 +4620,7 @@ async fn pressure_eviction_of_an_idle_auto_box_at_channel_52_still_tears_down_wi
                     total_mib: 100_000,
                     free_mib: 50_000,
                     written_mib: 0,
+                    suspended_mib: 0,
                 },
             }))
             .expect("the lifecycle reads");
@@ -6197,6 +6199,7 @@ async fn readings_deteriorate_the_host_after_ten_tripped_seconds_and_recover_aft
                 total_mib: 100_000,
                 free_mib: 50_000,
                 written_mib: 0,
+                suspended_mib: 0,
             },
         })
     };
@@ -6241,6 +6244,7 @@ async fn a_deteriorated_host_refuses_a_queued_a_warm_and_a_cold_turn_and_a_hando
                     total_mib: 100_000,
                     free_mib: 50_000,
                     written_mib: 0,
+                    suspended_mib: 0,
                 },
             }))
             .expect("the lifecycle reads");
@@ -6308,6 +6312,7 @@ async fn a_deteriorated_host_refuses_a_setup_box_and_names_the_pressure() {
                     total_mib: 100_000,
                     free_mib: 50_000,
                     written_mib: 0,
+                    suspended_mib: 0,
                 },
             }))
             .expect("the lifecycle reads");
@@ -6364,6 +6369,7 @@ async fn a_deteriorated_host_stops_the_least_recently_used_idle_auto_box_clean_o
                 total_mib: 100_000,
                 free_mib: 50_000,
                 written_mib: 0,
+                suspended_mib: 0,
             },
         })
     };
@@ -6409,6 +6415,7 @@ async fn a_deteriorated_host_ends_the_running_turn_host_degraded_and_stops_its_b
                     total_mib: 100_000,
                     free_mib: 50_000,
                     written_mib: 0,
+                    suspended_mib: 0,
                 },
             }))
             .expect("the lifecycle reads");
@@ -6451,6 +6458,7 @@ async fn a_victim_whose_claim_is_withdrawn_is_stopped_at_once() {
                     total_mib: 100_000,
                     free_mib: 50_000,
                     written_mib: 0,
+                    suspended_mib: 0,
                 },
             }))
             .expect("the lifecycle reads");
@@ -6492,6 +6500,7 @@ async fn a_deteriorated_host_stops_no_box_during_a_handover() {
                     total_mib: 100_000,
                     free_mib: 50_000,
                     written_mib: 0,
+                    suspended_mib: 0,
                 },
             }))
             .expect("the lifecycle reads");
@@ -6507,5 +6516,159 @@ async fn a_deteriorated_host_stops_no_box_during_a_handover() {
     assert!(
         !host.log().iter().any(|line| line.starts_with("stop")),
         "a handover stops no box"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn suspended_disks_move_into_suspended_holdings_stay_through_failed_wakes_and_leave_on_wake_or_teardown() {
+    let mut host = host("suspended-holdings", 1, Harness::Echo, Boot::Works);
+    host.welcome(52);
+    let overlay = host.overlay("session-1");
+    std::fs::create_dir_all(overlay.parent().expect("session dir")).expect("session dir");
+    std::fs::write(&overlay, vec![1u8; 4096]).expect("overlay");
+
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    host.settle_until("complete 1").await;
+    host.snapshot("session-1");
+    assert_eq!(host.settle_until("snapshot done").await, ["snapshot done"]);
+    let held = host.holdings.borrow().clone();
+    assert_eq!(held.drives, vec!["session-1".to_string()]);
+    assert_eq!(held.suspended_drives, Vec::<String>::new());
+
+    host.suspend("session-1");
+    let seen = host.settle(SETTLE).await;
+    assert!(
+        matches!(seen.as_slice(), [frame] if frame.starts_with("box suspended session-1 box-session-1 ")),
+        "{seen:?}"
+    );
+    let held = host.holdings.borrow().clone();
+    assert_eq!(held.drives, Vec::<String>::new());
+    assert_eq!(held.suspended_drives, vec!["session-1".to_string()]);
+    assert_eq!(held.disk_reserved_mib, 0);
+
+    *host.vmm.free_disk.lock().expect("free disk") = Ok(1000);
+    host.turn("turn-2", "session-1", "refused", Vec::new());
+    let refused = host.settle(SETTLE).await;
+    assert!(
+        matches!(refused.as_slice(), [line] if line.starts_with(&format!("failed {}", TurnFailureReason::PoolExhausted))),
+        "{refused:?}"
+    );
+    let held = host.holdings.borrow().clone();
+    assert_eq!(held.drives, Vec::<String>::new());
+    assert_eq!(held.suspended_drives, vec!["session-1".to_string()]);
+
+    *host.vmm.free_disk.lock().expect("free disk") = Ok(1 << 30);
+    host.turn("turn-3", "session-1", "woke", Vec::new());
+    host.settle_until("complete 1").await;
+    let held = host.holdings.borrow().clone();
+    assert_eq!(held.drives, vec!["session-1".to_string()]);
+    assert_eq!(held.suspended_drives, Vec::<String>::new());
+
+    host.snapshot("session-1");
+    assert_eq!(host.settle_until("snapshot done").await, ["snapshot done"]);
+    host.suspend("session-1");
+    let seen = host.settle(SETTLE).await;
+    assert!(
+        matches!(seen.as_slice(), [frame] if frame.starts_with("box suspended session-1 box-session-1 ")),
+        "{seen:?}"
+    );
+    assert_eq!(host.holdings.borrow().suspended_drives, vec!["session-1".to_string()]);
+
+    host.teardown("session-1");
+    assert_eq!(host.settle(SETTLE).await, ["box gone session-1 box-session-1"]);
+    assert_eq!(host.holdings.borrow().suspended_drives, Vec::<String>::new());
+}
+
+#[tokio::test(start_paused = true)]
+async fn restart_keeps_surviving_suspended_disks_and_reports_lost_ones_as_box_gone() {
+    let mut old = host("suspended-restart", 2, Harness::Echo, Boot::Works);
+    old.welcome(52);
+    for session in ["session-1", "session-2"] {
+        let overlay = old.overlay(session);
+        std::fs::create_dir_all(overlay.parent().expect("session dir")).expect("session dir");
+        std::fs::write(&overlay, vec![2u8; 4096]).expect("overlay");
+        old.turn(&format!("turn-{session}"), session, "one", Vec::new());
+        old.settle_until("complete 1").await;
+        old.snapshot(session);
+        assert_eq!(old.settle_until("snapshot done").await, ["snapshot done"]);
+        old.suspend(session);
+        let seen = old.settle(SETTLE).await;
+        assert!(
+            matches!(seen.as_slice(), [frame] if frame.starts_with(&format!("box suspended {session} box-{session} "))),
+            "{seen:?}"
+        );
+    }
+    assert_eq!(
+        old.holdings.borrow().suspended_drives,
+        vec!["session-1".to_string(), "session-2".to_string()]
+    );
+
+    let kept_leftover = old.vmm.staging.join("sessions/session-1/overlay.ext4");
+    let orphan_leftover = old.vmm.staging.join("sessions/orphan/overlay.ext4");
+    for path in [&kept_leftover, &orphan_leftover] {
+        std::fs::create_dir_all(path.parent().expect("dir")).expect("dir");
+        std::fs::write(path, vec![3u8; 4096]).expect("leftover");
+    }
+    std::fs::remove_file(old.overlay("session-2")).expect("losing session-2 overlay before restart");
+
+    let standing = old.standing();
+    old.runner.abort();
+    let mut restarted = old.crashed(standing, false);
+    assert_eq!(restarted.settle(SETTLE).await, ["box gone session-2 box-session-2"]);
+    assert_eq!(
+        restarted.holdings.borrow().suspended_drives,
+        vec!["session-1".to_string()]
+    );
+    assert!(
+        kept_leftover.exists(),
+        "remove_leftovers keeps surviving suspended session directories"
+    );
+    assert!(
+        !orphan_leftover.exists(),
+        "remove_leftovers still deletes unrecorded orphan directories"
+    );
+    assert!(
+        !restarted.vmm.staging.join("session-2").exists(),
+        "the lost suspended session directory is cleared"
+    );
+
+    let standing = restarted.standing();
+    restarted.runner.abort();
+    let mut again = restarted.crashed(standing, false);
+    assert_eq!(
+        again.settle(SETTLE).await,
+        Vec::<String>::new(),
+        "a second restart reports no duplicate BoxGone for the already-reported lost disk"
+    );
+    assert_eq!(again.holdings.borrow().suspended_drives, vec!["session-1".to_string()]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_handover_preserves_surviving_suspended_disks_and_reports_a_missing_one() {
+    let mut old = host("suspended-handover", 2, Harness::Echo, Boot::Works);
+    old.welcome(52);
+    for session in ["session-1", "session-2"] {
+        let overlay = old.overlay(session);
+        std::fs::create_dir_all(overlay.parent().expect("session dir")).expect("session dir");
+        std::fs::write(&overlay, vec![4u8; 4096]).expect("overlay");
+        old.turn(&format!("turn-{session}"), session, "one", Vec::new());
+        old.settle_until("complete 1").await;
+        old.snapshot(session);
+        assert_eq!(old.settle_until("snapshot done").await, ["snapshot done"]);
+        old.suspend(session);
+        let seen = old.settle(SETTLE).await;
+        assert!(
+            matches!(seen.as_slice(), [frame] if frame.starts_with(&format!("box suspended {session} box-{session} "))),
+            "{seen:?}"
+        );
+    }
+
+    let handover = old.ask_handover().await.expect("handover");
+    std::fs::remove_file(old.overlay("session-2")).expect("losing session-2 overlay during handover");
+    let mut successor = old.successor(&handover);
+    assert_eq!(successor.settle(SETTLE).await, ["box gone session-2 box-session-2"]);
+    assert_eq!(
+        successor.holdings.borrow().suspended_drives,
+        vec!["session-1".to_string()]
     );
 }
