@@ -151,28 +151,6 @@ fn entries(dir: &Path) -> Result<Vec<std::fs::DirEntry>, String> {
     }
 }
 
-pub(crate) fn scan_overlays(dir: &Path) -> Result<Vec<EntityId>, String> {
-    let mut retained = Vec::new();
-    for entry in entries(dir)? {
-        let file_type = entry
-            .file_type()
-            .map_err(|error| format!("reading {}: {error}", entry.path().display()))?;
-        if !file_type.is_dir() {
-            continue;
-        }
-        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
-            continue;
-        };
-        let Ok(session_id) = EntityId::try_from(name) else {
-            continue;
-        };
-        if crate::lifecycle::disk_bytes(&entry.path().join(OVERLAY_DRIVE))?.is_some() {
-            retained.push(session_id);
-        }
-    }
-    Ok(retained)
-}
-
 pub fn remove_leftovers(data: &Path, boxes: &[u8], sessions: &[EntityId]) -> Result<(), String> {
     let kept_boxes: Vec<String> = boxes.iter().map(|index| format!("box{index}")).collect();
     for entry in entries(data)? {
@@ -1062,10 +1040,6 @@ impl Vmm for Firecracker {
 
     fn remove_leftovers(&self, boxes: &[u8], sessions: &[EntityId]) -> Result<(), String> {
         remove_leftovers(&self.data, boxes, sessions)
-    }
-
-    fn retained_overlays(&self) -> Result<Vec<EntityId>, String> {
-        scan_overlays(&self.data.join("sessions"))
     }
 
     fn open_upper(&self, drive: &Path) -> Result<Ext4Upper, String> {

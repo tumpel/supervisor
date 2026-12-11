@@ -32,11 +32,12 @@ use tumpel_api::types::{
     ChannelTurnRepositoryReady, ChannelTurnRepositoryReadyType, CredentialText, DisplayName, EmailAddress, EntityId,
     GuestHarnessProtocol, GuestHello, GuestInput, GuestMessage, GuestProtocol, GuestTurnCancel, GuestTurnCancelType,
     GuestTurnLine, GuestTurnStart, GuestTurnStartPrebuildCommitSha, GuestTurnStartType, ModelName, Prompt,
-    RepositoryCloneFailureCause, RepositoryUrl, Sequence, Sha256Digest, SupervisorHandover, SupervisorHandoverBox,
-    SupervisorHandoverBoxState, SupervisorHandoverCommand, SupervisorHandoverDiscard, SupervisorHandoverDiscardKind,
-    SupervisorHandoverMachine, SupervisorHandoverSnapshot, SupervisorHandoverSnapshotKind, SupervisorHandoverTeardown,
-    SupervisorHandoverTeardownKind, SupervisorHandoverTurn, SupervisorHandoverTurnError, SupervisorHandoverTurnKind,
-    SupervisorHandoverWarm, SupervisorHandoverWarmKind, TurnFailureReason,
+    RepositoryCloneFailureCause, RepositoryUrl, Sequence, Sha256Digest, SupervisorChannelState, SupervisorHandover,
+    SupervisorHandoverBox, SupervisorHandoverBoxState, SupervisorHandoverCommand, SupervisorHandoverDiscard,
+    SupervisorHandoverDiscardKind, SupervisorHandoverMachine, SupervisorHandoverSnapshot,
+    SupervisorHandoverSnapshotKind, SupervisorHandoverTeardown, SupervisorHandoverTeardownKind, SupervisorHandoverTurn,
+    SupervisorHandoverTurnError, SupervisorHandoverTurnKind, SupervisorHandoverWarm, SupervisorHandoverWarmKind,
+    TurnFailureReason,
 };
 use tumpel_channel::{Ask, Key, SnapshotAnswer};
 
@@ -244,7 +245,6 @@ pub trait Vmm: Send + Sync + 'static {
     /// Lists the running box scopes, each with its process, session, image and size, or the step that failed for it.
     fn scan(&self) -> Result<ScannedBoxes, String>;
     fn remove_leftovers(&self, boxes: &[u8], sessions: &[EntityId]) -> Result<(), String>;
-    fn retained_overlays(&self) -> Result<Vec<EntityId>, String>;
     fn open_upper(&self, drive: &Path) -> Result<Self::Upper, String>;
     fn staging(&self, session_id: &EntityId) -> Result<PathBuf, String>;
     fn image_cache(&self) -> PathBuf;
@@ -1199,7 +1199,7 @@ fn box_suspended(out: &UnboundedSender<ChannelHostMessage>, order: TeardownOrder
     );
 }
 
-pub(crate) fn disk_bytes(drive: &Path) -> Result<Option<i64>, String> {
+fn disk_bytes(drive: &Path) -> Result<Option<i64>, String> {
     let metadata = match std::fs::metadata(drive) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -3124,9 +3124,15 @@ fn held_setup(claude_setup_id: &str) -> EntityId {
 #[serde(rename_all = "camelCase")]
 struct SuspendedDisk {
     session_id: EntityId,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    box_id: Option<EntityId>,
+    box_id: EntityId,
     last_used_at: DateTime<FixedOffset>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UnackedBoxFrame {
+    session_id: EntityId,
+    box_id: EntityId,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -3760,7 +3766,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             order.session_id.to_string(),
             SuspendedDisk {
                 session_id: order.session_id.clone(),
-                box_id: Some(order.box_id.clone()),
+                box_id: order.box_id.clone(),
                 last_used_at: now(),
             },
         );
@@ -3783,36 +3789,60 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         self.save_suspended()
     }
 
-    fn adopt_unrecorded_suspended(&mut self, handed_sessions: &BTreeSet<String>) -> Result<(), String> {
-        let mut kept = BTreeMap::new();
-        for session_id in self.runner.vmm.retained_overlays()? {
-            let session = session_id.to_string();
-            if self.slots.contains_key(&session) || handed_sessions.contains(&session) {
+    fn unrecorded_suspended(&self) -> Result<Vec<SuspendedDisk>, String> {
+        let channel_path = self.suspended_path.with_file_name(dir::CHANNEL_FILE);
+        let Some(state) = dir::read_json::<SupervisorChannelState>(&channel_path, "SupervisorChannelState")
+            .map_err(|error| format!("{error:#}"))?
+        else {
+            return Ok(Vec::new());
+        };
+        let mut disks: BTreeMap<String, SuspendedDisk> = BTreeMap::new();
+        let at = now();
+        for frame in state.unacked {
+            let Some(kind) = frame.message.get("type").and_then(serde_json::Value::as_str) else {
                 continue;
+            };
+            match kind {
+                "BoxSuspended" => {
+                    let Ok(box_frame) = serde_json::from_value::<UnackedBoxFrame>(frame.message) else {
+                        continue;
+                    };
+                    disks.insert(
+                        box_frame.session_id.to_string(),
+                        SuspendedDisk {
+                            session_id: box_frame.session_id,
+                            box_id: box_frame.box_id,
+                            last_used_at: at,
+                        },
+                    );
+                }
+                "BoxGone" | "SuspendedDiskEvicted" => {
+                    let Ok(box_frame) = serde_json::from_value::<UnackedBoxFrame>(frame.message) else {
+                        continue;
+                    };
+                    if disks
+                        .get(box_frame.session_id.as_str())
+                        .is_some_and(|disk| disk.box_id == box_frame.box_id)
+                    {
+                        disks.remove(box_frame.session_id.as_str());
+                    }
+                }
+                _ => {}
             }
-            kept.insert(
-                session,
-                SuspendedDisk {
-                    session_id,
-                    box_id: None,
-                    last_used_at: now(),
-                },
-            );
         }
-        self.suspended = kept;
-        self.save_suspended()
+        Ok(disks.into_values().collect())
     }
 
     fn load_suspended(&mut self, handed_sessions: &BTreeSet<String>) -> Result<(), String> {
-        let Some(record) = dir::read_json::<SuspendedRecord>(&self.suspended_path, "SuspendedRecord")
+        let (disks, mut changed) = match dir::read_json::<SuspendedRecord>(&self.suspended_path, "SuspendedRecord")
             .map_err(|error| format!("{error:#}"))?
-        else {
-            return self.adopt_unrecorded_suspended(handed_sessions);
+        {
+            Some(record) => (record.disks, false),
+            None => (self.unrecorded_suspended()?, true),
         };
         let mut kept = BTreeMap::new();
         let mut lost = Vec::new();
-        let mut changed = false;
-        for disk in record.disks {
+        for disk in disks {
             let session = disk.session_id.to_string();
             if self.slots.contains_key(&session) || handed_sessions.contains(&session) {
                 changed = true;
@@ -3824,23 +3854,15 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                     changed = true;
                 }
             } else {
-                if let Some(box_id) = disk.box_id.clone() {
-                    eprintln!(
-                        "tumpel-supervisor: retained suspended disk of session {} box {} was lost on restart; reporting BoxGone",
-                        *disk.session_id, *box_id
-                    );
-                    self.box_gone(TeardownOrder {
-                        session_id: disk.session_id.clone(),
-                        box_id,
-                    });
-                    lost.push(disk);
-                } else {
-                    changed = true;
-                    eprintln!(
-                        "tumpel-supervisor: retained suspended disk of session {} from before upgrade was lost on restart",
-                        *disk.session_id
-                    );
-                }
+                eprintln!(
+                    "tumpel-supervisor: retained suspended disk of session {} box {} was lost on restart; reporting BoxGone",
+                    *disk.session_id, *disk.box_id
+                );
+                self.box_gone(TeardownOrder {
+                    session_id: disk.session_id.clone(),
+                    box_id: disk.box_id.clone(),
+                });
+                lost.push(disk);
                 self.free_disk_dir(&session)?;
             }
         }
@@ -4324,7 +4346,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 if self
                     .suspended
                     .get(hold.session_id.as_str())
-                    .is_some_and(|disk| disk.box_id.as_ref() == Some(&hold.box_id))
+                    .is_some_and(|disk| disk.box_id == hold.box_id)
                 {
                     continue;
                 }
@@ -4454,10 +4476,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
     }
 
     fn suspended_other(&self, session: &str, box_id: &EntityId) -> bool {
-        self.suspended
-            .get(session)
-            .and_then(|disk| disk.box_id.as_ref())
-            .is_some_and(|held| held != box_id)
+        self.suspended.get(session).is_some_and(|disk| disk.box_id != *box_id)
     }
 
     async fn start_discard(&mut self, session: String, order: TeardownOrder) -> Result<(), String> {
@@ -4507,7 +4526,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 let drive = self.runner.vmm.staging(&order.session_id)?.join(OVERLAY_DRIVE);
                 self.prune(&session);
                 if let Some(disk_bytes) = disk_bytes(&drive)? {
-                    if self.suspended.get(&session).is_none_or(|disk| disk.box_id.is_none()) {
+                    if !self.suspended.contains_key(&session) {
                         self.record_suspended(&order)?;
                     }
                     self.box_suspended(order, disk_bytes);

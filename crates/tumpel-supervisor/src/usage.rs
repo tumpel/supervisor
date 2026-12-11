@@ -342,11 +342,6 @@ mod tests {
         std::fs::create_dir_all(&session).expect("a suspended session directory");
 
         let before = disk(&data, &[], &[]).expect("disk before suspended overlay");
-        let room = before
-            .free_mib
-            .checked_sub(before.floor_mib().get())
-            .filter(|room| *room >= 16)
-            .expect("the test filesystem leaves room above its floor");
         let overlay = session.join("overlay.ext4");
         let bytes = vec![1u8; 16 * 1024 * 1024];
         let mut file = std::fs::File::create(&overlay).expect("a suspended drive");
@@ -356,12 +351,11 @@ mod tests {
 
         let after = disk(&data, &[], &["suspended".to_string()]).expect("disk after suspended overlay");
         assert_eq!((after.written_mib, after.suspended_mib), (16, 16));
-        assert!(
-            after.free_mib < before.free_mib,
-            "writing a 16 MiB suspended overlay reduces measured free space: before={}, after={}",
-            before.free_mib,
-            after.free_mib
-        );
+        let drop_mib = before
+            .free_mib
+            .checked_sub(after.free_mib)
+            .filter(|drop| *drop > 0)
+            .expect("writing a 16 MiB suspended overlay reduces measured free space");
 
         let held = Held {
             drives: Vec::new(),
@@ -399,41 +393,32 @@ mod tests {
             memory_mib: NonZeroU32::new(4096).expect("4096"),
             disk_mib: NonZeroU32::new(32_768).expect("32768"),
         };
-        let mut pool = TapPool::new(u64::MAX / 2, box_size);
-        let mut remaining = room;
-        let mut held_taps = Vec::new();
-        let mut index = i32::from(crate::pool::TAP_POOL);
-        while remaining > u64::from(crate::pool::BOX_DISK_RESERVE_MIB) {
-            let take =
-                u32::try_from(remaining.min(u64::from(crate::pool::BOX_DISK_RESERVE_MIB))).expect("reserve chunk");
-            let chunk = Size {
-                memory_mib: NonZeroU32::new(1).expect("1"),
-                disk_mib: NonZeroU32::new(take).expect("positive chunk"),
-            };
-            held_taps.push(pool.claim_device(index, chunk).expect("reserving room up to the floor"));
-            remaining -= u64::from(take);
-            index += 1;
-        }
-        let requested = Size {
-            memory_mib: NonZeroU32::new(1).expect("1"),
-            disk_mib: NonZeroU32::new(u32::try_from(remaining).expect("remaining fits u32")).expect("positive reserve"),
+        let boundary = Disk {
+            total_mib: 100_000,
+            free_mib: 10_000 + 2 * u64::from(crate::pool::BOX_DISK_RESERVE_MIB),
+            written_mib: before.written_mib,
+            suspended_mib: before.suspended_mib,
         };
+        let after_boundary = Disk {
+            free_mib: boundary.free_mib.saturating_sub(drop_mib),
+            written_mib: after.written_mib,
+            suspended_mib: after.suspended_mib,
+            ..boundary
+        };
+        let mut pool = TapPool::new(33_792, box_size);
         let tap = pool
-            .claim(requested, before)
-            .expect("the host admits a box using the free space measured before the suspended overlay");
+            .claim(box_size, boundary)
+            .expect("the host admits a box at the floor boundary before the suspended overlay");
         pool.release(tap);
         assert_eq!(
-            pool.claim(requested, after),
+            pool.claim(box_size, after_boundary),
             Err(PoolExhausted::Disk {
-                boxes: held_taps.len(),
-                held_mib: pool.disk_reserved_mib(),
-                disk: after,
-                requested_mib: requested.disk_mib,
+                boxes: 0,
+                held_mib: 0,
+                disk: after_boundary,
+                requested_mib: box_size.disk_mib,
             })
         );
-        for tap in held_taps {
-            pool.release(tap);
-        }
         std::fs::remove_dir_all(&data).expect("cleaning up the suspended floor test data");
     }
 

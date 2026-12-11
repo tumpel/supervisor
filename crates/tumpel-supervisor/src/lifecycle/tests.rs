@@ -17,9 +17,9 @@ use tumpel_api::types::{
     ChannelSnapshotChunkCheckHeldType, ChannelSnapshotDownload, ChannelSnapshotFailureReason, ChannelSnapshotIndexAsk,
     ChannelSnapshotPackUploads, ChannelSnapshotPackUploadsType, ChannelSnapshotPacks, ChannelTurnClaimed,
     ChannelTurnClaimedType, ChannelTurnWithdrawn, ChannelTurnWithdrawnType, EntityId, GuestHarnessProtocol, GuestHello,
-    GuestInput, GuestMessage, Sequence, SupervisorHandover, SupervisorHandoverBox, SupervisorHandoverBoxState,
-    SupervisorHandoverCommand, SupervisorHandoverMachine, SupervisorHandoverSnapshot, SupervisorHandoverSnapshotKind,
-    SupervisorHandoverTeardown, SupervisorHandoverTeardownKind, TurnFailureReason,
+    GuestInput, GuestMessage, Sequence, SupervisorChannelState, SupervisorHandover, SupervisorHandoverBox,
+    SupervisorHandoverBoxState, SupervisorHandoverCommand, SupervisorHandoverMachine, SupervisorHandoverSnapshot,
+    SupervisorHandoverSnapshotKind, SupervisorHandoverTeardown, SupervisorHandoverTeardownKind, TurnFailureReason,
 };
 use tumpel_channel::{Ask, Key};
 
@@ -29,6 +29,7 @@ use super::{
     TeardownOrder, Victim, Vmm,
 };
 use crate::boot::{BootOrder, Holds};
+use crate::dir;
 use crate::exchange::{Answer, Answers, Cancels};
 use crate::firecracker::OVERLAY_DRIVE;
 use crate::images::ImageOrder;
@@ -644,16 +645,6 @@ impl Vmm for MemoryVmm {
 
     fn remove_leftovers(&self, boxes: &[u8], sessions: &[EntityId]) -> Result<(), String> {
         crate::firecracker::remove_leftovers(&self.staging, boxes, sessions)
-    }
-
-    fn retained_overlays(&self) -> Result<Vec<EntityId>, String> {
-        let mut overlays = crate::firecracker::scan_overlays(&self.staging)?;
-        for session_id in crate::firecracker::scan_overlays(&self.staging.join("sessions"))? {
-            if !overlays.contains(&session_id) {
-                overlays.push(session_id);
-            }
-        }
-        Ok(overlays)
     }
 
     fn open_upper(&self, drive: &Path) -> Result<Mounted, String> {
@@ -6674,7 +6665,7 @@ async fn restart_keeps_surviving_suspended_disks_and_reports_lost_ones_as_box_go
 }
 
 #[tokio::test(start_paused = true)]
-async fn upgrading_without_suspended_json_keeps_and_tracks_existing_retained_overlays() {
+async fn upgrading_without_suspended_json_tracks_evidenced_disks_drops_orphans_and_reports_later_loss() {
     let mut old = host("upgrade-without-registry", 2, Harness::Echo, Boot::Works);
     old.welcome(52);
     old.turn("turn-live", "session-live", "one", Vec::new());
@@ -6687,8 +6678,55 @@ async fn upgrading_without_suspended_json_keeps_and_tracks_existing_retained_ove
     let retained_in_sessions = old.vmm.staging.join("sessions/session-suspended/overlay.ext4");
     std::fs::create_dir_all(retained_in_sessions.parent().expect("sessions dir")).expect("sessions dir");
     std::fs::write(&retained_in_sessions, vec![9u8; 4096]).expect("pre-upgrade overlay in sessions");
-    let orphan_dir = old.vmm.staging.join("sessions/orphan");
-    std::fs::create_dir_all(&orphan_dir).expect("empty orphan dir");
+
+    let orphan_overlay = old.overlay("orphan");
+    std::fs::create_dir_all(orphan_overlay.parent().expect("orphan dir")).expect("orphan dir");
+    std::fs::write(&orphan_overlay, vec![7u8; 4096]).expect("nonempty orphan overlay");
+    let orphan_in_sessions = old.vmm.staging.join("sessions/orphan/overlay.ext4");
+    std::fs::create_dir_all(orphan_in_sessions.parent().expect("orphan sessions dir")).expect("orphan sessions dir");
+    std::fs::write(&orphan_in_sessions, vec![7u8; 4096]).expect("nonempty orphan overlay in sessions");
+
+    let channel_state: SupervisorChannelState = serde_json::from_value(json!({
+        "received": 0,
+        "sent": 3,
+        "unacked": [
+            {
+                "type": "Frame",
+                "seq": 1,
+                "ack": 0,
+                "message": {
+                    "type": "BoxSuspended",
+                    "sessionId": "session-suspended",
+                    "boxId": "box-session-suspended",
+                    "diskBytes": 4096
+                }
+            },
+            {
+                "type": "Frame",
+                "seq": 2,
+                "ack": 0,
+                "message": {
+                    "type": "BoxSuspended",
+                    "sessionId": "session-gone",
+                    "boxId": "box-session-gone",
+                    "diskBytes": 4096
+                }
+            },
+            {
+                "type": "Frame",
+                "seq": 3,
+                "ack": 0,
+                "message": {
+                    "type": "BoxGone",
+                    "sessionId": "session-gone",
+                    "boxId": "box-session-gone"
+                }
+            }
+        ]
+    }))
+    .expect("channel state");
+    dir::write_json(&old.vmm.staging.join(dir::CHANNEL_FILE), &channel_state).expect("pre-upgrade channel.json");
+
     let registry = old.vmm.staging.join("suspended.json");
     if registry.exists() {
         std::fs::remove_file(&registry).expect("simulating a previous supervisor without suspended.json");
@@ -6702,11 +6740,11 @@ async fn upgrading_without_suspended_json_keeps_and_tracks_existing_retained_ove
     );
     assert!(
         retained_in_sessions.exists(),
-        "remove_leftovers keeps the retained overlay from the previous supervisor"
+        "remove_leftovers keeps the retained overlay evidenced by channel.json"
     );
     assert!(
-        !orphan_dir.exists(),
-        "remove_leftovers still deletes empty orphan session directories"
+        !orphan_in_sessions.exists(),
+        "remove_leftovers deletes a nonempty orphan overlay without suspend evidence"
     );
     assert_eq!(
         upgraded.holdings.borrow().suspended_drives,
@@ -6714,12 +6752,41 @@ async fn upgrading_without_suspended_json_keeps_and_tracks_existing_retained_ove
     );
     assert!(registry.exists(), "the upgrade writes suspended.json");
 
-    upgraded.turn("turn-wake", "session-suspended", "woke", Vec::new());
+    let hold = serde_json::from_value(json!({
+        "sessionId": "session-suspended",
+        "boxId": "box-session-suspended",
+        "boxRetention": "Auto",
+        "idleSeconds": 60,
+        "snapshotCurrent": true
+    }))
+    .expect("box hold");
+    upgraded
+        .commands
+        .send(Input::Welcomed(52, Some(vec![hold])))
+        .expect("welcome");
     assert_eq!(
         upgraded.settle(SETTLE).await,
-        ["claim turn-wake", "line 1 woke", "complete 1"]
+        Vec::<String>::new(),
+        "Welcome holds reconcile the adopted suspended box without emitting BoxGone"
     );
-    assert_eq!(upgraded.holdings.borrow().suspended_drives, Vec::<String>::new());
+
+    upgraded.discard("session-live");
+    assert_eq!(
+        upgraded.settle(SETTLE).await,
+        ["box gone session-live box-session-live"]
+    );
+
+    std::fs::remove_file(&retained_overlay).expect("losing adopted overlay before restart");
+    std::fs::remove_file(&retained_in_sessions).expect("losing adopted session overlay before restart");
+    let standing = upgraded.standing();
+    upgraded.runner.abort();
+    let mut after_loss = upgraded.crashed(standing, false);
+    assert_eq!(
+        after_loss.settle(SETTLE).await,
+        ["box gone session-suspended box-session-suspended"],
+        "losing an overlay adopted during upgrade reports BoxGone for the original box"
+    );
+    assert_eq!(after_loss.holdings.borrow().suspended_drives, Vec::<String>::new());
 }
 
 #[tokio::test(start_paused = true)]
