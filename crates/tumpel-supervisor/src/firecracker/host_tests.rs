@@ -344,7 +344,7 @@ async fn a_live_pre_slice_box_adopted_at_start_keeps_the_memory_budget() {
         memory_mib: NonZeroU32::new(4096).expect("4096"),
         disk_mib: NonZeroU32::new(32_768).expect("32768"),
     };
-    let Ok(pool) = run::box_pool(&layout, size).await else {
+    let Ok(pool) = run::box_pool(&layout, size, NonZeroU32::new(2).expect("two boxes")).await else {
         panic!("the supervisor does not start");
     };
     assert!(pool.slice().is_some(), "the start finds the slice capped at the budget");
@@ -538,7 +538,7 @@ async fn an_oom_kill_in_one_box_scope_notes_the_slice_count_in_that_turn_and_the
         memory_mib: NonZeroU32::new(2048).expect("2048"),
         disk_mib: NonZeroU32::new(32_768).expect("32768"),
     };
-    let Ok(pool) = run::box_pool(&layout, size).await else {
+    let Ok(pool) = run::box_pool(&layout, size, NonZeroU32::new(2).expect("two boxes")).await else {
         panic!("the supervisor does not start");
     };
     assert!(pool.slice().is_some(), "the start finds the slice capped at the budget");
