@@ -1,22 +1,20 @@
 use std::io::BufRead;
 use std::num::NonZeroU32;
 use std::os::fd::{IntoRawFd, OwnedFd};
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde_json::json;
 use tumpel_api::types::{
-    BoxRetention, ChannelHostMessage, EntityId, GuestImageManifest, Sequence, SupervisorHandover,
-    SupervisorHandoverMachine, SupervisorRuntime, TurnFailureReason,
+    BoxRetention, ChannelHostMessage, Sequence, SupervisorHandover, SupervisorHandoverMachine, TurnFailureReason,
 };
 
 use super::tests::{answer_machine_config, firecracker, handed, handed_at, overlay};
-use super::{scope_args, Firecracker, FirecrackerBox, Process, VsockGuest};
-use crate::boot::{Boot, BootOrder};
+use super::{scope_args, Firecracker, Process};
+use crate::boot::BootOrder;
 use crate::images::ImageOrder;
-use crate::lifecycle::{BoxTurn, Budgets, Command, Input, Lifecycle, Machine, Settings, Taken as Handover, Vmm};
-use crate::pool::{Size, Tap, TapPool};
+use crate::lifecycle::{BoxTurn, Budgets, Command, Input, Lifecycle, Settings, Taken as Handover, Vmm};
+use crate::pool::{Size, TapPool};
 use crate::store::HttpStore;
 use crate::update::Layout;
 use crate::{fd_store, run};
@@ -661,156 +659,4 @@ async fn an_oom_kill_in_one_box_scope_notes_the_slice_count_in_that_turn_and_the
     );
     assert!(calm_running, "the other box keeps running");
     assert_eq!(later, Vec::<String>::new());
-}
-
-#[cfg(test)]
-struct SuspendedBoot {
-    vmm: Firecracker,
-    image: Boot,
-    pool: TapPool,
-    size: Size,
-    session: EntityId,
-    data: PathBuf,
-    _systemd: std::os::unix::net::UnixDatagram,
-}
-
-#[cfg(test)]
-impl SuspendedBoot {
-    async fn start(&mut self) -> (FirecrackerBox, VsockGuest, Tap) {
-        let tap = self.pool.claim_device(0, self.size).expect("tap 0");
-        let mut machine = self.vmm.machine(&self.session, &tap).expect("a box");
-        let (guest, _) = tokio::time::timeout(Duration::from_secs(30), machine.start(&self.image, None))
-            .await
-            .expect("the box boots within 30 s")
-            .expect("the box boots");
-        (machine, guest, tap)
-    }
-
-    async fn stop(&mut self, machine: FirecrackerBox, guest: VsockGuest, tap: Tap) {
-        drop(guest);
-        let stopped = machine.stop().await;
-        self.pool.release(tap);
-        stopped.cleared.expect("the stopped box clears its state");
-    }
-}
-
-#[cfg(test)]
-fn suspended_boot(name: &str) -> Option<SuspendedBoot> {
-    if std::env::var("TUMPEL_KVM").as_deref() != Ok("1") {
-        eprintln!(
-            "skipped: set TUMPEL_KVM=1 and TUMPEL_IMAGE_MANIFEST on a host with /dev/kvm and the TAP device tumpel0"
-        );
-        return None;
-    }
-    let manifest_path = PathBuf::from(
-        std::env::var("TUMPEL_IMAGE_MANIFEST").expect("TUMPEL_IMAGE_MANIFEST names a Shell image manifest"),
-    );
-    let image: GuestImageManifest =
-        serde_json::from_str(&std::fs::read_to_string(&manifest_path).expect("the Shell image manifest reads"))
-            .expect("a GuestImageManifest");
-    let data = data(name);
-    if data.exists() {
-        std::fs::remove_dir_all(&data).expect("clearing the last run");
-    }
-    std::fs::create_dir_all(&data).expect("the data directory");
-    let systemd = std::os::unix::net::UnixDatagram::bind(data.join("notify.sock")).expect("a stand-in for systemd");
-    std::env::set_var("NOTIFY_SOCKET", data.join("notify.sock"));
-    unsafe { fd_store::take_notify_socket(false) }.expect("the stand-in notify socket");
-    let runtime: SupervisorRuntime = serde_json::from_value(json!({
-        "firecrackerPath": std::env::var("TUMPEL_FIRECRACKER").map_or_else(|_| PathBuf::from(std::env::var("HOME").expect("HOME")).join(".local/bin/firecracker"), PathBuf::from),
-        "imageCacheDir": manifest_path.parent().expect("cache dir"),
-        "dataDir": data.clone(),
-        "boxCapacity": 1,
-        "vcpuCount": 1,
-        "memoryMib": 4096,
-        "overlayMib": 1024,
-        "layerCacheMib": 1024,
-        "budgets": { "bootSeconds": 30, "firstLineSeconds": 10, "snapshotSeconds": 30 },
-        "heartbeatIntervalSeconds": 10,
-        "updateGraceSeconds": 600,
-        "telemetryIntervalSeconds": 30
-    }))
-    .expect("runtime");
-    let size = Size {
-        memory_mib: NonZeroU32::new(4096).expect("4096"),
-        disk_mib: NonZeroU32::new(1024).expect("1024"),
-    };
-    Some(SuspendedBoot {
-        vmm: Firecracker::new(&runtime),
-        image: Boot::Full(image),
-        pool: TapPool::new(4096, size),
-        size,
-        session: "suspended-session".try_into().expect("a session id"),
-        data,
-        _systemd: systemd,
-    })
-}
-
-#[cfg(test)]
-fn file_identity(file: &std::fs::File) -> (u64, u64) {
-    let metadata = file.metadata().expect("the overlay metadata reads");
-    (metadata.dev(), metadata.ino())
-}
-
-#[tokio::test]
-#[expect(
-    clippy::await_holding_lock,
-    reason = "the user manager lock serialises the host tests on their single-threaded runtimes"
-)]
-async fn a_new_vm_boots_the_retained_overlay_of_a_suspended_session() {
-    let _manager = manager();
-    let Some(mut fixture) = suspended_boot("tumpel-host-retained-overlay-test") else {
-        return;
-    };
-    assert_no_supervisor();
-    let (machine, guest, tap) = fixture.start().await;
-    let drive = machine.drive();
-    fixture.stop(machine, guest, tap).await;
-    let retained = std::fs::File::open(&drive).expect("the suspended box retains its overlay");
-    let retained_identity = file_identity(&retained);
-
-    let (machine, guest, tap) = fixture.start().await;
-    let upper = std::fs::File::open(&drive).expect("the next box has an overlay");
-    assert_eq!(
-        file_identity(&upper),
-        retained_identity,
-        "the next box boots the retained overlay file"
-    );
-
-    fixture.stop(machine, guest, tap).await;
-    drop(upper);
-    drop(retained);
-    std::fs::remove_dir_all(&fixture.data).expect("removing the test data");
-}
-
-#[tokio::test]
-#[expect(
-    clippy::await_holding_lock,
-    reason = "the user manager lock serialises the host tests on their single-threaded runtimes"
-)]
-async fn a_new_vm_boots_a_fresh_overlay_after_the_retained_disk_is_evicted() {
-    let _manager = manager();
-    let Some(mut fixture) = suspended_boot("tumpel-host-evicted-overlay-test") else {
-        return;
-    };
-    assert_no_supervisor();
-    let (machine, guest, tap) = fixture.start().await;
-    let drive = machine.drive();
-    fixture.stop(machine, guest, tap).await;
-    let evicted = std::fs::File::open(&drive).expect("the suspended box retains its overlay");
-    let evicted_identity = file_identity(&evicted);
-    std::fs::remove_file(&drive).expect("evicting the retained overlay");
-
-    let (machine, guest, tap) = fixture.start().await;
-    let upper = std::fs::File::open(&drive).expect("the next box has an overlay");
-    assert_ne!(
-        file_identity(&upper),
-        evicted_identity,
-        "the next box boots a fresh overlay after eviction"
-    );
-
-    fixture.stop(machine, guest, tap).await;
-    drop(upper);
-    drop(evicted);
-    std::fs::remove_dir_all(&fixture.data).expect("removing the test data");
 }

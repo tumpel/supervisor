@@ -1311,10 +1311,11 @@ impl Machine for FirecrackerBox {
         }
         let restore = restore.filter(|_| !retained);
         let boot_args = format!(
-            "{}{}{}",
+            "{}{}{}{}",
             self.boot_args,
             layout.args,
-            if restore.is_some() { layout.restore_arg } else { "" }
+            if restore.is_some() { layout.restore_arg } else { "" },
+            if retained { " tumpel.retained=1" } else { "" }
         );
         self.clear_console();
         self.records.expect(match restore {
