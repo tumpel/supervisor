@@ -259,9 +259,10 @@ fn hello(
     usage: &Usage,
     from_box: &mut UnboundedReceiver<ChannelHostMessage>,
     outbox: &mut Outbox,
+    commands: &UnboundedSender<BoxCommand>,
 ) -> Result<(), Failure> {
     let turns = usage.turns.borrow().clone();
-    drain(channel, from_box, outbox)?;
+    drain(channel, from_box, outbox, commands)?;
     channel
         .hello(nonce, usage.box_capacity, usage.sample()?, turns, outbox)
         .map_err(|error| match error {
@@ -270,13 +271,35 @@ fn hello(
         })
 }
 
+fn evicted_disk(message: &ChannelHostMessage) -> Option<(EntityId, EntityId)> {
+    match message {
+        ChannelHostMessage::SuspendedDiskEvicted(evicted) => Some((evicted.session_id.clone(), evicted.box_id.clone())),
+        _ => None,
+    }
+}
+
+fn store_frame(
+    channel: &mut Channel,
+    message: ChannelHostMessage,
+    outbox: &mut Outbox,
+    commands: &UnboundedSender<BoxCommand>,
+) -> Result<(), Failure> {
+    let evicted = evicted_disk(&message);
+    channel.send(message, outbox).map_err(|error| store_lost(&error))?;
+    if let Some((session_id, box_id)) = evicted {
+        let _ = commands.send(BoxCommand::EvictionStored(session_id, box_id));
+    }
+    Ok(())
+}
+
 fn drain(
     channel: &mut Channel,
     from_box: &mut UnboundedReceiver<ChannelHostMessage>,
     outbox: &mut Outbox,
+    commands: &UnboundedSender<BoxCommand>,
 ) -> Result<(), Failure> {
     while let Ok(message) = from_box.try_recv() {
-        channel.send(message, outbox).map_err(|error| store_lost(&error))?;
+        store_frame(channel, message, outbox, commands)?;
     }
     Ok(())
 }
@@ -287,13 +310,14 @@ fn beat(
     from_box: &mut UnboundedReceiver<ChannelHostMessage>,
     health: HostReportedHealth,
     outbox: &mut Outbox,
+    commands: &UnboundedSender<BoxCommand>,
 ) -> Result<(), Failure> {
     let held = HeldIds {
         session_ids: usage.sessions.borrow().clone(),
         claude_setup_ids: usage.claude_setups.borrow().clone(),
         turn_ids: usage.turns.borrow().clone(),
     };
-    drain(channel, from_box, outbox)?;
+    drain(channel, from_box, outbox, commands)?;
     channel
         .heartbeat(
             chrono::Utc::now().fixed_offset(),
@@ -322,6 +346,7 @@ enum BoxCommand {
     SnapshotNotStored(EntityId),
     AnswersLost,
     Welcomed(u16, Option<Vec<ChannelBoxHold>>),
+    EvictionStored(EntityId, EntityId),
 }
 
 pub(crate) fn setup_order(offer: ChannelClaudeSetupBoxOffer) -> Result<SetupCommand, String> {
@@ -459,6 +484,13 @@ async fn boxes(
             }
             BoxCommand::Welcomed(protocol, holds) => {
                 if lifecycle.send(Input::Welcomed(protocol, holds)).is_err() {
+                    eprintln!("tumpel-supervisor: the box runner stopped; restart the supervisor");
+                    return;
+                }
+                continue;
+            }
+            BoxCommand::EvictionStored(session_id, box_id) => {
+                if lifecycle.send(Input::EvictionStored(session_id, box_id)).is_err() {
                     eprintln!("tumpel-supervisor: the box runner stopped; restart the supervisor");
                     return;
                 }
@@ -1013,7 +1045,7 @@ pub async fn run(
         config.host_id.clone(),
         env!("TUMPEL_RELEASE_VERSION").to_string(),
     );
-    store_unsent(&mut channel, &mut from_box)?;
+    store_unsent(&mut channel, &mut from_box, &lifecycle)?;
     let _ = lifecycle.send(Input::LostSuspendedStored);
     let (restart, mut restarted) = unbounded_channel();
     let updates = Updates {
@@ -1071,15 +1103,23 @@ pub async fn run(
             }
         }
     }
-    store_unsent(&mut channel, &mut from_box)?;
+    store_unsent(&mut channel, &mut from_box, &lifecycle)?;
     exit.map_err(Into::into)
 }
 
-fn store_unsent(channel: &mut Channel, from_box: &mut UnboundedReceiver<ChannelHostMessage>) -> Result<(), Failure> {
+fn store_unsent(
+    channel: &mut Channel,
+    from_box: &mut UnboundedReceiver<ChannelHostMessage>,
+    lifecycle: &UnboundedSender<Input>,
+) -> Result<(), Failure> {
     while let Ok(message) = from_box.try_recv() {
+        let evicted = evicted_disk(&message);
         channel
             .send(message, &mut Outbox::default())
             .map_err(|error| store_lost(&error))?;
+        if let Some((session_id, box_id)) = evicted {
+            let _ = lifecycle.send(Input::EvictionStored(session_id, box_id));
+        }
     }
     Ok(())
 }
@@ -1131,7 +1171,9 @@ async fn serve(
                 loop {
                     tokio::select! {
                         () = tokio::time::sleep_until(wake) => break,
-                        Some(message) = from_box.recv() => channel.send(message, &mut Outbox::default()).map_err(|error| store_lost(&error))?,
+                        Some(message) = from_box.recv() => {
+                            store_frame(channel, message, &mut Outbox::default(), commands)?;
+                        }
                     }
                 }
             }
@@ -1302,7 +1344,7 @@ async fn session(
                     match accepted(channel, commands) {
                         Err(failure) => Some(Err(failure)),
                         Ok(()) => match received {
-                            Ok(Event::Challenged(nonce)) => hello(channel, &nonce, usage, from_box, &mut outbox).err().map(Err),
+                            Ok(Event::Challenged(nonce)) => hello(channel, &nonce, usage, from_box, &mut outbox, commands).err().map(Err),
                             Ok(Event::Welcomed(holds)) => {
                                 eprintln!("connected to {url}");
                                 last_beat = Instant::now();
@@ -1343,7 +1385,7 @@ async fn session(
                 }
                 Some(Ok(_)) => None,
             },
-            Some(message) = from_box.recv() => channel.send(message, &mut outbox).err().map(|error| Err(store_lost(&error))),
+            Some(message) = from_box.recv() => store_frame(channel, message, &mut outbox, commands).err().map(Err),
             _ = tick.tick() => {
                 let now = chrono::Utc::now();
                 if last_received.elapsed() >= HEARTBEAT_DEADLINE {
@@ -1351,7 +1393,7 @@ async fn session(
                 } else if channel.phase() == Phase::Open && last_beat.elapsed() >= heartbeat {
                     last_beat = Instant::now();
                     let health = channel.health(*usage.deteriorated.borrow(), limit.health(now));
-                    beat(channel, usage, from_box, health, &mut outbox).err().map(Err)
+                    beat(channel, usage, from_box, health, &mut outbox, commands).err().map(Err)
                 } else if channel.phase() == Phase::Open && channel.withholding() && !limit.paused(now) {
                     channel.release(limit.release_budget(TICK), &mut outbox).err().map(|error| Err(store_lost(&error)))
                 } else if channel.phase() == Phase::Open {
@@ -2169,7 +2211,7 @@ mod tests {
         peer: impl std::future::Future<Output = T>,
     ) -> T {
         assert!(
-            store_unsent(&mut host.channel, &mut lifecycle.received).is_ok(),
+            store_unsent(&mut host.channel, &mut lifecycle.received, &lifecycle.commands).is_ok(),
             "storing unsent frames"
         );
         let _ = lifecycle.commands.send(Input::LostSuspendedStored);
@@ -2781,6 +2823,7 @@ mod tests {
             }
             let commands = lifecycle.commands.clone();
             let store = lifecycle.store.clone();
+            let free_disk = lifecycle.free_disk_handle();
             let (listener, url) = listening().await;
             let (first, second) = served(&mut host, &mut lifecycle, &url, async {
                 let mut peer = Peer::welcome(&listener, store).await;
@@ -2796,10 +2839,10 @@ mod tests {
                     let suspended = peer.until("BoxSuspended").await;
                     peer.ack(&suspended.last().expect("BoxSuspended")["seq"]).await;
                 }
-                let start = tokio::time::Instant::now();
                 let reading = |second: u64, free_mib: u64| {
+                    *free_disk.lock().expect("free disk") = Ok(free_mib);
                     Input::Reading(Reading {
-                        at: start + Duration::from_secs(second),
+                        at: tokio::time::Instant::now() + Duration::from_secs(second + 1),
                         memory_available_mib: 5000,
                         memory_total_mib: 10_000,
                         swap_in_pages_per_second: 0,
