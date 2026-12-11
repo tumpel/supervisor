@@ -6699,11 +6699,14 @@ async fn a_woken_box_that_fails_to_pause_deletes_its_dirty_overlay_and_forgets_i
             "box gone session-1 box-session-1-woken"
         ]
     );
+    assert_eq!(host.settle(SETTLE).await, Vec::<String>::new());
     assert!(
         !overlay.exists(),
         "a box that died after running clears its dirty overlay"
     );
-    assert_eq!(host.holdings.borrow().suspended_drives, Vec::<String>::new());
+    let held = host.holdings.borrow().clone();
+    assert_eq!(held.drives, Vec::<String>::new());
+    assert_eq!(held.suspended_drives, Vec::<String>::new());
 }
 
 #[tokio::test(start_paused = true)]
