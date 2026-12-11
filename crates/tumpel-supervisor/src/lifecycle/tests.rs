@@ -7075,7 +7075,6 @@ async fn tick_reading(host: &Host, proc_dir: &Path) {
 async fn disk_low_evicts_suspended_disks_in_lru_order_one_per_reading_until_it_clears_with_no_cap() {
     let mut host = host("disk-low-evict-lru", 1, Harness::Echo, Boot::Works);
     host.welcome(52);
-    *host.vmm.bounded_disk_mib.lock().expect("bounded") = Some(100);
     let proc_dir = proc_fixture("disk-low-evict-lru-proc");
     let data_dir = host.vmm.staging.clone();
     let empty_sample = Reading::read(&proc_dir, &data_dir, tokio::time::Instant::now(), 0).expect("empty sample");
@@ -7100,6 +7099,7 @@ async fn disk_low_evicts_suspended_disks_in_lru_order_one_per_reading_until_it_c
         );
     }
 
+    *host.vmm.bounded_disk_mib.lock().expect("bounded") = Some(100);
     tokio::time::advance(Duration::from_hours(24)).await;
     for _ in 0..3 {
         tick_reading(&host, &proc_dir).await;
@@ -7107,6 +7107,7 @@ async fn disk_low_evicts_suspended_disks_in_lru_order_one_per_reading_until_it_c
     assert_eq!(host.settle(SETTLE).await, Vec::<String>::new());
     assert_eq!(host.holdings.borrow().suspended_drives.len(), 12);
 
+    *host.vmm.bounded_disk_mib.lock().expect("unbounded for wake") = None;
     host.turn("turn-wake-02", "session-02", "two", Vec::new());
     host.settle_until("complete 1").await;
     host.snapshot("session-02");
@@ -7120,6 +7121,7 @@ async fn disk_low_evicts_suspended_disks_in_lru_order_one_per_reading_until_it_c
         )]
     );
 
+    *host.vmm.bounded_disk_mib.lock().expect("bounded") = Some(100);
     let filler = data_dir.join("filler.bin");
     write_synced(&filler, 69, 7);
     let filled_sample = Reading::read(&proc_dir, &data_dir, tokio::time::Instant::now(), 0).expect("filled sample");
@@ -7230,6 +7232,52 @@ async fn a_burst_of_queued_disk_low_readings_stops_evicting_once_the_first_recla
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_stale_disk_low_backlog_spanning_the_hold_window_never_stops_a_live_box_after_reclaim() {
+    let mut host = host("disk-low-backlog-live", 1, Harness::StallsAfterFirstLine, Boot::Works);
+    host.welcome(52);
+    let mut expected = BTreeMap::new();
+    for (index, session) in ["session-1", "session-2"].iter().enumerate() {
+        let overlay = host.overlay(session);
+        write_synced(&overlay, 2, u8::try_from(index + 1).expect("byte"));
+        let bytes = super::disk_bytes(&overlay)
+            .expect("reading overlay bytes")
+            .expect("nonempty overlay");
+        expected.insert((*session).to_string(), bytes);
+        host.suspend(session);
+        assert_eq!(
+            host.settle(SETTLE).await,
+            [format!("box suspended {session} box-{session} {bytes}")]
+        );
+    }
+
+    host.turn("turn-live", "session-live", "one\ntwo", Vec::new());
+    assert_eq!(host.settle_until("line 1 one").await, ["claim turn-live", "line 1 one"]);
+
+    let data_dir = host.vmm.staging.clone();
+    write_synced(&data_dir.join("filler.bin"), 42, 7);
+    *host.vmm.bounded_disk_mib.lock().expect("bounded") = Some(50);
+
+    let start = tokio::time::Instant::now();
+    for second in 0..=12 {
+        host.commands
+            .send(disk_reading(start + Duration::from_secs(second), 50, 4))
+            .expect("queued backlog disk low");
+    }
+    assert_eq!(
+        host.settle(SETTLE).await,
+        [format!(
+            "suspended disk evicted session-1 box-session-1 {}",
+            expected["session-1"]
+        )]
+    );
+    assert!(!host.overlay("session-1").exists());
+    assert!(host.overlay("session-2").exists());
+    assert!(!*host.deteriorated.borrow_and_update());
+    assert_eq!(host.holdings.borrow().drives, vec!["session-live".to_string()]);
+    std::fs::remove_dir_all(&data_dir).expect("cleaning up backlog test data");
+}
+
+#[tokio::test(start_paused = true)]
 async fn restart_finishes_pending_eviction_and_replays_suspended_disk_evicted_until_channel_stores_it() {
     let mut old = host("disk-low-evict-restart", 2, Harness::Echo, Boot::Works);
     old.welcome(52);
@@ -7249,16 +7297,28 @@ async fn restart_finishes_pending_eviction_and_replays_suspended_disk_evicted_un
         );
     }
 
-    *old.vmm.free_disk.lock().expect("free disk") = Ok(9_000);
+    let reserve = old.vmm.staging.join(super::EVICT_RESERVE_FILE);
+    assert!(
+        std::fs::metadata(&reserve)
+            .expect("evict reserve")
+            .blocks()
+            .saturating_mul(512)
+            >= super::EVICT_RESERVE_DISK_BYTES
+    );
+    *old.vmm.free_disk.lock().expect("free disk") = Ok(0);
     old.commands
-        .send(disk_reading(tokio::time::Instant::now(), 100_000, 9_000))
-        .expect("disk low");
+        .send(disk_reading(tokio::time::Instant::now(), 100_000, 0))
+        .expect("disk low at zero free space");
     let frame = format!(
         "suspended disk evicted session-1 box-session-1 {}",
         expected["session-1"]
     );
     assert_eq!(old.settle(SETTLE).await, [frame.as_str()]);
     assert!(!old.overlay("session-1").exists());
+    assert!(
+        reserve.exists(),
+        "the eviction reserve is replenished after freeing the overlay"
+    );
 
     let standing = old.standing();
     old.runner.abort();

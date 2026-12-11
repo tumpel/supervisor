@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::future::Future;
 use std::io::BufWriter;
 use std::num::{NonZeroU32, NonZeroU64};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -79,6 +79,9 @@ const STAGING_BLOCK: u64 = 4096;
 const SUSPEND_PROTOCOL: u16 = 52;
 const HANDOVER_SUSPEND_KIND: &str = "Suspend";
 const SUSPENDED_FILE: &str = "suspended.json";
+const EVICT_RESERVE_FILE: &str = "evict.reserve";
+const EVICT_RESERVE_BYTES: usize = 256 * 1024;
+const EVICT_RESERVE_DISK_BYTES: u64 = 256 * 1024;
 pub(crate) const RESTORE_RECORD_BYTES: u64 = 10 * 1024;
 pub type RestoreRecord = (u64, Instant);
 
@@ -3335,19 +3338,31 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
     }
 
     fn observe(&mut self, reading: &Reading) -> Result<(), String> {
-        let tripped = reading.tripped();
+        let mut tripped = reading.tripped();
+        let mut fresh_disk = None;
+        if tripped.contains(&Signal::DiskLow) {
+            let stale = self.last_evicted_at.is_some_and(|at| reading.at <= at);
+            let disk = self.runner.vmm.disk(&[])?;
+            if stale || !disk_low(disk) {
+                tripped.retain(|signal| *signal != Signal::DiskLow);
+            } else {
+                fresh_disk = Some(disk);
+            }
+        }
         self.health = self.health.observe(reading.at, !tripped.is_empty());
         if self.mode == Mode::TakingTurns {
-            let evicted_suspended =
-                if tripped.contains(&Signal::DiskLow) && self.last_evicted_at.is_none_or(|at| reading.at > at) {
-                    self.evict_suspended_disk()?
-                } else {
-                    false
-                };
+            let evicted_suspended = match fresh_disk {
+                Some(disk) => self.evict_suspended_disk(disk)?,
+                None => false,
+            };
             let only_disk = evicted_suspended && tripped.as_slice() == [Signal::DiskLow];
             if !only_disk && self.health.due(reading.at) {
                 if let Some(victim) = victim(&self.slots) {
-                    self.evict(victim, reading.named());
+                    let live_reading = Reading {
+                        disk: fresh_disk.unwrap_or(reading.disk),
+                        ..*reading
+                    };
+                    self.evict(victim, live_reading.named());
                     self.health = self.health.acted(reading.at);
                 }
             }
@@ -3386,14 +3401,53 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             .map(|(session, _)| session.clone())
     }
 
-    fn evict_suspended_disk(&mut self) -> Result<bool, String> {
-        if self.lru_suspended().is_none() {
-            return Ok(false);
+    fn evict_reserve_path(&self) -> PathBuf {
+        self.suspended_path.with_file_name(EVICT_RESERVE_FILE)
+    }
+
+    fn ensure_evict_reserve(&self) {
+        let path = self.evict_reserve_path();
+        let sufficient = std::fs::metadata(&path).is_ok_and(|metadata| {
+            metadata.len() >= EVICT_RESERVE_DISK_BYTES
+                && metadata.blocks().saturating_mul(512) >= EVICT_RESERVE_DISK_BYTES
+        });
+        if sufficient {
+            return;
         }
-        let disk = self.runner.vmm.disk(&[])?;
-        if !disk_low(disk) {
-            return Ok(false);
+        let reserved = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&path)
+            .and_then(|mut file| {
+                std::io::Write::write_all(&mut file, &vec![0u8; EVICT_RESERVE_BYTES])?;
+                file.sync_all()
+            });
+        if let Err(error) = reserved {
+            eprintln!(
+                "tumpel-supervisor: reserving {EVICT_RESERVE_BYTES} bytes at {} for disk-pressure eviction failed: {error}",
+                path.display()
+            );
         }
+    }
+
+    fn save_suspended_for_eviction(&self, free_mib: u64) -> Result<(), String> {
+        let reserve = self.evict_reserve_path();
+        if free_mib == 0 {
+            remove_file(&reserve)?;
+            return self.save_suspended();
+        }
+        let Err(first) = self.save_suspended() else {
+            return Ok(());
+        };
+        match std::fs::remove_file(&reserve) {
+            Ok(()) => self.save_suspended(),
+            Err(_) => Err(first),
+        }
+    }
+
+    fn evict_suspended_disk(&mut self, disk: Disk) -> Result<bool, String> {
         let signals = format!("free disk at {} of {} MiB", disk.free_mib, disk.total_mib);
         while let Some(session) = self.lru_suspended() {
             let Some(suspended) = self.suspended.get(&session).cloned() else {
@@ -3411,8 +3465,9 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                     box_id: order.box_id.clone(),
                     disk_bytes: bytes,
                 });
-                self.save_suspended()?;
+                self.save_suspended_for_eviction(disk.free_mib)?;
                 self.free_disk_dir(&session)?;
+                self.ensure_evict_reserve();
                 eprintln!(
                     "tumpel-supervisor: disk pressure ({signals}) evicted retained suspended disk of session {} box {} ({bytes} bytes)",
                     *order.session_id, *order.box_id
@@ -3863,6 +3918,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         let mut sessions: Vec<EntityId> = standing.values().map(|record| record.session_id.clone()).collect();
         sessions.extend(self.suspended.values().map(|disk| disk.session_id.clone()));
         self.runner.standing.write(|boxes| *boxes = standing)?;
+        self.ensure_evict_reserve();
         self.publish();
         if !recorded {
             return Ok(());
