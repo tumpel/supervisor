@@ -6672,3 +6672,156 @@ async fn a_handover_preserves_surviving_suspended_disks_and_reports_a_missing_on
         vec!["session-1".to_string()]
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_woken_box_that_fails_to_pause_deletes_its_dirty_overlay_and_forgets_its_suspended_record() {
+    let mut host = host("wake-pause-failed", 1, Harness::Echo, Boot::DiesAtPause);
+    host.welcome(52);
+    let overlay = host.overlay("session-1");
+    std::fs::create_dir_all(overlay.parent().expect("session dir")).expect("session dir");
+    std::fs::write(&overlay, vec![5u8; 4096]).expect("overlay");
+
+    host.suspend("session-1");
+    let seen = host.settle(SETTLE).await;
+    assert!(
+        matches!(seen.as_slice(), [frame] if frame.starts_with("box suspended session-1 box-session-1 ")),
+        "{seen:?}"
+    );
+    assert_eq!(host.holdings.borrow().suspended_drives, vec!["session-1".to_string()]);
+
+    host.turn_in_box("turn-2", "session-1", "box-session-1-woken", "two");
+    assert_eq!(
+        host.settle_until("box gone session-1 box-session-1-woken").await,
+        [
+            "claim turn-2",
+            "line 1 two",
+            "complete 1",
+            "box gone session-1 box-session-1-woken"
+        ]
+    );
+    assert!(
+        !overlay.exists(),
+        "a box that died after running clears its dirty overlay"
+    );
+    assert_eq!(host.holdings.borrow().suspended_drives, Vec::<String>::new());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_mid_turn_crash_after_wake_drops_the_stale_suspended_record_and_emits_only_the_woken_box_gone() {
+    let mut old = host("wake-mid-turn-crash", 1, Harness::Gated, Boot::Works);
+    old.welcome(52);
+    let overlay = old.overlay("session-1");
+    std::fs::create_dir_all(overlay.parent().expect("session dir")).expect("session dir");
+    std::fs::write(&overlay, vec![6u8; 4096]).expect("overlay");
+
+    old.suspend("session-1");
+    let seen = old.settle(SETTLE).await;
+    assert!(
+        matches!(seen.as_slice(), [frame] if frame.starts_with("box suspended session-1 box-session-1 ")),
+        "{seen:?}"
+    );
+
+    old.turn_in_box("turn-2", "session-1", "box-session-1-woken", "one\ntwo");
+    assert_eq!(old.settle_until("line 1 one").await, ["claim turn-2", "line 1 one"]);
+    let standing = old.standing();
+    assert_eq!(standing.boxes.len(), 1);
+    assert_eq!(standing.boxes[0].box_id.as_str(), "box-session-1-woken");
+    let crashed_leftover = old.vmm.staging.join("sessions/session-1/overlay.ext4");
+    std::fs::create_dir_all(crashed_leftover.parent().expect("sessions dir")).expect("sessions dir");
+    std::fs::write(&crashed_leftover, vec![6u8; 4096]).expect("crashed overlay");
+
+    old.runner.abort();
+    let mut restarted = old.crashed(standing, false);
+    let seen = restarted.settle(SETTLE).await;
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert!(
+        seen[0].starts_with(&format!("failed {}", TurnFailureReason::HarnessExited)),
+        "{seen:?}"
+    );
+    assert_eq!(seen[1], "box gone session-1 box-session-1-woken");
+    assert_eq!(restarted.holdings.borrow().suspended_drives, Vec::<String>::new());
+    assert!(
+        !crashed_leftover.exists(),
+        "remove_leftovers deletes the crashed box's overlay instead of keeping it as suspended"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn welcome_holds_and_mismatched_box_commands_leave_a_suspended_disk_intact() {
+    let mut host = host("suspended-holds-and-mismatch", 1, Harness::Echo, Boot::Works);
+    host.welcome(52);
+    let overlay = host.overlay("session-1");
+    std::fs::create_dir_all(overlay.parent().expect("session dir")).expect("session dir");
+    std::fs::write(&overlay, vec![7u8; 4096]).expect("overlay");
+
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    host.settle_until("complete 1").await;
+    host.snapshot("session-1");
+    assert_eq!(host.settle_until("snapshot done").await, ["snapshot done"]);
+    host.suspend("session-1");
+    let seen = host.settle(SETTLE).await;
+    assert!(
+        matches!(seen.as_slice(), [frame] if frame.starts_with("box suspended session-1 box-session-1 ")),
+        "{seen:?}"
+    );
+
+    let hold = serde_json::from_value(json!({
+        "sessionId": "session-1",
+        "boxId": "box-session-1",
+        "boxRetention": "Auto",
+        "idleSeconds": 60,
+        "snapshotCurrent": true
+    }))
+    .expect("box hold");
+    host.commands
+        .send(Input::Welcomed(52, Some(vec![hold])))
+        .expect("welcome");
+    assert_eq!(
+        host.settle(SETTLE).await,
+        Vec::<String>::new(),
+        "a Welcome hold for a retained suspended box whose BoxSuspended is still unacked emits no BoxGone"
+    );
+
+    let stale = || TeardownOrder {
+        session_id: "session-1".try_into().expect("session id"),
+        box_id: "box-stale".try_into().expect("box id"),
+    };
+    host.send(Command::Suspend(stale()));
+    assert_eq!(host.settle(SETTLE).await, ["box gone session-1 box-stale"]);
+    host.send(Command::Teardown(stale()));
+    assert_eq!(host.settle(SETTLE).await, ["box gone session-1 box-stale"]);
+    host.send(Command::Discard(stale()));
+    assert_eq!(host.settle(SETTLE).await, ["box gone session-1 box-stale"]);
+    assert!(
+        overlay.exists(),
+        "stale box commands keep the current suspended overlay"
+    );
+    assert_eq!(host.holdings.borrow().suspended_drives, vec!["session-1".to_string()]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn fresh_start_without_boxes_json_still_reconciles_suspended_json() {
+    let mut old = host("suspended-no-boxes-json", 2, Harness::Echo, Boot::Works);
+    old.welcome(52);
+    for session in ["session-1", "session-2"] {
+        let overlay = old.overlay(session);
+        std::fs::create_dir_all(overlay.parent().expect("session dir")).expect("session dir");
+        std::fs::write(&overlay, vec![8u8; 4096]).expect("overlay");
+        old.suspend(session);
+        let seen = old.settle(SETTLE).await;
+        assert!(
+            matches!(seen.as_slice(), [frame] if frame.starts_with(&format!("box suspended {session} box-{session} "))),
+            "{seen:?}"
+        );
+    }
+    std::fs::remove_file(old.overlay("session-2")).expect("losing session-2 overlay");
+    let vmm = MemoryVmm {
+        log: Arc::default(),
+        ..old.vmm.clone()
+    };
+    let store = old.store.clone();
+    old.runner.abort();
+    let mut fresh = start_host(vmm, store, 2, settings(), 120, None, Some(52), None, false);
+    assert_eq!(fresh.settle(SETTLE).await, ["box gone session-2 box-session-2"]);
+    assert_eq!(fresh.holdings.borrow().suspended_drives, vec!["session-1".to_string()]);
+}

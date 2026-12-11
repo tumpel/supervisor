@@ -2056,4 +2056,25 @@ fn suspended_disk_mib_is_sent_on_channel_52_and_left_out_below_it() {
             "Heartbeat on channel {older} leaves out suspendedDiskMib"
         );
     }
+
+    let disk = Disk::default();
+    let mut channel = channel(&disk, &Recorder::default());
+    channel.hello_version = 52;
+    let mut wire = Wire::default();
+    open_at(&mut channel, &mut wire, 51);
+    wire.sent();
+    channel
+        .heartbeat(
+            sent_at,
+            usage_with(4096),
+            HeldIds::default(),
+            HostReportedHealth::Healthy,
+            no_points,
+            &mut wire,
+        )
+        .expect("heartbeat on negotiated 51");
+    assert!(
+        wire.sent()[0]["usage"].get("suspendedDiskMib").is_none(),
+        "a channel that offered 52 and negotiated 51 omits suspendedDiskMib on Heartbeat"
+    );
 }

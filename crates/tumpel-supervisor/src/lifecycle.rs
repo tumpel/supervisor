@@ -777,15 +777,6 @@ enum Outcome<M: Machine> {
     Gone(Tap, Result<(), String>, bool),
 }
 
-impl<M: Machine> Outcome<M> {
-    fn preserve_disk(self) -> Self {
-        match self {
-            Self::Gone(tap, stopped, _) => Self::Gone(tap, stopped, true),
-            other => other,
-        }
-    }
-}
-
 struct Follow {
     end: Instant,
     first_line: Instant,
@@ -1604,11 +1595,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
                 return Outcome::Gone(tap, Ok(()), true);
             }
         };
-        let outcome = self.cold_boot(tap, turn, machine, retained).await;
-        if retained {
-            return outcome.preserve_disk();
-        }
-        outcome
+        self.cold_boot(tap, turn, machine, retained).await
     }
 
     async fn cold_boot(
@@ -1621,10 +1608,10 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         let mut claiming = self.claim(turn);
         let files = match claiming.during(self.attachments(turn)).await {
             Ok(Some(files)) => files,
-            Ok(None) => return Outcome::Gone(tap, Ok(()), false),
+            Ok(None) => return Outcome::Gone(tap, Ok(()), retained),
             Err(()) => {
                 self.cancels.forget(&turn.turn_id);
-                return Outcome::Gone(tap, Ok(()), false);
+                return Outcome::Gone(tap, Ok(()), retained);
             }
         };
         let restored = if retained {
@@ -1653,11 +1640,11 @@ impl<V: Vmm, S: Store> Runner<V, S> {
                     _ => refusal.detail,
                 };
                 turn_failed(&self.out, &turn.turn_id, refusal.reason, detail);
-                return Outcome::Gone(tap, Ok(()), false);
+                return Outcome::Gone(tap, Ok(()), retained);
             }
             Err(()) => {
                 self.cancels.forget(&turn.turn_id);
-                return Outcome::Gone(tap, Ok(()), false);
+                return Outcome::Gone(tap, Ok(()), retained);
             }
         };
         let (restore, base, archived, entries, charge) = restored.map_or(
@@ -1687,13 +1674,13 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             )
             .await;
             self.cancels.forget(&turn.turn_id);
-            return Outcome::Gone(tap, stopped.and(cleaned), false);
+            return Outcome::Gone(tap, stopped.and(cleaned), retained);
         };
         let failed = match (started, cleaned) {
             (Ok(Booted::Started(Ok((guest, hello)))), Ok(())) => match mismatch(&hello, &image) {
                 None => {
                     let live = LiveBox::booted(turn, (machine, guest, tap), base, image, hold, oom_kills);
-                    return self.first_turn(live, turn, files, claiming).await;
+                    return self.first_turn(live, turn, files, claiming, retained).await;
                 }
                 Some(mismatch) => mismatch,
             },
@@ -1705,7 +1692,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             ),
             (Err(record), _) => stalled(&turn.box_id, budget, split, &image, record, sizes),
         };
-        self.boot_failed(machine, tap, turn, failed, counted).await
+        self.boot_failed(machine, tap, turn, failed, counted, retained).await
     }
 
     async fn boot_failed(
@@ -1715,6 +1702,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         turn: &BoxTurn,
         failed: String,
         counted: Option<String>,
+        retained: bool,
     ) -> Outcome<V::Machine> {
         let tail = machine.console_tail();
         let stopped = end_box(machine, tap.index(), &turn.session_id, &turn.box_id, BoxEnd::BootFailed).await;
@@ -1724,7 +1712,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             TurnFailureReason::BoxBootFailed,
             with_count(format!("{failed}. Console: {tail}"), counted),
         );
-        Outcome::Gone(tap, stopped, false)
+        Outcome::Gone(tap, stopped, retained)
     }
 
     async fn first_turn(
@@ -1733,6 +1721,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         turn: &BoxTurn,
         attachments: Attachments,
         claiming: Claiming,
+        retained: bool,
     ) -> Outcome<V::Machine> {
         let Err(error) = self.standing.put(&live, Some(&turn.turn_id)) else {
             return self.run_turn(live, turn, attachments, claiming).await;
@@ -1747,7 +1736,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
                 *turn.box_id
             ),
         );
-        Outcome::Gone(tap, stopped, false)
+        Outcome::Gone(tap, stopped, retained)
     }
 
     fn send(&self, key: Key, message: impl Into<ChannelHostMessage>, deadline: Option<Instant>) -> Asking {
@@ -3143,6 +3132,17 @@ struct SuspendedRecord {
     disks: Vec<SuspendedDisk>,
 }
 
+fn read_suspended(path: &Path) -> Result<Option<SuspendedRecord>, String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("reading {}: {error}", path.display())),
+    };
+    serde_json::from_str(&text)
+        .map(Some)
+        .map_err(|error| format!("{} is not a valid suspended disk record: {error}", path.display()))
+}
+
 pub struct Lifecycle<V: Vmm, S: Store> {
     runner: Runner<V, S>,
     pool: TapPool,
@@ -3727,9 +3727,11 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
     pub fn start(&mut self, taken: Option<(SupervisorHandover, Taken)>) -> Result<(), String> {
         let recorded = taken.is_some();
         let mut standing = BTreeMap::new();
+        let mut handed_sessions = BTreeSet::new();
         if let Some((handover, taken)) = taken {
             let age = milliseconds((now() - handover.handed_at).to_std().unwrap_or(Duration::ZERO));
             for mut handed in handover.boxes {
+                handed_sessions.insert(handed.session_id.to_string());
                 if matches!(handed.state, SupervisorHandoverBoxState::Warm(_)) {
                     handed.idle_milliseconds = handed.idle_milliseconds.saturating_sub(age).max(0);
                 }
@@ -3738,7 +3740,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 }
             }
         }
-        self.load_suspended()?;
+        self.load_suspended(&handed_sessions)?;
         let claimed: Vec<u8> = standing.keys().filter_map(|index| u8::try_from(*index).ok()).collect();
         let mut sessions: Vec<EntityId> = standing.values().map(|record| record.session_id.clone()).collect();
         sessions.extend(self.suspended.values().map(|disk| disk.session_id.clone()));
@@ -3777,17 +3779,15 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         Ok(())
     }
 
-    fn load_suspended(&mut self) -> Result<(), String> {
-        let Some(record) = dir::read_json::<SuspendedRecord>(&self.suspended_path, "SuspendedRecord")
-            .map_err(|error| format!("{error:#}"))?
-        else {
+    fn load_suspended(&mut self, handed_sessions: &BTreeSet<String>) -> Result<(), String> {
+        let Some(record) = read_suspended(&self.suspended_path)? else {
             return Ok(());
         };
         let mut kept = BTreeMap::new();
         let mut changed = false;
         for disk in record.disks {
             let session = disk.session_id.to_string();
-            if self.slots.contains_key(&session) {
+            if self.slots.contains_key(&session) || handed_sessions.contains(&session) {
                 changed = true;
                 continue;
             }
@@ -4285,6 +4285,13 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 .iter()
                 .any(|(session, box_id)| session == hold.session_id.as_str() && *box_id == hold.box_id)
             {
+                if self
+                    .suspended
+                    .get(hold.session_id.as_str())
+                    .is_some_and(|disk| disk.box_id == hold.box_id)
+                {
+                    continue;
+                }
                 self.box_gone(TeardownOrder {
                     session_id: hold.session_id,
                     box_id: hold.box_id,
@@ -4410,10 +4417,15 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         Ok(())
     }
 
+    fn suspended_other(&self, session: &str, box_id: &EntityId) -> bool {
+        self.suspended.get(session).is_some_and(|disk| disk.box_id != *box_id)
+    }
+
     async fn start_discard(&mut self, session: String, order: TeardownOrder) -> Result<(), String> {
         match self.live_box(&session) {
             Some(live) if live.box_id == order.box_id => self.teardown(&session, BoxEnd::Discard).await?,
             Some(_) => {}
+            None if self.suspended_other(&session, &order.box_id) => {}
             None => self.free_disk(&session)?,
         }
         self.prune(&session);
@@ -4428,7 +4440,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             .filter(|live| live.box_id == order.box_id)
             .map(|live| live.dirty)
         else {
-            if self.live_box(&session).is_none() {
+            if self.live_box(&session).is_none() && !self.suspended_other(&session, &order.box_id) {
                 self.free_disk(&session)?;
             }
             self.prune(&session);
@@ -4452,7 +4464,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             .filter(|live| live.box_id == order.box_id)
             .map(|live| live.dirty)
         else {
-            if self.live_box(&session).is_none() {
+            if self.live_box(&session).is_none() && !self.suspended_other(&session, &order.box_id) {
                 let drive = self.runner.vmm.staging(&order.session_id)?.join(OVERLAY_DRIVE);
                 self.prune(&session);
                 if let Some(disk_bytes) = disk_bytes(&drive)? {
