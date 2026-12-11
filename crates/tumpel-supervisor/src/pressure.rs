@@ -55,6 +55,11 @@ impl Health {
 const SWAP_IN_PAGES_PER_SECOND: u64 = 1000;
 const MEMORY_FULL_AVG10: f64 = 5.0;
 
+#[must_use]
+pub fn disk_low(disk: Disk) -> bool {
+    disk.free_mib * 10 < disk.total_mib
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Signal {
     MemoryLow,
@@ -116,7 +121,7 @@ impl Reading {
                 Signal::SwappingIn,
             ),
             (self.memory_full_avg10 > MEMORY_FULL_AVG10, Signal::MemoryStalled),
-            (self.disk.free_mib * 10 < self.disk.total_mib, Signal::DiskLow),
+            (disk_low(self.disk), Signal::DiskLow),
         ]
         .into_iter()
         .filter_map(|(holds, signal)| holds.then_some(signal))

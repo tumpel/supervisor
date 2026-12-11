@@ -259,9 +259,10 @@ fn hello(
     usage: &Usage,
     from_box: &mut UnboundedReceiver<ChannelHostMessage>,
     outbox: &mut Outbox,
+    commands: &UnboundedSender<BoxCommand>,
 ) -> Result<(), Failure> {
     let turns = usage.turns.borrow().clone();
-    drain(channel, from_box, outbox)?;
+    drain(channel, from_box, outbox, commands)?;
     channel
         .hello(nonce, usage.box_capacity, usage.sample()?, turns, outbox)
         .map_err(|error| match error {
@@ -270,13 +271,35 @@ fn hello(
         })
 }
 
+fn evicted_disk(message: &ChannelHostMessage) -> Option<(EntityId, EntityId)> {
+    match message {
+        ChannelHostMessage::SuspendedDiskEvicted(evicted) => Some((evicted.session_id.clone(), evicted.box_id.clone())),
+        _ => None,
+    }
+}
+
+fn store_frame(
+    channel: &mut Channel,
+    message: ChannelHostMessage,
+    outbox: &mut Outbox,
+    commands: &UnboundedSender<BoxCommand>,
+) -> Result<(), Failure> {
+    let evicted = evicted_disk(&message);
+    channel.send(message, outbox).map_err(|error| store_lost(&error))?;
+    if let Some((session_id, box_id)) = evicted {
+        let _ = commands.send(BoxCommand::EvictionStored(session_id, box_id));
+    }
+    Ok(())
+}
+
 fn drain(
     channel: &mut Channel,
     from_box: &mut UnboundedReceiver<ChannelHostMessage>,
     outbox: &mut Outbox,
+    commands: &UnboundedSender<BoxCommand>,
 ) -> Result<(), Failure> {
     while let Ok(message) = from_box.try_recv() {
-        channel.send(message, outbox).map_err(|error| store_lost(&error))?;
+        store_frame(channel, message, outbox, commands)?;
     }
     Ok(())
 }
@@ -287,13 +310,14 @@ fn beat(
     from_box: &mut UnboundedReceiver<ChannelHostMessage>,
     health: HostReportedHealth,
     outbox: &mut Outbox,
+    commands: &UnboundedSender<BoxCommand>,
 ) -> Result<(), Failure> {
     let held = HeldIds {
         session_ids: usage.sessions.borrow().clone(),
         claude_setup_ids: usage.claude_setups.borrow().clone(),
         turn_ids: usage.turns.borrow().clone(),
     };
-    drain(channel, from_box, outbox)?;
+    drain(channel, from_box, outbox, commands)?;
     channel
         .heartbeat(
             chrono::Utc::now().fixed_offset(),
@@ -322,6 +346,7 @@ enum BoxCommand {
     SnapshotNotStored(EntityId),
     AnswersLost,
     Welcomed(u16, Option<Vec<ChannelBoxHold>>),
+    EvictionStored(EntityId, EntityId),
 }
 
 pub(crate) fn setup_order(offer: ChannelClaudeSetupBoxOffer) -> Result<SetupCommand, String> {
@@ -459,6 +484,13 @@ async fn boxes(
             }
             BoxCommand::Welcomed(protocol, holds) => {
                 if lifecycle.send(Input::Welcomed(protocol, holds)).is_err() {
+                    eprintln!("tumpel-supervisor: the box runner stopped; restart the supervisor");
+                    return;
+                }
+                continue;
+            }
+            BoxCommand::EvictionStored(session_id, box_id) => {
+                if lifecycle.send(Input::EvictionStored(session_id, box_id)).is_err() {
                     eprintln!("tumpel-supervisor: the box runner stopped; restart the supervisor");
                     return;
                 }
@@ -1013,7 +1045,7 @@ pub async fn run(
         config.host_id.clone(),
         env!("TUMPEL_RELEASE_VERSION").to_string(),
     );
-    store_unsent(&mut channel, &mut from_box)?;
+    store_unsent(&mut channel, &mut from_box, &lifecycle)?;
     let _ = lifecycle.send(Input::LostSuspendedStored);
     let (restart, mut restarted) = unbounded_channel();
     let updates = Updates {
@@ -1071,15 +1103,23 @@ pub async fn run(
             }
         }
     }
-    store_unsent(&mut channel, &mut from_box)?;
+    store_unsent(&mut channel, &mut from_box, &lifecycle)?;
     exit.map_err(Into::into)
 }
 
-fn store_unsent(channel: &mut Channel, from_box: &mut UnboundedReceiver<ChannelHostMessage>) -> Result<(), Failure> {
+fn store_unsent(
+    channel: &mut Channel,
+    from_box: &mut UnboundedReceiver<ChannelHostMessage>,
+    lifecycle: &UnboundedSender<Input>,
+) -> Result<(), Failure> {
     while let Ok(message) = from_box.try_recv() {
+        let evicted = evicted_disk(&message);
         channel
             .send(message, &mut Outbox::default())
             .map_err(|error| store_lost(&error))?;
+        if let Some((session_id, box_id)) = evicted {
+            let _ = lifecycle.send(Input::EvictionStored(session_id, box_id));
+        }
     }
     Ok(())
 }
@@ -1131,7 +1171,9 @@ async fn serve(
                 loop {
                     tokio::select! {
                         () = tokio::time::sleep_until(wake) => break,
-                        Some(message) = from_box.recv() => channel.send(message, &mut Outbox::default()).map_err(|error| store_lost(&error))?,
+                        Some(message) = from_box.recv() => {
+                            store_frame(channel, message, &mut Outbox::default(), commands)?;
+                        }
                     }
                 }
             }
@@ -1302,7 +1344,7 @@ async fn session(
                     match accepted(channel, commands) {
                         Err(failure) => Some(Err(failure)),
                         Ok(()) => match received {
-                            Ok(Event::Challenged(nonce)) => hello(channel, &nonce, usage, from_box, &mut outbox).err().map(Err),
+                            Ok(Event::Challenged(nonce)) => hello(channel, &nonce, usage, from_box, &mut outbox, commands).err().map(Err),
                             Ok(Event::Welcomed(holds)) => {
                                 eprintln!("connected to {url}");
                                 last_beat = Instant::now();
@@ -1343,7 +1385,7 @@ async fn session(
                 }
                 Some(Ok(_)) => None,
             },
-            Some(message) = from_box.recv() => channel.send(message, &mut outbox).err().map(|error| Err(store_lost(&error))),
+            Some(message) = from_box.recv() => store_frame(channel, message, &mut outbox, commands).err().map(Err),
             _ = tick.tick() => {
                 let now = chrono::Utc::now();
                 if last_received.elapsed() >= HEARTBEAT_DEADLINE {
@@ -1351,7 +1393,7 @@ async fn session(
                 } else if channel.phase() == Phase::Open && last_beat.elapsed() >= heartbeat {
                     last_beat = Instant::now();
                     let health = channel.health(*usage.deteriorated.borrow(), limit.health(now));
-                    beat(channel, usage, from_box, health, &mut outbox).err().map(Err)
+                    beat(channel, usage, from_box, health, &mut outbox, commands).err().map(Err)
                 } else if channel.phase() == Phase::Open && channel.withholding() && !limit.paused(now) {
                     channel.release(limit.release_budget(TICK), &mut outbox).err().map(|error| Err(store_lost(&error)))
                 } else if channel.phase() == Phase::Open {
@@ -2169,7 +2211,7 @@ mod tests {
         peer: impl std::future::Future<Output = T>,
     ) -> T {
         assert!(
-            store_unsent(&mut host.channel, &mut lifecycle.received).is_ok(),
+            store_unsent(&mut host.channel, &mut lifecycle.received, &lifecycle.commands).is_ok(),
             "storing unsent frames"
         );
         let _ = lifecycle.commands.send(Input::LostSuspendedStored);
@@ -2758,5 +2800,87 @@ mod tests {
         })
         .await
         .expect("the channel restart ends within its bound");
+    }
+
+    #[tokio::test]
+    async fn disk_low_reports_suspended_disk_evicted_over_the_channel_in_lru_order_until_it_clears() {
+        use crate::lifecycle::tests::{host_on_socket, Boot, Harness};
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let mut lifecycle = host_on_socket("run-disk-low-evict", 1, Harness::Echo, Boot::Works);
+            let mut host = host("disk-low-evict");
+            let sessions = ["session-1", "session-2", "session-3"];
+            let mut steps = Vec::new();
+            for (index, session_id) in sessions.iter().enumerate() {
+                let overlay = lifecycle.overlay(session_id);
+                std::fs::create_dir_all(overlay.parent().expect("session dir")).expect("session dir");
+                std::fs::write(&overlay, vec![u8::try_from(index + 1).expect("byte"); 4096]).expect("overlay");
+                let mut turn = lifecycle.box_turn(&format!("turn-{}", index + 1), session_id, "one", Vec::new(), 300);
+                turn.turn_seconds = NonZeroU32::new(3600).expect("an hour");
+                let snap = lifecycle.snapshot_request(i64::try_from(index + 1).expect("seq"), session_id, 60);
+                let suspend =
+                    json!({"type": "BoxSuspend", "sessionId": session_id, "boxId": format!("box-{session_id}")});
+                steps.push((turn, snap, suspend));
+            }
+            let commands = lifecycle.commands.clone();
+            let store = lifecycle.store.clone();
+            let free_disk = lifecycle.free_disk_handle();
+            let (listener, url) = listening().await;
+            let (first, second) = served(&mut host, &mut lifecycle, &url, async {
+                let mut peer = Peer::welcome(&listener, store).await;
+                for (turn, snap, suspend) in steps {
+                    commands
+                        .send(Input::Command(crate::lifecycle::Command::Turn(Box::new(turn))))
+                        .expect("turn");
+                    peer.until("TurnComplete").await;
+                    peer.send(&snap).await;
+                    let done = peer.until("SnapshotDone").await;
+                    peer.ack(&done.last().expect("SnapshotDone")["seq"]).await;
+                    peer.send(&suspend).await;
+                    let suspended = peer.until("BoxSuspended").await;
+                    peer.ack(&suspended.last().expect("BoxSuspended")["seq"]).await;
+                }
+                let reading = |second: u64, free_mib: u64| {
+                    *free_disk.lock().expect("free disk") = Ok(free_mib);
+                    Input::Reading(Reading {
+                        at: tokio::time::Instant::now() + Duration::from_secs(second + 1),
+                        memory_available_mib: 5000,
+                        memory_total_mib: 10_000,
+                        swap_in_pages_per_second: 0,
+                        memory_full_avg10: 0.0,
+                        disk: crate::pool::Disk {
+                            total_mib: 100_000,
+                            free_mib,
+                            written_mib: 0,
+                            suspended_mib: 0,
+                        },
+                    })
+                };
+                commands.send(reading(0, 9_000)).expect("disk low 1");
+                let first = peer.until("SuspendedDiskEvicted").await;
+                peer.ack(&first.last().expect("evicted 1")["seq"]).await;
+                commands.send(reading(1, 9_000)).expect("disk low 2");
+                let second = peer.until("SuspendedDiskEvicted").await;
+                peer.ack(&second.last().expect("evicted 2")["seq"]).await;
+                commands.send(reading(2, 10_000)).expect("disk cleared");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                peer.hang_up().await;
+                (first, second)
+            })
+            .await;
+
+            assert_eq!(kinds(&first), ["SuspendedDiskEvicted"]);
+            assert_eq!(first[0]["message"]["sessionId"], "session-1");
+            assert_eq!(first[0]["message"]["boxId"], "box-session-1");
+            assert!(first[0]["message"]["diskBytes"].as_i64().is_some_and(|b| b > 0));
+            assert_eq!(kinds(&second), ["SuspendedDiskEvicted"]);
+            assert_eq!(second[0]["message"]["sessionId"], "session-2");
+            assert_eq!(second[0]["message"]["boxId"], "box-session-2");
+            assert!(second[0]["message"]["diskBytes"].as_i64().is_some_and(|b| b > 0));
+            assert!(!lifecycle.overlay("session-1").exists());
+            assert!(!lifecycle.overlay("session-2").exists());
+            assert!(lifecycle.overlay("session-3").exists());
+        })
+        .await
+        .expect("the channel eviction ends within its bound");
     }
 }
