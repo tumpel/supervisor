@@ -257,11 +257,13 @@ fn hello(
     channel: &mut Channel,
     nonce: &str,
     usage: &Usage,
+    commands: &UnboundedSender<BoxCommand>,
     from_box: &mut UnboundedReceiver<ChannelHostMessage>,
     outbox: &mut Outbox,
 ) -> Result<(), Failure> {
     let turns = usage.turns.borrow().clone();
     drain(channel, from_box, outbox)?;
+    let _ = commands.send(BoxCommand::LostSuspendedStored);
     channel
         .hello(nonce, usage.box_capacity, usage.sample()?, turns, outbox)
         .map_err(|error| match error {
@@ -321,6 +323,7 @@ enum BoxCommand {
     SnapshotFailed(EntityId),
     SnapshotNotStored(EntityId),
     AnswersLost,
+    LostSuspendedStored,
     Welcomed(u16, Option<Vec<ChannelBoxHold>>),
 }
 
@@ -452,6 +455,13 @@ async fn boxes(
             }
             BoxCommand::AnswersLost => {
                 if lifecycle.send(Input::AnswersLost).is_err() {
+                    eprintln!("tumpel-supervisor: the box runner stopped; restart the supervisor");
+                    return;
+                }
+                continue;
+            }
+            BoxCommand::LostSuspendedStored => {
+                if lifecycle.send(Input::LostSuspendedStored).is_err() {
                     eprintln!("tumpel-supervisor: the box runner stopped; restart the supervisor");
                     return;
                 }
@@ -1013,6 +1023,8 @@ pub async fn run(
         config.host_id.clone(),
         env!("TUMPEL_RELEASE_VERSION").to_string(),
     );
+    store_unsent(&mut channel, &mut from_box)?;
+    let _ = lifecycle.send(Input::LostSuspendedStored);
     let (restart, mut restarted) = unbounded_channel();
     let updates = Updates {
         updater: Arc::new(Updater::new(
@@ -1300,7 +1312,7 @@ async fn session(
                     match accepted(channel, commands) {
                         Err(failure) => Some(Err(failure)),
                         Ok(()) => match received {
-                            Ok(Event::Challenged(nonce)) => hello(channel, &nonce, usage, from_box, &mut outbox).err().map(Err),
+                            Ok(Event::Challenged(nonce)) => hello(channel, &nonce, usage, commands, from_box, &mut outbox).err().map(Err),
                             Ok(Event::Welcomed(holds)) => {
                                 eprintln!("connected to {url}");
                                 last_beat = Instant::now();
@@ -2725,6 +2737,9 @@ mod tests {
 
             let standing = old.standing();
             old.runner.abort();
+            let crashed_before_outbox = old.crashed(standing.clone(), true);
+            crashed_before_outbox.runner.abort();
+
             let mut new = old.crashed(standing, true);
             restarted(&mut host);
             host.usage.holdings = new.holdings.clone();
@@ -2734,6 +2749,7 @@ mod tests {
             let (hello, read) = served(&mut host, &mut new, &url, async {
                 let mut peer = Peer::welcome(&listener, store).await;
                 let read = peer.until("BoxGone").await;
+                peer.ack(&read.last().expect("BoxGone")["seq"]).await;
                 let hello = peer.hello.clone();
                 peer.hang_up().await;
                 (hello, read)

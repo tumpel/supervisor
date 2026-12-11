@@ -424,7 +424,9 @@ fn encode(report: &impl Serialize, kind: &str) -> Result<String, ChannelError> {
 
 fn usage_for(mut usage: HostUsage, version: u16) -> HostUsage {
     if version < SUSPENDED_DISK_PROTOCOL {
-        usage.suspended_disk_mib = None;
+        if let Some(suspended) = usage.suspended_disk_mib.take() {
+            usage.disk_held_mib = usage.disk_held_mib.saturating_add(suspended);
+        }
     }
     usage
 }

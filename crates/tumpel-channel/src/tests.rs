@@ -2041,19 +2041,36 @@ fn suspended_disk_mib_is_sent_on_channel_52_and_left_out_below_it() {
         wire.sent()[0]["usage"].clone()
     };
 
-    assert_eq!(hello_usage(52, 4096)["suspendedDiskMib"], json!(4096));
+    let hello_52 = hello_usage(52, 4096);
+    assert_eq!(hello_52["diskHeldMib"], json!(2000));
+    assert_eq!(hello_52["suspendedDiskMib"], json!(4096));
     assert_eq!(hello_usage(52, 0)["suspendedDiskMib"], json!(0));
-    assert_eq!(heartbeat_usage(52, 4096)["suspendedDiskMib"], json!(4096));
+
+    let beat_52 = heartbeat_usage(52, 4096);
+    assert_eq!(beat_52["diskHeldMib"], json!(2000));
+    assert_eq!(beat_52["suspendedDiskMib"], json!(4096));
     assert_eq!(heartbeat_usage(52, 0)["suspendedDiskMib"], json!(0));
 
     for older in [51, 50, 43] {
+        let hello = hello_usage(older, 4096);
         assert!(
-            hello_usage(older, 4096).get("suspendedDiskMib").is_none(),
+            hello.get("suspendedDiskMib").is_none(),
             "Hello on channel {older} leaves out suspendedDiskMib"
         );
+        assert_eq!(
+            hello["diskHeldMib"],
+            json!(6096),
+            "Hello on channel {older} folds suspendedDiskMib into diskHeldMib"
+        );
+        let beat = heartbeat_usage(older, 4096);
         assert!(
-            heartbeat_usage(older, 4096).get("suspendedDiskMib").is_none(),
+            beat.get("suspendedDiskMib").is_none(),
             "Heartbeat on channel {older} leaves out suspendedDiskMib"
+        );
+        assert_eq!(
+            beat["diskHeldMib"],
+            json!(6096),
+            "Heartbeat on channel {older} folds suspendedDiskMib into diskHeldMib"
         );
     }
 
@@ -2073,8 +2090,10 @@ fn suspended_disk_mib_is_sent_on_channel_52_and_left_out_below_it() {
             &mut wire,
         )
         .expect("heartbeat on negotiated 51");
+    let negotiated_beat = &wire.sent()[0]["usage"];
     assert!(
-        wire.sent()[0]["usage"].get("suspendedDiskMib").is_none(),
+        negotiated_beat.get("suspendedDiskMib").is_none(),
         "a channel that offered 52 and negotiated 51 omits suspendedDiskMib on Heartbeat"
     );
+    assert_eq!(negotiated_beat["diskHeldMib"], json!(6096));
 }
