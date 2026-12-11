@@ -19,11 +19,11 @@ use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::Message;
 use tumpel_api::types::{
-    BoxDiskLimit, BoxMemoryLimit, ChannelBoxDiscard, ChannelBoxHold, ChannelBoxTeardown, ChannelClaudeSetupBoxOffer,
-    ChannelCloseCode, ChannelControlMessage, ChannelHostMessage, ChannelSupervisorUpdateStepReleaseVersion,
-    ChannelTurnOffer, ClaudeSetupHarness, EntityId, HostReportedHealth, Sha256Digest, SupervisorChannelState,
-    SupervisorConfig, SupervisorFailure, SupervisorHandover, SupervisorHandoverBoxState, SupervisorHostKey,
-    SupervisorRuntime, TurnFailureReason,
+    BoxDiskLimit, BoxMemoryLimit, ChannelBoxDiscard, ChannelBoxHold, ChannelBoxSuspend, ChannelBoxTeardown,
+    ChannelClaudeSetupBoxOffer, ChannelCloseCode, ChannelControlMessage, ChannelHostMessage,
+    ChannelSupervisorUpdateStepReleaseVersion, ChannelTurnOffer, ClaudeSetupHarness, EntityId, HostReportedHealth,
+    Sha256Digest, SupervisorChannelState, SupervisorConfig, SupervisorFailure, SupervisorHandover,
+    SupervisorHandoverBoxState, SupervisorHostKey, SupervisorRuntime, TurnFailureReason,
 };
 use tumpel_channel::{
     Backoff, ChannelError, Event, HeldIds, HostChannel, Phase, Port, RateBackoff, RateLimit, Signer, Store,
@@ -311,6 +311,7 @@ enum BoxCommand {
     Snapshot(SnapshotOrder),
     Teardown(ChannelBoxTeardown),
     Discard(ChannelBoxDiscard),
+    Suspend(ChannelBoxSuspend),
     Answer(Answer),
     Cancel(EntityId),
     Setup(SetupCommand),
@@ -400,6 +401,10 @@ async fn boxes(
             BoxCommand::Discard(discard) => Command::Discard(TeardownOrder {
                 session_id: discard.session_id,
                 box_id: discard.box_id,
+            }),
+            BoxCommand::Suspend(suspend) => Command::Suspend(TeardownOrder {
+                session_id: suspend.session_id,
+                box_id: suspend.box_id,
             }),
             BoxCommand::Setup(setup) => {
                 if setups.send(setup).is_err() {
@@ -1188,7 +1193,7 @@ fn closed_by_peer(frame: Option<&CloseFrame>, progressed: bool) -> Result<Ended,
 
 fn box_command(message: ChannelControlMessage, channel: &Channel) -> Result<Option<BoxCommand>, String> {
     Ok(Some(match message {
-        ChannelControlMessage::BoxSuspend(_) | ChannelControlMessage::Unrecognised(_) => {
+        ChannelControlMessage::Unrecognised(_) => {
             tumpel_channel::update_required();
             return Ok(None);
         }
@@ -1199,6 +1204,7 @@ fn box_command(message: ChannelControlMessage, channel: &Channel) -> Result<Opti
         }
         ChannelControlMessage::BoxTeardown(teardown) => BoxCommand::Teardown(teardown),
         ChannelControlMessage::BoxDiscard(discard) => BoxCommand::Discard(discard),
+        ChannelControlMessage::BoxSuspend(suspend) => BoxCommand::Suspend(suspend),
         ChannelControlMessage::SnapshotChunksHeld(held) => {
             eprintln!(
                 "tumpel-supervisor: the answer to SnapshotChunks part {} of snapshot {} arrived with nothing waiting for it; dropped it",
@@ -2629,5 +2635,49 @@ mod tests {
         assert!(
             matches!(load(&dir), Err(RunFailure::Supervisor(failure)) if failure.kind == SupervisorFailure::HostRevoked)
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn box_suspend_over_the_channel_stops_the_box_keeps_its_overlay_and_answers_box_suspended() {
+        use crate::lifecycle::tests::{host_on_socket, Boot, Harness};
+        tokio::time::timeout(Duration::from_hours(24), async {
+            let mut lifecycle = host_on_socket("run-box-suspend", 1, Harness::Echo, Boot::Works);
+            let mut host = host("box-suspend");
+            let overlay = lifecycle.overlay("session-1");
+            std::fs::create_dir_all(overlay.parent().expect("session dir")).expect("session dir");
+            std::fs::write(&overlay, vec![1u8; 4096]).expect("overlay");
+            let mut turn = lifecycle.box_turn("turn-1", "session-1", "one", Vec::new(), 300);
+            turn.turn_seconds = NonZeroU32::new(3600).expect("an hour");
+            lifecycle.send(crate::lifecycle::Command::Turn(Box::new(turn)));
+
+            let request = lifecycle.snapshot_request(1, "session-1", 60);
+            let suspend = json!({"type": "BoxSuspend", "sessionId": "session-1", "boxId": "box-session-1"});
+            let store = lifecycle.store.clone();
+            let (listener, url) = listening().await;
+            let read = served(&mut host, &mut lifecycle, &url, async {
+                let mut peer = Peer::welcome(&listener, store).await;
+                peer.until("TurnComplete").await;
+                peer.send(&request).await;
+                let done = peer.until("SnapshotDone").await;
+                peer.ack(&done.last().expect("SnapshotDone")["seq"]).await;
+                peer.send(&suspend).await;
+                let suspended = peer.until("BoxSuspended").await;
+                peer.hang_up().await;
+                suspended
+            })
+            .await;
+
+            assert_eq!(kinds(&read), ["BoxSuspended"]);
+            assert_eq!(read[0]["message"]["sessionId"], "session-1");
+            assert_eq!(read[0]["message"]["boxId"], "box-session-1");
+            assert!(
+                read[0]["message"]["diskBytes"].as_i64().is_some_and(|bytes| bytes > 0),
+                "{read:?}"
+            );
+            assert!(lifecycle.log().contains(&"stop session-1".to_string()));
+            assert!(overlay.exists(), "BoxSuspend keeps overlay.ext4 on disk");
+        })
+        .await
+        .expect("the channel suspend ends within its bound");
     }
 }
