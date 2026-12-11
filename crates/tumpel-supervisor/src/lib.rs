@@ -32,10 +32,11 @@ pub use fd_store::{
     keep as keep_descriptor, received as received_descriptors, restored as restored_descriptors, take_notify_socket,
 };
 pub use firecracker::{Firecracker, FirecrackerBox, VsockGuest};
-pub use images::{ImageOrder, Refusal};
+pub use images::{sha256_file, ImageOrder, Refusal};
 pub use install::{install, Enrolment};
 pub use lifecycle::{
-    BoxTurn, Budgets, Command, Guest, IdleGate, Input, Lifecycle, Machine, Settings, SnapshotOrder, Taken, Vmm,
+    BoxTurn, Budgets, Command, Guest, IdleGate, Input, Lifecycle, Machine, Settings, SnapshotOrder, Taken,
+    TeardownOrder, Vmm,
 };
 pub use pool::{Disk, PoolExhausted, Size, Tap, TapPool};
 pub use report::report;

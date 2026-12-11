@@ -1173,6 +1173,17 @@ fn dropped(progressed: bool, reason: impl Into<String>) -> Ended {
     }
 }
 
+fn frame_dropped(commands: &UnboundedSender<BoxCommand>, reason: String, key: Option<Key>) -> Result<(), Failure> {
+    eprintln!("tumpel-supervisor: {reason}; dropped it from channel.json");
+    if key.is_some_and(|key| commands.send(BoxCommand::Answer(Answer::Refused(key, reason))).is_err()) {
+        return Err(fail(
+            SupervisorFailure::ProtocolError,
+            "the box task stopped; restart the supervisor",
+        ));
+    }
+    Ok(())
+}
+
 fn closed(
     channel: &mut Channel,
     commands: &UnboundedSender<BoxCommand>,
@@ -1183,13 +1194,7 @@ fn closed(
             .store_failed(&frame.reason)
             .map_err(|error| store_lost(&error))?
         {
-            eprintln!("tumpel-supervisor: {reason}; dropped it from channel.json");
-            if key.is_some_and(|key| commands.send(BoxCommand::Answer(Answer::Refused(key, reason))).is_err()) {
-                return Err(fail(
-                    SupervisorFailure::ProtocolError,
-                    "the box task stopped; restart the supervisor",
-                ));
-            }
+            frame_dropped(commands, reason, key)?;
             accepted(channel, commands)?;
         }
     }
@@ -1211,7 +1216,7 @@ fn closed_by_peer(frame: Option<&CloseFrame>, progressed: bool) -> Result<Ended,
 
 fn box_command(message: ChannelControlMessage, channel: &Channel) -> Result<Option<BoxCommand>, String> {
     Ok(Some(match message {
-        ChannelControlMessage::Unrecognised(_) => {
+        ChannelControlMessage::BoxSuspend(_) | ChannelControlMessage::Unrecognised(_) => {
             tumpel_channel::update_required();
             return Ok(None);
         }
@@ -1330,12 +1335,10 @@ async fn session(
                                 Ok(None) => None,
                                 Err(error) => Some(Err(fail(SupervisorFailure::ProtocolError, error))),
                             },
-                            Ok(Event::FrameRefused { seq, reason, key }) => {
-                                eprintln!("tumpel-supervisor: FrameRefused: the control plane refused frame {seq} and counted it received: {reason}; dropped it from channel.json");
-                                if key.is_some_and(|key| commands.send(BoxCommand::Answer(Answer::Refused(key, reason))).is_err()) {
-                                    Some(Err(fail(SupervisorFailure::ProtocolError, "the box task stopped; restart the supervisor")))
-                                } else {
-                                    channel.transmit_due(Instant::now(), &mut outbox).err().map(|error| Err(store_lost(&error)))
+                            Ok(Event::FrameRefused { seq: _, reason, key }) => {
+                                match frame_dropped(commands, reason, key) {
+                                    Err(failure) => Some(Err(failure)),
+                                    Ok(()) => channel.transmit_due(Instant::now(), &mut outbox).err().map(|error| Err(store_lost(&error))),
                                 }
                             }
                             Ok(Event::FrameRateLimited { seq: _, reason, frames_per_minute, retry_after }) => {

@@ -74,6 +74,8 @@ const REFUSAL_MARKERS: [&str; 7] = [
     "no api key found",
 ];
 
+const ANTIGRAVITY_REFUSALS: [&str; 2] = ["authentication failed", "Authentication required"];
+
 const PI_REFUSAL_STATUSES: [&str; 2] = ["401", "403"];
 
 const OPENCODE_REFUSAL_STATUSES: [u64; 2] = [401, 403];
@@ -105,6 +107,7 @@ pub fn error_result(protocol: &GuestHarnessProtocol, line: &str) -> Option<(Turn
         GuestHarnessProtocol::PromptOnStdin => opencode_error(&value),
         GuestHarnessProtocol::CodexExecJson => codex_error(&value),
         GuestHarnessProtocol::GeminiStreamJson => gemini_error(&value),
+        GuestHarnessProtocol::AntigravityStreamJson => antigravity_error(&value),
         GuestHarnessProtocol::VibeStreaming | GuestHarnessProtocol::ShellLines => None,
         GuestHarnessProtocol::Unrecognised(_) => {
             tumpel_channel::update_required();
@@ -152,6 +155,18 @@ fn gemini_error(value: &Value) -> Option<(TurnFailureReason, String)> {
         .and_then(Value::as_str)
         .unwrap_or("an error result without a message");
     Some(classify(text, false))
+}
+
+fn antigravity_error(value: &Value) -> Option<(TurnFailureReason, String)> {
+    if value.get("event").and_then(Value::as_str) != Some("result")
+        || value.pointer("/result/status").and_then(Value::as_str) != Some("ERROR")
+    {
+        return None;
+    }
+    let error = value.pointer("/result/error").and_then(Value::as_str)?;
+    let refused =
+        ANTIGRAVITY_REFUSALS.iter().any(|marker| error.starts_with(marker)) || error.contains("API_KEY_INVALID");
+    Some(classify(error, refused))
 }
 
 fn opencode_error(value: &Value) -> Option<(TurnFailureReason, String)> {
@@ -501,6 +516,26 @@ mod tests {
         assert!(
             detail.contains("You have exhausted your capacity on this model"),
             "{detail}"
+        );
+    }
+
+    const ANTIGRAVITY: GuestHarnessProtocol = GuestHarnessProtocol::AntigravityStreamJson;
+
+    #[test]
+    fn an_antigravity_auth_error_result_fails_the_turn_credential_refused() {
+        let signed_out =
+            r#"{"event":"result","result":{"status":"ERROR","error":"Authentication required: sign in again"}}"#;
+        let bad_key =
+            r#"{"event":"result","result":{"status":"ERROR","error":"API key not valid (reason: API_KEY_INVALID)"}}"#;
+        for line in [signed_out, bad_key] {
+            let (reason, detail) = error_result(&ANTIGRAVITY, line).expect("an error result");
+            assert_eq!(reason, TurnFailureReason::CredentialRefused);
+            assert!(detail.ends_with("renew the persona's credential"), "{detail}");
+        }
+        let overloaded = r#"{"event":"result","result":{"status":"ERROR","error":"model overloaded"}}"#;
+        assert_eq!(
+            error_result(&ANTIGRAVITY, overloaded).map(|(reason, _)| reason),
+            Some(TurnFailureReason::HarnessReportedError)
         );
     }
 

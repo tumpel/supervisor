@@ -921,7 +921,7 @@ fn held(pid: libc::pid_t, sessions: &Path, layers: &LayerCache) -> Result<Held, 
                 .components()
                 .next()
                 .map(|session| session.as_os_str().to_string_lossy().into_owned());
-        } else if path.parent() == Some(layers.images.as_path()) && extension == Some("ext4") {
+        } else if path.parent() == Some(layers.images.as_path()) && matches!(extension, Some("ext4" | "squashfs")) {
             held.image = stem;
         } else if path.parent() == Some(layers.dir.as_path()) && extension == Some("squashfs") {
             held.layer = stem;
@@ -1251,7 +1251,7 @@ impl FirecrackerBox {
                 );
                 let harness = &layered.layer.manifest.harness;
                 Ok(Layout {
-                    rootfs: present(self.images.join(format!("{}.ext4", *base.image_digest)), &fix)?,
+                    rootfs: present(images::base_path(&self.images, &base.image_digest)?, &fix)?,
                     kernel: present(self.images.join(format!("{}.vmlinux", *base.kernel_digest)), &fix)?,
                     drives: vec![
                         (
@@ -1299,18 +1299,24 @@ impl Machine for FirecrackerBox {
     async fn start(&mut self, boot: &Boot, restore: Option<&Path>) -> Result<(VsockGuest, GuestHello), String> {
         self.instance_started = None;
         let layout = self.layout(boot)?;
-        let boot_args = format!(
-            "{}{}{}",
-            self.boot_args,
-            layout.args,
-            if restore.is_some() { layout.restore_arg } else { "" }
-        );
         create_private_dir(&self.session)?;
         let overlay = self.drive();
-        remove(&overlay)?;
-        create_private_file(&overlay)
-            .and_then(|file| file.set_len(self.overlay_bytes))
-            .map_err(|error| format!("creating the overlay drive {}: {error}", overlay.display()))?;
+        let retained = overlay
+            .try_exists()
+            .map_err(|error| format!("checking for the retained overlay drive {}: {error}", overlay.display()))?;
+        if !retained {
+            create_private_file(&overlay)
+                .and_then(|file| file.set_len(self.overlay_bytes))
+                .map_err(|error| format!("creating the overlay drive {}: {error}", overlay.display()))?;
+        }
+        let restore = restore.filter(|_| !retained);
+        let boot_args = format!(
+            "{}{}{}{}",
+            self.boot_args,
+            layout.args,
+            if restore.is_some() { layout.restore_arg } else { "" },
+            if retained { " tumpel.retained=1" } else { "" }
+        );
         self.clear_console();
         self.records.expect(match restore {
             Some(restore) => std::fs::metadata(restore)

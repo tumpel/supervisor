@@ -758,7 +758,16 @@ enum Outcome<M: Machine> {
     Kept(LiveBox<M>),
     SnapshotFailed(LiveBox<M>),
     Parked(LiveBox<M>, Box<Parked>),
-    Gone(Tap, Result<(), String>),
+    Gone(Tap, Result<(), String>, bool),
+}
+
+impl<M: Machine> Outcome<M> {
+    fn preserve_disk(self) -> Self {
+        match self {
+            Self::Gone(tap, stopped, _) => Self::Gone(tap, stopped, true),
+            other => other,
+        }
+    }
 }
 
 struct Follow {
@@ -1499,7 +1508,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             with_count(format!("{failed}. Console: {tail}"), counted),
         );
         box_gone(&self.out, gone);
-        Outcome::Gone(tap, stopped)
+        Outcome::Gone(tap, stopped, false)
     }
 
     async fn restore_for_turn(&self, turn: &BoxTurn, tap: &Tap) -> Result<Option<Restored>, RestoreFailure> {
@@ -1521,27 +1530,74 @@ impl<V: Vmm, S: Store> Runner<V, S> {
     }
 
     async fn cold_turn(&self, tap: Tap, turn: &BoxTurn) -> Outcome<V::Machine> {
+        let machine = match self.vmm.machine(&turn.session_id, &tap) {
+            Ok(machine) => machine,
+            Err(error) => {
+                turn_failed(
+                    &self.out,
+                    &turn.turn_id,
+                    TurnFailureReason::BoxBootFailed,
+                    format!("preparing box {}: {error}", *turn.box_id),
+                );
+                return Outcome::Gone(tap, Ok(()), false);
+            }
+        };
+        let drive = machine.drive();
+        let retained = match drive.try_exists() {
+            Ok(retained) => retained,
+            Err(error) => {
+                turn_failed(
+                    &self.out,
+                    &turn.turn_id,
+                    TurnFailureReason::BoxBootFailed,
+                    format!(
+                        "checking the retained overlay drive {} for box {} failed: {error}; check the host disk and send the turn again",
+                        drive.display(),
+                        *turn.box_id
+                    ),
+                );
+                return Outcome::Gone(tap, Ok(()), true);
+            }
+        };
+        let outcome = self.cold_boot(tap, turn, machine, retained).await;
+        if retained {
+            return outcome.preserve_disk();
+        }
+        outcome
+    }
+
+    async fn cold_boot(
+        &self,
+        tap: Tap,
+        turn: &BoxTurn,
+        mut machine: V::Machine,
+        retained: bool,
+    ) -> Outcome<V::Machine> {
         let mut claiming = self.claim(turn);
         let files = match claiming.during(self.attachments(turn)).await {
             Ok(Some(files)) => files,
-            Ok(None) => return Outcome::Gone(tap, Ok(())),
+            Ok(None) => return Outcome::Gone(tap, Ok(()), false),
             Err(()) => {
                 self.cancels.forget(&turn.turn_id);
-                return Outcome::Gone(tap, Ok(()));
+                return Outcome::Gone(tap, Ok(()), false);
             }
         };
-        let restored = match claiming.during(self.restore_for_turn(turn, &tap)).await {
-            Ok(Ok(restored)) => restored,
-            Ok(Err(RestoreFailure {
-                report: Some(reason),
-                detail,
-            })) => {
-                turn_failed(&self.out, &turn.turn_id, reason, detail);
-                return Outcome::Gone(tap, Ok(()));
-            }
-            Ok(Err(RestoreFailure { report: None, .. })) | Err(()) => {
-                self.cancels.forget(&turn.turn_id);
-                return Outcome::Gone(tap, Ok(()));
+        let restored = if retained {
+            None
+        } else {
+            match claiming.during(self.restore_for_turn(turn, &tap)).await {
+                Ok(Ok(restored)) => restored,
+                Ok(Err(RestoreFailure {
+                    report: Some(reason),
+                    detail,
+                })) => {
+                    turn_failed(&self.out, &turn.turn_id, reason, detail);
+                    return Outcome::Gone(tap, Ok(()), false);
+                }
+                Ok(Err(RestoreFailure { report: None, .. })) | Err(()) => {
+                    self.cancels.forget(&turn.turn_id);
+                    return Outcome::Gone(tap, Ok(()), false);
+                }
             }
         };
         let (image, hold) = match claiming.during(self.image(turn)).await {
@@ -1552,23 +1608,11 @@ impl<V: Vmm, S: Store> Runner<V, S> {
                     _ => refusal.detail,
                 };
                 turn_failed(&self.out, &turn.turn_id, refusal.reason, detail);
-                return Outcome::Gone(tap, Ok(()));
+                return Outcome::Gone(tap, Ok(()), false);
             }
             Err(()) => {
                 self.cancels.forget(&turn.turn_id);
-                return Outcome::Gone(tap, Ok(()));
-            }
-        };
-        let mut machine = match self.vmm.machine(&turn.session_id, &tap) {
-            Ok(machine) => machine,
-            Err(error) => {
-                turn_failed(
-                    &self.out,
-                    &turn.turn_id,
-                    TurnFailureReason::BoxBootFailed,
-                    format!("preparing box {}: {error}", *turn.box_id),
-                );
-                return Outcome::Gone(tap, Ok(()));
+                return Outcome::Gone(tap, Ok(()), false);
             }
         };
         let (restore, base, archived, entries, charge) = restored.map_or(
@@ -1598,7 +1642,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             )
             .await;
             self.cancels.forget(&turn.turn_id);
-            return Outcome::Gone(tap, stopped.and(cleaned));
+            return Outcome::Gone(tap, stopped.and(cleaned), false);
         };
         let failed = match (started, cleaned) {
             (Ok(Booted::Started(Ok((guest, hello)))), Ok(())) => match mismatch(&hello, &image) {
@@ -1635,7 +1679,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             TurnFailureReason::BoxBootFailed,
             with_count(format!("{failed}. Console: {tail}"), counted),
         );
-        Outcome::Gone(tap, stopped)
+        Outcome::Gone(tap, stopped, false)
     }
 
     async fn first_turn(
@@ -1658,7 +1702,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
                 *turn.box_id
             ),
         );
-        Outcome::Gone(tap, stopped)
+        Outcome::Gone(tap, stopped, false)
     }
 
     fn send(&self, key: Key, message: impl Into<ChannelHostMessage>, deadline: Option<Instant>) -> Asking {
@@ -2361,7 +2405,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         eprintln!(
             "tumpel-supervisor: the box of session {session} did not take a new guest connection and was stopped: {failed}. Console: {tail}"
         );
-        Outcome::Gone(tap, stopped)
+        Outcome::Gone(tap, stopped, false)
     }
 
     async fn pause(&self, mut live: LiveBox<V::Machine>) -> Outcome<V::Machine> {
@@ -2382,7 +2426,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         eprintln!(
             "tumpel-supervisor: a box could not be paused after its turn and was stopped: {failed}. Console: {tail}"
         );
-        Outcome::Gone(tap, stopped)
+        Outcome::Gone(tap, stopped, false)
     }
 
     fn no_first_output(&self, turn_id: &EntityId, clone: Duration, repository_ready: bool) -> Failure {
@@ -4422,16 +4466,18 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 slot.live = Some(live);
                 drop_base(slot, &self.runner.standing)?;
             }
-            Outcome::Gone(tap, stopped) => {
+            Outcome::Gone(tap, stopped, retained) => {
                 slot.paused = false;
                 slot.snapshots.clear();
-                freed = Some((tap, stopped));
+                freed = Some((tap, stopped, retained));
             }
         }
-        if let Some((tap, stopped)) = freed {
+        if let Some((tap, stopped, retained)) = freed {
             self.pool.release(tap);
             stopped?;
-            self.free_disk(&session)?;
+            if !retained {
+                self.free_disk(&session)?;
+            }
         }
         self.watch_exit(&session);
         self.clean(&session).await?;

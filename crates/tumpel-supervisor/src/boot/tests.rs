@@ -208,3 +208,84 @@ async fn a_layered_boot_fetches_base_kernel_and_layer_and_holds_them_while_its_b
     drop(last);
     assert!(holds.held().is_empty());
 }
+
+#[tokio::test]
+async fn a_squashfs_base_is_cached_by_its_magic_and_a_base_fetch_drops_each_old_base_and_full_image_no_box_holds() {
+    let images = images("squashfs");
+    let mut bucket = Bucket::default();
+    let ext4 = publish(&mut bucket, "ext4 base", 1);
+    let squashfs = publish(&mut bucket, "hsqs squashfs base", 2);
+    let later = publish(&mut bucket, "hsqs later base", 3);
+    let full = "f".repeat(64);
+    std::fs::write(images.join(format!("{full}.ext4")), b"full image").expect("the full image");
+    std::fs::write(
+        images.join(format!("{full}.json")),
+        serde_json::to_vec(&json!({
+            "imageDigest": full,
+            "kernelUrl": "https://example.com/vmlinux",
+            "kernelDigest": sha256(KERNEL),
+            "baseRootfsUrl": "https://example.com/rootfs.squashfs",
+            "baseRootfsDigest": "c".repeat(64),
+            "harness": {
+                "harness": "Shell", "harnessVersion": "1", "protocol": "ShellLines",
+                "command": ["/bin/sh", "-s"], "workingDirectory": "/root",
+                "environment": { "PATH": "/usr/bin:/bin", "HOME": "/root", "LANG": "C.UTF-8" }, "fixedVariables": [], "cloneSeconds": 120
+            },
+            "components": []
+        }))
+        .expect("full manifest"),
+    )
+    .expect("the full manifest");
+    let layers = LayerCache::new(&images, NonZeroU32::MIN);
+    let holds = Holds::default();
+    let lock = Arc::new(Mutex::new(()));
+    let caches = Caches {
+        store: &bucket,
+        images: &images,
+        layers: &layers,
+        holds: &holds,
+        lock: &lock,
+    };
+
+    let full_box = holds.hold(vec![full.clone()]);
+    let (_, ext4_box) = resolve(&caches, &ext4.order, |_| {}).await.expect("the ext4 box boots");
+    let (_, squashfs_box) = resolve(&caches, &squashfs.order, |_| {})
+        .await
+        .expect("the squashfs box boots");
+    assert_eq!(
+        crate::images::base_path(&images, &ext4.base).expect("the cache reads"),
+        images.join(format!("{}.ext4", ext4.base))
+    );
+    assert_eq!(
+        crate::images::base_path(&images, &squashfs.base).expect("the cache reads"),
+        images.join(format!("{}.squashfs", squashfs.base))
+    );
+    let on_disk = names(&images);
+    for kept in [
+        format!("{}.ext4", ext4.base),
+        format!("{}.squashfs", squashfs.base),
+        format!("{full}.ext4"),
+        format!("{full}.json"),
+    ] {
+        assert!(on_disk.contains(&kept), "{kept} is held: {on_disk:?}");
+    }
+    assert!(!on_disk.contains(&format!("{}.ext4", squashfs.base)), "{on_disk:?}");
+
+    drop(ext4_box);
+    drop(full_box);
+    let (_, last) = resolve(&caches, &later.order, |_| {})
+        .await
+        .expect("the later box boots");
+    let on_disk = names(&images);
+    for gone in [
+        format!("{}.ext4", ext4.base),
+        format!("{}.json", ext4.base),
+        format!("{full}.ext4"),
+        format!("{full}.json"),
+    ] {
+        assert!(!on_disk.contains(&gone), "{gone} is dropped: {on_disk:?}");
+    }
+    assert!(on_disk.contains(&format!("{}.squashfs", squashfs.base)), "{on_disk:?}");
+    assert!(on_disk.contains(&format!("{}.squashfs", later.base)), "{on_disk:?}");
+    drop((squashfs_box, last));
+}
