@@ -3567,6 +3567,7 @@ async fn an_order_for_an_earlier_box_during_a_handover_is_answered_at_once_and_n
             Command::Teardown as fn(TeardownOrder) -> Command,
         ),
         ("handover-stale-discard", Command::Discard),
+        ("handover-stale-suspend", Command::Suspend),
     ] {
         let mut old = host(name, 1, Harness::SlowLine, Boot::Works);
         old.turn("turn-1", "session-1", "one\ntwo", Vec::new());
@@ -3977,6 +3978,124 @@ async fn a_warm_box_handed_over_with_a_queued_teardown_is_stopped_and_answers_bo
         ]
     );
     assert_eq!(new.standing().boxes.len(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_warm_box_handed_over_with_a_queued_suspend_is_stopped_and_answers_box_suspended() {
+    let mut old = host("handover-queued-suspend-warm", 1, Harness::Echo, Boot::Works);
+    let overlay = old.overlay("session-1");
+    std::fs::create_dir_all(overlay.parent().expect("session dir")).expect("session dir");
+    std::fs::write(&overlay, vec![3u8; 4096]).expect("overlay");
+    let metadata = std::fs::metadata(&overlay).expect("overlay metadata");
+    let allocated = metadata.blocks().saturating_mul(512);
+    let expected = if allocated > 0 { allocated } else { metadata.len() };
+
+    old.turn("turn-1", "session-1", "one", Vec::new());
+    old.settle_until("complete 1").await;
+    old.snapshot("session-1");
+    old.settle_until("snapshot done").await;
+    old.settle(SETTLE).await;
+    assert!(!old.standing().boxes[0].dirty);
+    old.log();
+
+    let mut handover = old.ask_handover().await.expect("the boxes are handed over");
+    handover.boxes[0]
+        .queued
+        .push(serde_json::from_value(json!({"kind": "Suspend"})).expect("suspend handover command"));
+    let mut new = old.successor(&handover);
+    let suspended = format!("box suspended session-1 box-session-1 {expected}");
+    assert_eq!(new.settle_until(&suspended).await, [suspended.as_str()]);
+    assert_eq!(
+        new.log(),
+        [
+            "hand over session-1",
+            "reattach session-1 on tumpel0",
+            "keep boxes [0] and stop the rest",
+            "stop session-1"
+        ]
+    );
+    assert!(overlay.exists(), "a handed-over BoxSuspend keeps overlay.ext4");
+    assert_eq!(new.standing().boxes.len(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_queued_suspend_behind_a_parked_turn_survives_handover_and_suspends_after_its_snapshot() {
+    let mut old = host("handover-queued-suspend-turn", 1, Harness::Gated, Boot::Works);
+    let overlay = old.overlay("session-1");
+    std::fs::create_dir_all(overlay.parent().expect("session dir")).expect("session dir");
+    std::fs::write(&overlay, vec![3u8; 4096]).expect("overlay");
+    let metadata = std::fs::metadata(&overlay).expect("overlay metadata");
+    let allocated = metadata.blocks().saturating_mul(512);
+    let expected = if allocated > 0 { allocated } else { metadata.len() };
+
+    old.turn("turn-1", "session-1", "one\ntwo", Vec::new());
+    assert_eq!(old.settle_until("line 1 one").await, ["claim turn-1", "line 1 one"]);
+    old.snapshot("session-1");
+    old.suspend("session-1");
+    old.settle(SETTLE).await;
+    let standing = old.standing();
+    assert_eq!(standing.boxes[0].queued.len(), 2);
+    assert_eq!(
+        standing.boxes[0].queued[1],
+        SupervisorHandoverCommand::Unrecognised(json!({"kind": "Suspend"}))
+    );
+
+    let gate = old.line_gate();
+    let handover = old.ask_handover().await.expect("the boxes are handed over");
+    assert_eq!(handover.boxes[0].queued.len(), 2);
+    assert_eq!(
+        handover.boxes[0].queued[1],
+        SupervisorHandoverCommand::Unrecognised(json!({"kind": "Suspend"}))
+    );
+
+    let mut new = old.successor(&handover);
+    assert_eq!(new.settle(SETTLE).await, Vec::<String>::new());
+    gate.add_permits(1);
+    let suspended = format!("box suspended session-1 box-session-1 {expected}");
+    assert_eq!(
+        new.settle_until(&suspended).await,
+        ["line 2 two", "complete 2", "snapshot done", suspended.as_str()]
+    );
+    assert!(new.log().contains(&"stop session-1".to_string()));
+    assert!(
+        overlay.exists(),
+        "a queued BoxSuspend keeps overlay.ext4 across handover"
+    );
+    assert_eq!(new.standing().boxes.len(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_queued_suspend_behind_a_running_turn_survives_a_crash_and_answers_box_dirty() {
+    let mut old = host("crash-queued-suspend", 1, Harness::Gated, Boot::Works);
+    old.turn("turn-1", "session-1", "one\ntwo", Vec::new());
+    assert_eq!(old.settle_until("line 1 one").await, ["claim turn-1", "line 1 one"]);
+    old.suspend("session-1");
+    old.settle(SETTLE).await;
+
+    let mut standing = old.standing();
+    assert_eq!(
+        standing.boxes[0].queued,
+        [SupervisorHandoverCommand::Unrecognised(json!({"kind": "Suspend"}))]
+    );
+    old.keep_guest(&mut standing.boxes[0], 40);
+    old.runner.abort();
+    let mut new = old.crashed(standing, false);
+    let seen = new.settle(SETTLE).await;
+    let cut = format!(
+        "failed {}: the supervisor stopped unexpectedly during turn turn-1, so the turn ended; its box is kept, so send the turn again",
+        TurnFailureReason::HarnessExited
+    );
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert_eq!(seen[0], cut);
+    assert!(
+        seen[1].starts_with(&format!(
+            "teardown failed {}:",
+            ChannelBoxTeardownFailureReason::BoxDirty
+        )),
+        "{seen:?}"
+    );
+    assert!(new.standing().boxes[0].dirty);
+    assert!(new.standing().boxes[0].queued.is_empty());
 }
 
 #[tokio::test(start_paused = true)]

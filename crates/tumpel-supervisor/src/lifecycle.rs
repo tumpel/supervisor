@@ -73,6 +73,7 @@ const RESTORE_ENTRIES_PER_SECOND: u64 = 2_000;
 const OVERLAY_BYTES_PER_INODE: u64 = 16 * 1024;
 const STAGING_BLOCK: u64 = 4096;
 const SUSPEND_PROTOCOL: u16 = 52;
+const HANDOVER_SUSPEND_KIND: &str = "Suspend";
 pub(crate) const RESTORE_RECORD_BYTES: u64 = 10 * 1024;
 pub type RestoreRecord = (u64, Instant);
 
@@ -318,7 +319,7 @@ impl SnapshotOrder {
 impl Command {
     fn record(&self) -> Result<Option<SupervisorHandoverCommand>, String> {
         Ok(match self {
-            Self::Turn(_) | Self::Suspend(_) => None,
+            Self::Turn(_) => None,
             Self::Snapshot(order) => Some(SupervisorHandoverCommand::Snapshot(SupervisorHandoverSnapshot {
                 kind: SupervisorHandoverSnapshotKind::Snapshot,
                 snapshot_id: order.snapshot_id.clone(),
@@ -332,6 +333,9 @@ impl Command {
             Self::Discard(_) => Some(SupervisorHandoverCommand::Discard(SupervisorHandoverDiscard {
                 kind: SupervisorHandoverDiscardKind::Discard,
             })),
+            Self::Suspend(_) => Some(SupervisorHandoverCommand::Unrecognised(serde_json::json!({
+                "kind": HANDOVER_SUSPEND_KIND,
+            }))),
         })
     }
 
@@ -349,6 +353,11 @@ impl Command {
             box_id: box_id.clone(),
         };
         Some(match record {
+            SupervisorHandoverCommand::Unrecognised(value)
+                if value.get("kind").and_then(serde_json::Value::as_str) == Some(HANDOVER_SUSPEND_KIND) =>
+            {
+                Self::Suspend(order())
+            }
             SupervisorHandoverCommand::Unrecognised(_) => {
                 tumpel_channel::update_required();
                 return None;
@@ -4411,9 +4420,9 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             .map_err(|error| format!("DiskNotFreed: the box of session {session} ended, then {error}"))
     }
 
-    async fn teardown(&mut self, session: &str, end: BoxEnd) -> Result<(), String> {
+    async fn stop_live(&mut self, session: &str, end: BoxEnd) -> Result<Option<PathBuf>, String> {
         let Some(slot) = self.slots.get_mut(session) else {
-            return Ok(());
+            return Ok(None);
         };
         if let Some(armed) = slot.idle.take() {
             armed.abort();
@@ -4421,29 +4430,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         slot.idle_end = None;
         slot.paused = false;
         let Some(live) = slot.take_live() else {
-            return Ok(());
-        };
-        slot.snapshots.clear();
-        self.runner.standing.idle_until(session, None);
-        let (tap, _, stopped) = stop_box(&self.runner.standing, live, end).await;
-        self.pool.release(tap);
-        stopped?;
-        self.free_disk(session)?;
-        self.prune(session);
-        Ok(())
-    }
-
-    async fn suspend(&mut self, session: &str, end: BoxEnd, order: TeardownOrder) -> Result<(), String> {
-        let Some(slot) = self.slots.get_mut(session) else {
-            return Ok(());
-        };
-        if let Some(armed) = slot.idle.take() {
-            armed.abort();
-        }
-        slot.idle_end = None;
-        slot.paused = false;
-        let Some(live) = slot.take_live() else {
-            return Ok(());
+            return Ok(None);
         };
         slot.snapshots.clear();
         self.runner.standing.idle_until(session, None);
@@ -4451,6 +4438,22 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         let (tap, _, stopped) = stop_box(&self.runner.standing, live, end).await;
         self.pool.release(tap);
         stopped?;
+        Ok(Some(drive))
+    }
+
+    async fn teardown(&mut self, session: &str, end: BoxEnd) -> Result<(), String> {
+        if self.stop_live(session, end).await?.is_none() {
+            return Ok(());
+        }
+        self.free_disk(session)?;
+        self.prune(session);
+        Ok(())
+    }
+
+    async fn suspend(&mut self, session: &str, end: BoxEnd, order: TeardownOrder) -> Result<(), String> {
+        let Some(drive) = self.stop_live(session, end).await? else {
+            return Ok(());
+        };
         self.prune(session);
         if let Some(disk_bytes) = disk_bytes(&drive)? {
             self.box_suspended(order, disk_bytes);
