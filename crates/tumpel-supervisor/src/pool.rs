@@ -175,7 +175,9 @@ impl Tap {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum PoolExhausted {
-    Devices,
+    Devices {
+        devices: u8,
+    },
     Memory {
         boxes: usize,
         held_mib: u64,
@@ -193,9 +195,9 @@ pub enum PoolExhausted {
 impl fmt::Display for PoolExhausted {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Devices => write!(
+            Self::Devices { devices } => write!(
                 formatter,
-                "all {TAP_POOL} TAP devices of this host are held by boxes"
+                "all {devices} TAP devices of this host are held by boxes"
             ),
             Self::Memory {
                 boxes,
@@ -224,6 +226,7 @@ impl fmt::Display for PoolExhausted {
 
 pub struct TapPool {
     held: BTreeSet<u8>,
+    devices: u8,
     budget_mib: u64,
     box_size: Size,
     held_mib: u64,
@@ -237,6 +240,7 @@ impl TapPool {
     pub fn new(budget_mib: u64, box_size: Size) -> Self {
         Self {
             held: BTreeSet::new(),
+            devices: TAP_POOL,
             budget_mib,
             box_size,
             held_mib: 0,
@@ -244,6 +248,10 @@ impl TapPool {
             slice: None,
             outside_slice: BTreeSet::new(),
         }
+    }
+
+    pub fn limit_devices(&mut self, box_capacity: NonZeroU32) {
+        self.devices = u8::try_from(box_capacity.get()).map_or(TAP_POOL, |boxes| boxes.min(TAP_POOL));
     }
 
     #[must_use]
@@ -275,8 +283,8 @@ impl TapPool {
     }
 
     fn admits(&self, size: Size, disk: Disk) -> Result<(), PoolExhausted> {
-        if self.held.range(..TAP_POOL).count() == usize::from(TAP_POOL) {
-            return Err(PoolExhausted::Devices);
+        if self.held.range(..self.devices).count() == usize::from(self.devices) {
+            return Err(PoolExhausted::Devices { devices: self.devices });
         }
         let memory_mib = size.memory_mib;
         let reserves_memory = self.slice.is_none() || !self.outside_slice.is_empty();
@@ -301,9 +309,9 @@ impl TapPool {
 
     pub fn claim(&mut self, size: Size, disk: Disk) -> Result<Tap, PoolExhausted> {
         self.admits(size, disk)?;
-        let index = (0..TAP_POOL)
+        let index = (0..self.devices)
             .find(|index| !self.held.contains(index))
-            .ok_or(PoolExhausted::Devices)?;
+            .ok_or(PoolExhausted::Devices { devices: self.devices })?;
         self.held.insert(index);
         self.hold(size);
         Ok(Tap { index, size })
@@ -351,7 +359,7 @@ impl TapPool {
     #[must_use]
     pub fn capacity(&self) -> NonZeroU32 {
         let boxes = u8::try_from(self.budget_mib / u64::from(self.box_size.memory_mib.get()))
-            .map_or(TAP_POOL, |boxes| boxes.min(TAP_POOL));
+            .map_or(self.devices, |boxes| boxes.min(self.devices));
         NonZeroU32::MIN.saturating_add(u32::from(boxes.saturating_sub(1)))
     }
 }
@@ -523,15 +531,31 @@ mod tests {
     fn a_host_out_of_devices_says_so_and_a_freed_device_admits_the_next_box() {
         let mut pool = TapPool::new(1_048_576, BOX);
         let taps: Vec<_> = (0..64).map(|_| pool.claim(BOX, ROOMY).expect("a device")).collect();
-        assert_eq!(pool.claim(BOX, ROOMY), Err(PoolExhausted::Devices));
+        assert_eq!(pool.claim(BOX, ROOMY), Err(PoolExhausted::Devices { devices: 64 }));
         assert_eq!(
-            PoolExhausted::Devices.to_string(),
+            PoolExhausted::Devices { devices: 64 }.to_string(),
             "all 64 TAP devices of this host are held by boxes"
         );
         assert_eq!(pool.capacity().get(), 64);
         let mut taps = taps.into_iter();
         pool.release(taps.next().expect("the first device"));
         assert_eq!(pool.claim(BOX, ROOMY).expect("the returned device").device(), "tumpel0");
+    }
+
+    #[test]
+    fn claims_stay_below_the_configured_box_capacity() {
+        let mut pool = TapPool::new(1_048_576, BOX);
+        pool.limit_devices(NonZeroU32::new(2).expect("two boxes"));
+        assert_eq!(pool.capacity().get(), 2);
+        let first = pool.claim(BOX, ROOMY).expect("the first configured device");
+        let second = pool.claim(BOX, ROOMY).expect("the second configured device");
+        assert_eq!(
+            (first.device(), second.device()),
+            ("tumpel0".to_string(), "tumpel1".to_string())
+        );
+        assert_eq!(pool.claim(BOX, ROOMY), Err(PoolExhausted::Devices { devices: 2 }));
+        pool.release(second);
+        assert_eq!(pool.claim(BOX, ROOMY).expect("the returned device").device(), "tumpel1");
     }
 
     #[test]
