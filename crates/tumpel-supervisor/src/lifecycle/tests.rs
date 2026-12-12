@@ -3553,8 +3553,11 @@ async fn admission_keeps_the_tap_of_an_idle_box_whose_stop_is_not_confirmed() {
     assert_eq!(stopped, Err("BoxNotEnded: systemctl --user stop failed".to_string()));
     assert_eq!(
         host.settle(SETTLE).await,
-        Vec::<String>::new(),
-        "turn-2 is never claimed"
+        [format!(
+            "failed {}: stopping a box to make room for this turn failed: BoxNotEnded: systemctl --user stop failed",
+            TurnFailureReason::BoxBootFailed
+        )],
+        "turn-2 is answered and never claimed"
     );
     assert_eq!(
         host.standing().boxes.len(),
