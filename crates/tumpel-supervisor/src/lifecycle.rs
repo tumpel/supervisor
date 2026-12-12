@@ -4552,7 +4552,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 turn.box_disk_mib,
                 &turn.turn_id,
                 "a box disk",
-                "the persona's boxDiskMib between 32768 and 262144 MiB",
+                "the persona's boxDiskMib between 1024 and 262144 MiB",
             ),
         );
         let (memory_mib, disk_mib) = match sizes {
