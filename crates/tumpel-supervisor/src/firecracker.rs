@@ -494,26 +494,33 @@ impl Process {
         std::mem::forget(self);
     }
 
-    async fn kill(self) -> String {
+    async fn kill(self) -> Result<String, String> {
         match self {
             Self::Spawned(mut child) => kill_child(&mut child).await,
-            Self::Adopted(mut adopted) => tokio::task::spawn_blocking(move || adopted.end())
-                .await
-                .unwrap_or_else(|error| format!("could not be ended: {error}")),
+            Self::Adopted(mut adopted) => tokio::task::spawn_blocking(move || {
+                let end = adopted.end();
+                if ended(&adopted.pidfd) {
+                    Ok(end)
+                } else {
+                    Err(end)
+                }
+            })
+            .await
+            .unwrap_or_else(|error| Err(format!("could not be ended: {error}"))),
         }
     }
 }
 
-async fn kill_child(child: &mut Child) -> String {
+async fn kill_child(child: &mut Child) -> Result<String, String> {
     if let Ok(Some(status)) = child.try_wait() {
-        return format!("had already ended with {}", exited(status));
+        return Ok(format!("had already ended with {}", exited(status)));
     }
     if let Err(error) = child.start_kill() {
-        return format!("could not be killed: {error}");
+        return Err(format!("could not be killed: {error}"));
     }
     match child.wait().await {
-        Ok(status) => format!("was stopped and ended with {}", exited(status)),
-        Err(error) => format!("was killed and could not be waited for: {error}"),
+        Ok(status) => Ok(format!("was stopped and ended with {}", exited(status))),
+        Err(error) => Err(format!("was killed and could not be waited for: {error}")),
     }
 }
 
@@ -1398,14 +1405,26 @@ impl Machine for FirecrackerBox {
 
     async fn stop(mut self) -> Stopped {
         self.exit.send_replace(None);
-        let exit = match self.process.take() {
+        let scope = scope_of(self.index);
+        let killed = match self.process.take() {
             Some(process) => process.kill().await,
-            None => "was not running".to_string(),
+            None => Ok("was not running".to_string()),
         };
-        let exit = format!("process in {} {exit}", scope_of(self.index));
-        let cleared = fd_store::forget_box(self.index)
-            .and_then(|()| remove_dir(&self.dir))
-            .map_err(|error| format!("BoxNotCleared: tearing down box {}: {error}", self.index));
+        let (exit, cleared) = match killed {
+            Ok(exit) => (
+                exit,
+                fd_store::forget_box(self.index)
+                    .and_then(|()| remove_dir(&self.dir))
+                    .map_err(|error| format!("BoxNotCleared: tearing down box {}: {error}", self.index)),
+            ),
+            Err(exit) => (
+                exit.clone(),
+                Err(format!(
+                    "BoxNotEnded: the Firecracker process in {scope} {exit}, so this host keeps the box; stop {scope} with systemctl --user stop, then restart the supervisor"
+                )),
+            ),
+        };
+        let exit = format!("process in {scope} {exit}");
         Stopped { exit, cleared }
     }
 
