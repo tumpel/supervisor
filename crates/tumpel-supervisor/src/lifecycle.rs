@@ -846,6 +846,8 @@ enum Running {
     Snapshot(EntityId),
 }
 
+type Claimed = Result<Result<Tap, PoolExhausted>, String>;
+
 #[derive(Debug, PartialEq, Eq)]
 enum Victim {
     Idle { session: String },
@@ -1245,6 +1247,9 @@ async fn stop_box<M: Machine>(standing: &Standing, live: LiveBox<M>, end: BoxEnd
     } = live;
     let stopped = end_box(machine, tap.index(), &session_id, &box_id, end).await;
     let index = i32::from(tap.index());
+    if stopped.is_err() {
+        return (tap, tail, stopped);
+    }
     if let Err(error) = standing.write(|boxes| {
         boxes.remove(&index);
     }) {
@@ -3588,8 +3593,8 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             } = event
             {
                 self.setups.remove(&claude_setup_id);
-                self.pool.release(tap);
                 stopped?;
+                self.pool.release(tap);
                 self.free_disk(&claude_setup_id)?;
             }
         }
@@ -4570,7 +4575,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 return Ok(());
             }
         };
-        let (reason, detail) = match self.claim_making_room(&session, memory_mib, disk_mib).await {
+        let (reason, detail) = match self.claim_making_room(&session, memory_mib, disk_mib).await? {
             Ok(Ok(tap)) => {
                 self.slots.entry(session.clone()).or_default().busy = true;
                 let running = Running::Turn {
@@ -4839,11 +4844,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         self.suspend(&session, BoxEnd::Suspend, order).await
     }
 
-    fn claim(
-        &mut self,
-        memory_mib: Option<NonZeroU32>,
-        disk_mib: Option<NonZeroU32>,
-    ) -> Result<Result<Tap, PoolExhausted>, String> {
+    fn claim(&mut self, memory_mib: Option<NonZeroU32>, disk_mib: Option<NonZeroU32>) -> Claimed {
         let size = self.pool.size(memory_mib, disk_mib);
         let disk = self.disk()?;
         Ok(self.pool.claim(size, disk))
@@ -4854,14 +4855,14 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         session: &str,
         memory_mib: Option<NonZeroU32>,
         disk_mib: Option<NonZeroU32>,
-    ) -> Result<Result<Tap, PoolExhausted>, String> {
+    ) -> Result<Claimed, String> {
         loop {
-            let refused = match self.claim(memory_mib, disk_mib)? {
-                Ok(tap) => return Ok(Ok(tap)),
-                Err(refused) => refused,
-            };
+            let claimed = self.claim(memory_mib, disk_mib);
+            if !matches!(claimed, Ok(Err(_))) {
+                return Ok(claimed);
+            }
             let Some((idle, box_id)) = self.least_recently_used_idle(session) else {
-                return Ok(Err(refused));
+                return Ok(claimed);
             };
             self.idle_expired(&idle, box_id).await?;
         }
@@ -4923,8 +4924,8 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         self.runner.standing.idle_until(session, None);
         let drive = live.machine.drive();
         let (tap, _, stopped) = stop_box(&self.runner.standing, live, end).await;
-        self.pool.release(tap);
         stopped?;
+        self.pool.release(tap);
         Ok(Some(drive))
     }
 
@@ -4973,8 +4974,8 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             } => {
                 self.setups.remove(&claude_setup_id);
                 self.setup_tasks.remove(&claude_setup_id);
-                self.pool.release(tap);
                 stopped?;
+                self.pool.release(tap);
                 self.free_disk(&claude_setup_id)
             }
             Event::HandoverExpired => self.handover_expired().await,
@@ -5011,7 +5012,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
     fn least_recently_used_idle(&self, except: &str) -> Option<(String, EntityId)> {
         self.slots
             .iter()
-            .filter(|(session, _)| session.as_str() != except)
+            .filter(|(session, slot)| session.as_str() != except && slot.evicted.is_none())
             .filter_map(|(session, slot)| Some((slot.last_used_at, session, self.idle_box(session)?.0)))
             .min_by_key(|(last_used_at, session, _)| (*last_used_at, *session))
             .map(|(_, session, box_id)| (session.clone(), box_id.clone()))
@@ -5108,8 +5109,8 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             self.save_suspended()?;
         }
         if let Some((tap, stopped, retained)) = freed {
-            self.pool.release(tap);
             stopped?;
+            self.pool.release(tap);
             if !retained {
                 self.free_disk(&session)?;
             }

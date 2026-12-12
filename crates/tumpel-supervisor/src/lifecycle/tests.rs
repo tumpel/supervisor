@@ -74,6 +74,7 @@ pub(crate) enum Boot {
     LateRecord,
     LaunchesSlowlyThenHangs,
     HangsBeforeInstanceStart,
+    FailsStop,
 }
 
 type Files = BTreeMap<Vec<u8>, (Entry, Vec<u8>)>;
@@ -439,9 +440,14 @@ impl Machine for MemoryMachine {
     fn stop(self) -> impl Future<Output = Stopped> + Send {
         self.drives.lock().expect("drives").remove(&self.drive);
         note(&self.log, format!("stop {}", self.session));
+        let cleared = if self.boot == Boot::FailsStop {
+            Err("BoxNotEnded: systemctl --user stop failed".to_string())
+        } else {
+            Ok(())
+        };
         std::future::ready(Stopped {
             exit: "was stopped".to_string(),
-            cleared: Ok(()),
+            cleared,
         })
     }
 
@@ -3437,6 +3443,7 @@ async fn a_snapshot_whose_renewed_upload_answers_403_again_fails_upload_rejected
 #[tokio::test(start_paused = true)]
 async fn a_full_pool_below_channel_52_tears_down_the_idle_box_with_box_gone_and_claims() {
     let mut host = host("pool", 1, Harness::Echo, Boot::Works);
+    host.welcome(51);
     host.turn("turn-1", "session-1", "one", Vec::new());
     host.settle(SETTLE).await;
     host.snapshot("session-1");
@@ -3467,7 +3474,7 @@ async fn a_full_pool_below_channel_52_tears_down_the_idle_box_with_box_gone_and_
 async fn a_full_pool_suspends_only_the_least_recently_used_idle_box_and_claims() {
     let mut host = host("pool-suspends-idle", 2, Harness::Echo, Boot::Works);
     host.welcome(52);
-    for session in ["session-1", "session-2"] {
+    for session in ["session-2", "session-1"] {
         let overlay = host.overlay(session);
         std::fs::create_dir_all(overlay.parent().expect("session dir")).expect("session dir");
         std::fs::write(&overlay, vec![1u8; 4096]).expect("overlay");
@@ -3482,15 +3489,78 @@ async fn a_full_pool_suspends_only_the_least_recently_used_idle_box_and_claims()
         matches!(
             seen.as_slice(),
             [suspended, claim, line, complete]
-                if suspended.starts_with("box suspended session-1 box-session-1 ")
+                if suspended.starts_with("box suspended session-2 box-session-2 ")
                     && claim == "claim turn-3"
                     && line == "line 1 three"
                     && complete == "complete 1"
         ),
         "{seen:?}"
     );
-    assert!(host.overlay("session-1").exists(), "admission keeps the suspended disk");
-    assert_eq!(host.holdings.borrow().suspended_drives, vec!["session-1".to_string()]);
+    assert!(host.overlay("session-2").exists(), "admission keeps the suspended disk");
+    assert_eq!(host.holdings.borrow().suspended_drives, vec!["session-2".to_string()]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_full_pool_suspends_its_idle_box_and_still_refuses_a_turn_that_needs_the_busy_box_too() {
+    let mut host = host("pool-mixed", 2, Harness::Gated, Boot::Works);
+    host.welcome(52);
+    let overlay = host.overlay("session-2");
+    std::fs::create_dir_all(overlay.parent().expect("session dir")).expect("session dir");
+    std::fs::write(&overlay, vec![1u8; 4096]).expect("overlay");
+    host.turn("turn-1", "session-1", "one\ntwo", Vec::new());
+    assert_eq!(host.settle_until("line 1 one").await, ["claim turn-1", "line 1 one"]);
+    host.turn("turn-2", "session-2", "one", Vec::new());
+    assert_eq!(
+        host.settle_until("complete 1").await,
+        ["claim turn-2", "line 1 one", "complete 1"]
+    );
+    host.snapshot("session-2");
+    assert_eq!(host.settle_until("snapshot done").await, ["snapshot done"]);
+
+    let mut large = host.box_turn("turn-3", "session-3", "three", Vec::new(), 300);
+    large.box_memory_mib = Some(8192);
+    host.send(Command::Turn(Box::new(large)));
+    let seen = host.settle(SETTLE).await;
+    assert!(
+        matches!(
+            seen.as_slice(),
+            [suspended, refused]
+                if suspended.starts_with("box suspended session-2 box-session-2 ")
+                    && refused.starts_with(&format!("failed {}", TurnFailureReason::PoolExhausted))
+                    && refused.contains("this host's 1 boxes hold 4096 MiB of the 8192 MiB it gives boxes, so a box of 8192 MiB does not fit")
+        ),
+        "{seen:?}"
+    );
+
+    host.line_gate().add_permits(1);
+    assert_eq!(host.settle_until("complete 2").await, ["line 2 two", "complete 2"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn admission_keeps_the_tap_of_an_idle_box_whose_stop_is_not_confirmed() {
+    let mut host = host("pool-stop-fails", 1, Harness::Echo, Boot::FailsStop);
+    host.welcome(51);
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    host.settle_until("complete 1").await;
+    host.snapshot("session-1");
+    assert_eq!(host.settle_until("snapshot done").await, ["snapshot done"]);
+
+    host.turn("turn-2", "session-2", "two", Vec::new());
+    let stopped = tokio::time::timeout(SETTLE, &mut host.runner)
+        .await
+        .expect("the box runner stops")
+        .expect("the box runner ends without a panic");
+    assert_eq!(stopped, Err("BoxNotEnded: systemctl --user stop failed".to_string()));
+    assert_eq!(
+        host.settle(SETTLE).await,
+        Vec::<String>::new(),
+        "turn-2 is never claimed"
+    );
+    assert_eq!(
+        host.standing().boxes.len(),
+        1,
+        "the record keeps the box whose exit is unconfirmed"
+    );
 }
 
 #[tokio::test(start_paused = true)]
