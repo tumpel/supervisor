@@ -4570,30 +4570,23 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 return Ok(());
             }
         };
-        let (reason, detail) = loop {
-            match self.claim(memory_mib, disk_mib) {
-                Ok(Ok(tap)) => {
-                    self.slots.entry(session.clone()).or_default().busy = true;
-                    let running = Running::Turn {
-                        turn_id: turn.turn_id.clone(),
-                        box_id: turn.box_id.clone(),
-                        memory_mib: tap.memory_mib(),
-                    };
-                    let cold = async move { runner.cold_turn(tap, &turn).await };
-                    self.spawn(session, Work::Turn, running, cold.instrument(root));
-                    return Ok(());
-                }
-                Err(unread) => break (TurnFailureReason::BoxBootFailed, unread),
-                Ok(Err(refused)) => {
-                    let Some((idle, box_id)) = self.least_recently_used_idle(&session) else {
-                        break (
-                            TurnFailureReason::PoolExhausted,
-                            format!("{refused}; send the turn again when the host has room"),
-                        );
-                    };
-                    self.idle_expired(&idle, box_id).await?;
-                }
+        let (reason, detail) = match self.claim_making_room(&session, memory_mib, disk_mib).await {
+            Ok(Ok(tap)) => {
+                self.slots.entry(session.clone()).or_default().busy = true;
+                let running = Running::Turn {
+                    turn_id: turn.turn_id.clone(),
+                    box_id: turn.box_id.clone(),
+                    memory_mib: tap.memory_mib(),
+                };
+                let cold = async move { runner.cold_turn(tap, &turn).await };
+                self.spawn(session, Work::Turn, running, cold.instrument(root));
+                return Ok(());
             }
+            Err(unread) => (TurnFailureReason::BoxBootFailed, unread),
+            Ok(Err(refused)) => (
+                TurnFailureReason::PoolExhausted,
+                format!("{refused}; send the turn again when the host has room"),
+            ),
         };
         root.in_scope(|| turn_failed(&self.runner.out, &turn.turn_id, reason, detail));
         self.prune(&session);
@@ -4854,6 +4847,24 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         let size = self.pool.size(memory_mib, disk_mib);
         let disk = self.disk()?;
         Ok(self.pool.claim(size, disk))
+    }
+
+    async fn claim_making_room(
+        &mut self,
+        session: &str,
+        memory_mib: Option<NonZeroU32>,
+        disk_mib: Option<NonZeroU32>,
+    ) -> Result<Result<Tap, PoolExhausted>, String> {
+        loop {
+            let refused = match self.claim(memory_mib, disk_mib)? {
+                Ok(tap) => return Ok(Ok(tap)),
+                Err(refused) => refused,
+            };
+            let Some((idle, box_id)) = self.least_recently_used_idle(session) else {
+                return Ok(Err(refused));
+            };
+            self.idle_expired(&idle, box_id).await?;
+        }
     }
 
     fn current_holdings(&self) -> Held {
