@@ -2109,6 +2109,14 @@ mod tests {
 
     impl Peer {
         async fn welcome(listener: &tokio::net::TcpListener, store: crate::lifecycle::tests::MemoryStore) -> Self {
+            Self::welcome_holding(listener, store, None).await
+        }
+
+        async fn welcome_holding(
+            listener: &tokio::net::TcpListener,
+            store: crate::lifecycle::tests::MemoryStore,
+            holds: Option<serde_json::Value>,
+        ) -> Self {
             let (stream, _) = listener.accept().await.expect("connection");
             let mut socket = tokio_tungstenite::accept_async(stream).await.expect("websocket");
             let challenge = json!({"type": "Challenge", "nonce": "n".repeat(43)});
@@ -2119,8 +2127,11 @@ mod tests {
             let hello = socket.next().await.expect("hello").expect("hello");
             let hello: serde_json::Value =
                 serde_json::from_str(hello.to_text().expect("a text hello")).expect("a JSON hello");
-            let welcome =
+            let mut welcome =
                 json!({"type": "Welcome", "hostId": "host-1", "protocolVersion": tumpel_channel::CHANNEL_VERSION});
+            if let Some(holds) = holds {
+                welcome["holds"] = holds;
+            }
             socket.send(Message::text(welcome.to_string())).await.expect("welcome");
             let next = hello["received"].as_i64().expect("the Hello names received") + 1;
             Self {
@@ -2732,7 +2743,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn restart_reports_lost_suspended_disks_over_the_channel_and_counts_surviving_ones_in_hello() {
+    async fn restart_reports_lost_suspended_disks_answers_a_held_suspended_box_and_counts_it_in_hello() {
         use crate::lifecycle::tests::{host_on_socket, Boot, Harness};
         tokio::time::timeout(Duration::from_secs(30), async {
             let mut old = host_on_socket("run-suspended-restart", 2, Harness::Echo, Boot::Works);
@@ -2784,20 +2795,27 @@ mod tests {
 
             let store = new.store.clone();
             let (listener, url) = listening().await;
+            let holds = json!([{"sessionId": "session-1", "boxId": "box-session-1", "boxRetention": "Auto",
+                "idleSeconds": 60, "snapshotCurrent": true}]);
             let (hello, read) = served(&mut host, &mut new, &url, async {
-                let mut peer = Peer::welcome(&listener, store).await;
-                let read = peer.until("BoxGone").await;
-                peer.ack(&read.last().expect("BoxGone")["seq"]).await;
+                let mut peer = Peer::welcome_holding(&listener, store, Some(holds)).await;
+                let read = peer.until("BoxSuspended").await;
+                peer.ack(&read.last().expect("BoxSuspended")["seq"]).await;
                 let hello = peer.hello.clone();
                 peer.hang_up().await;
                 (hello, read)
             })
             .await;
 
-            assert_eq!(hello["usage"]["diskHeldMib"], json!(3));
-            assert_eq!(kinds(&read), ["BoxGone"]);
+            assert_eq!(
+                (&hello["usage"]["diskHeldMib"], &hello["usage"]["suspendedDiskMib"]),
+                (&json!(0), &json!(3))
+            );
+            assert_eq!(kinds(&read), ["BoxGone", "BoxSuspended"]);
             assert_eq!(read[0]["message"]["sessionId"], "session-2");
             assert_eq!(read[0]["message"]["boxId"], "box-session-2");
+            assert_eq!(read[1]["message"]["sessionId"], "session-1");
+            assert_eq!(read[1]["message"]["boxId"], "box-session-1");
         })
         .await
         .expect("the channel restart ends within its bound");
