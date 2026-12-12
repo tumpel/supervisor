@@ -4639,17 +4639,14 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                     .get(hold.session_id.as_str())
                     .is_some_and(|disk| disk.box_id == hold.box_id)
                 {
-                    let drive = self.runner.vmm.staging(&hold.session_id)?.join(OVERLAY_DRIVE);
-                    let order = TeardownOrder {
-                        session_id: hold.session_id,
-                        box_id: hold.box_id,
-                    };
-                    if let Some(disk_bytes) = disk_bytes(&drive)? {
-                        self.box_suspended(order, disk_bytes);
-                    } else {
-                        self.forget_suspended(order.session_id.as_str())?;
-                        self.box_gone(order);
-                    }
+                    let session = hold.session_id.to_string();
+                    self.answer_without_box(
+                        &session,
+                        TeardownOrder {
+                            session_id: hold.session_id,
+                            box_id: hold.box_id,
+                        },
+                    )?;
                     continue;
                 }
                 if self
@@ -4835,19 +4832,10 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             .filter(|live| live.box_id == order.box_id)
             .map(|live| live.dirty)
         else {
-            if self.live_box(&session).is_none() && !self.suspended_other(&session, &order.box_id) {
-                let drive = self.runner.vmm.staging(&order.session_id)?.join(OVERLAY_DRIVE);
-                self.prune(&session);
-                if let Some(disk_bytes) = disk_bytes(&drive)? {
-                    if !self.suspended.contains_key(&session) {
-                        self.record_suspended(&order, None)?;
-                    }
-                    self.box_suspended(order, disk_bytes);
-                    return Ok(());
-                }
-                self.forget_suspended(&session)?;
-            }
             self.prune(&session);
+            if self.live_box(&session).is_none() && !self.suspended_other(&session, &order.box_id) {
+                return self.answer_without_box(&session, order);
+            }
             self.box_gone(order);
             return Ok(());
         };
@@ -4856,6 +4844,23 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             return Ok(());
         }
         self.suspend(&session, BoxEnd::Suspend, order).await
+    }
+
+    fn answer_without_box(&mut self, session: &str, order: TeardownOrder) -> Result<(), String> {
+        let drive = self.runner.vmm.staging(&order.session_id)?.join(OVERLAY_DRIVE);
+        if let Some(disk_bytes) = disk_bytes(&drive)? {
+            if !self.suspended.contains_key(session) {
+                self.record_suspended(&order, None)?;
+            }
+            self.box_suspended(order, disk_bytes);
+            return Ok(());
+        }
+        if let Some(lost) = self.suspended.remove(session) {
+            self.pending_lost.push(lost);
+            self.save_suspended()?;
+        }
+        self.box_gone(order);
+        Ok(())
     }
 
     fn claim(&mut self, memory_mib: Option<NonZeroU32>, disk_mib: Option<NonZeroU32>) -> Claimed {

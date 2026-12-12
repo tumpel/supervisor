@@ -2108,11 +2108,7 @@ mod tests {
     }
 
     impl Peer {
-        async fn welcome(listener: &tokio::net::TcpListener, store: crate::lifecycle::tests::MemoryStore) -> Self {
-            Self::welcome_holding(listener, store, None).await
-        }
-
-        async fn welcome_holding(
+        async fn welcome(
             listener: &tokio::net::TcpListener,
             store: crate::lifecycle::tests::MemoryStore,
             holds: Option<serde_json::Value>,
@@ -2285,7 +2281,7 @@ mod tests {
         let store = old.store.clone();
         let (listener, url) = listening().await;
         served(host, old, &url, async {
-            let mut peer = Peer::welcome(&listener, store).await;
+            let mut peer = Peer::welcome(&listener, store, None).await;
             peer.until("TurnComplete").await;
             peer.send(request).await;
             let read = peer.until(answer).await;
@@ -2316,7 +2312,7 @@ mod tests {
             let (listener, url) = listening().await;
             let other = json!({"type": "BoxTeardown", "sessionId": "session-1", "boxId": "box-other"});
             let (hello, read) = served(&mut host, &mut new, &url, async {
-                let mut peer = Peer::welcome(&listener, store).await;
+                let mut peer = Peer::welcome(&listener, store, None).await;
                 peer.send(&request).await;
                 let mut read = peer.until("SnapshotDone").await;
                 peer.ack(&done["seq"]).await;
@@ -2346,7 +2342,7 @@ mod tests {
             let (listener, url) = listening().await;
             let teardown = json!({"type": "BoxTeardown", "sessionId": "session-1", "boxId": "box-session-1"});
             let gone = served(&mut host, &mut new, &url, async {
-                let mut peer = Peer::welcome(&listener, store).await;
+                let mut peer = Peer::welcome(&listener, store, None).await;
                 peer.send(&teardown).await;
                 let gone = peer.until("BoxGone").await;
                 peer.hang_up().await;
@@ -2361,7 +2357,7 @@ mod tests {
             let store = new.store.clone();
             let (listener, url) = listening().await;
             served(&mut host, &mut new, &url, async {
-                let mut peer = Peer::welcome(&listener, store).await;
+                let mut peer = Peer::welcome(&listener, store, None).await;
                 peer.until("TurnComplete").await;
                 peer.hang_up().await;
             })
@@ -2389,7 +2385,7 @@ mod tests {
             other["boxId"] = json!("box-other");
             let teardown = json!({"type": "BoxTeardown", "sessionId": "session-1", "boxId": "box-session-1"});
             let read = served(&mut host, &mut new, &url, async {
-                let mut peer = Peer::welcome(&listener, store).await;
+                let mut peer = Peer::welcome(&listener, store, None).await;
                 peer.send(&other).await;
                 let mut read = peer.until("SnapshotDone").await;
                 peer.ack(&done["seq"]).await;
@@ -2424,7 +2420,7 @@ mod tests {
             let (listener, url) = listening().await;
             let teardown = json!({"type": "BoxTeardown", "sessionId": "session-1", "boxId": "box-session-1"});
             let read = served(&mut host, &mut new, &url, async {
-                let mut peer = Peer::welcome(&listener, store).await;
+                let mut peer = Peer::welcome(&listener, store, None).await;
                 peer.send(&request).await;
                 let mut read = peer.until("SnapshotFailed").await;
                 peer.ack(&failed["seq"]).await;
@@ -2471,7 +2467,7 @@ mod tests {
             let store = old.store.clone();
             let (listener, url) = listening().await;
             let turned = served(&mut host, &mut old, &url, async {
-                let mut peer = Peer::welcome(&listener, store).await;
+                let mut peer = Peer::welcome(&listener, store, None).await;
                 let read = peer.until("TurnComplete").await;
                 peer.ack(&read.last().expect("the turn's end")["seq"]).await;
                 peer.hang_up().await;
@@ -2493,7 +2489,7 @@ mod tests {
                 &mut limit,
             ));
             let peer = async {
-                let mut peer = Peer::welcome(&listener, store).await;
+                let mut peer = Peer::welcome(&listener, store, None).await;
                 peer.send(&request).await;
                 let received = peer.next - 1;
                 peer.hang_up().await;
@@ -2513,7 +2509,7 @@ mod tests {
             let store = new.store.clone();
             let (listener, url) = listening().await;
             let (hello, read) = served(&mut host, &mut new, &url, async {
-                let mut peer = Peer::welcome(&listener, store).await;
+                let mut peer = Peer::welcome(&listener, store, None).await;
                 peer.send(&request).await;
                 let read = peer.until("SnapshotDone").await;
                 let hello = peer.hello.clone();
@@ -2716,7 +2712,7 @@ mod tests {
             let store = lifecycle.store.clone();
             let (listener, url) = listening().await;
             let read = served(&mut host, &mut lifecycle, &url, async {
-                let mut peer = Peer::welcome(&listener, store).await;
+                let mut peer = Peer::welcome(&listener, store, None).await;
                 peer.until("TurnComplete").await;
                 peer.send(&request).await;
                 let done = peer.until("SnapshotDone").await;
@@ -2764,7 +2760,7 @@ mod tests {
             let store = old.store.clone();
             let (listener, url) = listening().await;
             served(&mut host, &mut old, &url, async {
-                let mut peer = Peer::welcome(&listener, store).await;
+                let mut peer = Peer::welcome(&listener, store, None).await;
                 peer.until("TurnComplete").await;
                 peer.until("TurnComplete").await;
                 for (snap, suspend) in [(&snap1, &suspend1), (&snap2, &suspend2)] {
@@ -2798,7 +2794,7 @@ mod tests {
             let holds = json!([{"sessionId": "session-1", "boxId": "box-session-1", "boxRetention": "Auto",
                 "idleSeconds": 60, "snapshotCurrent": true}]);
             let (hello, read) = served(&mut host, &mut new, &url, async {
-                let mut peer = Peer::welcome_holding(&listener, store, Some(holds)).await;
+                let mut peer = Peer::welcome(&listener, store, Some(holds)).await;
                 let read = peer.until("BoxSuspended").await;
                 peer.ack(&read.last().expect("BoxSuspended")["seq"]).await;
                 let hello = peer.hello.clone();
@@ -2845,7 +2841,7 @@ mod tests {
             let free_disk = lifecycle.free_disk_handle();
             let (listener, url) = listening().await;
             let (first, second) = served(&mut host, &mut lifecycle, &url, async {
-                let mut peer = Peer::welcome(&listener, store).await;
+                let mut peer = Peer::welcome(&listener, store, None).await;
                 for (turn, snap, suspend) in steps {
                     commands
                         .send(Input::Command(crate::lifecycle::Command::Turn(Box::new(turn))))

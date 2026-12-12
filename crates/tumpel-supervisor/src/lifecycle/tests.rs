@@ -7037,12 +7037,16 @@ async fn a_mid_turn_crash_after_wake_drops_the_stale_suspended_record_and_emits_
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_welcome_hold_for_a_suspended_box_whose_disk_vanished_answers_box_gone_and_keeps_taking_turns() {
+async fn a_welcome_hold_for_a_suspended_box_whose_disk_vanished_answers_box_gone_until_the_channel_stores_it() {
     let mut host = host("suspended-hold-vanished", 1, Harness::Echo, Boot::Works);
     host.welcome(52);
     let overlay = host.overlay("session-1");
     std::fs::create_dir_all(overlay.parent().expect("session dir")).expect("session dir");
     std::fs::write(&overlay, vec![7u8; 4096]).expect("overlay");
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    host.settle_until("complete 1").await;
+    host.snapshot("session-1");
+    assert_eq!(host.settle_until("snapshot done").await, ["snapshot done"]);
     host.suspend("session-1");
     let seen = host.settle(SETTLE).await;
     assert!(
@@ -7064,9 +7068,29 @@ async fn a_welcome_hold_for_a_suspended_box_whose_disk_vanished_answers_box_gone
         .expect("welcome");
     assert_eq!(host.settle(SETTLE).await, ["box gone session-1 box-session-1"]);
     assert_eq!(host.holdings.borrow().suspended_drives, Vec::<String>::new());
+    assert!(
+        !host.runner.is_finished(),
+        "the box runner keeps processing the Welcome"
+    );
 
-    host.turn("turn-2", "session-2", "two", Vec::new());
-    assert_eq!(host.settle(SETTLE).await, ["claim turn-2", "line 1 two", "complete 1"]);
+    let standing = host.standing();
+    host.runner.abort();
+    let mut before_stored = host.crashed(standing, false);
+    assert_eq!(
+        before_stored.settle(SETTLE).await,
+        ["box gone session-1 box-session-1"],
+        "a restart before the channel stores BoxGone reports the lost disk again"
+    );
+    before_stored
+        .commands
+        .send(Input::LostSuspendedStored)
+        .expect("confirming the durable outbox write");
+    assert_eq!(before_stored.settle(SETTLE).await, Vec::<String>::new());
+
+    let standing = before_stored.standing();
+    before_stored.runner.abort();
+    let mut after_stored = before_stored.crashed(standing, false);
+    assert_eq!(after_stored.settle(SETTLE).await, Vec::<String>::new());
 }
 
 #[tokio::test(start_paused = true)]
