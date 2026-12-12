@@ -4369,7 +4369,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                         &self.runner.out,
                         &turn_id,
                         TurnFailureReason::BoxBootFailed,
-                        format!("stopping the earlier box of its session failed: {error}"),
+                        format!("stopping a box to make room for this turn failed: {error}"),
                     );
                 })
             }
