@@ -4638,10 +4638,28 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                     .suspended
                     .get(hold.session_id.as_str())
                     .is_some_and(|disk| disk.box_id == hold.box_id)
-                    || self
-                        .pending_evictions
-                        .iter()
-                        .any(|evicted| evicted.session_id == hold.session_id && evicted.box_id == hold.box_id)
+                {
+                    let drive = self.runner.vmm.staging(&hold.session_id)?.join(OVERLAY_DRIVE);
+                    let disk_bytes = disk_bytes(&drive)?.ok_or_else(|| {
+                        format!(
+                            "the retained suspended disk of session {} is gone from {}; restart the supervisor so it reports the disk lost",
+                            *hold.session_id,
+                            drive.display()
+                        )
+                    })?;
+                    self.box_suspended(
+                        TeardownOrder {
+                            session_id: hold.session_id,
+                            box_id: hold.box_id,
+                        },
+                        disk_bytes,
+                    );
+                    continue;
+                }
+                if self
+                    .pending_evictions
+                    .iter()
+                    .any(|evicted| evicted.session_id == hold.session_id && evicted.box_id == hold.box_id)
                 {
                     continue;
                 }

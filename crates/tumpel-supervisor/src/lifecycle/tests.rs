@@ -6905,10 +6905,10 @@ async fn upgrading_without_suspended_json_tracks_evidenced_disks_drops_orphans_a
         .commands
         .send(Input::Welcomed(52, Some(vec![hold])))
         .expect("welcome");
-    assert_eq!(
-        upgraded.settle(SETTLE).await,
-        Vec::<String>::new(),
-        "Welcome holds reconcile the adopted suspended box without emitting BoxGone"
+    let seen = upgraded.settle(SETTLE).await;
+    assert!(
+        matches!(seen.as_slice(), [frame] if frame.starts_with("box suspended session-suspended box-session-suspended ")),
+        "Welcome holds answer the adopted suspended box with BoxSuspended, never BoxGone: {seen:?}"
     );
 
     upgraded.discard("session-live");
@@ -7037,6 +7037,54 @@ async fn a_mid_turn_crash_after_wake_drops_the_stale_suspended_record_and_emits_
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_restart_answers_a_welcome_hold_for_a_suspended_box_with_box_suspended() {
+    let mut old = host("suspended-hold-restart", 1, Harness::Echo, Boot::Works);
+    old.welcome(52);
+    let overlay = old.overlay("session-1");
+    std::fs::create_dir_all(overlay.parent().expect("session dir")).expect("session dir");
+    std::fs::write(&overlay, vec![8u8; 4096]).expect("overlay");
+    let metadata = std::fs::metadata(&overlay).expect("overlay metadata");
+    let allocated = metadata.blocks().saturating_mul(512);
+    let expected = if allocated > 0 { allocated } else { metadata.len() };
+
+    old.turn("turn-1", "session-1", "one", Vec::new());
+    old.settle_until("complete 1").await;
+    old.snapshot("session-1");
+    assert_eq!(old.settle_until("snapshot done").await, ["snapshot done"]);
+    old.suspend("session-1");
+    let seen = old.settle(SETTLE).await;
+    assert!(
+        matches!(seen.as_slice(), [frame] if frame.starts_with("box suspended session-1 box-session-1 ")),
+        "{seen:?}"
+    );
+
+    let standing = old.standing();
+    old.runner.abort();
+    let mut restarted = old.crashed(standing, false);
+    assert_eq!(restarted.settle(SETTLE).await, Vec::<String>::new());
+    let hold = serde_json::from_value(json!({
+        "sessionId": "session-1",
+        "boxId": "box-session-1",
+        "boxRetention": "Auto",
+        "idleSeconds": 60,
+        "snapshotCurrent": true
+    }))
+    .expect("box hold");
+    restarted
+        .commands
+        .send(Input::Welcomed(52, Some(vec![hold])))
+        .expect("welcome");
+    assert_eq!(
+        restarted.settle(SETTLE).await,
+        [format!("box suspended session-1 box-session-1 {expected}")]
+    );
+    assert_eq!(
+        restarted.holdings.borrow().suspended_drives,
+        vec!["session-1".to_string()]
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn welcome_holds_and_mismatched_box_commands_leave_a_suspended_disk_intact() {
     let mut host = host("suspended-holds-and-mismatch", 1, Harness::Echo, Boot::Works);
     host.welcome(52);
@@ -7066,10 +7114,10 @@ async fn welcome_holds_and_mismatched_box_commands_leave_a_suspended_disk_intact
     host.commands
         .send(Input::Welcomed(52, Some(vec![hold])))
         .expect("welcome");
-    assert_eq!(
-        host.settle(SETTLE).await,
-        Vec::<String>::new(),
-        "a Welcome hold for a retained suspended box whose BoxSuspended is still unacked emits no BoxGone"
+    let seen = host.settle(SETTLE).await;
+    assert!(
+        matches!(seen.as_slice(), [frame] if frame.starts_with("box suspended session-1 box-session-1 ")),
+        "a Welcome hold for a retained suspended box answers BoxSuspended again, never BoxGone: {seen:?}"
     );
 
     let stale = || TeardownOrder {
