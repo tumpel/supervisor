@@ -3435,7 +3435,7 @@ async fn a_snapshot_whose_renewed_upload_answers_403_again_fails_upload_rejected
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_full_pool_refuses_a_box_and_tears_down_no_other_box() {
+async fn a_full_pool_below_channel_52_tears_down_the_idle_box_with_box_gone_and_claims() {
     let mut host = host("pool", 1, Harness::Echo, Boot::Works);
     host.turn("turn-1", "session-1", "one", Vec::new());
     host.settle(SETTLE).await;
@@ -3443,28 +3443,74 @@ async fn a_full_pool_refuses_a_box_and_tears_down_no_other_box() {
     assert_eq!(host.settle_until("snapshot done").await, ["snapshot done"]);
     host.log();
     host.turn("turn-2", "session-2", "two", Vec::new());
-    let refused = host.settle(SETTLE).await;
-    assert!(
-        refused.len() == 1
-            && refused[0].starts_with(&format!("failed {}", TurnFailureReason::PoolExhausted))
-            && refused[0].contains(
-                "this host's 1 boxes hold 4096 MiB of the 4096 MiB it gives boxes, so a box of 4096 MiB does not fit"
-            ),
-        "{refused:?}"
-    );
-    assert_eq!(host.log(), Vec::<String>::new(), "the clean paused box stays");
-    host.teardown("session-1");
-    assert_eq!(host.settle(SETTLE).await, ["box gone session-1 box-session-1"]);
-    host.log();
-    host.turn("turn-3", "session-2", "three", Vec::new());
     assert_eq!(
         host.settle(SETTLE).await,
-        ["claim turn-3", "line 1 three", "complete 1"]
+        [
+            "box gone session-1 box-session-1",
+            "claim turn-2",
+            "line 1 two",
+            "complete 1"
+        ]
     );
     assert_eq!(
         host.log(),
-        ["boot session-2 on tumpel0", "reconnect session-2", "pause session-2"]
+        [
+            "stop session-1",
+            "boot session-2 on tumpel0",
+            "reconnect session-2",
+            "pause session-2"
+        ]
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_full_pool_suspends_only_the_least_recently_used_idle_box_and_claims() {
+    let mut host = host("pool-suspends-idle", 2, Harness::Echo, Boot::Works);
+    host.welcome(52);
+    for session in ["session-1", "session-2"] {
+        let overlay = host.overlay(session);
+        std::fs::create_dir_all(overlay.parent().expect("session dir")).expect("session dir");
+        std::fs::write(&overlay, vec![1u8; 4096]).expect("overlay");
+        host.turn(&format!("turn-{session}"), session, "one", Vec::new());
+        host.settle_until("complete 1").await;
+        host.snapshot(session);
+        assert_eq!(host.settle_until("snapshot done").await, ["snapshot done"]);
+    }
+    host.turn("turn-3", "session-3", "three", Vec::new());
+    let seen = host.settle(SETTLE).await;
+    assert!(
+        matches!(
+            seen.as_slice(),
+            [suspended, claim, line, complete]
+                if suspended.starts_with("box suspended session-1 box-session-1 ")
+                    && claim == "claim turn-3"
+                    && line == "line 1 three"
+                    && complete == "complete 1"
+        ),
+        "{seen:?}"
+    );
+    assert!(host.overlay("session-1").exists(), "admission keeps the suspended disk");
+    assert_eq!(host.holdings.borrow().suspended_drives, vec!["session-1".to_string()]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_full_pool_whose_only_box_is_busy_refuses_with_pool_exhausted() {
+    let mut host = host("pool-busy", 1, Harness::Gated, Boot::Works);
+    host.welcome(52);
+    host.turn("turn-1", "session-1", "one\ntwo", Vec::new());
+    assert_eq!(host.settle_until("line 1 one").await, ["claim turn-1", "line 1 one"]);
+    host.log();
+    host.turn("turn-2", "session-2", "two", Vec::new());
+    let refused = host.settle(SETTLE).await;
+    assert!(
+        matches!(
+            refused.as_slice(),
+            [line] if line.starts_with(&format!("failed {}", TurnFailureReason::PoolExhausted))
+                && line.contains("this host's 1 boxes hold 4096 MiB of the 4096 MiB it gives boxes, so a box of 4096 MiB does not fit")
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(host.log(), Vec::<String>::new(), "the busy box keeps running");
 }
 
 #[tokio::test(start_paused = true)]
