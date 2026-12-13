@@ -3091,8 +3091,7 @@ pub enum Input {
     SnapshotNotStored(EntityId),
     AnswersLost,
     Welcomed(u16, Option<Vec<ChannelBoxHold>>),
-    LostSuspendedStored,
-    EvictionStored(EntityId, EntityId),
+    RetiredStored(EntityId, EntityId),
     Reading(Reading),
 }
 
@@ -3566,9 +3565,8 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                     Some(Input::SnapshotNotStored(snapshot_id)) => self.snapshot_not_stored(&snapshot_id)?,
                     Some(Input::AnswersLost) => self.answers_lost()?,
                     Some(Input::Welcomed(protocol, holds)) => self.welcomed(protocol, holds).await?,
-                    Some(Input::LostSuspendedStored) => self.confirm_lost_suspended()?,
-                    Some(Input::EvictionStored(session_id, box_id)) => {
-                        self.confirm_eviction_stored(&session_id, &box_id)?;
+                    Some(Input::RetiredStored(session_id, box_id)) => {
+                        self.confirm_retired_stored(&session_id, &box_id)?;
                     }
                     Some(Input::Reading(reading)) => self.observe(&reading)?,
                     None => break,
@@ -3992,19 +3990,13 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         Ok(false)
     }
 
-    fn confirm_lost_suspended(&mut self) -> Result<(), String> {
-        if self.pending_lost.is_empty() {
-            return Ok(());
-        }
-        self.pending_lost.clear();
-        self.save_suspended()
-    }
-
-    fn confirm_eviction_stored(&mut self, session_id: &EntityId, box_id: &EntityId) -> Result<(), String> {
-        let before = self.pending_evictions.len();
+    fn confirm_retired_stored(&mut self, session_id: &EntityId, box_id: &EntityId) -> Result<(), String> {
+        let before = self.pending_evictions.len() + self.pending_lost.len();
         self.pending_evictions
             .retain(|evicted| !(evicted.session_id == *session_id && evicted.box_id == *box_id));
-        if self.pending_evictions.len() != before {
+        self.pending_lost
+            .retain(|lost| !(lost.session_id == *session_id && lost.box_id == *box_id));
+        if self.pending_evictions.len() + self.pending_lost.len() != before {
             self.save_suspended()?;
         }
         Ok(())
@@ -4638,10 +4630,21 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                     .suspended
                     .get(hold.session_id.as_str())
                     .is_some_and(|disk| disk.box_id == hold.box_id)
-                    || self
-                        .pending_evictions
-                        .iter()
-                        .any(|evicted| evicted.session_id == hold.session_id && evicted.box_id == hold.box_id)
+                {
+                    let session = hold.session_id.to_string();
+                    self.answer_without_box(
+                        &session,
+                        TeardownOrder {
+                            session_id: hold.session_id,
+                            box_id: hold.box_id,
+                        },
+                    )?;
+                    continue;
+                }
+                if self
+                    .pending_evictions
+                    .iter()
+                    .any(|evicted| evicted.session_id == hold.session_id && evicted.box_id == hold.box_id)
                 {
                     continue;
                 }
@@ -4821,19 +4824,10 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             .filter(|live| live.box_id == order.box_id)
             .map(|live| live.dirty)
         else {
-            if self.live_box(&session).is_none() && !self.suspended_other(&session, &order.box_id) {
-                let drive = self.runner.vmm.staging(&order.session_id)?.join(OVERLAY_DRIVE);
-                self.prune(&session);
-                if let Some(disk_bytes) = disk_bytes(&drive)? {
-                    if !self.suspended.contains_key(&session) {
-                        self.record_suspended(&order, None)?;
-                    }
-                    self.box_suspended(order, disk_bytes);
-                    return Ok(());
-                }
-                self.forget_suspended(&session)?;
-            }
             self.prune(&session);
+            if self.live_box(&session).is_none() && !self.suspended_other(&session, &order.box_id) {
+                return self.answer_without_box(&session, order);
+            }
             self.box_gone(order);
             return Ok(());
         };
@@ -4842,6 +4836,22 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             return Ok(());
         }
         self.suspend(&session, BoxEnd::Suspend, order).await
+    }
+
+    fn answer_without_box(&mut self, session: &str, order: TeardownOrder) -> Result<(), String> {
+        let drive = self.runner.vmm.staging(&order.session_id)?.join(OVERLAY_DRIVE);
+        if let Some(disk_bytes) = disk_bytes(&drive)? {
+            if !self.suspended.contains_key(session) {
+                self.record_suspended(&order, None)?;
+            }
+            self.box_suspended(order, disk_bytes);
+            return Ok(());
+        }
+        if let Some(lost) = self.suspended.remove(session) {
+            self.pending_lost.push(lost);
+        }
+        self.box_gone(order);
+        Ok(())
     }
 
     fn claim(&mut self, memory_mib: Option<NonZeroU32>, disk_mib: Option<NonZeroU32>) -> Claimed {

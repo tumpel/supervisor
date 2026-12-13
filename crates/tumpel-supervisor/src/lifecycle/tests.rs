@@ -6784,7 +6784,10 @@ async fn restart_keeps_surviving_suspended_disks_and_reports_lost_ones_as_box_go
     );
     retried
         .commands
-        .send(Input::LostSuspendedStored)
+        .send(Input::RetiredStored(
+            "session-2".try_into().expect("session id"),
+            "box-session-2".try_into().expect("box id"),
+        ))
         .expect("confirming the durable outbox write");
     assert_eq!(retried.settle(SETTLE).await, Vec::<String>::new());
 
@@ -6905,10 +6908,10 @@ async fn upgrading_without_suspended_json_tracks_evidenced_disks_drops_orphans_a
         .commands
         .send(Input::Welcomed(52, Some(vec![hold])))
         .expect("welcome");
-    assert_eq!(
-        upgraded.settle(SETTLE).await,
-        Vec::<String>::new(),
-        "Welcome holds reconcile the adopted suspended box without emitting BoxGone"
+    let seen = upgraded.settle(SETTLE).await;
+    assert!(
+        matches!(seen.as_slice(), [frame] if frame.starts_with("box suspended session-suspended box-session-suspended ")),
+        "Welcome holds answer the adopted suspended box with BoxSuspended, never BoxGone: {seen:?}"
     );
 
     upgraded.discard("session-live");
@@ -7066,10 +7069,10 @@ async fn welcome_holds_and_mismatched_box_commands_leave_a_suspended_disk_intact
     host.commands
         .send(Input::Welcomed(52, Some(vec![hold])))
         .expect("welcome");
-    assert_eq!(
-        host.settle(SETTLE).await,
-        Vec::<String>::new(),
-        "a Welcome hold for a retained suspended box whose BoxSuspended is still unacked emits no BoxGone"
+    let seen = host.settle(SETTLE).await;
+    assert!(
+        matches!(seen.as_slice(), [frame] if frame.starts_with("box suspended session-1 box-session-1 ")),
+        "a Welcome hold for a retained suspended box answers BoxSuspended again, never BoxGone: {seen:?}"
     );
 
     let stale = || TeardownOrder {
@@ -7460,7 +7463,7 @@ async fn restart_finishes_pending_eviction_and_replays_suspended_disk_evicted_un
 
     finished
         .commands
-        .send(Input::EvictionStored(
+        .send(Input::RetiredStored(
             "session-1".try_into().expect("session id"),
             "box-session-1".try_into().expect("box id"),
         ))
