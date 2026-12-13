@@ -75,6 +75,7 @@ pub(crate) enum Boot {
     LaunchesSlowlyThenHangs,
     HangsBeforeInstanceStart,
     FailsStop,
+    ConsoleDuringTurn,
 }
 
 type Files = BTreeMap<Vec<u8>, (Entry, Vec<u8>)>;
@@ -457,6 +458,9 @@ impl Machine for MemoryMachine {
 
     fn clear_console(&mut self) {
         self.console.clear();
+        if self.boot == Boot::ConsoleDuringTurn {
+            self.console.push_str("[ turn console ]");
+        }
     }
 
     fn instance_started(&self) -> Option<tokio::time::Instant> {
@@ -4504,6 +4508,39 @@ async fn a_line_after_the_error_result_keeps_the_turn_failed() {
         "{seen:?}"
     );
     assert!(last.contains("API Error: 500"), "{last}");
+}
+
+#[tokio::test]
+async fn a_claude_billing_error_fails_credit_exhausted_without_the_console_another_error_keeps() {
+    let billing = concat!(
+        r#"{"type":"assistant","message":{"model":"<synthetic>","role":"assistant","type":"message","content":[{"type":"text","text":"Credit balance is too low"}]},"session_id":"session-1","error":"billing_error"}"#,
+        "\n",
+        r#"{"type":"result","subtype":"success","is_error":true,"result":"Credit balance is too low"}"#,
+    );
+    let server = r#"{"type":"result","is_error":true,"result":"API Error: 500"}"#;
+    for (name, prompt, expected) in [
+        (
+            "credit-exhausted",
+            billing,
+            format!(
+                "failed {}: the provider account ran out of credit: Credit balance is too low; add credit to the provider account or change the persona's secret set",
+                TurnFailureReason::CreditExhausted
+            ),
+        ),
+        (
+            "server-error",
+            server,
+            format!(
+                "failed {}: the harness ended the turn with an error: API Error: 500; check the session's model and harness version The box's console during the turn: [ turn console ]",
+                TurnFailureReason::HarnessReportedError
+            ),
+        ),
+    ] {
+        let mut host = host(name, 1, Harness::Echo, Boot::ConsoleDuringTurn);
+        host.turn_speaking(&GuestHarnessProtocol::ClaudeStreamJson, "turn-1", "session-1", prompt);
+        let seen = host.settle(SETTLE).await;
+        assert_eq!(seen.last(), Some(&expected), "{seen:?}");
+    }
 }
 
 #[tokio::test(start_paused = true)]

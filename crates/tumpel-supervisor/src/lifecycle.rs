@@ -2409,6 +2409,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         live.dirty = true;
         let console = console_during_turn(&live.machine.console_tail());
         let result = result.map_err(|failure| match failure.report {
+            Report::Turn(TurnFailureReason::CreditExhausted, _) | Report::Clone(_) => failure,
             Report::Turn(..) => Failure {
                 detail: format!("{} {console}", failure.detail),
                 ..failure
@@ -2420,7 +2421,6 @@ impl<V: Vmm, S: Store> Runner<V, S> {
                     self.oom_counted(live.oom_kills),
                 ),
             },
-            Report::Clone(_) => failure,
         });
         match (result, live.credential_file.take()) {
             (Ok((last_line_seq, warning)), file) => emit(

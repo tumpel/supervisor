@@ -189,6 +189,21 @@ fn opencode_error(value: &Value) -> Option<(TurnFailureReason, String)> {
 }
 
 fn claude_error(value: &Value) -> Option<(TurnFailureReason, String)> {
+    if value.get("type").and_then(Value::as_str) == Some("assistant")
+        && value.get("error").and_then(Value::as_str) == Some("billing_error")
+    {
+        let text = value
+            .pointer("/message/content/0/text")
+            .and_then(Value::as_str)
+            .unwrap_or("billing_error");
+        return Some((
+            TurnFailureReason::CreditExhausted,
+            format!(
+                "the provider account ran out of credit: {}; add credit to the provider account or change the persona's secret set",
+                tail(text, HARNESS_TEXT_LIMIT)
+            ),
+        ));
+    }
     if value.get("type").and_then(Value::as_str) != Some("result")
         || value.get("is_error").and_then(Value::as_bool) != Some(true)
     {
@@ -347,6 +362,37 @@ mod tests {
         assert!(
             detail.ends_with("check the session's model and harness version"),
             "{detail}"
+        );
+    }
+
+    const CLAUDE_BILLING: &str = r#"{"type":"assistant","message":{"id":"msg_01","container":null,"model":"<synthetic>","role":"assistant","stop_reason":"stop_sequence","stop_sequence":"","type":"message","usage":{"input_tokens":0,"output_tokens":0},"content":[{"type":"text","text":"Credit balance is too low"}],"context_management":null},"parent_tool_use_id":null,"session_id":"session-1","uuid":"uuid-1","error":"billing_error"}"#;
+
+    const CLAUDE_BILLING_RESULT: &str = r#"{"type":"result","subtype":"success","is_error":true,"duration_ms":412,"num_turns":1,"result":"Credit balance is too low","session_id":"session-1","total_cost_usd":0}"#;
+
+    #[test]
+    fn claude_billing_error_is_credit_exhausted_and_names_the_fix() {
+        assert_eq!(
+            error_result(&STREAM, CLAUDE_BILLING),
+            Some((
+                TurnFailureReason::CreditExhausted,
+                "the provider account ran out of credit: Credit balance is too low; add credit to the provider account or change the persona's secret set".to_string()
+            ))
+        );
+        assert_eq!(
+            reason_of(&STREAM, CLAUDE_BILLING_RESULT),
+            Some(TurnFailureReason::HarnessReportedError)
+        );
+    }
+
+    #[test]
+    fn a_refusal_that_quotes_the_credit_text_stays_a_refusal() {
+        let claude = r#"{"type":"result","is_error":true,"result":"Invalid API key · Credit balance is too low"}"#;
+        let opencode =
+            r#"{"type":"error","error":{"name":"ProviderAuthError","data":{"message":"Credit balance is too low"}}}"#;
+        assert_eq!(reason_of(&STREAM, claude), Some(TurnFailureReason::CredentialRefused));
+        assert_eq!(
+            reason_of(&GuestHarnessProtocol::PromptOnStdin, opencode),
+            Some(TurnFailureReason::CredentialRefused)
         );
     }
 
