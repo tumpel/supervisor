@@ -284,6 +284,7 @@ pub struct BoxTurn {
     pub box_disk_mib: Option<i32>,
     pub turn_seconds: NonZeroU32,
     pub idle_seconds: NonZeroU32,
+    pub max_idle_seconds: Option<NonZeroU32>,
     pub box_retention: BoxRetention,
 }
 
@@ -405,7 +406,8 @@ struct LiveBox<M: Machine> {
     dirty: bool,
     credential_file: Option<String>,
     box_retention: BoxRetention,
-    idle: Duration,
+    idle: Option<Duration>,
+    max_idle_seconds: Option<NonZeroU32>,
     oom_kills: Option<u64>,
 }
 
@@ -430,10 +432,31 @@ impl<M: Machine> LiveBox<M> {
             dirty: false,
             credential_file: None,
             box_retention: turn.box_retention.clone(),
-            idle: Duration::from_secs(u64::from(turn.idle_seconds.get())),
+            idle: idle_limit(turn),
+            max_idle_seconds: turn.max_idle_seconds,
             oom_kills,
         }
     }
+
+    fn take_policy(&mut self, turn: &BoxTurn) {
+        self.box_retention = turn.box_retention.clone();
+        self.idle = idle_limit(turn);
+        self.max_idle_seconds = turn.max_idle_seconds;
+    }
+}
+
+fn idles_out(retention: &BoxRetention, max_idle_seconds: Option<NonZeroU32>) -> bool {
+    match retention {
+        BoxRetention::Auto => true,
+        BoxRetention::Warm => max_idle_seconds.is_some(),
+        BoxRetention::Off | BoxRetention::Unrecognised(_) => false,
+    }
+}
+
+fn idle_limit(turn: &BoxTurn) -> Option<Duration> {
+    let offered = (turn.box_retention == BoxRetention::Auto).then_some(turn.idle_seconds);
+    let seconds = offered.into_iter().chain(turn.max_idle_seconds).min()?;
+    idles_out(&turn.box_retention, turn.max_idle_seconds).then(|| Duration::from_secs(u64::from(seconds.get())))
 }
 
 const CGROUP_MOUNT: &str = "/sys/fs/cgroup";
@@ -626,8 +649,9 @@ impl<M: Machine> LiveBox<M> {
             box_retention: self.box_retention.clone(),
             credential_file: credential_record(self.credential_file.clone())?,
             dirty: self.dirty || turn_id.is_some(),
-            idle_milliseconds: milliseconds(self.idle),
+            idle_milliseconds: self.idle.map_or(0, milliseconds),
             image: self.image.record()?,
+            max_idle_seconds: self.max_idle_seconds,
             machine: self.machine.record()?,
             queued: Vec::new(),
             session_id: self.session_id.clone(),
@@ -777,6 +801,7 @@ impl Standing {
 
 enum Outcome<M: Machine> {
     Kept(LiveBox<M>),
+    Unused(LiveBox<M>),
     SnapshotFailed(LiveBox<M>),
     Parked(LiveBox<M>, Box<Parked>),
     Gone(Tap, Result<(), String>, bool),
@@ -865,7 +890,7 @@ fn victim<M: Machine>(slots: &HashMap<String, Slot<M>>) -> Option<Victim> {
                 .live
                 .as_ref()
                 .filter(|live| slot.task.is_none() && live.box_retention == BoxRetention::Auto)?;
-            Some((slot.idle_end? - live.idle, session))
+            Some((slot.idle_end? - live.idle?, session))
         })
         .min();
     if let Some((_, session)) = idle {
@@ -901,7 +926,7 @@ fn duration(milliseconds: i64) -> Duration {
 }
 
 enum Work {
-    Turn,
+    Turn(Option<Instant>),
     Snapshot,
 }
 
@@ -1513,15 +1538,13 @@ impl<V: Vmm, S: Store> Runner<V, S> {
     }
 
     async fn warm_turn(&self, mut live: LiveBox<V::Machine>, turn: &BoxTurn) -> Outcome<V::Machine> {
-        live.box_retention = turn.box_retention.clone();
-        live.idle = Duration::from_secs(u64::from(turn.idle_seconds.get()));
         let mut claiming = self.claim(turn);
         let files = match claiming.during(self.attachments(turn)).await {
             Ok(Some(files)) => files,
-            Ok(None) => return Outcome::Kept(live),
+            Ok(None) => return Outcome::Unused(live),
             Err(()) => {
                 self.cancels.forget(&turn.turn_id);
-                return Outcome::Kept(live);
+                return Outcome::Unused(live);
             }
         };
         let seconds = self.settings.budgets.boot.as_secs();
@@ -1536,7 +1559,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             Ok(()) => match claiming.during(self.resume(&mut live)).await {
                 Err(()) => {
                     self.cancels.forget(&turn.turn_id);
-                    return self.pause(live).await;
+                    return self.pause(live, Outcome::Unused).await;
                 }
                 Ok(Resume::Resumed) => return self.run_turn(live, turn, files, claiming).await,
                 Ok(Resume::Failed(error)) => (
@@ -2319,24 +2342,34 @@ impl<V: Vmm, S: Store> Runner<V, S> {
                     *turn.turn_id
                 ),
             );
-            return self.pause(live).await;
+            return self.pause(live, Outcome::Unused).await;
         };
         let followed = match answer {
-            Some(Answer::Claimed(_)) => match start {
-                Ok(start) => self.start(&mut live, turn, start).await,
-                Err(failure) => Followed::Ended(Err(failure)),
-            },
+            Some(Answer::Claimed(_)) => {
+                live.take_policy(turn);
+                match (self.standing.put(&live, Some(&turn.turn_id)), start) {
+                    (Err(error), _) => Followed::Ended(Err(Failure::turn(
+                        TurnFailureReason::BoxBootFailed,
+                        format!(
+                            "recording the box of session {} for a supervisor restart failed: {error}",
+                            *turn.session_id
+                        ),
+                    ))),
+                    (Ok(()), Ok(start)) => self.start(&mut live, turn, start).await,
+                    (Ok(()), Err(failure)) => Followed::Ended(Err(failure)),
+                }
+            }
             Some(Answer::Withdrawn(_)) => {
                 telemetry::withdrawn();
                 eprintln!(
                     "tumpel-supervisor: the control plane withdrew turn {} before its harness started; the box stays warm and ran nothing",
                     *turn.turn_id
                 );
-                return self.pause(live).await;
+                return self.pause(live, Outcome::Unused).await;
             }
             Some(Answer::Refused(..)) => {
                 self.cancels.forget(&turn.turn_id);
-                return self.pause(live).await;
+                return self.pause(live, Outcome::Unused).await;
             }
             Some(_) => Followed::Ended(Err(Failure::turn(
                 TurnFailureReason::NotClaimed,
@@ -2372,6 +2405,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             }
         };
         self.cancels.forget(turn_id);
+        self.standing.idle_until(&live.session_id, None);
         live.dirty = true;
         let console = console_during_turn(&live.machine.console_tail());
         let result = result.map_err(|failure| match failure.report {
@@ -2449,7 +2483,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
 
     async fn recover(&self, mut live: LiveBox<V::Machine>) -> Outcome<V::Machine> {
         let failed = match timeout(self.settings.budgets.boot, live.machine.reconnect(&mut live.guest)).await {
-            Ok(Ok(())) => return self.pause(live).await,
+            Ok(Ok(())) => return self.pause(live, Outcome::Kept).await,
             Ok(Err(error)) => error,
             Err(_) => format!(
                 "the guest did not answer a new connection within {} s",
@@ -2466,10 +2500,14 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         Outcome::Gone(tap, stopped, false)
     }
 
-    async fn pause(&self, mut live: LiveBox<V::Machine>) -> Outcome<V::Machine> {
+    async fn pause(
+        &self,
+        mut live: LiveBox<V::Machine>,
+        kept: fn(LiveBox<V::Machine>) -> Outcome<V::Machine>,
+    ) -> Outcome<V::Machine> {
         let failed = match timeout(self.settings.budgets.boot, live.machine.pause()).await {
             Ok(Ok(())) => match self.standing.put(&live, None) {
-                Ok(()) => return Outcome::Kept(live),
+                Ok(()) => return kept(live),
                 Err(error) => format!("recording it for a supervisor restart failed: {error}"),
             },
             Ok(Err(error)) => error,
@@ -3549,10 +3587,6 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 self.drain(session).await?;
             }
         }
-        let held: Vec<String> = self.slots.keys().cloned().collect();
-        for session in held {
-            self.arm_idle(&session);
-        }
         self.publish();
         loop {
             tokio::select! {
@@ -3811,7 +3845,8 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             let state = self.handover_state(&mut slot);
             let idle = slot
                 .idle_end
-                .map_or(live.idle, |end| end.saturating_duration_since(Instant::now()));
+                .map(|end| end.saturating_duration_since(Instant::now()))
+                .or(live.idle);
             let queued = Command::records(&queue);
             let LiveBox {
                 session_id,
@@ -3823,6 +3858,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 dirty,
                 credential_file,
                 box_retention,
+                max_idle_seconds,
                 ..
             } = live;
             let tap_index = i32::from(tap.index());
@@ -3840,9 +3876,10 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                         box_retention,
                         credential_file,
                         dirty,
-                        idle_milliseconds: milliseconds(idle),
+                        idle_milliseconds: idle.map_or(0, milliseconds),
                         image,
                         machine,
+                        max_idle_seconds,
                         queued,
                         session_id,
                         state,
@@ -3893,7 +3930,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             box_id: live.box_id.clone(),
             memory_mib: live.tap.memory_mib(),
         };
-        self.spawn(session, Work::Turn, running, async move {
+        self.spawn(session, Work::Turn(None), running, async move {
             runner.resume_turn(live, parked).await
         });
     }
@@ -4213,6 +4250,8 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             }
         };
         let hold = self.runner.holds.hold_boot(&image);
+        let idle =
+            idles_out(&handed.box_retention, handed.max_idle_seconds).then(|| duration(handed.idle_milliseconds));
         let slot = self.slots.entry(session.clone()).or_default();
         slot.queue = queue;
         slot.live = Some(LiveBox {
@@ -4227,7 +4266,8 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             dirty: handed.dirty,
             credential_file: handed.credential_file.map(String::from),
             box_retention: handed.box_retention,
-            idle: duration(handed.idle_milliseconds),
+            idle,
+            max_idle_seconds: handed.max_idle_seconds,
             oom_kills,
         });
         match (handed.state, taken) {
@@ -4237,7 +4277,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             }
             (SupervisorHandoverBoxState::Warm(_), _) => {
                 slot.paused = true;
-                slot.idle_end = Some(Instant::now() + duration(handed.idle_milliseconds));
+                slot.idle_end = idle.map(|idle| Instant::now() + idle);
                 self.runner.standing.idle_until(&session, slot.idle_end);
                 self.watch_exit(&session);
             }
@@ -4256,7 +4296,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 let runner = self.runner.clone();
                 self.spawn(
                     session,
-                    Work::Turn,
+                    Work::Turn(None),
                     Running::Turn {
                         turn_id: turn.turn_id,
                         box_id: live.box_id.clone(),
@@ -4515,16 +4555,19 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             if let Some(armed) = slot.idle.take() {
                 armed.abort();
             }
-            (slot.idle_end, slot.last_used_at, slot.snapshot, slot.evicted) = (None, None, None, None);
+            let idle_end = slot.idle_end.take();
+            (slot.last_used_at, slot.snapshot, slot.evicted) = (None, None, None);
             let live = slot.take_live()?;
             slot.paused = false;
             slot.busy = true;
-            Some(live)
+            Some((live, idle_end))
         });
-        self.runner.standing.idle_until(&session, None);
+        if warm.is_none() {
+            self.runner.standing.idle_until(&session, None);
+        }
         let runner = self.runner.clone();
         telemetry::start_kind(&root, warm.is_some());
-        if let Some(live) = warm {
+        if let Some((live, idle_end)) = warm {
             let running = Running::Turn {
                 turn_id: turn.turn_id.clone(),
                 box_id: turn.box_id.clone(),
@@ -4532,7 +4575,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             };
             self.spawn(
                 session,
-                Work::Turn,
+                Work::Turn(idle_end),
                 running,
                 async move { runner.warm_turn(live, &turn).await }.instrument(root),
             );
@@ -4576,7 +4619,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                     memory_mib: tap.memory_mib(),
                 };
                 let cold = async move { runner.cold_turn(tap, &turn).await };
-                self.spawn(session, Work::Turn, running, cold.instrument(root));
+                self.spawn(session, Work::Turn(None), running, cold.instrument(root));
                 return Ok(());
             }
             Err(unread) => (TurnFailureReason::BoxBootFailed, unread),
@@ -4598,6 +4641,10 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         for session in std::mem::take(&mut self.adopted) {
             self.drain(session).await?;
         }
+        let held: Vec<String> = self.slots.keys().cloned().collect();
+        for session in held {
+            self.arm_idle(&session);
+        }
         Ok(())
     }
 
@@ -4616,7 +4663,6 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 .iter()
                 .filter_map(|(session, slot)| slot.box_id().map(|box_id| (session.clone(), box_id.clone()))),
         );
-        let mut changed = Vec::new();
         for hold in holds {
             if matches!(hold.box_retention, BoxRetention::Unrecognised(_)) {
                 tumpel_channel::update_required();
@@ -4665,12 +4711,8 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 if live.dirty != dirty {
                     live.dirty = dirty;
                     self.runner.standing.put(live, None)?;
-                    changed.push(hold.session_id.to_string());
                 }
             }
-        }
-        for session in changed {
-            self.arm_idle(&session);
         }
         Ok(())
     }
@@ -5006,14 +5048,19 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
 
     fn idle_box(&self, session: &str) -> Option<(&EntityId, Instant)> {
         let slot = self.slots.get(session)?;
-        if self.mode != Mode::TakingTurns || slot.busy || slot.parked.is_some() || !slot.queue.is_empty() {
+        if self.mode != Mode::TakingTurns
+            || self.session_protocol.borrow().is_none()
+            || slot.busy
+            || slot.parked.is_some()
+            || !slot.queue.is_empty()
+        {
             return None;
         }
         let live = slot.live.as_ref()?;
         if slot.evicted.is_some() {
             return Some((&live.box_id, Instant::now()));
         }
-        if live.dirty || live.box_retention != BoxRetention::Auto {
+        if live.dirty || !matches!(&live.box_retention, BoxRetention::Auto | BoxRetention::Warm) {
             return None;
         }
         Some((&live.box_id, slot.idle_end?))
@@ -5023,6 +5070,11 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         self.slots
             .iter()
             .filter(|(session, slot)| session.as_str() != except && slot.evicted.is_none())
+            .filter(|(_, slot)| {
+                slot.live
+                    .as_ref()
+                    .is_some_and(|live| live.box_retention == BoxRetention::Auto)
+            })
             .filter_map(|(session, slot)| Some((slot.last_used_at, session, self.idle_box(session)?.0)))
             .min_by_key(|(last_used_at, session, _)| (*last_used_at, *session))
             .map(|(_, session, box_id)| (session.clone(), box_id.clone()))
@@ -5075,8 +5127,13 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
     }
 
     async fn finished(&mut self, session: String, work: Work, outcome: Outcome<V::Machine>) -> Result<(), String> {
-        let used_at = (matches!(work, Work::Turn) && matches!(outcome, Outcome::Kept(_) | Outcome::SnapshotFailed(_)))
-            .then(|| self.next_used_at());
+        let used_at = (matches!(work, Work::Turn(_))
+            && matches!(
+                outcome,
+                Outcome::Kept(_) | Outcome::Unused(_) | Outcome::SnapshotFailed(_)
+            ))
+        .then(|| self.next_used_at());
+        let unused = matches!(outcome, Outcome::Unused(_));
         let slot = self.slots.entry(session.clone()).or_default();
         slot.busy = false;
         slot.task = None;
@@ -5093,10 +5150,11 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 self.forget_suspended(&session)?;
                 return Ok(());
             }
-            Outcome::Kept(live) | Outcome::SnapshotFailed(live) => {
-                if matches!(work, Work::Turn) {
+            Outcome::Kept(live) | Outcome::Unused(live) | Outcome::SnapshotFailed(live) => {
+                if let Work::Turn(before) = work {
                     slot.paused = true;
-                    slot.idle_end = Some(Instant::now() + live.idle);
+                    let fresh = live.idle.map(|idle| Instant::now() + idle);
+                    slot.idle_end = if unused { before.or(fresh) } else { fresh };
                     slot.last_used_at = used_at;
                     self.runner.standing.idle_until(&session, slot.idle_end);
                 }

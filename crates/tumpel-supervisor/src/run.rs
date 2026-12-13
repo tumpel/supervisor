@@ -401,6 +401,7 @@ fn command(files_dir: &Path, offer: ChannelTurnOffer, image: BootOrder) -> Comma
         box_disk_mib: offer.box_disk_mib,
         turn_seconds: offer.turn_seconds,
         idle_seconds: offer.idle_seconds,
+        max_idle_seconds: offer.max_idle_seconds,
         box_retention: offer.box_retention,
     }))
 }
