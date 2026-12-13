@@ -406,7 +406,7 @@ struct LiveBox<M: Machine> {
     dirty: bool,
     credential_file: Option<String>,
     box_retention: BoxRetention,
-    idle: Duration,
+    idle: Option<Duration>,
     max_idle_seconds: Option<NonZeroU32>,
     oom_kills: Option<u64>,
 }
@@ -432,35 +432,31 @@ impl<M: Machine> LiveBox<M> {
             dirty: false,
             credential_file: None,
             box_retention: turn.box_retention.clone(),
-            idle: idle_limit(turn).unwrap_or_else(|| Duration::from_secs(u64::from(turn.idle_seconds.get()))),
+            idle: idle_limit(turn),
             max_idle_seconds: turn.max_idle_seconds,
             oom_kills,
         }
     }
 
-    fn idle_limit(&self) -> Option<Duration> {
-        match &self.box_retention {
-            BoxRetention::Auto => Some(self.idle),
-            BoxRetention::Warm => self.max_idle_seconds.map(|_| self.idle),
-            BoxRetention::Off | BoxRetention::Unrecognised(_) => None,
-        }
+    fn take_policy(&mut self, turn: &BoxTurn) {
+        self.box_retention = turn.box_retention.clone();
+        self.idle = idle_limit(turn);
+        self.max_idle_seconds = turn.max_idle_seconds;
+    }
+}
+
+fn idles_out(retention: &BoxRetention, max_idle_seconds: Option<NonZeroU32>) -> bool {
+    match retention {
+        BoxRetention::Auto => true,
+        BoxRetention::Warm => max_idle_seconds.is_some(),
+        BoxRetention::Off | BoxRetention::Unrecognised(_) => false,
     }
 }
 
 fn idle_limit(turn: &BoxTurn) -> Option<Duration> {
-    match &turn.box_retention {
-        BoxRetention::Auto => {
-            let offered = u64::from(turn.idle_seconds.get());
-            let seconds = turn
-                .max_idle_seconds
-                .map_or(offered, |maximum| offered.min(u64::from(maximum.get())));
-            Some(Duration::from_secs(seconds))
-        }
-        BoxRetention::Warm => turn
-            .max_idle_seconds
-            .map(|maximum| Duration::from_secs(u64::from(maximum.get()))),
-        BoxRetention::Off | BoxRetention::Unrecognised(_) => None,
-    }
+    let offered = (turn.box_retention == BoxRetention::Auto).then_some(turn.idle_seconds);
+    let seconds = offered.into_iter().chain(turn.max_idle_seconds).min()?;
+    idles_out(&turn.box_retention, turn.max_idle_seconds).then(|| Duration::from_secs(u64::from(seconds.get())))
 }
 
 const CGROUP_MOUNT: &str = "/sys/fs/cgroup";
@@ -653,7 +649,7 @@ impl<M: Machine> LiveBox<M> {
             box_retention: self.box_retention.clone(),
             credential_file: credential_record(self.credential_file.clone())?,
             dirty: self.dirty || turn_id.is_some(),
-            idle_milliseconds: milliseconds(self.idle),
+            idle_milliseconds: self.idle.map_or(0, milliseconds),
             image: self.image.record()?,
             max_idle_seconds: self.max_idle_seconds,
             machine: self.machine.record()?,
@@ -893,7 +889,7 @@ fn victim<M: Machine>(slots: &HashMap<String, Slot<M>>) -> Option<Victim> {
                 .live
                 .as_ref()
                 .filter(|live| slot.task.is_none() && live.box_retention == BoxRetention::Auto)?;
-            Some((slot.idle_end? - live.idle, session))
+            Some((slot.idle_end? - live.idle?, session))
         })
         .min();
     if let Some((_, session)) = idle {
@@ -1541,9 +1537,6 @@ impl<V: Vmm, S: Store> Runner<V, S> {
     }
 
     async fn warm_turn(&self, mut live: LiveBox<V::Machine>, turn: &BoxTurn) -> Outcome<V::Machine> {
-        live.box_retention = turn.box_retention.clone();
-        live.idle = idle_limit(turn).unwrap_or_else(|| Duration::from_secs(u64::from(turn.idle_seconds.get())));
-        live.max_idle_seconds = turn.max_idle_seconds;
         let mut claiming = self.claim(turn);
         let files = match claiming.during(self.attachments(turn)).await {
             Ok(Some(files)) => files,
@@ -2351,10 +2344,13 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             return self.pause(live).await;
         };
         let followed = match answer {
-            Some(Answer::Claimed(_)) => match start {
-                Ok(start) => self.start(&mut live, turn, start).await,
-                Err(failure) => Followed::Ended(Err(failure)),
-            },
+            Some(Answer::Claimed(_)) => {
+                live.take_policy(turn);
+                match start {
+                    Ok(start) => self.start(&mut live, turn, start).await,
+                    Err(failure) => Followed::Ended(Err(failure)),
+                }
+            }
             Some(Answer::Withdrawn(_)) => {
                 telemetry::withdrawn();
                 eprintln!(
@@ -3578,10 +3574,6 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 self.drain(session).await?;
             }
         }
-        let held: Vec<String> = self.slots.keys().cloned().collect();
-        for session in held {
-            self.arm_idle(&session);
-        }
         self.publish();
         loop {
             tokio::select! {
@@ -3840,7 +3832,8 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             let state = self.handover_state(&mut slot);
             let idle = slot
                 .idle_end
-                .map_or(live.idle, |end| end.saturating_duration_since(Instant::now()));
+                .map(|end| end.saturating_duration_since(Instant::now()))
+                .or(live.idle);
             let queued = Command::records(&queue);
             let LiveBox {
                 session_id,
@@ -3870,7 +3863,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                         box_retention,
                         credential_file,
                         dirty,
-                        idle_milliseconds: milliseconds(idle),
+                        idle_milliseconds: idle.map_or(0, milliseconds),
                         image,
                         machine,
                         max_idle_seconds,
@@ -4244,6 +4237,8 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             }
         };
         let hold = self.runner.holds.hold_boot(&image);
+        let idle =
+            idles_out(&handed.box_retention, handed.max_idle_seconds).then(|| duration(handed.idle_milliseconds));
         let slot = self.slots.entry(session.clone()).or_default();
         slot.queue = queue;
         slot.live = Some(LiveBox {
@@ -4258,7 +4253,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             dirty: handed.dirty,
             credential_file: handed.credential_file.map(String::from),
             box_retention: handed.box_retention,
-            idle: duration(handed.idle_milliseconds),
+            idle,
             max_idle_seconds: handed.max_idle_seconds,
             oom_kills,
         });
@@ -4269,9 +4264,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             }
             (SupervisorHandoverBoxState::Warm(_), _) => {
                 slot.paused = true;
-                slot.idle_end = (record.box_retention == BoxRetention::Auto
-                    || record.box_retention == BoxRetention::Warm && record.max_idle_seconds.is_some())
-                .then_some(Instant::now() + duration(record.idle_milliseconds));
+                slot.idle_end = idle.map(|idle| Instant::now() + idle);
                 self.runner.standing.idle_until(&session, slot.idle_end);
                 self.watch_exit(&session);
             }
@@ -4632,6 +4625,10 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         for session in std::mem::take(&mut self.adopted) {
             self.drain(session).await?;
         }
+        let held: Vec<String> = self.slots.keys().cloned().collect();
+        for session in held {
+            self.arm_idle(&session);
+        }
         Ok(())
     }
 
@@ -4650,7 +4647,6 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 .iter()
                 .filter_map(|(session, slot)| slot.box_id().map(|box_id| (session.clone(), box_id.clone()))),
         );
-        let mut changed = Vec::new();
         for hold in holds {
             if matches!(hold.box_retention, BoxRetention::Unrecognised(_)) {
                 tumpel_channel::update_required();
@@ -4699,12 +4695,8 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 if live.dirty != dirty {
                     live.dirty = dirty;
                     self.runner.standing.put(live, None)?;
-                    changed.push(hold.session_id.to_string());
                 }
             }
-        }
-        for session in changed {
-            self.arm_idle(&session);
         }
         Ok(())
     }
@@ -5040,7 +5032,12 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
 
     fn idle_box(&self, session: &str) -> Option<(&EntityId, Instant)> {
         let slot = self.slots.get(session)?;
-        if self.mode != Mode::TakingTurns || slot.busy || slot.parked.is_some() || !slot.queue.is_empty() {
+        if self.mode != Mode::TakingTurns
+            || self.session_protocol.borrow().is_none()
+            || slot.busy
+            || slot.parked.is_some()
+            || !slot.queue.is_empty()
+        {
             return None;
         }
         let live = slot.live.as_ref()?;
@@ -5135,7 +5132,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             Outcome::Kept(live) | Outcome::SnapshotFailed(live) => {
                 if matches!(work, Work::Turn) {
                     slot.paused = true;
-                    slot.idle_end = live.idle_limit().map(|idle| Instant::now() + idle);
+                    slot.idle_end = live.idle.map(|idle| Instant::now() + idle);
                     slot.last_used_at = used_at;
                     self.runner.standing.idle_until(&session, slot.idle_end);
                 }
