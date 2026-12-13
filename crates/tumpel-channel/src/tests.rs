@@ -10,8 +10,8 @@ use tumpel_api::types::{
 };
 
 use super::{
-    empty_state, hello_bytes, Ask, Backoff, ChannelError, Event, HeldIds, HostChannel, Key, Phase, Port, RateBackoff,
-    RateLimit, Signer, SnapshotAnswer, Store, Usage, TURN_LINES_WAIT,
+    empty_state, hello_bytes, resend_from, Ask, Backoff, ChannelError, Event, HeldIds, HostChannel, Key, Phase, Port,
+    RateBackoff, RateLimit, Signer, SnapshotAnswer, Store, Usage, STORE_FAILED_CLOSES, TURN_LINES_WAIT,
 };
 
 #[derive(Default)]
@@ -629,6 +629,86 @@ fn an_acked_snapshot_done_is_accepted_and_a_refused_one_retires_without_acceptan
     let accepted: Vec<String> = channel.take_accepted().into_iter().map(|id| id.to_string()).collect();
     assert_eq!(accepted, ["snap-1"]);
     assert_eq!(channel.take_accepted(), Vec::<EntityId>::new());
+}
+
+#[test]
+fn a_frame_closed_with_store_failed_ten_times_is_dropped_and_its_snapshot_failed() {
+    let disk = Disk::default();
+    let mut channel = channel(&disk, &Recorder::default());
+    let mut wire = Wire::default();
+    open(&mut channel, &mut wire);
+    let packs: ChannelHostMessage = serde_json::from_value(
+        json!({"type":"SnapshotPacks","snapshotId":"snap-1","part":1,"packs":[],"chunks":[],"reusedPackDigests":[]}),
+    )
+    .expect("packs");
+    channel.send(packs, &mut wire).expect("send packs");
+    assert_eq!(wire.sent()[0]["seq"], 1);
+
+    for _ in 1..STORE_FAILED_CLOSES {
+        assert!(matches!(
+            channel.store_failed("transcript list failed"),
+            Ok(Event::None)
+        ));
+        channel.disconnect();
+        open(&mut channel, &mut wire);
+        assert_eq!(wire.sent()[0]["seq"], 1);
+    }
+    let saved = disk.0.borrow().clone().expect("saved state");
+    assert_eq!(saved.unacked.iter().map(|frame| frame.seq.0).collect::<Vec<_>>(), [1]);
+
+    let Ok(Event::FrameRefused {
+        seq: 1,
+        reason,
+        key: None,
+    }) = channel.store_failed("transcript list failed")
+    else {
+        panic!("the tenth close drops the frame");
+    };
+    assert_eq!(
+        reason,
+        "FrameUnstored: the control plane closed with StoreFailed 10 times on seq 1, a SnapshotPacks frame: transcript list failed"
+    );
+    let saved = disk.0.borrow().clone().expect("saved state");
+    let [failed] = saved.unacked.as_slice() else {
+        panic!("expected only the SnapshotFailed, got {:?}", saved.unacked);
+    };
+    assert_eq!(failed.seq.0, 2);
+    assert_eq!(failed.message["type"], "SnapshotFailed");
+    assert_eq!(failed.message["snapshotId"], "snap-1");
+    assert_eq!(failed.message["detail"], reason.as_str());
+    assert_eq!(resend_from(&saved).expect("resend from").get(), 2);
+    assert_eq!(
+        channel.take_failed(),
+        [EntityId::try_from("snap-1").expect("snapshot id")]
+    );
+}
+
+#[test]
+fn an_ack_between_store_failed_closes_starts_the_count_over() {
+    let disk = Disk::default();
+    let mut channel = channel(&disk, &Recorder::default());
+    let mut wire = Wire::default();
+    open(&mut channel, &mut wire);
+    channel.send(done("snap-1"), &mut wire).expect("send");
+    channel.send(done("snap-2"), &mut wire).expect("send");
+    wire.sent();
+
+    for _ in 1..STORE_FAILED_CLOSES {
+        assert!(matches!(channel.store_failed("put failed"), Ok(Event::None)));
+    }
+    channel
+        .receive(&json!({"type": "Ack", "seq": 1}).to_string())
+        .expect("the ack retires seq 1");
+    for _ in 1..STORE_FAILED_CLOSES {
+        assert!(matches!(channel.store_failed("put failed"), Ok(Event::None)));
+    }
+    let saved = disk.0.borrow().clone().expect("saved state");
+    assert_eq!(saved.unacked.iter().map(|frame| frame.seq.0).collect::<Vec<_>>(), [2]);
+
+    assert!(matches!(
+        channel.store_failed("put failed"),
+        Ok(Event::FrameRefused { seq: 2, .. })
+    ));
 }
 
 #[test]
