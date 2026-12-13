@@ -863,12 +863,12 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
         let Some(oldest) = self.state.unacked.first() else {
             return Ok(Event::None);
         };
-        let seq = oldest.seq;
-        let count = match self.unstored {
-            Some((seen, count)) if seen == seq => count + 1,
+        let seq = oldest.seq.clone();
+        let count = match &self.unstored {
+            Some((seen, count)) if seen == &seq => *count + 1,
             _ => 1,
         };
-        self.unstored = Some((seq, count));
+        self.unstored = Some((seq.clone(), count));
         if count < STORE_FAILED_CLOSES {
             return Ok(Event::None);
         }
