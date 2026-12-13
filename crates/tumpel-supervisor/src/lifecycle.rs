@@ -2409,6 +2409,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         live.dirty = true;
         let console = console_during_turn(&live.machine.console_tail());
         let result = result.map_err(|failure| match failure.report {
+            Report::Turn(TurnFailureReason::CreditExhausted, _) => failure,
             Report::Turn(..) => Failure {
                 detail: format!("{} {console}", failure.detail),
                 ..failure

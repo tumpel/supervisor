@@ -4506,6 +4506,22 @@ async fn a_line_after_the_error_result_keeps_the_turn_failed() {
     assert!(last.contains("API Error: 500"), "{last}");
 }
 
+#[tokio::test]
+async fn a_credit_balance_error_fails_credit_exhausted_without_the_console() {
+    let mut host = host("credit-exhausted", 1, Harness::Echo, Boot::Works);
+    let prompt = "{\"type\":\"result\",\"is_error\":true,\"result\":\"Credit balance is too low\"}";
+    host.turn_speaking(&GuestHarnessProtocol::ClaudeStreamJson, "turn-1", "session-1", prompt);
+    let seen = host.settle(SETTLE).await;
+    assert_eq!(
+        seen.last().map(String::as_str),
+        Some(format!(
+            "failed {}: the provider account ran out of credit: Credit balance is too low; add credit to the provider account or change the persona's secret set",
+            TurnFailureReason::CreditExhausted
+        ).as_str()),
+        "{seen:?}"
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_plan_refusal_reports_its_reset_on_the_channel_the_supervisor_offers_and_not_below_48() {
     let claude = include_str!("../../../tumpel-guest/src/usage/fixtures/claude-plan-refused.jsonl");

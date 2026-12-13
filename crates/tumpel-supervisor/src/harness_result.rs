@@ -74,6 +74,8 @@ const REFUSAL_MARKERS: [&str; 7] = [
     "no api key found",
 ];
 
+const CREDIT_MARKERS: [&str; 1] = ["credit balance is too low"];
+
 const ANTIGRAVITY_REFUSALS: [&str; 2] = ["authentication failed", "Authentication required"];
 
 const PI_REFUSAL_STATUSES: [&str; 2] = ["401", "403"];
@@ -204,6 +206,15 @@ fn claude_error(value: &Value) -> Option<(TurnFailureReason, String)> {
 
 fn classify(result: &str, refused: bool) -> (TurnFailureReason, String) {
     let lowered = result.to_lowercase();
+    if CREDIT_MARKERS.iter().any(|marker| lowered.contains(marker)) {
+        return (
+            TurnFailureReason::CreditExhausted,
+            format!(
+                "the provider account ran out of credit: {}; add credit to the provider account or change the persona's secret set",
+                tail(result, HARNESS_TEXT_LIMIT)
+            ),
+        );
+    }
     if refused || REFUSAL_MARKERS.iter().any(|marker| lowered.contains(marker)) {
         return (
             TurnFailureReason::CredentialRefused,
@@ -347,6 +358,18 @@ mod tests {
         assert!(
             detail.ends_with("check the session's model and harness version"),
             "{detail}"
+        );
+    }
+
+    #[test]
+    fn a_credit_balance_error_is_credit_exhausted_and_names_the_fix() {
+        let line = r#"{"type":"result","subtype":"success","is_error":true,"result":"Credit balance is too low"}"#;
+        assert_eq!(
+            error_result(&STREAM, line),
+            Some((
+                TurnFailureReason::CreditExhausted,
+                "the provider account ran out of credit: Credit balance is too low; add credit to the provider account or change the persona's secret set".to_string()
+            ))
         );
     }
 
