@@ -2738,6 +2738,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the scenario walks three restarts of one host in order, as one story"
+    )]
     async fn restart_reports_lost_suspended_disks_answers_a_held_suspended_box_and_counts_it_in_hello() {
         use crate::lifecycle::tests::{host_on_socket, Boot, Harness};
         tokio::time::timeout(Duration::from_secs(30), async {
