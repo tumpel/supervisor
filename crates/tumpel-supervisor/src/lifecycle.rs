@@ -2405,6 +2405,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             }
         };
         self.cancels.forget(turn_id);
+        self.standing.idle_until(&live.session_id, None);
         live.dirty = true;
         let console = console_during_turn(&live.machine.console_tail());
         let result = result.map_err(|failure| match failure.report {
@@ -4561,7 +4562,9 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             slot.busy = true;
             Some((live, idle_end))
         });
-        self.runner.standing.idle_until(&session, None);
+        if warm.is_none() {
+            self.runner.standing.idle_until(&session, None);
+        }
         let runner = self.runner.clone();
         telemetry::start_kind(&root, warm.is_some());
         if let Some((live, idle_end)) = warm {

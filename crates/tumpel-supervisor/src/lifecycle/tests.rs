@@ -5281,6 +5281,8 @@ async fn a_withdrawn_turn_keeps_the_deadline_of_a_capped_warm_box() {
     host.send(Command::Turn(Box::new(withdrawn)));
     assert_eq!(host.settle(SETTLE).await, ["claim withdrawn-2"]);
     host.log();
+    let left = host.standing().boxes[0].idle_milliseconds;
+    assert!((9_000..=10_000).contains(&left), "{left} ms left");
 
     assert_eq!(host.settle(Duration::from_secs(9)).await, Vec::<String>::new());
     let seen = host.settle(Duration::from_secs(2)).await;
