@@ -50,6 +50,7 @@ use crate::usage::{self, PROC};
 const TICK: Duration = Duration::from_millis(500);
 const UNIT_RELOAD: Duration = Duration::from_secs(30);
 const CONNECT_DEADLINE: Duration = Duration::from_secs(10);
+const STORE_FAILED_CLOSES: u32 = 10;
 
 pub struct Failure {
     pub kind: SupervisorFailure,
@@ -221,7 +222,11 @@ async fn systemctl(args: &[&str]) -> Result<(), String> {
 enum Ended {
     Revoked(String),
     Refused(String),
-    Dropped { progressed: bool, reason: String },
+    Dropped {
+        progressed: bool,
+        reason: String,
+        store_failed: bool,
+    },
 }
 
 type Channel = HostChannel<ChannelFile, HostKey>;
@@ -1138,10 +1143,12 @@ async fn serve(
     updates: &Updates,
 ) -> Result<Stopped, Failure> {
     let mut backoff = Backoff::default();
+    let mut store_failed = 0;
     let mut limit = RateLimit::default();
     loop {
         let ended = session(channel, url, heartbeat, usage, commands, from_box, updates, &mut limit).await?;
-        match next(channel, &mut backoff, url, ended, jitter()) {
+        match next(channel, &mut backoff, &mut store_failed, url, ended, jitter()) {
+            Next::Failed(failure) => return Err(failure),
             Next::Revoked(reason) => {
                 let key = dir.join(KEY_FILE);
                 std::fs::remove_file(&key).map_err(|error| {
@@ -1183,6 +1190,7 @@ async fn serve(
 }
 
 enum Next {
+    Failed(Failure),
     Revoked(String),
     Update(String),
     Reconnect(Duration),
@@ -1191,20 +1199,38 @@ enum Next {
 fn next<S: Store, K: Signer>(
     channel: &mut HostChannel<S, K>,
     backoff: &mut Backoff,
+    store_failed: &mut u32,
     url: &str,
     ended: Ended,
     jitter: u16,
 ) -> Next {
     match ended {
         Ended::Revoked(reason) => Next::Revoked(reason),
-        Ended::Refused(reason) => match channel.step_down() {
-            Some(version) => {
-                eprintln!("the control plane refused this supervisor's newest protocol ({reason}); reconnecting with protocol {version}");
-                Next::Reconnect(Duration::ZERO)
+        Ended::Refused(reason) => {
+            *store_failed = 0;
+            match channel.step_down() {
+                Some(version) => {
+                    eprintln!("the control plane refused this supervisor's newest protocol ({reason}); reconnecting with protocol {version}");
+                    Next::Reconnect(Duration::ZERO)
+                }
+                None => Next::Update(reason),
             }
-            None => Next::Update(reason),
-        },
-        Ended::Dropped { progressed, reason } => {
+        }
+        Ended::Dropped {
+            progressed,
+            reason,
+            store_failed: failed,
+        } => {
+            *store_failed = if failed { *store_failed + 1 } else { 0 };
+            if *store_failed >= STORE_FAILED_CLOSES {
+                return Next::Failed(fail(
+                    SupervisorFailure::ProtocolError,
+                    format!(
+                        "the control plane closed with StoreFailed (4503) {} consecutive times, most recently: {reason}; restore object storage and restart the supervisor",
+                        *store_failed
+                    ),
+                ));
+            }
             channel.step_up();
             let wait = backoff.next(progressed, jitter);
             eprintln!(
@@ -1220,6 +1246,7 @@ fn dropped(progressed: bool, reason: impl Into<String>) -> Ended {
     Ended::Dropped {
         progressed,
         reason: reason.into(),
+        store_failed: false,
     }
 }
 
@@ -1232,6 +1259,11 @@ fn closed_by_peer(frame: Option<&CloseFrame>, progressed: bool) -> Result<Ended,
         ChannelCloseCode::BAD_SIGNATURE => Err(fail(SupervisorFailure::ProtocolError, reason)),
         ChannelCloseCode::UNSUPPORTED_VERSION => Ok(Ended::Refused(reason)),
         ChannelCloseCode::REVOKED => Ok(Ended::Revoked(reason)),
+        code if code == ChannelCloseCode::STORE_FAILED => Ok(Ended::Dropped {
+            progressed,
+            reason: format!("closed with {code}: {reason}"),
+            store_failed: true,
+        }),
         code => Ok(dropped(progressed, format!("closed with {code}: {reason}"))),
     }
 }
@@ -2608,6 +2640,7 @@ mod tests {
             "0.1.0".to_string(),
         );
         let mut backoff = Backoff::default();
+        let mut store_failed = 0;
         let url = "wss://control.example.test/v1/channel";
         assert_eq!(hello_version(&mut channel), serde_json::json!(52));
 
@@ -2619,7 +2652,7 @@ mod tests {
             let Ok(ended) = closed_by_peer(Some(&refusal), false) else {
                 panic!("a refusal ends the session");
             };
-            let Next::Reconnect(wait) = next(&mut channel, &mut backoff, url, ended, 0) else {
+            let Next::Reconnect(wait) = next(&mut channel, &mut backoff, &mut store_failed, url, ended, 0) else {
                 panic!("a refusal above the oldest protocol reconnects one version lower");
             };
             assert_eq!(wait, Duration::ZERO);
@@ -2630,13 +2663,14 @@ mod tests {
             panic!("a refusal ends the session");
         };
         assert!(matches!(
-            next(&mut channel, &mut backoff, url, ended, 0),
+            next(&mut channel, &mut backoff, &mut store_failed, url, ended, 0),
             Next::Update(_)
         ));
 
         let Next::Reconnect(wait) = next(
             &mut channel,
             &mut backoff,
+            &mut store_failed,
             url,
             dropped(false, "the connection ended"),
             u16::MAX,
@@ -2645,6 +2679,63 @@ mod tests {
         };
         assert_eq!(wait, Duration::from_secs(1));
         assert_eq!(hello_version(&mut channel), serde_json::json!(52));
+    }
+
+    #[test]
+    fn ten_consecutive_store_failed_closes_stop_reconnecting_and_another_close_resets_the_count() {
+        let mut channel = HostChannel::new(
+            tumpel_channel::empty_state(),
+            Unsaved,
+            Unsigned,
+            "host-1".try_into().expect("host id"),
+            "0.1.0".to_string(),
+        );
+        let mut backoff = Backoff::default();
+        let mut store_failed = 0;
+        let url = "wss://control.example.test/v1/channel";
+        let close = CloseFrame {
+            code: CloseCode::from(ChannelCloseCode::STORE_FAILED),
+            reason: "object storage is unavailable".into(),
+        };
+
+        for attempt in 1..10 {
+            let Ok(ended) = closed_by_peer(Some(&close), false) else {
+                panic!("a storage close ends the session");
+            };
+            let Next::Reconnect(wait) = next(&mut channel, &mut backoff, &mut store_failed, url, ended, 0) else {
+                panic!("the first nine storage closes reconnect");
+            };
+            if attempt == 1 {
+                assert_eq!(wait, Duration::from_millis(500));
+            }
+            if attempt == 2 {
+                assert_eq!(wait, Duration::from_secs(1));
+            }
+        }
+
+        let Ok(ended) = closed_by_peer(Some(&close), false) else {
+            panic!("a storage close ends the session");
+        };
+        let Next::Failed(failure) = next(&mut channel, &mut backoff, &mut store_failed, url, ended, 0) else {
+            panic!("the tenth consecutive storage close stops reconnecting");
+        };
+        assert!(matches!(&failure.kind, SupervisorFailure::ProtocolError));
+        assert!(failure.detail.contains("10 consecutive times"), "{}", failure.detail);
+
+        let Ok(ended) = closed_by_peer(None, false) else {
+            panic!("a plain close ends the session");
+        };
+        assert!(matches!(
+            next(&mut channel, &mut backoff, &mut store_failed, url, ended, 0),
+            Next::Reconnect(_)
+        ));
+        let Ok(ended) = closed_by_peer(Some(&close), false) else {
+            panic!("a storage close ends the session");
+        };
+        assert!(matches!(
+            next(&mut channel, &mut backoff, &mut store_failed, url, ended, 0),
+            Next::Reconnect(_)
+        ));
     }
 
     #[test]
