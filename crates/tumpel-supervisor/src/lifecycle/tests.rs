@@ -5261,6 +5261,63 @@ async fn a_withdrawn_turn_leaves_a_warm_box_on_its_existing_idle_policy() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_withdrawn_turn_keeps_the_deadline_of_a_capped_warm_box() {
+    let mut host = host("idle-warm-withdrawn-deadline", 1, Harness::Echo, Boot::Works);
+    host.welcome(52);
+    let overlay = host.overlay("session-1");
+    std::fs::create_dir_all(overlay.parent().expect("session dir")).expect("session dir");
+    std::fs::write(&overlay, vec![6u8; 4096]).expect("overlay");
+    let mut turn = host.box_turn("turn-1", "session-1", "one", Vec::new(), 300);
+    turn.box_retention = BoxRetention::Warm;
+    turn.max_idle_seconds = NonZeroU32::new(600);
+    host.send(Command::Turn(Box::new(turn)));
+    host.settle(SETTLE).await;
+    host.snapshot("session-1");
+    assert_eq!(host.settle_until("snapshot done").await, ["snapshot done"]);
+    assert_eq!(host.settle(Duration::from_secs(590)).await, Vec::<String>::new());
+
+    let mut withdrawn = host.box_turn("withdrawn-2", "session-1", "two", Vec::new(), 300);
+    withdrawn.box_retention = BoxRetention::Warm;
+    host.send(Command::Turn(Box::new(withdrawn)));
+    assert_eq!(host.settle(SETTLE).await, ["claim withdrawn-2"]);
+    host.log();
+
+    assert_eq!(host.settle(Duration::from_secs(9)).await, Vec::<String>::new());
+    let seen = host.settle(Duration::from_secs(2)).await;
+    assert!(
+        matches!(seen.as_slice(), [frame] if frame.starts_with("box suspended session-1 box-session-1 ")),
+        "{seen:?}"
+    );
+    assert_eq!(host.log(), ["stop session-1"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_accepted_turn_records_its_idle_policy_for_a_restart_before_it_runs() {
+    let mut host = host("idle-warm-accepted-record", 1, Harness::Gated, Boot::Works);
+    host.welcome(52);
+    let mut turn = host.box_turn("turn-1", "session-1", "one", Vec::new(), 300);
+    turn.box_retention = BoxRetention::Warm;
+    turn.max_idle_seconds = NonZeroU32::new(600);
+    host.send(Command::Turn(Box::new(turn)));
+    assert_eq!(
+        host.settle_until("complete 1").await,
+        ["claim turn-1", "line 1 one", "complete 1"]
+    );
+    assert_eq!(
+        host.standing().boxes[0].max_idle_seconds.map(NonZeroU32::get),
+        Some(600)
+    );
+
+    let mut turn = host.box_turn("turn-2", "session-1", "two\nthree", Vec::new(), 300);
+    turn.box_retention = BoxRetention::Warm;
+    host.send(Command::Turn(Box::new(turn)));
+    assert_eq!(host.settle_until("line 1 two").await, ["claim turn-2", "line 1 two"]);
+    let record = &host.standing().boxes[0];
+    assert!(matches!(record.state, SupervisorHandoverBoxState::Turn(_)));
+    assert_eq!(record.max_idle_seconds, None);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_handed_over_warm_box_without_a_maximum_stays_paused_after_a_day() {
     let mut old = host("idle-handover-warm-no-maximum", 1, Harness::Echo, Boot::Works);
     old.welcome(52);

@@ -801,6 +801,7 @@ impl Standing {
 
 enum Outcome<M: Machine> {
     Kept(LiveBox<M>),
+    Unused(LiveBox<M>),
     SnapshotFailed(LiveBox<M>),
     Parked(LiveBox<M>, Box<Parked>),
     Gone(Tap, Result<(), String>, bool),
@@ -925,7 +926,7 @@ fn duration(milliseconds: i64) -> Duration {
 }
 
 enum Work {
-    Turn,
+    Turn(Option<Instant>),
     Snapshot,
 }
 
@@ -1540,10 +1541,10 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         let mut claiming = self.claim(turn);
         let files = match claiming.during(self.attachments(turn)).await {
             Ok(Some(files)) => files,
-            Ok(None) => return Outcome::Kept(live),
+            Ok(None) => return Outcome::Unused(live),
             Err(()) => {
                 self.cancels.forget(&turn.turn_id);
-                return Outcome::Kept(live);
+                return Outcome::Unused(live);
             }
         };
         let seconds = self.settings.budgets.boot.as_secs();
@@ -1558,7 +1559,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             Ok(()) => match claiming.during(self.resume(&mut live)).await {
                 Err(()) => {
                     self.cancels.forget(&turn.turn_id);
-                    return self.pause(live).await;
+                    return self.pause(live, Outcome::Unused).await;
                 }
                 Ok(Resume::Resumed) => return self.run_turn(live, turn, files, claiming).await,
                 Ok(Resume::Failed(error)) => (
@@ -2341,14 +2342,21 @@ impl<V: Vmm, S: Store> Runner<V, S> {
                     *turn.turn_id
                 ),
             );
-            return self.pause(live).await;
+            return self.pause(live, Outcome::Unused).await;
         };
         let followed = match answer {
             Some(Answer::Claimed(_)) => {
                 live.take_policy(turn);
-                match start {
-                    Ok(start) => self.start(&mut live, turn, start).await,
-                    Err(failure) => Followed::Ended(Err(failure)),
+                match (self.standing.put(&live, Some(&turn.turn_id)), start) {
+                    (Err(error), _) => Followed::Ended(Err(Failure::turn(
+                        TurnFailureReason::BoxBootFailed,
+                        format!(
+                            "recording the box of session {} for a supervisor restart failed: {error}",
+                            *turn.session_id
+                        ),
+                    ))),
+                    (Ok(()), Ok(start)) => self.start(&mut live, turn, start).await,
+                    (Ok(()), Err(failure)) => Followed::Ended(Err(failure)),
                 }
             }
             Some(Answer::Withdrawn(_)) => {
@@ -2357,11 +2365,11 @@ impl<V: Vmm, S: Store> Runner<V, S> {
                     "tumpel-supervisor: the control plane withdrew turn {} before its harness started; the box stays warm and ran nothing",
                     *turn.turn_id
                 );
-                return self.pause(live).await;
+                return self.pause(live, Outcome::Unused).await;
             }
             Some(Answer::Refused(..)) => {
                 self.cancels.forget(&turn.turn_id);
-                return self.pause(live).await;
+                return self.pause(live, Outcome::Unused).await;
             }
             Some(_) => Followed::Ended(Err(Failure::turn(
                 TurnFailureReason::NotClaimed,
@@ -2474,7 +2482,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
 
     async fn recover(&self, mut live: LiveBox<V::Machine>) -> Outcome<V::Machine> {
         let failed = match timeout(self.settings.budgets.boot, live.machine.reconnect(&mut live.guest)).await {
-            Ok(Ok(())) => return self.pause(live).await,
+            Ok(Ok(())) => return self.pause(live, Outcome::Kept).await,
             Ok(Err(error)) => error,
             Err(_) => format!(
                 "the guest did not answer a new connection within {} s",
@@ -2491,10 +2499,14 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         Outcome::Gone(tap, stopped, false)
     }
 
-    async fn pause(&self, mut live: LiveBox<V::Machine>) -> Outcome<V::Machine> {
+    async fn pause(
+        &self,
+        mut live: LiveBox<V::Machine>,
+        kept: fn(LiveBox<V::Machine>) -> Outcome<V::Machine>,
+    ) -> Outcome<V::Machine> {
         let failed = match timeout(self.settings.budgets.boot, live.machine.pause()).await {
             Ok(Ok(())) => match self.standing.put(&live, None) {
-                Ok(()) => return Outcome::Kept(live),
+                Ok(()) => return kept(live),
                 Err(error) => format!("recording it for a supervisor restart failed: {error}"),
             },
             Ok(Err(error)) => error,
@@ -3917,7 +3929,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             box_id: live.box_id.clone(),
             memory_mib: live.tap.memory_mib(),
         };
-        self.spawn(session, Work::Turn, running, async move {
+        self.spawn(session, Work::Turn(None), running, async move {
             runner.resume_turn(live, parked).await
         });
     }
@@ -4283,7 +4295,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 let runner = self.runner.clone();
                 self.spawn(
                     session,
-                    Work::Turn,
+                    Work::Turn(None),
                     Running::Turn {
                         turn_id: turn.turn_id,
                         box_id: live.box_id.clone(),
@@ -4542,16 +4554,17 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             if let Some(armed) = slot.idle.take() {
                 armed.abort();
             }
-            (slot.idle_end, slot.last_used_at, slot.snapshot, slot.evicted) = (None, None, None, None);
+            let idle_end = slot.idle_end.take();
+            (slot.last_used_at, slot.snapshot, slot.evicted) = (None, None, None);
             let live = slot.take_live()?;
             slot.paused = false;
             slot.busy = true;
-            Some(live)
+            Some((live, idle_end))
         });
         self.runner.standing.idle_until(&session, None);
         let runner = self.runner.clone();
         telemetry::start_kind(&root, warm.is_some());
-        if let Some(live) = warm {
+        if let Some((live, idle_end)) = warm {
             let running = Running::Turn {
                 turn_id: turn.turn_id.clone(),
                 box_id: turn.box_id.clone(),
@@ -4559,7 +4572,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             };
             self.spawn(
                 session,
-                Work::Turn,
+                Work::Turn(idle_end),
                 running,
                 async move { runner.warm_turn(live, &turn).await }.instrument(root),
             );
@@ -4603,7 +4616,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                     memory_mib: tap.memory_mib(),
                 };
                 let cold = async move { runner.cold_turn(tap, &turn).await };
-                self.spawn(session, Work::Turn, running, cold.instrument(root));
+                self.spawn(session, Work::Turn(None), running, cold.instrument(root));
                 return Ok(());
             }
             Err(unread) => (TurnFailureReason::BoxBootFailed, unread),
@@ -5111,8 +5124,13 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
     }
 
     async fn finished(&mut self, session: String, work: Work, outcome: Outcome<V::Machine>) -> Result<(), String> {
-        let used_at = (matches!(work, Work::Turn) && matches!(outcome, Outcome::Kept(_) | Outcome::SnapshotFailed(_)))
-            .then(|| self.next_used_at());
+        let used_at = (matches!(work, Work::Turn(_))
+            && matches!(
+                outcome,
+                Outcome::Kept(_) | Outcome::Unused(_) | Outcome::SnapshotFailed(_)
+            ))
+        .then(|| self.next_used_at());
+        let unused = matches!(outcome, Outcome::Unused(_));
         let slot = self.slots.entry(session.clone()).or_default();
         slot.busy = false;
         slot.task = None;
@@ -5129,10 +5147,11 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 self.forget_suspended(&session)?;
                 return Ok(());
             }
-            Outcome::Kept(live) | Outcome::SnapshotFailed(live) => {
-                if matches!(work, Work::Turn) {
+            Outcome::Kept(live) | Outcome::Unused(live) | Outcome::SnapshotFailed(live) => {
+                if let Work::Turn(before) = work {
                     slot.paused = true;
-                    slot.idle_end = live.idle.map(|idle| Instant::now() + idle);
+                    let fresh = live.idle.map(|idle| Instant::now() + idle);
+                    slot.idle_end = if unused { before.or(fresh) } else { fresh };
                     slot.last_used_at = used_at;
                     self.runner.standing.idle_until(&session, slot.idle_end);
                 }
