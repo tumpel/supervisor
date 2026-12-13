@@ -3091,8 +3091,7 @@ pub enum Input {
     SnapshotNotStored(EntityId),
     AnswersLost,
     Welcomed(u16, Option<Vec<ChannelBoxHold>>),
-    LostSuspendedStored,
-    EvictionStored(EntityId, EntityId),
+    RetiredStored(EntityId, EntityId),
     Reading(Reading),
 }
 
@@ -3566,9 +3565,8 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                     Some(Input::SnapshotNotStored(snapshot_id)) => self.snapshot_not_stored(&snapshot_id)?,
                     Some(Input::AnswersLost) => self.answers_lost()?,
                     Some(Input::Welcomed(protocol, holds)) => self.welcomed(protocol, holds).await?,
-                    Some(Input::LostSuspendedStored) => self.confirm_lost_suspended()?,
-                    Some(Input::EvictionStored(session_id, box_id)) => {
-                        self.confirm_eviction_stored(&session_id, &box_id)?;
+                    Some(Input::RetiredStored(session_id, box_id)) => {
+                        self.confirm_retired_stored(&session_id, &box_id)?;
                     }
                     Some(Input::Reading(reading)) => self.observe(&reading)?,
                     None => break,
@@ -3992,19 +3990,13 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         Ok(false)
     }
 
-    fn confirm_lost_suspended(&mut self) -> Result<(), String> {
-        if self.pending_lost.is_empty() {
-            return Ok(());
-        }
-        self.pending_lost.clear();
-        self.save_suspended()
-    }
-
-    fn confirm_eviction_stored(&mut self, session_id: &EntityId, box_id: &EntityId) -> Result<(), String> {
-        let before = self.pending_evictions.len();
+    fn confirm_retired_stored(&mut self, session_id: &EntityId, box_id: &EntityId) -> Result<(), String> {
+        let before = self.pending_evictions.len() + self.pending_lost.len();
         self.pending_evictions
             .retain(|evicted| !(evicted.session_id == *session_id && evicted.box_id == *box_id));
-        if self.pending_evictions.len() != before {
+        self.pending_lost
+            .retain(|lost| !(lost.session_id == *session_id && lost.box_id == *box_id));
+        if self.pending_evictions.len() + self.pending_lost.len() != before {
             self.save_suspended()?;
         }
         Ok(())
@@ -4857,7 +4849,6 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         }
         if let Some(lost) = self.suspended.remove(session) {
             self.pending_lost.push(lost);
-            self.save_suspended()?;
         }
         self.box_gone(order);
         Ok(())

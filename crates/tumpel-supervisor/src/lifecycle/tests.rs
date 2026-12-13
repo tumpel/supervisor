@@ -6784,7 +6784,10 @@ async fn restart_keeps_surviving_suspended_disks_and_reports_lost_ones_as_box_go
     );
     retried
         .commands
-        .send(Input::LostSuspendedStored)
+        .send(Input::RetiredStored(
+            "session-2".try_into().expect("session id"),
+            "box-session-2".try_into().expect("box id"),
+        ))
         .expect("confirming the durable outbox write");
     assert_eq!(retried.settle(SETTLE).await, Vec::<String>::new());
 
@@ -7034,63 +7037,6 @@ async fn a_mid_turn_crash_after_wake_drops_the_stale_suspended_record_and_emits_
         !crashed_leftover.exists(),
         "remove_leftovers deletes the crashed box's overlay instead of keeping it as suspended"
     );
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_welcome_hold_for_a_suspended_box_whose_disk_vanished_answers_box_gone_until_the_channel_stores_it() {
-    let mut host = host("suspended-hold-vanished", 1, Harness::Echo, Boot::Works);
-    host.welcome(52);
-    let overlay = host.overlay("session-1");
-    std::fs::create_dir_all(overlay.parent().expect("session dir")).expect("session dir");
-    std::fs::write(&overlay, vec![7u8; 4096]).expect("overlay");
-    host.turn("turn-1", "session-1", "one", Vec::new());
-    host.settle_until("complete 1").await;
-    host.snapshot("session-1");
-    assert_eq!(host.settle_until("snapshot done").await, ["snapshot done"]);
-    host.suspend("session-1");
-    let seen = host.settle(SETTLE).await;
-    assert!(
-        matches!(seen.as_slice(), [frame] if frame.starts_with("box suspended session-1 box-session-1 ")),
-        "{seen:?}"
-    );
-
-    std::fs::remove_file(&overlay).expect("losing the retained overlay");
-    let hold = serde_json::from_value(json!({
-        "sessionId": "session-1",
-        "boxId": "box-session-1",
-        "boxRetention": "Auto",
-        "idleSeconds": 60,
-        "snapshotCurrent": true
-    }))
-    .expect("box hold");
-    host.commands
-        .send(Input::Welcomed(52, Some(vec![hold])))
-        .expect("welcome");
-    assert_eq!(host.settle(SETTLE).await, ["box gone session-1 box-session-1"]);
-    assert_eq!(host.holdings.borrow().suspended_drives, Vec::<String>::new());
-    assert!(
-        !host.runner.is_finished(),
-        "the box runner keeps processing the Welcome"
-    );
-
-    let standing = host.standing();
-    host.runner.abort();
-    let mut before_stored = host.crashed(standing, false);
-    assert_eq!(
-        before_stored.settle(SETTLE).await,
-        ["box gone session-1 box-session-1"],
-        "a restart before the channel stores BoxGone reports the lost disk again"
-    );
-    before_stored
-        .commands
-        .send(Input::LostSuspendedStored)
-        .expect("confirming the durable outbox write");
-    assert_eq!(before_stored.settle(SETTLE).await, Vec::<String>::new());
-
-    let standing = before_stored.standing();
-    before_stored.runner.abort();
-    let mut after_stored = before_stored.crashed(standing, false);
-    assert_eq!(after_stored.settle(SETTLE).await, Vec::<String>::new());
 }
 
 #[tokio::test(start_paused = true)]
@@ -7517,7 +7463,7 @@ async fn restart_finishes_pending_eviction_and_replays_suspended_disk_evicted_un
 
     finished
         .commands
-        .send(Input::EvictionStored(
+        .send(Input::RetiredStored(
             "session-1".try_into().expect("session id"),
             "box-session-1".try_into().expect("box id"),
         ))
