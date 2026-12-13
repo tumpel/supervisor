@@ -4244,12 +4244,6 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             }
         };
         let hold = self.runner.holds.hold_boot(&image);
-        let remaining = duration(handed.idle_milliseconds);
-        let idle_end = match &handed.box_retention {
-            BoxRetention::Auto => Some(Instant::now() + remaining),
-            BoxRetention::Warm if handed.max_idle_seconds.is_some() => Some(Instant::now() + remaining),
-            BoxRetention::Warm | BoxRetention::Off | BoxRetention::Unrecognised(_) => None,
-        };
         let slot = self.slots.entry(session.clone()).or_default();
         slot.queue = queue;
         slot.live = Some(LiveBox {
@@ -4264,7 +4258,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             dirty: handed.dirty,
             credential_file: handed.credential_file.map(String::from),
             box_retention: handed.box_retention,
-            idle: remaining,
+            idle: duration(handed.idle_milliseconds),
             max_idle_seconds: handed.max_idle_seconds,
             oom_kills,
         });
@@ -4275,7 +4269,9 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             }
             (SupervisorHandoverBoxState::Warm(_), _) => {
                 slot.paused = true;
-                slot.idle_end = idle_end;
+                slot.idle_end = (record.box_retention == BoxRetention::Auto
+                    || record.box_retention == BoxRetention::Warm && record.max_idle_seconds.is_some())
+                .then_some(Instant::now() + duration(record.idle_milliseconds));
                 self.runner.standing.idle_until(&session, slot.idle_end);
                 self.watch_exit(&session);
             }

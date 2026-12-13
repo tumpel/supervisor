@@ -5105,7 +5105,7 @@ async fn offers_without_a_maximum_keep_the_existing_warm_and_auto_idle_timers() 
     warm.snapshot("session-1");
     assert_eq!(warm.settle_until("snapshot done").await, ["snapshot done"]);
     warm.log();
-    assert_eq!(warm.settle(Duration::from_days(1)).await, Vec::<String>::new());
+    assert_eq!(warm.settle(Duration::from_secs(86_400)).await, Vec::<String>::new());
     assert_eq!(warm.log(), Vec::<String>::new());
     assert_eq!(warm.standing().boxes.len(), 1);
 
@@ -5221,7 +5221,7 @@ async fn a_handed_over_warm_box_without_a_maximum_stays_paused_after_a_day() {
     assert!(record.get("maxIdleSeconds").is_none());
     let mut new = old.successor(&handover);
     new.log();
-    assert_eq!(new.settle(Duration::from_days(1)).await, Vec::<String>::new());
+    assert_eq!(new.settle(Duration::from_secs(86_400)).await, Vec::<String>::new());
     assert_eq!(new.log(), Vec::<String>::new());
     assert_eq!(new.standing().boxes.len(), 1);
 }
