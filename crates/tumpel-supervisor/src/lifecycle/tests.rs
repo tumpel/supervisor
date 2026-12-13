@@ -5130,8 +5130,8 @@ async fn offers_without_a_maximum_keep_the_existing_warm_and_auto_idle_timers() 
 #[tokio::test(start_paused = true)]
 async fn capped_auto_and_warm_boxes_suspend_when_their_handed_over_idle_time_runs_out() {
     for (name, retention, maximum, remaining) in [
-        ("idle-handover-capped-auto", BoxRetention::Auto, 300, 200),
-        ("idle-handover-warm", BoxRetention::Warm, 600, 500),
+        ("idle-handover-capped-auto", BoxRetention::Auto, 300, 200u32),
+        ("idle-handover-warm", BoxRetention::Warm, 600, 500u32),
     ] {
         let mut old = host(name, 1, Harness::Echo, Boot::Works);
         old.welcome(52);
