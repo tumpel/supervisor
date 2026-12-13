@@ -810,7 +810,7 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
             (Phase::AwaitingWelcome | Phase::Open, ChannelControlEnvelope::Heartbeat(_)) => Ok(Event::Heartbeat),
             (Phase::Open, ChannelControlEnvelope::ReleasePublished(_)) => Ok(Event::ReleasePublished),
             (Phase::Open, ChannelControlEnvelope::FrameRefused(refused)) => {
-                self.refused(refused.seq, String::from(refused.reason))
+                self.refused(&refused.seq, String::from(refused.reason))
             }
             (Phase::Open, ChannelControlEnvelope::FrameRateLimited(limited)) => Ok(self.rate_limited(limited)),
             (Phase::Open, ChannelControlEnvelope::Ack(ack)) => {
@@ -879,16 +879,16 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
             "FrameUnstored: the control plane closed with StoreFailed {count} times on seq {}, a {kind} frame: {reason}",
             seq.0
         );
-        self.refused(seq, reason)
+        self.refused(&seq, reason)
     }
 
-    fn refused(&mut self, seq: Sequence, reason: String) -> Result<Event, ChannelError> {
+    fn refused(&mut self, seq: &Sequence, reason: String) -> Result<Event, ChannelError> {
         self.progressed = true;
         let message = self
             .state
             .unacked
             .iter()
-            .position(|own| own.seq == seq)
+            .position(|own| own.seq == *seq)
             .map_or(Value::Null, |index| self.state.unacked.remove(index).message);
         let (key, snapshot) = match message["type"].as_str() {
             Some("TurnClaim") => {
