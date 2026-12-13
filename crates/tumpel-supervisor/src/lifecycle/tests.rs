@@ -1679,6 +1679,7 @@ impl Host {
             box_disk_mib: None,
             turn_seconds: self.turn_seconds,
             idle_seconds: self.idle_seconds,
+            max_idle_seconds: None,
             box_retention: BoxRetention::Auto,
         }
     }
@@ -3537,6 +3538,36 @@ async fn a_full_pool_suspends_its_idle_box_and_still_refuses_a_turn_that_needs_t
 }
 
 #[tokio::test(start_paused = true)]
+async fn admission_does_not_end_idle_warm_boxes_that_have_a_maximum() {
+    let mut host = host("pool-warm-maximum", 2, Harness::Echo, Boot::Works);
+    host.welcome(52);
+    for session in ["session-1", "session-2"] {
+        let overlay = host.overlay(session);
+        std::fs::create_dir_all(overlay.parent().expect("session dir")).expect("session dir");
+        std::fs::write(&overlay, vec![6u8; 4096]).expect("overlay");
+        let mut turn = host.box_turn(&format!("turn-{session}"), session, "one", Vec::new(), 300);
+        turn.box_retention = BoxRetention::Warm;
+        turn.max_idle_seconds = NonZeroU32::new(600);
+        host.send(Command::Turn(Box::new(turn)));
+        host.settle_until("complete 1").await;
+        host.snapshot(session);
+        assert_eq!(host.settle_until("snapshot done").await, ["snapshot done"]);
+    }
+    host.log();
+
+    host.turn("turn-3", "session-3", "three", Vec::new());
+    let refused = host.settle(SETTLE).await;
+    assert!(
+        matches!(refused.as_slice(), [line] if line.starts_with(&format!("failed {}", TurnFailureReason::PoolExhausted))),
+        "{refused:?}"
+    );
+    assert_eq!(host.log(), Vec::<String>::new());
+    assert_eq!(host.standing().boxes.len(), 2);
+    assert!(host.overlay("session-1").exists());
+    assert!(host.overlay("session-2").exists());
+}
+
+#[tokio::test(start_paused = true)]
 async fn admission_keeps_the_tap_of_an_idle_box_whose_stop_is_not_confirmed() {
     let mut host = host("pool-stop-fails", 1, Harness::Echo, Boot::FailsStop);
     host.welcome(51);
@@ -4947,6 +4978,254 @@ async fn a_box_handed_over_while_idle_is_stopped_when_the_idle_time_left_runs_ou
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_warm_box_with_a_maximum_suspends_at_that_limit_and_not_before() {
+    let mut host = host("idle-warm-maximum", 1, Harness::Echo, Boot::Works);
+    host.welcome(52);
+    let overlay = host.overlay("session-1");
+    std::fs::create_dir_all(overlay.parent().expect("session dir")).expect("session dir");
+    std::fs::write(&overlay, vec![6u8; 4096]).expect("overlay");
+    let mut turn = host.box_turn("turn-1", "session-1", "one", Vec::new(), 300);
+    turn.box_retention = BoxRetention::Warm;
+    turn.max_idle_seconds = NonZeroU32::new(600);
+    host.send(Command::Turn(Box::new(turn)));
+    host.settle(SETTLE).await;
+    host.snapshot("session-1");
+    assert_eq!(host.settle_until("snapshot done").await, ["snapshot done"]);
+    host.log();
+
+    assert_eq!(host.settle(Duration::from_secs(599)).await, Vec::<String>::new());
+    let seen = host.settle(Duration::from_secs(2)).await;
+    assert!(
+        matches!(seen.as_slice(), [frame] if frame.starts_with("box suspended session-1 box-session-1 ")),
+        "{seen:?}"
+    );
+    assert_eq!(host.log(), ["stop session-1"]);
+    assert!(overlay.exists());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_warm_box_whose_snapshot_is_accepted_after_its_maximum_suspends_on_the_acceptance() {
+    let mut host = host("idle-warm-late-acceptance", 1, Harness::Echo, Boot::Works);
+    host.welcome(52);
+    host.accepting.store(false, Ordering::SeqCst);
+    let overlay = host.overlay("session-1");
+    std::fs::create_dir_all(overlay.parent().expect("session dir")).expect("session dir");
+    std::fs::write(&overlay, vec![6u8; 4096]).expect("overlay");
+    let mut turn = host.box_turn("turn-1", "session-1", "one", Vec::new(), 300);
+    turn.box_retention = BoxRetention::Warm;
+    turn.max_idle_seconds = NonZeroU32::new(600);
+    host.send(Command::Turn(Box::new(turn)));
+    host.settle(SETTLE).await;
+    let snapshot = host.snapshot("session-1");
+    assert_eq!(host.settle_until("snapshot done").await, ["snapshot done"]);
+    host.log();
+
+    assert_eq!(host.settle(Duration::from_secs(601)).await, Vec::<String>::new());
+    assert!(host.standing().boxes[0].dirty);
+    host.commands
+        .send(Input::SnapshotAccepted(snapshot.snapshot_id))
+        .expect("accept the snapshot");
+    let seen = host.settle(SETTLE).await;
+    assert!(
+        matches!(seen.as_slice(), [frame] if frame.starts_with("box suspended session-1 box-session-1 ")),
+        "{seen:?}"
+    );
+    assert_eq!(host.log(), ["stop session-1"]);
+    assert!(overlay.exists());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_warm_box_with_a_maximum_below_channel_52_answers_box_gone_at_that_limit() {
+    let mut host = host("idle-warm-maximum-51", 1, Harness::Echo, Boot::Works);
+    host.welcome(51);
+    let overlay = host.overlay("session-1");
+    std::fs::create_dir_all(overlay.parent().expect("session dir")).expect("session dir");
+    std::fs::write(&overlay, vec![6u8; 4096]).expect("overlay");
+    let mut turn = host.box_turn("turn-1", "session-1", "one", Vec::new(), 300);
+    turn.box_retention = BoxRetention::Warm;
+    turn.max_idle_seconds = NonZeroU32::new(600);
+    host.send(Command::Turn(Box::new(turn)));
+    host.settle(SETTLE).await;
+    host.snapshot("session-1");
+    assert_eq!(host.settle_until("snapshot done").await, ["snapshot done"]);
+    host.log();
+
+    assert_eq!(host.settle(Duration::from_secs(599)).await, Vec::<String>::new());
+    assert_eq!(
+        host.settle(Duration::from_secs(2)).await,
+        ["box gone session-1 box-session-1"]
+    );
+    assert_eq!(host.log(), ["stop session-1"]);
+    assert!(!overlay.exists());
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_auto_box_suspends_at_the_shorter_of_its_offer_and_maximum() {
+    for (name, maximum, limit) in [
+        ("idle-auto-shorter-maximum", 300, 300),
+        ("idle-auto-shorter-offer", 1200, 900),
+    ] {
+        let mut host = host(name, 1, Harness::Echo, Boot::Works);
+        host.welcome(52);
+        let overlay = host.overlay("session-1");
+        std::fs::create_dir_all(overlay.parent().expect("session dir")).expect("session dir");
+        std::fs::write(&overlay, vec![6u8; 4096]).expect("overlay");
+        let mut turn = host.box_turn("turn-1", "session-1", "one", Vec::new(), 300);
+        turn.max_idle_seconds = NonZeroU32::new(maximum);
+        host.send(Command::Turn(Box::new(turn)));
+        host.settle(SETTLE).await;
+        host.snapshot("session-1");
+        assert_eq!(host.settle_until("snapshot done").await, ["snapshot done"]);
+        host.log();
+
+        assert_eq!(
+            host.settle(Duration::from_secs(limit - 1)).await,
+            Vec::<String>::new(),
+            "{name}"
+        );
+        let seen = host.settle(Duration::from_secs(2)).await;
+        assert!(
+            matches!(seen.as_slice(), [frame] if frame.starts_with("box suspended session-1 box-session-1 ")),
+            "{name}: {seen:?}"
+        );
+        assert_eq!(host.log(), ["stop session-1"], "{name}");
+        assert!(overlay.exists(), "{name}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn offers_without_a_maximum_keep_the_existing_warm_and_auto_idle_timers() {
+    let mut warm = host("idle-warm-no-maximum", 1, Harness::Echo, Boot::Works);
+    warm.welcome(52);
+    let mut turn = warm.box_turn("turn-1", "session-1", "one", Vec::new(), 300);
+    turn.box_retention = BoxRetention::Warm;
+    warm.send(Command::Turn(Box::new(turn)));
+    warm.settle(SETTLE).await;
+    warm.snapshot("session-1");
+    assert_eq!(warm.settle_until("snapshot done").await, ["snapshot done"]);
+    warm.log();
+    assert_eq!(warm.settle(Duration::from_days(1)).await, Vec::<String>::new());
+    assert_eq!(warm.log(), Vec::<String>::new());
+    assert_eq!(warm.standing().boxes.len(), 1);
+
+    let mut auto = host("idle-auto-no-maximum", 1, Harness::Echo, Boot::Works);
+    auto.welcome(52);
+    let overlay = auto.overlay("session-1");
+    std::fs::create_dir_all(overlay.parent().expect("session dir")).expect("session dir");
+    std::fs::write(&overlay, vec![6u8; 4096]).expect("overlay");
+    auto.turn("turn-1", "session-1", "one", Vec::new());
+    auto.settle(SETTLE).await;
+    auto.snapshot("session-1");
+    assert_eq!(auto.settle_until("snapshot done").await, ["snapshot done"]);
+    auto.log();
+    assert_eq!(auto.settle(Duration::from_secs(899)).await, Vec::<String>::new());
+    let seen = auto.settle(Duration::from_secs(2)).await;
+    assert!(
+        matches!(seen.as_slice(), [frame] if frame.starts_with("box suspended session-1 box-session-1 ")),
+        "{seen:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn capped_auto_and_warm_boxes_suspend_when_their_handed_over_idle_time_runs_out() {
+    for (name, retention, maximum, remaining) in [
+        ("idle-handover-capped-auto", BoxRetention::Auto, 300, 200),
+        ("idle-handover-warm", BoxRetention::Warm, 600, 500),
+    ] {
+        let mut old = host(name, 1, Harness::Echo, Boot::Works);
+        old.welcome(52);
+        let overlay = old.overlay("session-1");
+        std::fs::create_dir_all(overlay.parent().expect("session dir")).expect("session dir");
+        std::fs::write(&overlay, vec![6u8; 4096]).expect("overlay");
+        let mut turn = old.box_turn("turn-1", "session-1", "one", Vec::new(), 300);
+        turn.box_retention = retention;
+        turn.max_idle_seconds = NonZeroU32::new(maximum);
+        old.send(Command::Turn(Box::new(turn)));
+        old.settle(SETTLE).await;
+        old.snapshot("session-1");
+        assert_eq!(old.settle_until("snapshot done").await, ["snapshot done"]);
+        assert_eq!(old.settle(Duration::from_secs(100)).await, Vec::<String>::new());
+
+        let handover = old.ask_handover().await.expect("the boxes are handed over");
+        assert_eq!(handover.boxes[0].max_idle_seconds.map(NonZeroU32::get), Some(maximum));
+        assert!(
+            handover.boxes[0].idle_milliseconds <= i64::from(remaining) * 1000
+                && handover.boxes[0].idle_milliseconds > i64::from(remaining - 1) * 1000,
+            "{name}: {} ms left",
+            handover.boxes[0].idle_milliseconds
+        );
+        let mut new = old.successor(&handover);
+        new.log();
+        assert_eq!(
+            new.settle(Duration::from_secs(u64::from(remaining - 1))).await,
+            Vec::<String>::new(),
+            "{name}"
+        );
+        let seen = new.settle(Duration::from_secs(2)).await;
+        assert!(
+            matches!(seen.as_slice(), [frame] if frame.starts_with("box suspended session-1 box-session-1 ")),
+            "{name}: {seen:?}"
+        );
+        assert!(overlay.exists(), "{name}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_warm_box_handed_over_mid_turn_gets_its_full_maximum_after_that_turn_ends() {
+    let mut old = host("idle-handover-warm-turn", 1, Harness::Gated, Boot::Works);
+    old.welcome(52);
+    let overlay = old.overlay("session-1");
+    std::fs::create_dir_all(overlay.parent().expect("session dir")).expect("session dir");
+    std::fs::write(&overlay, vec![6u8; 4096]).expect("overlay");
+    let mut turn = old.box_turn("turn-1", "session-1", "one\ntwo", Vec::new(), 300);
+    turn.box_retention = BoxRetention::Warm;
+    turn.max_idle_seconds = NonZeroU32::new(600);
+    old.send(Command::Turn(Box::new(turn)));
+    assert_eq!(old.settle_until("line 1 one").await, ["claim turn-1", "line 1 one"]);
+
+    let handover = old.ask_handover().await.expect("the turn is parked and handed over");
+    assert!(matches!(&handover.boxes[0].state, SupervisorHandoverBoxState::Turn(_)));
+    assert_eq!(handover.boxes[0].max_idle_seconds.map(NonZeroU32::get), Some(600));
+    assert_eq!(handover.boxes[0].idle_milliseconds, 600_000);
+    let mut new = old.successor(&handover);
+    new.line_gate().add_permits(1);
+    assert_eq!(new.settle_until("complete 2").await, ["line 2 two", "complete 2"]);
+    new.snapshot("session-1");
+    assert_eq!(new.settle_until("snapshot done").await, ["snapshot done"]);
+    new.log();
+
+    assert_eq!(new.settle(Duration::from_secs(599)).await, Vec::<String>::new());
+    let seen = new.settle(Duration::from_secs(2)).await;
+    assert!(
+        matches!(seen.as_slice(), [frame] if frame.starts_with("box suspended session-1 box-session-1 ")),
+        "{seen:?}"
+    );
+    assert!(overlay.exists());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_handed_over_warm_box_without_a_maximum_stays_paused_after_a_day() {
+    let mut old = host("idle-handover-warm-no-maximum", 1, Harness::Echo, Boot::Works);
+    old.welcome(52);
+    let mut turn = old.box_turn("turn-1", "session-1", "one", Vec::new(), 300);
+    turn.box_retention = BoxRetention::Warm;
+    old.send(Command::Turn(Box::new(turn)));
+    old.settle(SETTLE).await;
+    old.snapshot("session-1");
+    assert_eq!(old.settle_until("snapshot done").await, ["snapshot done"]);
+
+    let handover = old.ask_handover().await.expect("the box is handed over");
+    assert_eq!(handover.boxes[0].max_idle_seconds, None);
+    let record = serde_json::to_value(&handover.boxes[0]).expect("the handover box is JSON");
+    assert!(record.get("maxIdleSeconds").is_none());
+    let mut new = old.successor(&handover);
+    new.log();
+    assert_eq!(new.settle(Duration::from_days(1)).await, Vec::<String>::new());
+    assert_eq!(new.log(), Vec::<String>::new());
+    assert_eq!(new.standing().boxes.len(), 1);
+}
+
 #[tokio::test]
 async fn a_teardown_after_the_snapshot_stops_a_clean_box_and_the_next_turn_boots_cold() {
     let mut host = host("teardown-clean", 1, Harness::Echo, Boot::Works);
@@ -6219,6 +6498,7 @@ fn idle_box(
             credential_file: None,
             box_retention,
             idle: Duration::from_secs(idle_seconds),
+            max_idle_seconds: None,
             oom_kills: None,
         }),
         idle_end: Some(tokio::time::Instant::now() + Duration::from_secs(ends_in_seconds)),

@@ -73,6 +73,7 @@ fn turn(image: &GuestImageManifest, turn_id: &str, prompt: &str, last_line_seq: 
         box_disk_mib: None,
         turn_seconds: std::num::NonZeroU32::new(300).expect("five minutes"),
         idle_seconds: std::num::NonZeroU32::new(900).expect("fifteen minutes"),
+        max_idle_seconds: None,
         box_retention: BoxRetention::Auto,
     })))
 }
@@ -542,6 +543,7 @@ fn layered_turn(
         box_disk_mib: None,
         turn_seconds: std::num::NonZeroU32::new(300).expect("five minutes"),
         idle_seconds: std::num::NonZeroU32::new(900).expect("fifteen minutes"),
+        max_idle_seconds: None,
         box_retention: BoxRetention::Auto,
     })))
 }

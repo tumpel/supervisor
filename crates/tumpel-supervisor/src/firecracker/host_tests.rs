@@ -466,6 +466,7 @@ async fn a_live_pre_slice_box_adopted_at_start_keeps_the_memory_budget() {
             box_disk_mib: None,
             turn_seconds: NonZeroU32::new(300).expect("five minutes"),
             idle_seconds: NonZeroU32::new(900).expect("fifteen minutes"),
+            max_idle_seconds: None,
             box_retention: BoxRetention::Auto,
         }))))
         .expect("the lifecycle reads its inputs");
