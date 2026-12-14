@@ -352,6 +352,7 @@ enum BoxCommand {
     Cancel(EntityId),
     Setup(SetupCommand),
     HandOver(oneshot::Sender<SupervisorHandover>),
+    Settled(oneshot::Sender<()>),
     Abandon(oneshot::Sender<()>, Abandoned),
     SnapshotAccepted(EntityId),
     SnapshotFailed(EntityId),
@@ -461,6 +462,10 @@ async fn boxes(
             }
             BoxCommand::HandOver(reply) => {
                 let _ = lifecycle.send(Input::HandOver(reply));
+                continue;
+            }
+            BoxCommand::Settled(reply) => {
+                let _ = lifecycle.send(Input::Settled(reply));
                 continue;
             }
             BoxCommand::Abandon(reply, abandoned) => {
@@ -652,7 +657,8 @@ async fn hand_over(
     }
 }
 
-fn save_and_write_handover(
+async fn publish_handover(
+    commands: &UnboundedSender<BoxCommand>,
     channel: &mut Channel,
     from_box: &mut UnboundedReceiver<Outgoing>,
     lifecycle: &UnboundedSender<Input>,
@@ -660,7 +666,12 @@ fn save_and_write_handover(
     out: &Out,
     handover: &SupervisorHandover,
 ) -> Result<(), Failure> {
+    let (reply, settled) = oneshot::channel();
+    if commands.send(BoxCommand::Settled(reply)).is_ok() {
+        let _ = settled.await;
+    }
     store_unsent(channel, from_box, lifecycle)?;
+    channel.save().map_err(|error| store_lost(&error))?;
     if let Err(error) = dir::write_json(&layout.handover(), handover) {
         for turn_id in handed_turns(handover) {
             turn_failed(
@@ -1111,8 +1122,16 @@ pub async fn run(
     };
     drop(serving);
     if let Some(handover) = &handover {
-        if let Err(failure) =
-            save_and_write_handover(&mut channel, &mut from_box, &lifecycle, &started.layout, &out, handover)
+        if let Err(failure) = publish_handover(
+            &commands,
+            &mut channel,
+            &mut from_box,
+            &lifecycle,
+            &started.layout,
+            &out,
+            handover,
+        )
+        .await
         {
             exit = Err(failure);
         }
@@ -2205,57 +2224,73 @@ mod tests {
         std::fs::remove_dir_all(&dir).expect("removing the state directory");
     }
 
-    #[tokio::test]
-    async fn the_queue_is_saved_before_handover_json_is_written_and_an_unsaved_queue_writes_none() {
-        let mut host = host("save-then-hand-over");
-        let (lifecycle, _inputs) = unbounded_channel();
-        let (out, mut from_box) = unbounded_channel();
-        let gone = || -> Outgoing {
-            Outgoing::from(
-                serde_json::from_value::<ChannelHostMessage>(
-                    json!({"type": "BoxGone", "sessionId": "session-1", "boxId": "box-1"}),
-                )
-                .expect("a BoxGone frame"),
-            )
-        };
-        let handover = SupervisorHandover {
-            boxes: Vec::new(),
-            handed_at: chrono::Utc::now().fixed_offset(),
-        };
+    #[tokio::test(start_paused = true)]
+    async fn a_teardown_accepted_during_the_settle_is_saved_before_handover_json_and_an_unsaved_channel_publishes_none()
+    {
+        use crate::lifecycle::tests::{Boot, Harness};
+        let mut lifecycle = crate::lifecycle::tests::host("run-publish-handover", 1, Harness::Echo, Boot::Works);
+        lifecycle.turn("turn-1", "session-1", "one", Vec::new());
+        lifecycle.settle_until("complete 1").await;
+        let mut host = host("publish-handover");
+        let (commands, from_run) = unbounded_channel();
+        tokio::spawn(boxes(
+            host.dir.clone(),
+            lifecycle.answers.clone(),
+            lifecycle.cancels.clone(),
+            from_run,
+            lifecycle.commands.clone(),
+            unbounded_channel().0,
+        ));
+        let (out, _from_box) = unbounded_channel();
+        let mut serving = Box::pin(async { Err(fail(SupervisorFailure::ProtocolError, "the socket closed")) }.fuse());
+        let exit = (&mut serving).await;
+        let mut settle = Box::pin(hand_over(&commands, &host.updates, serving.as_mut(), exit));
+        tokio::select! {
+            biased;
+            _ = &mut settle => panic!("the settle waits for the box runner"),
+            () = std::future::ready(()) => {}
+        }
+        let teardown: ChannelBoxTeardown =
+            serde_json::from_value(json!({"type": "BoxTeardown", "sessionId": "session-9", "boxId": "box-9"}))
+                .expect("a teardown");
+        commands
+            .send(BoxCommand::Teardown(teardown))
+            .expect("the box runner takes the teardown");
+        let (_, handover) = settle.await;
+        let handover = handover.expect("the boxes are handed over");
 
-        out.send(gone()).expect("the frame is queued");
-        assert!(save_and_write_handover(
+        let channel_file = host.dir.join(CHANNEL_FILE);
+        std::fs::create_dir_all(&channel_file).expect("a directory where channel.json goes");
+        let published = publish_handover(
+            &commands,
             &mut host.channel,
-            &mut from_box,
-            &lifecycle,
+            &mut lifecycle.received,
+            &lifecycle.commands,
             &host.layout,
             &out,
-            &handover
+            &handover,
         )
-        .is_ok());
-        let saved = std::fs::read_to_string(host.dir.join(CHANNEL_FILE)).expect("channel.json");
-        assert!(saved.contains("box-1"), "{saved}");
-        assert!(host.layout.handover().exists());
+        .await;
+        assert!(published.is_err(), "an unsaved channel publishes no handover");
+        assert!(!host.layout.handover().exists());
 
-        std::fs::remove_file(host.layout.handover()).expect("removing the handover");
-        let blocked = host.dir.join("a-file");
-        std::fs::write(&blocked, "").expect("a file where the state directory goes");
-        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).expect("a host key");
-        let mut unsaved = HostChannel::new(
-            tumpel_channel::empty_state(),
-            ChannelFile(blocked.join(CHANNEL_FILE)),
-            HostKey(Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).expect("the host key parses")),
-            "host-1".try_into().expect("host id"),
-            "0.1.0".to_string(),
-        );
-        out.send(gone()).expect("the frame is queued");
-        assert!(
-            save_and_write_handover(&mut unsaved, &mut from_box, &lifecycle, &host.layout, &out, &handover).is_err()
-        );
-        assert!(
-            !host.layout.handover().exists(),
-            "no handover is written while the queue is unsaved"
-        );
+        std::fs::remove_dir(&channel_file).expect("the channel file can be written again");
+        let published = publish_handover(
+            &commands,
+            &mut host.channel,
+            &mut lifecycle.received,
+            &lifecycle.commands,
+            &host.layout,
+            &out,
+            &handover,
+        )
+        .await;
+        assert!(published.is_ok(), "the retry saves the state it kept and publishes");
+        let saved = std::fs::read_to_string(&channel_file).expect("channel.json");
+        assert!(saved.contains("box-9"), "the teardown answer is saved: {saved}");
+        let text = std::fs::read_to_string(host.layout.handover()).expect("the handover is written");
+        let written: SupervisorHandover = serde_json::from_str(&text).expect("the handover reads back");
+        assert_eq!(written.boxes.len(), 1);
     }
 
     fn restarted(host: &mut Wired) {

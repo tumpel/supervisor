@@ -532,6 +532,12 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
     }
 
     /// # Errors
+    /// Fails when the state cannot be saved.
+    pub fn save(&mut self) -> Result<(), ChannelError> {
+        self.store.save(&self.state)
+    }
+
+    /// # Errors
     /// Fails when the state cannot be saved or the port refuses the frame.
     pub fn send(&mut self, message: ChannelHostMessage, port: &mut impl Port) -> Result<(), ChannelError> {
         match message {

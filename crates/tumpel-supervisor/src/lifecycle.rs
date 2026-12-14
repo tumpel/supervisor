@@ -3119,6 +3119,7 @@ pub struct Abandoned {
 pub enum Input {
     Command(Command),
     HandOver(oneshot::Sender<SupervisorHandover>),
+    Settled(oneshot::Sender<()>),
     Abandon(oneshot::Sender<()>, Abandoned),
     SnapshotAccepted(EntityId),
     SnapshotFailed(EntityId),
@@ -3591,6 +3592,9 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                     Some(Input::SnapshotFailed(snapshot_id)) => self.snapshot_failed(&snapshot_id)?,
                     Some(Input::SnapshotNotStored(snapshot_id)) => self.snapshot_not_stored(&snapshot_id)?,
                     Some(Input::AnswersLost) => self.answers_lost()?,
+                    Some(Input::Settled(reply)) => {
+                        let _ = reply.send(());
+                    }
                     Some(Input::Welcomed(protocol, holds)) => self.welcomed(protocol, holds).await?,
                     Some(Input::RetiredStored(session_id, box_id)) => {
                         self.confirm_retired_stored(&session_id, &box_id)?;
