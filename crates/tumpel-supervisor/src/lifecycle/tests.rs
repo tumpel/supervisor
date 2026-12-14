@@ -65,6 +65,7 @@ pub(crate) enum Boot {
     OldImage,
     NewImage,
     RefusesHandover,
+    RefusesHandoverAndStop,
     DiesAtPause,
     DiesAtResume,
     FailsResume,
@@ -441,7 +442,7 @@ impl Machine for MemoryMachine {
     fn stop(self) -> impl Future<Output = Result<String, String>> + Send {
         self.drives.lock().expect("drives").remove(&self.drive);
         note(&self.log, format!("stop {}", self.session));
-        std::future::ready(if self.boot == Boot::FailsStop {
+        std::future::ready(if matches!(self.boot, Boot::FailsStop | Boot::RefusesHandoverAndStop) {
             Err("BoxNotEnded: systemctl --user stop failed".to_string())
         } else {
             Ok("was stopped".to_string())
@@ -468,7 +469,7 @@ impl Machine for MemoryMachine {
     }
 
     fn hand_over(self, guest: MemoryGuest) -> Result<SupervisorHandoverMachine, (Self, String)> {
-        if self.boot == Boot::RefusesHandover {
+        if matches!(self.boot, Boot::RefusesHandover | Boot::RefusesHandoverAndStop) {
             return Err((self, "its Firecracker process refused the handover".to_string()));
         }
         let mut hands = self.hands.lock().expect("hands");
@@ -3911,6 +3912,37 @@ async fn a_box_that_cannot_be_handed_over_answers_its_queued_teardown_with_box_g
         old.settle_until("box gone session-1 box-session-1").await,
         [failed.as_str(), "box gone session-1 box-session-1"]
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_box_that_cannot_be_handed_over_or_stopped_keeps_its_disk_and_record_and_reports_nothing() {
+    let mut old = host(
+        "handover-refused-stop-fails",
+        1,
+        Harness::SlowClone,
+        Boot::RefusesHandoverAndStop,
+    );
+    old.turn("turn-1", "session-1", "one", Vec::new());
+    old.settle_until("claim turn-1").await;
+    tokio::time::sleep(SLOW_CLONE / 2).await;
+    old.teardown("session-1");
+    let handover = old.ask_handover().await.expect("the handover answers");
+    assert_eq!(handover.boxes.len(), 0);
+    let stopped = tokio::time::timeout(SETTLE, &mut old.runner)
+        .await
+        .expect("the box runner stops")
+        .expect("the box runner ends without a panic");
+    assert_eq!(
+        stopped,
+        Err("box box-session-1 of session session-1 could not be handed to the new supervisor binary (its Firecracker process refused the handover), and stopping it failed: BoxNotEnded: systemctl --user stop failed".to_string())
+    );
+    assert_eq!(
+        old.settle(SETTLE).await,
+        Vec::<String>::new(),
+        "neither the turn nor the box is reported as ended"
+    );
+    assert_eq!(old.standing().boxes.len(), 1, "the record keeps the box");
+    assert!(old.overlay("session-1").exists(), "the disk stays");
 }
 
 #[tokio::test(start_paused = true)]
