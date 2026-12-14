@@ -452,11 +452,17 @@ fn a_vibe_turn_names_its_model_only_on_the_first_turn_and_continues_after_it() {
     let session = "ddacd0bb-1f4e-4c55-9a4f-8d3c2b1a0e9f";
     assert_eq!(
         turn_arguments(&VIBE, &turn, false, None, &forwarder).expect("a first Vibe turn"),
-        ["--model", "mistral-medium-3.5"].map(String::from)
+        [
+            "--model",
+            "mistral-medium-3.5",
+            "--output-dir",
+            "/var/lib/tumpel/vibe-export"
+        ]
+        .map(String::from)
     );
     assert_eq!(
         turn_arguments(&VIBE, &turn, true, Some(session), &forwarder).expect("a later Vibe turn"),
-        ["--continue"].map(String::from)
+        ["--output-dir", "/var/lib/tumpel/vibe-export", "--continue"].map(String::from)
     );
     let opencode = GuestHarnessProtocol::PromptOnStdin;
     assert_eq!(
@@ -486,7 +492,13 @@ fn a_vibe_turn_after_a_first_turn_that_saved_no_session_starts_a_new_session() {
     );
     assert_eq!(
         turn_arguments(&VIBE, &turn, true, None, &forwarder()).expect("a Vibe turn"),
-        ["--model", "mistral-medium-3.5"].map(String::from),
+        [
+            "--model",
+            "mistral-medium-3.5",
+            "--output-dir",
+            "/var/lib/tumpel/vibe-export"
+        ]
+        .map(String::from),
         "the harness started before, but Vibe saved no session, so --continue would exit 1"
     );
 }
@@ -1145,4 +1157,49 @@ fn stream_json_redacts_tokens_and_preserves_ordinary_values() {
             "output": "process start: Bearer [redacted API_KEY], [redacted CREDENTIAL_FILE] and [redacted TUMPEL_GITHUB_TOKENS]",
         })
     );
+}
+
+#[test]
+fn a_vibe_export_without_readable_usage_ends_the_turn_with_a_warning_and_keeps_its_reason() {
+    let dir = std::env::temp_dir().join(format!("tumpel-vibe-export-{}", std::process::id()));
+    std::fs::create_dir(&dir).expect("a scratch directory for the exports");
+    let export = dir.join("export.json");
+    let protocol = GuestHarnessProtocol::VibeStreaming;
+    for (written, warning) in [
+        (
+            r#"{"outcome":"config_error","usage":null}"#,
+            "Vibe did not report token usage at turn end",
+        ),
+        (
+            r#"{"outcome":"finished","usage":{"input_tokens":"many","output_tokens":1,"cached_input_tokens":0}}"#,
+            "Could not read the token usage Vibe reported at turn end: invalid type: string \"many\"",
+        ),
+    ] {
+        for reason in [GuestTurnEndReason::Completed, GuestTurnEndReason::HarnessExited] {
+            std::fs::write(&export, written).expect("the export");
+            let mut spend = super::Spend::new(&protocol);
+            spend.read_vibe_export(&export);
+            let super::Ending::Turn {
+                reason: kept,
+                detail,
+                metrics,
+                warning: reported,
+                ..
+            } = super::with_spend(
+                super::ended(reason.clone(), "stderr tail"),
+                &mut spend,
+                &protocol,
+                true,
+                Path::new(super::usage::CODEX_LIMITS_FILE),
+            )
+            .expect("a turn ending")
+            else {
+                panic!("a turn ending");
+            };
+            assert_eq!(kept, reason);
+            assert_eq!(detail, "stderr tail");
+            assert_eq!(metrics, Vec::<tumpel_api::types::GuestMetric>::new());
+            assert!(reported.expect("a warning").starts_with(warning));
+        }
+    }
 }

@@ -38,6 +38,8 @@ const WINDOWS: [(&str, QuotaWindow); 6] = [
 ];
 
 pub const CODEX_LIMITS_FILE: &str = "/var/lib/tumpel/codex-limits.json";
+pub const VIBE_EXPORT_DIR: &str = "/var/lib/tumpel/vibe-export";
+pub const VIBE_EXPORT_FILE: &str = "/var/lib/tumpel/vibe-export/export.json";
 
 struct QuotaReading {
     percent: f64,
@@ -347,7 +349,7 @@ struct OpenCodeStepFinish {
 }
 
 #[derive(Deserialize)]
-struct CodexUsage {
+struct CachedInputUsage {
     #[serde(rename = "input_tokens")]
     input: u64,
     #[serde(rename = "cached_input_tokens")]
@@ -356,9 +358,25 @@ struct CodexUsage {
     output: u64,
 }
 
+impl From<CachedInputUsage> for Tokens {
+    fn from(usage: CachedInputUsage) -> Self {
+        Self {
+            input: usage.input.saturating_sub(usage.cached_input),
+            output: usage.output,
+            cache_read: usage.cached_input,
+            cache_write: 0,
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct CodexTurnCompleted {
-    usage: CodexUsage,
+    usage: CachedInputUsage,
+}
+
+#[derive(Deserialize)]
+struct VibeExport {
+    usage: Option<CachedInputUsage>,
 }
 
 #[derive(Deserialize)]
@@ -429,12 +447,7 @@ fn open_code(value: Value) -> Option<Usage> {
 fn codex(value: Value) -> Option<Usage> {
     let usage = serde_json::from_value::<CodexTurnCompleted>(value).ok()?.usage;
     Some(Usage {
-        tokens: Tokens {
-            input: usage.input.saturating_sub(usage.cached_input),
-            output: usage.output,
-            cache_read: usage.cached_input,
-            cache_write: 0,
-        },
+        tokens: usage.into(),
         cost: Cost::NotReported,
     })
 }
@@ -539,6 +552,31 @@ impl Spend {
     #[must_use]
     pub fn usage(&self) -> Option<Usage> {
         self.usage
+    }
+
+    pub fn read_vibe_export(&mut self, path: &Path) {
+        let export = match fs::read(path) {
+            Ok(bytes) => serde_json::from_slice::<VibeExport>(&bytes).map_err(|error| error.to_string()),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(VibeExport { usage: None }),
+            Err(error) => Err(error.to_string()),
+        };
+        match export {
+            Ok(VibeExport { usage: Some(usage) }) => {
+                self.usage = Some(Usage {
+                    tokens: usage.into(),
+                    cost: Cost::NotReported,
+                });
+            }
+            Ok(VibeExport { usage: None }) => {
+                self.warning
+                    .get_or_insert_with(|| "Vibe did not report token usage at turn end".to_owned());
+            }
+            Err(error) => {
+                self.warning.get_or_insert_with(|| {
+                    format!("Could not read the token usage Vibe reported at turn end: {error}")
+                });
+            }
+        }
     }
 
     pub fn read_codex_limits(&mut self, path: &Path) {
