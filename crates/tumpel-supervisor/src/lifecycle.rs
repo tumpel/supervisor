@@ -4559,7 +4559,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 &turn.turn_id,
                 TurnFailureReason::BoxBootFailed,
                 detail,
-            )
+            );
         });
         self.prune(session);
         Ok(true)
