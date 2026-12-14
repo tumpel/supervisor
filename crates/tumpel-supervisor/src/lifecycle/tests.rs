@@ -4071,10 +4071,14 @@ async fn a_box_that_cannot_be_handed_over_or_stopped_keeps_its_disk_and_record_a
         "failed {}: box box-session-1 of session session-1 could not be handed to the new supervisor binary (its Firecracker process refused the handover), and this host keeps it: BoxNotEnded: systemctl --user stop failed; send the turn again",
         TurnFailureReason::HarnessExited
     );
+    let not_stopped = format!(
+        "teardown failed {}: box box-session-1 of session session-1 did not end cleanly, so the host keeps it: BoxNotEnded: systemctl --user stop failed",
+        ChannelBoxTeardownFailureReason::BoxNotStopped
+    );
     assert_eq!(
         old.settle(SETTLE).await,
-        [failed],
-        "the turn ends and the box is not reported gone"
+        [not_stopped, failed],
+        "the box is reported kept, the turn ends and the box is not reported gone"
     );
     assert!(!old.runner.is_finished(), "the box runner keeps serving");
     assert_eq!(old.standing().boxes.len(), 1, "the record keeps the box");
