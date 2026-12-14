@@ -3283,7 +3283,6 @@ pub struct Lifecycle<V: Vmm, S: Store> {
     slots: HashMap<String, Slot<V::Machine>>,
     stuck: HashMap<String, Stuck>,
     ending: BTreeMap<u8, Ending>,
-    waiting_room: VecDeque<(String, BoxTurn)>,
     suspended_path: PathBuf,
     suspended: BTreeMap<String, SuspendedDisk>,
     pending_lost: Vec<SuspendedDisk>,
@@ -3351,7 +3350,6 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             slots: HashMap::new(),
             stuck: HashMap::new(),
             ending: BTreeMap::new(),
-            waiting_room: VecDeque::new(),
             suspended_path,
             suspended: BTreeMap::new(),
             pending_lost: Vec::new(),
@@ -3900,9 +3898,6 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         };
         self.save_suspended()?;
         timer.abort();
-        for (_, turn) in std::mem::take(&mut self.waiting_room) {
-            self.refuse_turn(&turn.turn_id, TurnFailureReason::HostUpdating, HANDING_OVER);
-        }
         let mut boxes = Vec::new();
         let sessions: Vec<String> = self.slots.keys().cloned().collect();
         for session in sessions {
@@ -4014,15 +4009,20 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
     /// Fails when the record of running boxes cannot be written, a box this supervisor did not take over cannot be stopped or the files of an ended box cannot be deleted.
     pub fn start(&mut self, taken: Option<(SupervisorHandover, Taken)>) -> Result<(), String> {
         let recorded = taken.is_some();
+        let (suspended_record, suspended_changed) = self.read_suspended()?;
+        let suspended_boxes: BTreeSet<(String, String)> = suspended_record
+            .disks
+            .iter()
+            .map(|disk| (disk.session_id.to_string(), disk.box_id.to_string()))
+            .collect();
         let mut standing = BTreeMap::new();
         let mut handed_sessions = BTreeSet::new();
         if let Some((handover, taken)) = taken {
             let age = milliseconds((now() - handover.handed_at).to_std().unwrap_or(Duration::ZERO));
-            let suspended = self.suspended_boxes()?;
             for mut handed in handover.boxes {
                 let session = handed.session_id.to_string();
                 let was_suspended = matches!(handed.state, SupervisorHandoverBoxState::Warm(_))
-                    && suspended.contains(&(session.clone(), handed.box_id.to_string()));
+                    && suspended_boxes.contains(&(session.clone(), handed.box_id.to_string()));
                 if matches!(handed.state, SupervisorHandoverBoxState::Warm(_)) {
                     handed.idle_milliseconds = handed.idle_milliseconds.saturating_sub(age).max(0);
                 }
@@ -4035,7 +4035,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 }
             }
         }
-        self.load_suspended(&handed_sessions)?;
+        self.load_suspended(suspended_record, suspended_changed, &handed_sessions)?;
         let claimed: Vec<u8> = standing.keys().filter_map(|index| u8::try_from(*index).ok()).collect();
         let mut sessions: Vec<EntityId> = standing.values().map(|record| record.session_id.clone()).collect();
         sessions.extend(self.suspended.values().map(|disk| disk.session_id.clone()));
@@ -4183,14 +4183,32 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         Ok(disks.into_values().collect())
     }
 
-    fn load_suspended(&mut self, handed_sessions: &BTreeSet<String>) -> Result<(), String> {
-        let (disks, evicting, warm_last_used_at, mut changed) =
-            match dir::read_json::<SuspendedRecord>(&self.suspended_path, "SuspendedRecord")
-                .map_err(|error| format!("{error:#}"))?
-            {
-                Some(record) => (record.disks, record.evicting, record.warm_last_used_at, false),
-                None => (self.unrecorded_suspended()?, Vec::new(), BTreeMap::new(), true),
-            };
+    fn read_suspended(&self) -> Result<(SuspendedRecord, bool), String> {
+        let Some(record) = dir::read_json::<SuspendedRecord>(&self.suspended_path, "SuspendedRecord")
+            .map_err(|error| format!("{error:#}"))?
+        else {
+            return Ok((
+                SuspendedRecord {
+                    disks: self.unrecorded_suspended()?,
+                    ..SuspendedRecord::default()
+                },
+                true,
+            ));
+        };
+        Ok((record, false))
+    }
+
+    fn load_suspended(
+        &mut self,
+        record: SuspendedRecord,
+        mut changed: bool,
+        handed_sessions: &BTreeSet<String>,
+    ) -> Result<(), String> {
+        let SuspendedRecord {
+            disks,
+            evicting,
+            warm_last_used_at,
+        } = record;
         for (session, warm) in warm_last_used_at {
             if let Some(slot) = self
                 .slots
@@ -4302,20 +4320,6 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 Err(error)
             }
         }
-    }
-
-    fn suspended_boxes(&self) -> Result<BTreeSet<(String, String)>, String> {
-        Ok(
-            dir::read_json::<SuspendedRecord>(&self.suspended_path, "SuspendedRecord")
-                .map_err(|error| format!("{error:#}"))?
-                .map_or_default(|record| {
-                    record
-                        .disks
-                        .iter()
-                        .map(|disk| (disk.session_id.to_string(), disk.box_id.to_string()))
-                        .collect()
-                }),
-        )
     }
 
     fn adoption_failed(&self, handed: SupervisorHandoverBox, error: &str, was_suspended: bool) {
@@ -4783,10 +4787,6 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 return Ok(());
             }
             Err(unread) => (TurnFailureReason::BoxBootFailed, unread),
-            Ok(Err(_)) if !self.ending.is_empty() => {
-                self.waiting_room.push_back((session, turn));
-                return Ok(());
-            }
             Ok(Err(refused)) => (
                 TurnFailureReason::PoolExhausted,
                 format!("{refused}; send the turn again when the host has room"),
@@ -5318,7 +5318,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             }))
     }
 
-    async fn saved(&mut self, tap_index: u8, box_id: &EntityId) -> Result<(), String> {
+    fn saved(&mut self, tap_index: u8, box_id: &EntityId) -> Result<(), String> {
         if self
             .ending
             .get(&tap_index)
@@ -5331,9 +5331,6 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         };
         self.forget_record(tap_index, box_id)?;
         self.pool.release(tap);
-        if let Some((session, turn)) = self.waiting_room.pop_front() {
-            self.start_turn(session, turn).await?;
-        }
         Ok(())
     }
 
@@ -5393,7 +5390,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 self.lose(session, exited).await
             }
             Event::IdleExpired { session, box_id } => self.idle_expired(&session, box_id).await,
-            Event::Saved { tap_index, box_id } => self.saved(tap_index, &box_id).await,
+            Event::Saved { tap_index, box_id } => self.saved(tap_index, &box_id),
         }
     }
 

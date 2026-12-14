@@ -3471,15 +3471,18 @@ async fn a_full_pool_below_channel_52_tears_down_the_idle_box_with_box_gone_and_
     assert_eq!(host.settle_until("snapshot done").await, ["snapshot done"]);
     host.log();
     host.turn("turn-2", "session-2", "two", Vec::new());
-    assert_eq!(
-        host.settle(SETTLE).await,
-        [
-            "box gone session-1 box-session-1",
-            "claim turn-2",
-            "line 1 two",
-            "complete 1"
-        ]
+    let refused = host.settle(SETTLE).await;
+    assert!(
+        matches!(
+            refused.as_slice(),
+            [gone, failed]
+                if gone == "box gone session-1 box-session-1"
+                    && failed.starts_with(&format!("failed {}", TurnFailureReason::PoolExhausted))
+        ),
+        "{refused:?}"
     );
+    host.turn("turn-2", "session-2", "two", Vec::new());
+    assert_eq!(host.settle(SETTLE).await, ["claim turn-2", "line 1 two", "complete 1"]);
     assert_eq!(
         host.log(),
         [
@@ -3509,13 +3512,16 @@ async fn a_full_pool_suspends_only_the_least_recently_used_idle_box_and_claims()
     assert!(
         matches!(
             seen.as_slice(),
-            [suspended, claim, line, complete]
+            [suspended, refused]
                 if suspended.starts_with("box suspended session-2 box-session-2 ")
-                    && claim == "claim turn-3"
-                    && line == "line 1 three"
-                    && complete == "complete 1"
+                    && refused.starts_with(&format!("failed {}", TurnFailureReason::PoolExhausted))
         ),
         "{seen:?}"
+    );
+    host.turn("turn-3", "session-3", "three", Vec::new());
+    assert_eq!(
+        host.settle(SETTLE).await,
+        ["claim turn-3", "line 1 three", "complete 1"]
     );
     assert!(host.overlay("session-2").exists(), "admission keeps the suspended disk");
     assert_eq!(host.holdings.borrow().suspended_drives, vec!["session-2".to_string()]);
@@ -6349,42 +6355,6 @@ fn protocol_digit(protocol: &GuestHarnessProtocol) -> usize {
     .iter()
     .position(|known| known == protocol)
     .expect("a known harness protocol")
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_turn_that_needs_the_tap_of_a_box_it_stopped_waits_for_that_save_and_then_boots() {
-    let mut host = host("admission-waits", 1, Harness::Echo, Boot::Works);
-    host.welcome(51);
-    host.turn("turn-1", "session-1", "one", Vec::new());
-    host.settle_until("complete 1").await;
-    host.snapshot("session-1");
-    assert_eq!(host.settle_until("snapshot done").await, ["snapshot done"]);
-    host.hold_saves();
-
-    host.turn("turn-2", "session-2", "two", Vec::new());
-    let gone = tokio::time::timeout(SETTLE, host.received.recv())
-        .await
-        .expect("the stopped box reports its end")
-        .expect("the channel stays open");
-    assert!(
-        matches!(&gone.message, ChannelHostMessage::BoxGone(gone) if gone.session_id.as_str() == "session-1"),
-        "{:?}",
-        describe(gone.message.clone())
-    );
-    assert_eq!(
-        host.settle(SETTLE).await,
-        Vec::<String>::new(),
-        "turn-2 is neither refused nor booted while the save is pending"
-    );
-
-    gone.saved
-        .expect("the end frame asks for an ack")
-        .send(())
-        .expect("the lifecycle waits for the ack");
-    assert_eq!(
-        host.settle_until("complete 1").await,
-        ["claim turn-2", "line 1 two", "complete 1"]
-    );
 }
 
 #[tokio::test(start_paused = true)]
