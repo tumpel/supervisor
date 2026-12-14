@@ -6439,7 +6439,8 @@ async fn a_box_that_dies_at_its_resume_queues_turn_failed_before_box_gone_and_ke
     host.turn("turn-2", "session-1", "two", Vec::new());
     let seen = host.settle_until("box gone session-1 box-session-1").await;
     assert!(
-        matches!(seen.as_slice(), [failed, gone] if failed.starts_with(&format!("failed {}", TurnFailureReason::BoxBootFailed))
+        matches!(seen.as_slice(), [claim, failed, gone] if claim == "claim turn-2"
+            && failed.starts_with(&format!("failed {}", TurnFailureReason::BoxBootFailed))
             && gone == "box gone session-1 box-session-1"),
         "{seen:?}"
     );

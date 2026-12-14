@@ -1283,6 +1283,7 @@ enum BoxEnding {
 struct Ending {
     tap: Tap,
     box_id: EntityId,
+    acked: futures_util::future::Shared<oneshot::Receiver<()>>,
 }
 
 fn suspended_disk_evicted(out: &Out, order: TeardownOrder, disk_bytes: i64) {
@@ -5085,7 +5086,22 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 return Ok(claimed);
             };
             self.idle_expired(&idle, box_id).await?;
+            self.await_endings().await?;
         }
+    }
+
+    async fn await_endings(&mut self) -> Result<(), String> {
+        let pending: Vec<_> = self
+            .ending
+            .iter()
+            .map(|(tap_index, ending)| (*tap_index, ending.acked.clone()))
+            .collect();
+        for (tap_index, acked) in pending {
+            if acked.await.is_ok() {
+                self.saved(tap_index)?;
+            }
+        }
+        Ok(())
     }
 
     fn held_sessions(&self) -> impl Iterator<Item = &String> {
@@ -5243,7 +5259,15 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             ),
         };
         let tap_index = tap.index();
-        self.ending.insert(tap_index, Ending { tap, box_id });
+        let acked = futures_util::future::FutureExt::shared(acked);
+        self.ending.insert(
+            tap_index,
+            Ending {
+                tap,
+                box_id,
+                acked: acked.clone(),
+            },
+        );
         let events = self.events.clone();
         tokio::spawn(async move {
             if acked.await.is_ok() {
@@ -5254,7 +5278,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
     }
 
     fn saved(&mut self, tap_index: u8) -> Result<(), String> {
-        let Some(Ending { tap, box_id }) = self.ending.remove(&tap_index) else {
+        let Some(Ending { tap, box_id, .. }) = self.ending.remove(&tap_index) else {
             return Ok(());
         };
         self.forget_record(tap_index, Some(&box_id))?;
