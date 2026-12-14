@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use serde_json::json;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
-use tokio::sync::Notify;
+use tokio::sync::{oneshot, Notify};
 use tumpel_api::types::{
     BoxRetention, ChannelBoxTeardownFailureReason, ChannelChunkPlacement, ChannelHostMessage, ChannelPackUrl,
     ChannelRestoreDownloads, ChannelRestoreDownloadsType, ChannelSnapshotChunkCheck, ChannelSnapshotChunkCheckHeld,
@@ -25,8 +25,8 @@ use tumpel_channel::{Ask, Key};
 
 use super::{
     oom_sentence, restore_budget, victim, BoxTurn, Budgets, Command, Guest, Input, Left, Lifecycle, LiveBox, Machine,
-    Parked, Running, ScannedBoxes, Settings, SetupCommand, SliceSample, Slot, SnapshotOrder, Taken, TeardownOrder,
-    Victim, Vmm,
+    Outgoing, Parked, Running, ScannedBoxes, Settings, SetupCommand, SliceSample, Slot, SnapshotOrder, Taken,
+    TeardownOrder, Victim, Vmm,
 };
 use crate::boot::{BootOrder, Holds};
 use crate::dir;
@@ -933,7 +933,7 @@ pub(crate) struct Host {
     pub(crate) commands: UnboundedSender<Input>,
     setups: UnboundedSender<SetupCommand>,
     pub(crate) cancels: Cancels,
-    pub(crate) received: UnboundedReceiver<ChannelHostMessage>,
+    pub(crate) received: UnboundedReceiver<Outgoing>,
     pub(crate) store: MemoryStore,
     log: Log,
     seq: i64,
@@ -1012,20 +1012,10 @@ pub(crate) fn claim_answer(turn_id: EntityId) -> Answer {
     })
 }
 
-fn forward(sender: &UnboundedSender<ChannelHostMessage>, message: ChannelHostMessage) {
+fn forward(sender: &UnboundedSender<Outgoing>, message: ChannelHostMessage, saved: Option<oneshot::Sender<()>>) {
     sender
-        .send(message)
+        .send(Outgoing { message, saved })
         .expect("the host reads what the control plane forwards");
-}
-
-fn channel(mut from_lifecycle: UnboundedReceiver<ChannelHostMessage>) -> UnboundedReceiver<ChannelHostMessage> {
-    let (sender, sent) = unbounded_channel();
-    tokio::spawn(async move {
-        while let Some(message) = from_lifecycle.recv().await {
-            let _ = sender.send(message);
-        }
-    });
-    sent
 }
 
 pub(crate) fn check_answer(index: &Index, check: &ChannelSnapshotChunkCheck) -> Answer {
@@ -1130,24 +1120,24 @@ fn control_plane(
     answers: Answers,
     log: Log,
     answering: Arc<AtomicBool>,
-    mut from_lifecycle: UnboundedReceiver<ChannelHostMessage>,
-) -> UnboundedReceiver<ChannelHostMessage> {
+    mut from_lifecycle: UnboundedReceiver<Outgoing>,
+) -> UnboundedReceiver<Outgoing> {
     let (sender, received) = unbounded_channel();
     tokio::spawn(async move {
-        while let Some(message) = from_lifecycle.recv().await {
+        while let Some(Outgoing { message, saved }) = from_lifecycle.recv().await {
             let mut index = store.2.lock().expect("index");
             match message {
                 ChannelHostMessage::SnapshotChunkCheck(check) => {
                     answers.deliver(check_answer(&index, &check));
-                    forward(&sender, ChannelHostMessage::SnapshotChunkCheck(check));
+                    forward(&sender, ChannelHostMessage::SnapshotChunkCheck(check), saved);
                 }
                 ChannelHostMessage::SnapshotIndexAsk(ask) => {
                     answers.deliver(index_answer(&store, &index, &ask));
-                    forward(&sender, ChannelHostMessage::SnapshotIndexAsk(ask));
+                    forward(&sender, ChannelHostMessage::SnapshotIndexAsk(ask), saved);
                 }
                 ChannelHostMessage::SnapshotPacks(packs) => {
                     answers.deliver(packs_answer(&store, &mut index, &packs));
-                    forward(&sender, ChannelHostMessage::SnapshotPacks(packs));
+                    forward(&sender, ChannelHostMessage::SnapshotPacks(packs), saved);
                 }
                 ChannelHostMessage::SnapshotUploadsRenew(renew) => {
                     let answer = renewal_answer(&store, &mut index, renew);
@@ -1185,7 +1175,7 @@ fn control_plane(
                 }
                 ChannelHostMessage::TurnClaim(claim) => {
                     let turn_id = claim.turn_id.clone();
-                    forward(&sender, ChannelHostMessage::TurnClaim(claim));
+                    forward(&sender, ChannelHostMessage::TurnClaim(claim), saved);
                     let delay = if turn_id.starts_with("late") {
                         LATE_CLAIM
                     } else if turn_id.starts_with("stalled") {
@@ -1209,7 +1199,7 @@ fn control_plane(
                         answers.deliver(claim_answer(turn_id));
                     });
                 }
-                other => forward(&sender, other),
+                other => forward(&sender, other, saved),
             }
         }
     });
@@ -1217,20 +1207,20 @@ fn control_plane(
 }
 
 fn acking(
-    mut received: UnboundedReceiver<ChannelHostMessage>,
+    mut received: UnboundedReceiver<Outgoing>,
     accepting: Arc<AtomicBool>,
     commands: UnboundedSender<Input>,
-) -> UnboundedReceiver<ChannelHostMessage> {
+) -> UnboundedReceiver<Outgoing> {
     let (forward, acked) = unbounded_channel();
     tokio::spawn(async move {
-        while let Some(message) = received.recv().await {
-            let accepted = match &message {
+        while let Some(outgoing) = received.recv().await {
+            let accepted = match &outgoing.message {
                 ChannelHostMessage::SnapshotDone(done) if accepting.load(Ordering::SeqCst) => {
                     Some(Input::SnapshotAccepted(done.snapshot_id.clone()))
                 }
                 _ => None,
             };
-            let _ = forward.send(message);
+            let _ = forward.send(outgoing);
             if let Some(accepted) = accepted {
                 let _ = commands.send(accepted);
             }
@@ -1315,7 +1305,7 @@ fn start_host(
             answers.clone(),
             Arc::clone(&log),
             Arc::clone(&answering),
-            channel(from_lifecycle),
+            from_lifecycle,
         );
         acking(received, Arc::clone(&accepting), commands.clone())
     };
@@ -1380,7 +1370,7 @@ fn image(image_digest: &str, clone_seconds: u32, protocol: &GuestHarnessProtocol
 pub(crate) fn quota_lifecycle(
     dir: &Path,
     image_digest: &str,
-    out: UnboundedSender<ChannelHostMessage>,
+    out: crate::lifecycle::Out,
 ) -> Lifecycle<impl Vmm<Machine: Machine<Guest: Sync> + Sync>, HttpStore> {
     let vmm = memory_vmm(dir.to_path_buf(), Harness::Quota, Boot::Works);
     let cache = vmm.image_cache();
@@ -1782,7 +1772,7 @@ impl Host {
         tokio::time::sleep(wait).await;
         let mut seen = Vec::new();
         while let Ok(message) = self.received.try_recv() {
-            seen.extend(describe(message));
+            seen.extend(describe(message.message));
         }
         seen
     }
@@ -1794,7 +1784,7 @@ impl Host {
                 .await
                 .unwrap_or_else(|_| panic!("no {last} within the snapshot budget, saw {seen:?}"))
                 .expect("an open channel");
-            seen.extend(describe(message));
+            seen.extend(describe(message.message));
         }
         seen
     }
@@ -1806,7 +1796,7 @@ impl Host {
                 .await
                 .unwrap_or_else(|_| panic!("no {prefix} within five seconds, saw {seen:?}"))
                 .expect("an open channel");
-            seen.extend(describe(message));
+            seen.extend(describe(message.message));
         }
         seen
     }
@@ -1939,6 +1929,7 @@ async fn a_snapshot_over_a_base_names_each_reused_pack_once_and_counts_every_pla
                 .await
                 .expect("the snapshot ends within its budget")
                 .expect("the lifecycle is running")
+                .message
             {
                 ChannelHostMessage::SnapshotPacks(packs) => parts.push(packs),
                 ChannelHostMessage::SnapshotDone(done) => break done,
@@ -2022,6 +2013,7 @@ async fn a_snapshot_checks_its_new_chunks_in_batches_of_100_and_packs_none_the_c
             .await
             .expect("the snapshot ends within its budget")
             .expect("the lifecycle is running")
+            .message
         {
             ChannelHostMessage::SnapshotChunkCheck(check) => {
                 checks.insert(check.check.get(), check.digests.len());
@@ -2065,6 +2057,7 @@ async fn a_refused_chunk_check_still_stores_the_snapshot_with_every_chunk_packed
             .await
             .expect("the snapshot ends within its budget")
             .expect("the lifecycle is running")
+            .message
         {
             ChannelHostMessage::SnapshotChunkCheck(_) => checked += 1,
             ChannelHostMessage::SnapshotPacks(packs) => {
@@ -2186,6 +2179,7 @@ async fn a_snapshot_of_10000_small_files_lists_about_one_chunk_a_mib_and_restore
             .await
             .expect("the snapshot ends within its budget")
             .expect("the lifecycle is running")
+            .message
         {
             ChannelHostMessage::SnapshotChunkCheck(check) => {
                 checked.extend(check.digests.iter().map(|digest| digest.as_str().to_string()));
@@ -2513,6 +2507,7 @@ async fn a_snapshot_asks_for_no_held_chunks_and_uploads_every_chunk_its_base_doe
                 .await
                 .expect("the snapshot ends within its budget")
                 .expect("the lifecycle is running")
+                .message
             {
                 ChannelHostMessage::SnapshotChunks(asked) => panic!("the snapshot asked for held chunks: {asked:?}"),
                 ChannelHostMessage::SnapshotPacks(packs) => {
@@ -2568,6 +2563,7 @@ async fn sent_by_snapshot(host: &mut Host, snapshot_id: EntityId) -> Sent {
             .await
             .expect("the snapshot ends within its budget")
             .expect("the lifecycle is running")
+            .message
         {
             ChannelHostMessage::SnapshotChunkCheck(check) => {
                 sent.checked
@@ -3021,7 +3017,7 @@ async fn a_refused_claim_stops_a_cold_turn_while_its_restore_root_is_held() {
         120,
     );
     second.turn("refused-claim", "session-1", "two", vec![snapshot]);
-    let claim = second.received.recv().await.expect("claim");
+    let claim = second.received.recv().await.expect("claim").message;
     assert!(matches!(&claim, ChannelHostMessage::TurnClaim(claim) if claim.turn_id.as_str() == "refused-claim"));
     tokio::time::timeout(Duration::from_secs(5), hold.0.notified())
         .await
@@ -4867,7 +4863,7 @@ async fn a_plan_refusal_reports_its_reset_on_the_channel_the_supervisor_offers_a
         host.turn_speaking(&protocol, "turn-1", "session-1", lines);
         let failure = tokio::time::timeout(settings().budgets.snapshot, async {
             loop {
-                match host.received.recv().await.expect("the channel stays open") {
+                match host.received.recv().await.expect("the channel stays open").message {
                     ChannelHostMessage::TurnFailed(failure) => break failure,
                     ChannelHostMessage::TurnComplete(_) => panic!("a plan refusal completed the turn"),
                     _ => {}
@@ -5175,6 +5171,7 @@ async fn a_refused_restore_chunks_part_ends_setup_at_once() {
         tokio::time::timeout(Duration::from_secs(10), host.received.recv())
             .await
             .expect("restore chunks")
+            .map(|outgoing| outgoing.message)
     else {
         panic!("expected RestoreChunks part 1");
     };
@@ -6785,6 +6782,7 @@ async fn snapshot_until_done(host: &mut Host) -> (Option<ChannelSnapshotIndexAsk
             .await
             .expect("the snapshot ends within its budget")
             .expect("the lifecycle is running")
+            .message
         {
             ChannelHostMessage::SnapshotIndexAsk(ask) => asked = Some(ask),
             ChannelHostMessage::SnapshotFailed(failed) => panic!("the snapshot failed: {failed:?}"),

@@ -37,8 +37,8 @@ use crate::fd_store;
 use crate::firecracker::{Firecracker, BOX_SLICE};
 use crate::guest_drive;
 use crate::lifecycle::{
-    turn_failed, Abandoned, BoxTurn, Budgets, Command, IdleGate, Input, Lifecycle, Settings, SetupCommand, SetupOrder,
-    SnapshotOrder, Taken, TeardownOrder, Vmm,
+    turn_failed, Abandoned, BoxTurn, Budgets, Command, IdleGate, Input, Lifecycle, Out, Outgoing, Settings,
+    SetupCommand, SetupOrder, SnapshotOrder, Taken, TeardownOrder, Vmm,
 };
 use crate::pool::{memory_budget_mib, mib, Held, Size, Tally, TapPool};
 use crate::pressure::{swapped_in_pages, Reading, SAMPLE};
@@ -257,7 +257,7 @@ fn hello(
     channel: &mut Channel,
     nonce: &str,
     usage: &Usage,
-    from_box: &mut UnboundedReceiver<ChannelHostMessage>,
+    from_box: &mut UnboundedReceiver<Outgoing>,
     outbox: &mut Outbox,
     commands: &UnboundedSender<BoxCommand>,
 ) -> Result<(), Failure> {
@@ -279,15 +279,26 @@ fn retired_disk(message: &ChannelHostMessage) -> Option<(EntityId, EntityId)> {
     }
 }
 
+fn save(
+    channel: &mut Channel,
+    Outgoing { message, saved }: Outgoing,
+    outbox: &mut Outbox,
+) -> Result<Option<(EntityId, EntityId)>, Failure> {
+    let retired = retired_disk(&message);
+    channel.send(message, outbox).map_err(|error| store_lost(&error))?;
+    if let Some(saved) = saved {
+        let _ = saved.send(());
+    }
+    Ok(retired)
+}
+
 fn store_frame(
     channel: &mut Channel,
-    message: ChannelHostMessage,
+    outgoing: Outgoing,
     outbox: &mut Outbox,
     commands: &UnboundedSender<BoxCommand>,
 ) -> Result<(), Failure> {
-    let retired = retired_disk(&message);
-    channel.send(message, outbox).map_err(|error| store_lost(&error))?;
-    if let Some((session_id, box_id)) = retired {
+    if let Some((session_id, box_id)) = save(channel, outgoing, outbox)? {
         let _ = commands.send(BoxCommand::RetiredStored(session_id, box_id));
     }
     Ok(())
@@ -295,7 +306,7 @@ fn store_frame(
 
 fn drain(
     channel: &mut Channel,
-    from_box: &mut UnboundedReceiver<ChannelHostMessage>,
+    from_box: &mut UnboundedReceiver<Outgoing>,
     outbox: &mut Outbox,
     commands: &UnboundedSender<BoxCommand>,
 ) -> Result<(), Failure> {
@@ -308,7 +319,7 @@ fn drain(
 fn beat(
     channel: &mut Channel,
     usage: &Usage,
-    from_box: &mut UnboundedReceiver<ChannelHostMessage>,
+    from_box: &mut UnboundedReceiver<Outgoing>,
     health: HostReportedHealth,
     outbox: &mut Outbox,
     commands: &UnboundedSender<BoxCommand>,
@@ -515,7 +526,7 @@ fn start_boxes(
     pool: TapPool,
     store: HttpStore,
     received: UnboundedReceiver<BoxCommand>,
-    out: UnboundedSender<ChannelHostMessage>,
+    out: Out,
     telemetry: Telemetry,
     taken: Option<(SupervisorHandover, Taken)>,
     standing: PathBuf,
@@ -599,7 +610,7 @@ fn boxes_stopped(ended: Result<Result<(), String>, JoinError>) -> Failure {
 async fn hand_over(
     commands: &UnboundedSender<BoxCommand>,
     layout: &Layout,
-    out: &UnboundedSender<ChannelHostMessage>,
+    out: &Out,
     updates: &Updates,
     serving: Pin<&mut Fuse<impl Future<Output = Result<Stopped, Failure>>>>,
     mut exit: Result<Stopped, Failure>,
@@ -733,7 +744,7 @@ fn named_turns(text: &str) -> Vec<EntityId> {
         .collect()
 }
 
-fn handover_lost(layout: &Layout, out: &UnboundedSender<ChannelHostMessage>, cause: &str, turns: &[EntityId]) {
+fn handover_lost(layout: &Layout, out: &Out, cause: &str, turns: &[EntityId]) {
     eprintln!(
         "tumpel-supervisor: HandoverLost: {cause}; this supervisor fails the {} turns it names and starts without the handed boxes",
         turns.len()
@@ -754,11 +765,7 @@ fn handover_lost(layout: &Layout, out: &UnboundedSender<ChannelHostMessage>, cau
     }
 }
 
-fn read_handover(
-    layout: &Layout,
-    out: &UnboundedSender<ChannelHostMessage>,
-    handed: bool,
-) -> Option<SupervisorHandover> {
+fn read_handover(layout: &Layout, out: &Out, handed: bool) -> Option<SupervisorHandover> {
     let path = layout.handover();
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
@@ -976,7 +983,7 @@ fn read_standing(layout: &Layout) -> Option<SupervisorHandover> {
 
 fn taken(
     layout: &Layout,
-    out: &UnboundedSender<ChannelHostMessage>,
+    out: &Out,
     handed: bool,
     mut received: BTreeMap<String, OwnedFd>,
 ) -> Result<Option<(SupervisorHandover, Taken)>, Failure> {
@@ -1111,15 +1118,11 @@ pub async fn run(
 
 fn store_unsent(
     channel: &mut Channel,
-    from_box: &mut UnboundedReceiver<ChannelHostMessage>,
+    from_box: &mut UnboundedReceiver<Outgoing>,
     lifecycle: &UnboundedSender<Input>,
 ) -> Result<(), Failure> {
-    while let Ok(message) = from_box.try_recv() {
-        let retired = retired_disk(&message);
-        channel
-            .send(message, &mut Outbox::default())
-            .map_err(|error| store_lost(&error))?;
-        if let Some((session_id, box_id)) = retired {
+    while let Ok(outgoing) = from_box.try_recv() {
+        if let Some((session_id, box_id)) = save(channel, outgoing, &mut Outbox::default())? {
             let _ = lifecycle.send(Input::RetiredStored(session_id, box_id));
         }
     }
@@ -1133,7 +1136,7 @@ async fn serve(
     heartbeat: Duration,
     usage: &Usage,
     commands: &UnboundedSender<BoxCommand>,
-    from_box: &mut UnboundedReceiver<ChannelHostMessage>,
+    from_box: &mut UnboundedReceiver<Outgoing>,
     config: &SupervisorConfig,
     dir: &Path,
     updates: &Updates,
@@ -1346,7 +1349,7 @@ async fn session(
     heartbeat: Duration,
     usage: &Usage,
     commands: &UnboundedSender<BoxCommand>,
-    from_box: &mut UnboundedReceiver<ChannelHostMessage>,
+    from_box: &mut UnboundedReceiver<Outgoing>,
     updates: &Updates,
     limit: &mut RateLimit,
 ) -> Result<Ended, Failure> {
@@ -1682,12 +1685,12 @@ mod tests {
                 ))
                 .await
                 .expect("welcome");
-            out.send(
-                serde_json::from_value(json!({
+            out.send(Outgoing::from(
+                serde_json::from_value::<ChannelHostMessage>(json!({
                     "type": "SnapshotIndexAsk", "snapshotId": "snapshot-1", "sizeBytes": 60, "digest": "a".repeat(64)
                 }))
                 .expect("an index ask"),
-            )
+            ))
             .expect("the channel reads the box's messages");
             let seq = loop {
                 let message = socket.next().await.expect("the host stays connected").expect("a frame");
@@ -2114,6 +2117,65 @@ mod tests {
             })
         ));
         assert!(layout.handover().exists());
+    }
+
+    #[test]
+    fn a_frame_is_acked_only_once_channel_json_holds_it_and_never_when_the_save_fails() {
+        let dir = std::env::temp_dir().join(format!("tumpel-saved-ack-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a state directory");
+        let host_channel = |path: PathBuf| {
+            let pkcs8 = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).expect("a host key");
+            HostChannel::new(
+                tumpel_channel::empty_state(),
+                ChannelFile(path),
+                HostKey(Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).expect("the host key parses")),
+                "host-1".try_into().expect("host id"),
+                "0.1.0".to_string(),
+            )
+        };
+        let gone = || -> ChannelHostMessage {
+            serde_json::from_value(json!({"type": "BoxGone", "sessionId": "session-1", "boxId": "box-1"}))
+                .expect("a BoxGone frame")
+        };
+        let (lifecycle, _inputs) = unbounded_channel();
+        let (out, mut from_box) = unbounded_channel();
+
+        let mut channel = host_channel(dir.join(CHANNEL_FILE));
+        let (saved, mut acked) = tokio::sync::oneshot::channel();
+        out.send(Outgoing {
+            message: gone(),
+            saved: Some(saved),
+        })
+        .expect("the frame is queued");
+        assert!(acked.try_recv().is_err(), "no ack before the save");
+        assert!(
+            store_unsent(&mut channel, &mut from_box, &lifecycle).is_ok(),
+            "the frame is saved"
+        );
+        let saved_text = std::fs::read_to_string(dir.join(CHANNEL_FILE)).expect("channel.json");
+        assert!(saved_text.contains("box-1"), "{saved_text}");
+        assert_eq!(
+            acked.try_recv(),
+            Ok(()),
+            "the ack fires once channel.json holds the frame"
+        );
+
+        let blocked = dir.join("a-file");
+        std::fs::write(&blocked, "").expect("a file where the state directory goes");
+        let mut unsaved = host_channel(blocked.join(CHANNEL_FILE));
+        let (saved, mut acked) = tokio::sync::oneshot::channel();
+        out.send(Outgoing {
+            message: gone(),
+            saved: Some(saved),
+        })
+        .expect("the frame is queued");
+        assert!(store_unsent(&mut unsaved, &mut from_box, &lifecycle).is_err());
+        assert_eq!(
+            acked.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed),
+            "a frame that was not saved is never acked"
+        );
+        std::fs::remove_dir_all(&dir).expect("removing the state directory");
     }
 
     fn restarted(host: &mut Wired) {

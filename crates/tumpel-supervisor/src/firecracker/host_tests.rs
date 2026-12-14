@@ -471,7 +471,7 @@ async fn a_live_pre_slice_box_adopted_at_start_keeps_the_memory_budget() {
         }))))
         .expect("the lifecycle reads its inputs");
     let failed = loop {
-        if let ChannelHostMessage::TurnFailed(failed) = received.recv().await.expect("the turn is answered") {
+        if let ChannelHostMessage::TurnFailed(failed) = received.recv().await.expect("the turn is answered").message {
             break failed;
         }
     };
@@ -630,14 +630,15 @@ async fn an_oom_kill_in_one_box_scope_notes_the_slice_count_in_that_turn_and_the
         let message = tokio::time::timeout(Duration::from_secs(60), received.recv())
             .await
             .expect("the victim's turn ends within 60 s")
-            .expect("the lifecycle keeps its channel");
+            .expect("the lifecycle keeps its channel")
+            .message;
         if let ChannelHostMessage::TurnFailed(failed) = message {
             break failed;
         }
     };
     tokio::time::sleep(Duration::from_secs(1)).await;
     let calm_running = calm.0.try_wait().expect("the calm box is waited for").is_none();
-    let later: Vec<String> = std::iter::from_fn(|| received.try_recv().ok())
+    let later: Vec<String> = std::iter::from_fn(|| received.try_recv().ok().map(|outgoing| outgoing.message))
         .filter_map(|message| match message {
             ChannelHostMessage::TurnFailed(failed) => Some(failed.turn_id.to_string()),
             _ => None,
