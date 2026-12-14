@@ -78,7 +78,8 @@ fn in_notified_child<F: std::future::Future<Output = ()>>(
         .enable_all()
         .build()
         .expect("a runtime")
-        .block_on(body(systemd));
+        .block_on(body(systemd.try_clone().expect("a copy of the stand-in")));
+    drop(systemd);
     std::fs::remove_file(&socket).expect("removing the stand-in socket");
 }
 

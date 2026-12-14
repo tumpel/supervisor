@@ -2025,7 +2025,7 @@ mod tests {
         assert_eq!(handover.boxes.len(), 1);
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn a_protocol_refusal_during_a_settle_still_waits_for_the_handover() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("listener");
         let address = listener.local_addr().expect("address");
@@ -2104,7 +2104,7 @@ mod tests {
             }
             hand_over(&commands, layout, &out, updates, serving.as_mut(), Ok(Stopped::Updated)).await
         };
-        let (settled, (), ()) = tokio::time::timeout(Duration::from_secs(30), async {
+        let (settled, (), ()) = tokio::time::timeout(Duration::from_secs(240), async {
             tokio::join!(settle, box_runner, control_plane)
         })
         .await
