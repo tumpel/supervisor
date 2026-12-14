@@ -3816,7 +3816,6 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             return Ok(());
         };
         self.save_suspended()?;
-        let mut freed = Ok(());
         timer.abort();
         let mut boxes = Vec::new();
         let sessions: Vec<String> = self.slots.keys().cloned().collect();
@@ -3898,7 +3897,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             boxes,
             handed_at: now(),
         });
-        freed
+        Ok(())
     }
 
     fn resume(&mut self, session: String) {
@@ -4520,6 +4519,25 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         self.slots.entry(session).or_default().task = Some((running, handle));
     }
 
+    async fn replace_box(&mut self, session: &str, turn: &BoxTurn, root: &tracing::Span) -> Result<bool, String> {
+        if !self.live_box(session).is_some_and(|live| live.box_id != turn.box_id)
+            || self.teardown(session, BoxEnd::NewBox).await?
+        {
+            return Ok(true);
+        }
+        let detail = self.stuck.get(session).map_or_default(|stuck| stuck.detail.clone());
+        root.in_scope(|| {
+            turn_failed(
+                &self.runner.out,
+                &turn.turn_id,
+                TurnFailureReason::BoxBootFailed,
+                format!("the old box of session {session} could not be stopped, so this host boots no new box on its disk: {detail}"),
+            );
+        });
+        self.prune(session);
+        Ok(false)
+    }
+
     async fn start_turn(&mut self, session: String, turn: BoxTurn) -> Result<(), String> {
         let (harness, harness_version) = turn.image.harness();
         let root = telemetry::turn(
@@ -4536,19 +4554,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             self.prune(&session);
             return Ok(());
         }
-        if self.live_box(&session).is_some_and(|live| live.box_id != turn.box_id)
-            && !self.teardown(&session, BoxEnd::NewBox).await?
-        {
-            let detail = self.stuck.get(&session).map_or_default(|stuck| stuck.detail.clone());
-            root.in_scope(|| {
-                turn_failed(
-                    &self.runner.out,
-                    &turn.turn_id,
-                    TurnFailureReason::BoxBootFailed,
-                    format!("the old box of session {session} could not be stopped, so this host boots no new box on its disk: {detail}"),
-                );
-            });
-            self.prune(&session);
+        if !self.replace_box(&session, &turn, &root).await? {
             return Ok(());
         }
         let warm = self.slots.get_mut(&session).and_then(|slot| {
