@@ -15,7 +15,7 @@ use tumpel_guest::encode;
 
 use super::{
     adopt, alive, booted_memory, end_child, keep_tail, memory_controller, own_uid, pin, take, Firecracker, Owner,
-    Records, Taken,
+    Process, Records, Taken,
 };
 use crate::lifecycle::{Guest, Machine, Vmm};
 use crate::pool::{Disk, Size, TapPool};
@@ -50,6 +50,35 @@ fn zombie(pid: libc::pid_t) {
 }
 
 const SCOPE: &str = "tumpel-box0.scope";
+
+fn in_notified_child(test: &str, body: impl std::future::Future<Output = ()>) {
+    const CHILD: &str = "TUMPEL_TEST_NOTIFIED_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().expect("this test binary"))
+            .args(["--exact", test, "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .expect("the test runs in its own process");
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let socket = std::env::temp_dir().join(format!("tumpel-notify-{}.sock", std::process::id()));
+    let systemd = std::os::unix::net::UnixDatagram::bind(&socket).expect("a stand-in for systemd");
+    std::env::set_var("NOTIFY_SOCKET", &socket);
+    unsafe { crate::fd_store::take_notify_socket(false) }.expect("the test takes the notify socket");
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime")
+        .block_on(body);
+    drop(systemd);
+    std::fs::remove_file(&socket).expect("removing the stand-in socket");
+}
 
 fn reaped(pid: libc::pid_t) -> bool {
     pin(pid).is_err()
@@ -206,14 +235,52 @@ fn closed(handed: &mut Handed) -> bool {
     pipes && socket
 }
 
+#[test]
+fn reattach_adopts_a_live_child_and_its_guest_connection_where_the_old_binary_left_off() {
+    in_notified_child(
+        "firecracker::tests::reattach_adopts_a_live_child_and_its_guest_connection_where_the_old_binary_left_off",
+        async {
+            let vmm = firecracker("reattach-live");
+            let tap = TapPool::new(4096, BOX).claim(BOX, ROOMY).expect("tap");
+            let pid = sleeper();
+            let mut handed = handed(&vmm, pid, true);
+            let session = "session-1".try_into().expect("session id");
+            let (machine, mut guest) = vmm
+                .attach_box(
+                    &session,
+                    &tap,
+                    &handed.machine,
+                    &pin(pid).expect("pinned"),
+                    &mut Taken::from(&handed.machine),
+                )
+                .expect("the box is adopted");
+            handed
+                .peer
+                .write_all(&handed.rest)
+                .expect("the guest writes the rest of its frame");
+            let GuestMessage::TurnLine(line) = guest.receive().await.expect("a message") else {
+                panic!("the guest sent its line");
+            };
+            assert_eq!(line.text.as_str(), "one");
+            assert!(machine.console_tail().contains("booted"));
+            let stopped = machine
+                .stop()
+                .await
+                .expect("the stop ends the process and clears the box");
+            assert!(stopped.contains("was stopped and ended with signal 9"), "{stopped}");
+            assert!(reaped(pid), "stopping an adopted box kills and reaps its process");
+        },
+    );
+}
+
 #[tokio::test]
-async fn reattach_adopts_a_live_child_and_its_guest_connection_where_the_old_binary_left_off() {
-    let vmm = firecracker("reattach-live");
+async fn a_stop_whose_kill_fails_reports_it_and_leaves_the_process_running() {
+    let vmm = firecracker("stop-kill-fails");
     let tap = TapPool::new(4096, BOX).claim(BOX, ROOMY).expect("tap");
     let pid = sleeper();
-    let mut handed = handed(&vmm, pid, true);
+    let handed = handed(&vmm, pid, true);
     let session = "session-1".try_into().expect("session id");
-    let (machine, mut guest) = vmm
+    let (mut machine, _guest) = vmm
         .attach_box(
             &session,
             &tap,
@@ -222,17 +289,54 @@ async fn reattach_adopts_a_live_child_and_its_guest_connection_where_the_old_bin
             &mut Taken::from(&handed.machine),
         )
         .expect("the box is adopted");
-    handed
-        .peer
-        .write_all(&handed.rest)
-        .expect("the guest writes the rest of its frame");
-    let GuestMessage::TurnLine(line) = guest.receive().await.expect("a message") else {
-        panic!("the guest sent its line");
+    let Some(Process::Adopted(adopted)) = machine.process.as_mut() else {
+        panic!("the box holds its adopted process");
     };
-    assert_eq!(line.text.as_str(), "one");
-    assert!(machine.console_tail().contains("booted"));
-    let _ = machine.stop().await;
-    assert!(reaped(pid), "stopping an adopted box kills and reaps its process");
+    adopted.owner = Some(Owner::Scope("tumpel-box-missing.scope".to_string()));
+    let dir = machine.dir.clone();
+    std::fs::create_dir_all(&dir).expect("the box directory");
+    let error = machine.stop().await.expect_err("a failed kill fails the stop");
+    let running = alive(&pin(pid).expect("the process is still there"), pid, SCOPE);
+    unsafe { libc::kill(pid, libc::SIGKILL) };
+    end_child(pid);
+    assert!(error.starts_with("BoxNotEnded: "), "{error}");
+    assert!(error.contains("tumpel-box-missing.scope"), "{error}");
+    assert_eq!(running, Ok(Owner::Child), "the kept process still runs");
+    assert!(dir.exists(), "the box directory is kept");
+}
+
+#[test]
+fn a_stop_that_cannot_delete_the_box_directory_reports_it_after_ending_the_process() {
+    in_notified_child(
+        "firecracker::tests::a_stop_that_cannot_delete_the_box_directory_reports_it_after_ending_the_process",
+        async {
+            let vmm = firecracker("stop-clear-fails");
+            let tap = TapPool::new(4096, BOX).claim(BOX, ROOMY).expect("tap");
+            let pid = sleeper();
+            let handed = handed(&vmm, pid, true);
+            let session = "session-1".try_into().expect("session id");
+            let (mut machine, _guest) = vmm
+                .attach_box(
+                    &session,
+                    &tap,
+                    &handed.machine,
+                    &pin(pid).expect("pinned"),
+                    &mut Taken::from(&handed.machine),
+                )
+                .expect("the box is adopted");
+            let file = vmm.data.join("a-file");
+            std::fs::create_dir_all(&vmm.data).expect("the data directory");
+            std::fs::write(&file, "").expect("a file");
+            machine.dir = file.join("box0");
+            let error = machine
+                .stop()
+                .await
+                .expect_err("a box directory that cannot go fails the stop");
+            assert!(error.starts_with("BoxNotCleared: "), "{error}");
+            assert!(error.contains("was stopped and ended with signal 9"), "{error}");
+            assert!(reaped(pid), "the process is ended and reaped");
+        },
+    );
 }
 
 #[tokio::test]
@@ -691,39 +795,40 @@ fn a_scan_reports_the_step_that_fails_for_each_box_and_scans_the_rest() {
     );
 }
 
-#[tokio::test]
-async fn an_adopted_box_signals_its_exit_once_its_child_ends_and_its_stop_reaps_it() {
-    let vmm = firecracker("exit-after-adoption");
-    let tap = TapPool::new(4096, BOX).claim(BOX, ROOMY).expect("tap");
-    let Handed { mut machine, peer, .. } = handed(&vmm, 1, true);
-    let id = std::process::Command::new("sleep")
-        .arg("60")
-        .stdin(std::process::Stdio::from(OwnedFd::from(peer)))
-        .spawn()
-        .map(|child| child.id())
-        .expect("sleep starts holding the guest peer");
-    let pid = libc::pid_t::try_from(id).expect("a pid");
-    machine.process_id = NonZeroU32::new(id).expect("a pid");
-    let session = "session-1".try_into().expect("session id");
-    let pidfd = pin(pid).expect("the child is pinned");
-    let (machine, mut guest) = vmm
-        .attach_box(&session, &tap, &machine, &pidfd, &mut Taken::from(&machine))
-        .expect("the box is adopted");
-    let mut exit = machine.exit();
-    assert!((&mut exit).now_or_never().is_none(), "a running child has not ended");
-    unsafe { libc::kill(pid, libc::SIGKILL) };
-    tokio::time::timeout(Duration::from_secs(5), exit)
-        .await
-        .expect("the ended child is signalled")
-        .expect("the end is confirmed");
-    assert!(guest.receive().await.is_err(), "the guest reads end of file");
-    let stopped = machine.stop().await;
-    assert!(
-        stopped.exit.contains("had already ended with signal 9"),
-        "{}",
-        stopped.exit
+#[test]
+fn an_adopted_box_signals_its_exit_once_its_child_ends_and_its_stop_reaps_it() {
+    in_notified_child(
+        "firecracker::tests::an_adopted_box_signals_its_exit_once_its_child_ends_and_its_stop_reaps_it",
+        async {
+            let vmm = firecracker("exit-after-adoption");
+            let tap = TapPool::new(4096, BOX).claim(BOX, ROOMY).expect("tap");
+            let Handed { mut machine, peer, .. } = handed(&vmm, 1, true);
+            let id = std::process::Command::new("sleep")
+                .arg("60")
+                .stdin(std::process::Stdio::from(OwnedFd::from(peer)))
+                .spawn()
+                .map(|child| child.id())
+                .expect("sleep starts holding the guest peer");
+            let pid = libc::pid_t::try_from(id).expect("a pid");
+            machine.process_id = NonZeroU32::new(id).expect("a pid");
+            let session = "session-1".try_into().expect("session id");
+            let pidfd = pin(pid).expect("the child is pinned");
+            let (machine, mut guest) = vmm
+                .attach_box(&session, &tap, &machine, &pidfd, &mut Taken::from(&machine))
+                .expect("the box is adopted");
+            let mut exit = machine.exit();
+            assert!((&mut exit).now_or_never().is_none(), "a running child has not ended");
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+            tokio::time::timeout(Duration::from_secs(5), exit)
+                .await
+                .expect("the ended child is signalled")
+                .expect("the end is confirmed");
+            assert!(guest.receive().await.is_err(), "the guest reads end of file");
+            let stopped = machine.stop().await.expect("the stop clears the box");
+            assert!(stopped.contains("had already ended with signal 9"), "{stopped}");
+            assert!(reaped(pid), "the stop reaps the child through its pin");
+        },
     );
-    assert!(reaped(pid), "the stop reaps the child through its pin");
 }
 
 #[tokio::test]

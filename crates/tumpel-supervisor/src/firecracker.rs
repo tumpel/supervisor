@@ -29,9 +29,7 @@ use crate::fd_store;
 use crate::guest_drive;
 use crate::images;
 use crate::layers::{self, LayerCache};
-use crate::lifecycle::{
-    remove_dir, Guest, Machine, RestoreRecord, Scanned, ScannedBoxes, Stopped, Vmm, RESTORE_RECORD_BYTES,
-};
+use crate::lifecycle::{remove_dir, Guest, Machine, RestoreRecord, Scanned, ScannedBoxes, Vmm, RESTORE_RECORD_BYTES};
 use crate::pool::{Disk, Size, Tap};
 use crate::snapshot::Ext4Upper;
 
@@ -448,8 +446,8 @@ struct Adopted {
 }
 
 impl Adopted {
-    fn end(&mut self) -> String {
-        match self.owner.take() {
+    fn end(&mut self) -> Result<String, String> {
+        let end = match self.owner.take() {
             None => "had already been ended".to_string(),
             Some(Owner::Child) => end_pinned(&self.pidfd),
             Some(Owner::Scope(_)) if ended(&self.pidfd) => {
@@ -461,6 +459,11 @@ impl Adopted {
                 ),
                 Err(error) => error,
             },
+        };
+        if ended(&self.pidfd) {
+            Ok(end)
+        } else {
+            Err(end)
         }
     }
 }
@@ -468,7 +471,7 @@ impl Adopted {
 impl Drop for Adopted {
     fn drop(&mut self) {
         if self.owner.is_some() {
-            let ended = self.end();
+            let (Ok(ended) | Err(ended)) = self.end();
             eprintln!(
                 "tumpel-supervisor: ending a box: Firecracker process {} {ended}",
                 self.pid
@@ -494,19 +497,24 @@ impl Process {
         std::mem::forget(self);
     }
 
-    async fn kill(self) -> Result<String, String> {
+    #[expect(
+        clippy::expect_used,
+        reason = "ending an adopted process never panics, and a stop runs on a live runtime that runs every blocking task it spawns"
+    )]
+    #[expect(
+        clippy::result_large_err,
+        reason = "a failed kill hands the process back once so the stop can keep it"
+    )]
+    async fn kill(self) -> Result<String, (Self, String)> {
         match self {
-            Self::Spawned(mut child) => kill_child(&mut child).await,
-            Self::Adopted(mut adopted) => tokio::task::spawn_blocking(move || {
-                let end = adopted.end();
-                if ended(&adopted.pidfd) {
-                    Ok(end)
-                } else {
-                    Err(end)
-                }
-            })
-            .await
-            .unwrap_or_else(|error| Err(format!("could not be ended: {error}"))),
+            Self::Spawned(mut child) => kill_child(&mut child)
+                .await
+                .map_err(|error| (Self::Spawned(child), error)),
+            Self::Adopted(mut adopted) => {
+                tokio::task::spawn_blocking(move || adopted.end().map_err(|error| (Self::Adopted(adopted), error)))
+                    .await
+                    .expect("the blocking end of an adopted process returns")
+            }
         }
     }
 }
@@ -1403,29 +1411,30 @@ impl Machine for FirecrackerBox {
         self.session.join(OVERLAY_DRIVE)
     }
 
-    async fn stop(mut self) -> Stopped {
+    async fn stop(mut self) -> Result<String, String> {
         self.exit.send_replace(None);
         let scope = scope_of(self.index);
-        let killed = match self.process.take() {
-            Some(process) => process.kill().await,
-            None => Ok("was not running".to_string()),
+        let exit = match self.process.take() {
+            None => "was not running".to_string(),
+            Some(process) => match process.kill().await {
+                Ok(exit) => exit,
+                Err((process, exit)) => {
+                    process.keep();
+                    return Err(format!(
+                        "BoxNotEnded: the Firecracker process in {scope} {exit}, so this host keeps the box; stop {scope} with systemctl --user stop, then restart the supervisor"
+                    ));
+                }
+            },
         };
-        let (exit, cleared) = match killed {
-            Ok(exit) => (
-                exit,
-                fd_store::forget_box(self.index)
-                    .and_then(|()| remove_dir(&self.dir))
-                    .map_err(|error| format!("BoxNotCleared: tearing down box {}: {error}", self.index)),
-            ),
-            Err(exit) => (
-                exit.clone(),
-                Err(format!(
-                    "BoxNotEnded: the Firecracker process in {scope} {exit}, so this host keeps the box; stop {scope} with systemctl --user stop, then restart the supervisor"
-                )),
-            ),
-        };
-        let exit = format!("process in {scope} {exit}");
-        Stopped { exit, cleared }
+        fd_store::forget_box(self.index)
+            .and_then(|()| remove_dir(&self.dir))
+            .map_err(|error| {
+                format!(
+                    "BoxNotCleared: the Firecracker process in {scope} {exit}, and tearing down box {} failed: {error}",
+                    self.index
+                )
+            })?;
+        Ok(format!("process in {scope} {exit}"))
     }
 
     fn exit(&self) -> Exit {
@@ -1506,14 +1515,20 @@ impl Machine for FirecrackerBox {
         Ok(())
     }
 
-    fn hand_over(mut self, guest: VsockGuest) -> Result<SupervisorHandoverMachine, String> {
-        let machine = SupervisorHandoverMachine {
-            console_tail: bounded("the console tail", STANDARD.encode(tail_bytes(&self.console)))?,
-            guest_buffer: bounded(
-                "the guest bytes buffered past the last frame",
-                STANDARD.encode(guest.decoder.buffered()),
-            )?,
-            ..self.record()?
+    fn hand_over(mut self, guest: VsockGuest) -> Result<SupervisorHandoverMachine, (Self, String)> {
+        let recorded = self.record().and_then(|record| {
+            Ok(SupervisorHandoverMachine {
+                console_tail: bounded("the console tail", STANDARD.encode(tail_bytes(&self.console)))?,
+                guest_buffer: bounded(
+                    "the guest bytes buffered past the last frame",
+                    STANDARD.encode(guest.decoder.buffered()),
+                )?,
+                ..record
+            })
+        });
+        let machine = match recorded {
+            Ok(machine) => machine,
+            Err(error) => return Err((self, error)),
         };
         self.exit.send_replace(None);
         if let Some(process) = self.process.take() {
