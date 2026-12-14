@@ -4520,7 +4520,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
     }
 
     async fn replace_box(&mut self, session: &str, turn: &BoxTurn, root: &tracing::Span) -> Result<bool, String> {
-        if !self.live_box(session).is_some_and(|live| live.box_id != turn.box_id)
+        if self.live_box(session).is_none_or(|live| live.box_id == turn.box_id)
             || self.teardown(session, BoxEnd::NewBox).await?
         {
             return Ok(true);
