@@ -3554,7 +3554,7 @@ async fn a_full_pool_suspends_its_idle_box_and_still_refuses_a_turn_that_needs_t
             [suspended, refused]
                 if suspended.starts_with("box suspended session-2 box-session-2 ")
                     && refused.starts_with(&format!("failed {}", TurnFailureReason::PoolExhausted))
-                    && refused.contains("this host's 1 boxes hold 4096 MiB of the 8192 MiB it gives boxes, so a box of 8192 MiB does not fit")
+                    && refused.contains("this host's 2 boxes hold 8192 MiB of the 8192 MiB it gives boxes, so a box of 8192 MiB does not fit")
         ),
         "{seen:?}"
     );
@@ -5887,15 +5887,21 @@ async fn a_turn_for_another_box_of_the_session_stops_the_warm_box_and_boots_fres
     host.settle(SETTLE).await;
     host.log();
     host.turn_in_box("turn-2", "session-1", "box-session-1-again", "two");
+    let replaced = host.settle(SETTLE).await;
+    assert!(
+        matches!(
+            replaced.as_slice(),
+            [gone, failed]
+                if gone == "box gone session-1 box-session-1"
+                    && failed.starts_with(&format!("failed {}", TurnFailureReason::PoolExhausted))
+        ),
+        "the replaced box reports its end and the offer gets a capacity refusal: {replaced:?}"
+    );
+    host.turn_in_box("turn-2", "session-1", "box-session-1-again", "two");
     assert_eq!(
         host.settle(SETTLE).await,
-        [
-            "box gone session-1 box-session-1",
-            "claim turn-2",
-            "line 1 two",
-            "complete 1"
-        ],
-        "the replaced box reports its end before the new box takes the turn"
+        ["claim turn-2", "line 1 two", "complete 1"],
+        "the offered turn boots once its TAP is free"
     );
     assert_eq!(
         host.log(),
