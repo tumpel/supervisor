@@ -3890,15 +3890,8 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                     });
                 }
                 Err((machine, error)) => {
-                    let stopped = end_recorded(
-                        &self.runner.standing,
-                        machine,
-                        &tap,
-                        &session_id,
-                        &box_id,
-                        BoxEnd::NotHanded,
-                    )
-                    .await;
+                    let standing = &self.runner.standing;
+                    let stopped = end_recorded(standing, machine, &tap, &session_id, &box_id, BoxEnd::NotHanded).await;
                     if let Err(stop) = stopped {
                         freed = freed.and(Err(format!(
                             "box {} of session {session} could not be handed to the new supervisor binary ({error}), and stopping it failed: {stop}",
