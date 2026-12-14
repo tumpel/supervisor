@@ -27,6 +27,7 @@ use tumpel_guest::credential_file::{CredentialRedaction, OWNER_TOKENS};
 use tumpel_guest::disk::{self, Space};
 use tumpel_guest::{credential_file, encode, Decoder};
 
+use crate::change;
 use crate::connectors;
 use crate::forwarder::{self, Forwarder};
 use crate::memory::Memory;
@@ -827,6 +828,13 @@ fn with_spend(
     Ok(ending)
 }
 
+fn with_change(mut ending: Ending, directory: &Path, tips: &[String]) -> Result<Ending, String> {
+    if let Ending::Turn { metrics, .. } = &mut ending {
+        metrics.extend(change::metrics(directory, tips)?);
+    }
+    Ok(ending)
+}
+
 fn spent(ending: Ending, spend: &mut Spend, protocol: &GuestHarnessProtocol, priced: bool) -> Result<Ending, String> {
     if *protocol == GuestHarnessProtocol::VibeStreaming {
         spend.read_vibe_export(Path::new(usage::VIBE_EXPORT_FILE));
@@ -1163,6 +1171,7 @@ impl GuestState {
         if let Err(failure) = self.prepare(start, host)? {
             return Ok(Ending::Clone(failure));
         }
+        let tips = change::remote_tips(Path::new(&*self.config.working_directory))?;
         self.memory.kernel.drain()?;
         let harness = match self.launched(start, setup) {
             Ok(harness) => harness,
@@ -1242,7 +1251,8 @@ impl GuestState {
         };
         self.last_line_seq = last_line_seq;
         let ending = self.box_ending(ending, killed)?;
-        spent(ending, &mut spend, &protocol, priced)
+        let ending = spent(ending, &mut spend, &protocol, priced)?;
+        with_change(ending, Path::new(&*self.config.working_directory), &tips)
     }
 
     fn box_ending(&mut self, ending: Ending, killed: Option<(u32, String)>) -> Result<Ending, String> {
