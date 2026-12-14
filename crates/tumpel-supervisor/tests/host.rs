@@ -12,8 +12,8 @@ use tumpel_api::types::{
 };
 use tumpel_supervisor::{
     restored_descriptors, sha256_file, take_notify_socket, BootOrder, BoxTurn, Budgets, Command, Ext4Upper,
-    Firecracker, HttpStore, ImageOrder, Input, Lifecycle, Settings, Size, Store, Taken, TapPool, TeardownOrder,
-    TransferError, Upper,
+    Firecracker, HttpStore, ImageOrder, Input, Lifecycle, Outgoing, Settings, Size, Store, Taken, TapPool,
+    TeardownOrder, TransferError, Upper,
 };
 
 const BOX: Size = Size {
@@ -76,6 +76,17 @@ fn turn(image: &GuestImageManifest, turn_id: &str, prompt: &str, last_line_seq: 
         max_idle_seconds: None,
         box_retention: BoxRetention::Auto,
     })))
+}
+
+#[cfg(test)]
+fn frames(mut received: UnboundedReceiver<Outgoing>) -> UnboundedReceiver<ChannelHostMessage> {
+    let (sender, frames) = unbounded_channel();
+    tokio::spawn(async move {
+        while let Some(outgoing) = received.recv().await {
+            let _ = sender.send(outgoing.message);
+        }
+    });
+    frames
 }
 
 #[cfg(test)]
@@ -150,7 +161,8 @@ async fn a_shell_box_runs_a_turn_pauses_resumes_warm_and_its_drive_reads_back() 
         budgets: Budgets::from(&runtime.budgets),
         layer_cache_mib: runtime.layer_cache_mib,
     };
-    let (out, mut received) = unbounded_channel();
+    let (out, received) = unbounded_channel();
+    let mut received = frames(received);
     let lifecycle = Lifecycle::new(
         Firecracker::new(&runtime),
         HttpStore::new().expect("store"),
@@ -297,7 +309,8 @@ async fn crashing_supervisor() {
     let image: GuestImageManifest = serde_json::from_str(&std::fs::read_to_string(&manifest_path).expect("manifest"))
         .expect("a GuestImageManifest");
     let (runtime, settings) = crash_runtime(&data, &manifest_path);
-    let (out, mut received) = unbounded_channel();
+    let (out, received) = unbounded_channel();
+    let mut received = frames(received);
     let mut lifecycle = Lifecycle::new(
         Firecracker::new(&runtime),
         HttpStore::new().expect("store"),
@@ -366,7 +379,8 @@ async fn a_supervisor_started_after_a_crash_takes_over_a_box_mid_turn_and_runs_i
     stored(&systemd, &mut descriptors);
     let record = restored_descriptors(record, &mut descriptors);
     let (runtime, settings) = crash_runtime(&data, &manifest_path);
-    let (out, mut received) = unbounded_channel();
+    let (out, received) = unbounded_channel();
+    let mut received = frames(received);
     let mut taker = Lifecycle::new(
         Firecracker::new(&runtime),
         HttpStore::new().expect("store"),
@@ -749,7 +763,8 @@ async fn an_ext4_base_box_outlives_the_switch_to_a_squashfs_base_and_a_handover_
         disk_mib: std::num::NonZeroU32::new(1024).expect("1024"),
     };
     let standing = data.join("boxes.json");
-    let (out, mut received) = unbounded_channel();
+    let (out, received) = unbounded_channel();
+    let mut received = frames(received);
     let first = Lifecycle::new(
         Firecracker::new(&runtime),
         Bucket(objects.clone()),
@@ -822,7 +837,8 @@ async fn an_ext4_base_box_outlives_the_switch_to_a_squashfs_base_and_a_handover_
         .collect();
     stored(&systemd, &mut descriptors);
     let record = restored_descriptors(record, &mut descriptors);
-    let (out, mut received) = unbounded_channel();
+    let (out, received) = unbounded_channel();
+    let mut received = frames(received);
     let mut second = Lifecycle::new(
         Firecracker::new(&runtime),
         Bucket(objects),
@@ -1002,7 +1018,8 @@ async fn a_layered_box_reads_its_retained_file_on_wake_and_starts_without_it_aft
         disk_mib: std::num::NonZeroU32::new(1024).expect("1024"),
     };
     let standing = data.join("boxes.json");
-    let (out, mut received) = unbounded_channel();
+    let (out, received) = unbounded_channel();
+    let mut received = frames(received);
     let lifecycle = Lifecycle::new(
         Firecracker::new(&runtime),
         Bucket(std::collections::BTreeMap::new()),

@@ -2145,7 +2145,10 @@ mod tests {
         })
         .expect("the frame is queued");
         assert!(acked.try_recv().is_err(), "no ack before the save");
-        store_unsent(&mut channel, &mut from_box, &lifecycle).expect("the frame is saved");
+        assert!(
+            store_unsent(&mut channel, &mut from_box, &lifecycle).is_ok(),
+            "the frame is saved"
+        );
         let saved_text = std::fs::read_to_string(dir.join(CHANNEL_FILE)).expect("channel.json");
         assert!(saved_text.contains("box-1"), "{saved_text}");
         assert_eq!(
