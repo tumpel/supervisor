@@ -929,6 +929,12 @@ fn describe(message: ChannelHostMessage) -> Option<String> {
     })
 }
 
+#[derive(Default)]
+pub(crate) struct Saves {
+    holding: AtomicBool,
+    held: Mutex<Vec<oneshot::Sender<()>>>,
+}
+
 pub(crate) struct Host {
     pub(crate) commands: UnboundedSender<Input>,
     pub(crate) cancels: Cancels,
@@ -952,6 +958,7 @@ pub(crate) struct Host {
     answering: Arc<AtomicBool>,
     pub(crate) accepting: Arc<AtomicBool>,
     pub(crate) answers: Answers,
+    saves: Arc<Saves>,
 }
 
 fn staging(name: &str) -> PathBuf {
@@ -1208,18 +1215,26 @@ fn control_plane(
 fn acking(
     mut received: UnboundedReceiver<Outgoing>,
     accepting: Arc<AtomicBool>,
+    saves: Arc<Saves>,
     commands: UnboundedSender<Input>,
 ) -> UnboundedReceiver<Outgoing> {
     let (forward, acked) = unbounded_channel();
     tokio::spawn(async move {
-        while let Some(outgoing) = received.recv().await {
-            let accepted = match &outgoing.message {
+        while let Some(Outgoing { message, saved }) = received.recv().await {
+            let accepted = match &message {
                 ChannelHostMessage::SnapshotDone(done) if accepting.load(Ordering::SeqCst) => {
                     Some(Input::SnapshotAccepted(done.snapshot_id.clone()))
                 }
                 _ => None,
             };
-            let _ = forward.send(outgoing);
+            if let Some(saved) = saved {
+                if saves.holding.load(Ordering::SeqCst) {
+                    saves.held.lock().expect("held saves").push(saved);
+                } else {
+                    let _ = saved.send(());
+                }
+            }
+            let _ = forward.send(Outgoing { message, saved: None });
             if let Some(accepted) = accepted {
                 let _ = commands.send(accepted);
             }
@@ -1294,6 +1309,7 @@ fn start_host(
     );
     let answering = Arc::new(AtomicBool::new(true));
     let accepting = Arc::new(AtomicBool::new(true));
+    let saves = Arc::new(Saves::default());
     let (commands, from_host) = unbounded_channel();
     let answers = lifecycle.answers();
     let received = if socket {
@@ -1306,7 +1322,7 @@ fn start_host(
             Arc::clone(&answering),
             from_lifecycle,
         );
-        acking(received, Arc::clone(&accepting), commands.clone())
+        acking(received, Arc::clone(&accepting), Arc::clone(&saves), commands.clone())
     };
     lifecycle.runner.slice = slice;
     lifecycle.start(taken).expect("the lifecycle starts");
@@ -1345,6 +1361,7 @@ fn start_host(
         answering,
         accepting,
         answers,
+        saves,
     }
 }
 
@@ -1807,6 +1824,17 @@ impl Host {
             seen.extend(describe(message.message));
         }
         seen
+    }
+
+    fn hold_saves(&self) {
+        self.saves.holding.store(true, Ordering::SeqCst);
+    }
+
+    fn save_held(&self) {
+        self.saves.holding.store(false, Ordering::SeqCst);
+        for saved in self.saves.held.lock().expect("held saves").drain(..) {
+            let _ = saved.send(());
+        }
     }
 
     pub(crate) fn log(&self) -> Vec<String> {
@@ -6325,6 +6353,114 @@ fn protocol_digit(protocol: &GuestHarnessProtocol) -> usize {
     .iter()
     .position(|known| known == protocol)
     .expect("a known harness protocol")
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_torn_down_box_keeps_its_record_and_tap_until_its_box_gone_is_saved() {
+    let mut host = host("save-teardown", 1, Harness::Echo, Boot::Works);
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    host.settle_until("complete 1").await;
+    host.snapshot("session-1");
+    assert_eq!(host.settle_until("snapshot done").await, ["snapshot done"]);
+    host.hold_saves();
+
+    host.teardown("session-1");
+    assert_eq!(host.settle(SETTLE).await, ["box gone session-1 box-session-1"]);
+    assert_eq!(host.standing().boxes.len(), 1, "the record waits for the save");
+    host.turn("turn-2", "session-2", "two", Vec::new());
+    let refused = host.settle(SETTLE).await;
+    assert!(
+        matches!(refused.as_slice(), [line] if line.starts_with(&format!("failed {}", TurnFailureReason::PoolExhausted))),
+        "the TAP waits for the save: {refused:?}"
+    );
+
+    host.save_held();
+    host.settle(SETTLE).await;
+    assert!(host.standing().boxes.is_empty(), "the save drops the record");
+    host.log();
+    host.turn("turn-3", "session-3", "three", Vec::new());
+    host.settle_until("complete 1").await;
+    assert_eq!(host.log()[0], "boot session-3 on tumpel0", "the save frees the TAP");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_idle_box_suspended_on_expiry_keeps_its_record_and_tap_until_its_box_suspended_is_saved() {
+    let mut host = host("save-idle-suspend", 1, Harness::Echo, Boot::Works);
+    host.idle_seconds = NonZeroU32::new(60).expect("one minute");
+    let overlay = host.overlay("session-1");
+    std::fs::create_dir_all(overlay.parent().expect("session dir")).expect("session dir");
+    std::fs::write(&overlay, vec![5u8; 4096]).expect("overlay");
+    host.welcome(52);
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    host.settle_until("complete 1").await;
+    host.snapshot("session-1");
+    assert_eq!(host.settle_until("snapshot done").await, ["snapshot done"]);
+    host.hold_saves();
+
+    let seen = host.settle(Duration::from_secs(61)).await;
+    assert!(
+        matches!(seen.as_slice(), [frame] if frame.starts_with("box suspended session-1 box-session-1 ")),
+        "{seen:?}"
+    );
+    assert_eq!(host.standing().boxes.len(), 1, "the record waits for the save");
+
+    host.save_held();
+    host.settle(SETTLE).await;
+    assert!(host.standing().boxes.is_empty(), "the save drops the record");
+    host.log();
+    host.turn("turn-2", "session-2", "two", Vec::new());
+    host.settle_until("complete 1").await;
+    assert_eq!(host.log()[0], "boot session-2 on tumpel0", "the save frees the TAP");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_exited_box_keeps_its_record_and_tap_until_its_box_gone_is_saved() {
+    let mut host = host("save-exit", 1, Harness::Echo, Boot::Works);
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    host.settle_until("complete 1").await;
+    host.hold_saves();
+
+    host.vmm.end("session-1");
+    assert_eq!(host.settle(SETTLE).await, ["box gone session-1 box-session-1"]);
+    assert_eq!(host.standing().boxes.len(), 1, "the record waits for the save");
+
+    host.save_held();
+    host.settle(SETTLE).await;
+    assert!(host.standing().boxes.is_empty(), "the save drops the record");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_box_that_dies_at_its_resume_queues_turn_failed_before_box_gone_and_keeps_its_record_until_the_save() {
+    let mut host = host("save-resume", 1, Harness::Echo, Boot::DiesAtResume);
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    host.settle_until("complete 1").await;
+    host.hold_saves();
+
+    host.turn("turn-2", "session-1", "two", Vec::new());
+    let seen = host.settle_until("box gone session-1 box-session-1").await;
+    assert!(
+        matches!(seen.as_slice(), [failed, gone] if failed.starts_with(&format!("failed {}", TurnFailureReason::BoxBootFailed))
+            && gone == "box gone session-1 box-session-1"),
+        "{seen:?}"
+    );
+    assert_eq!(host.standing().boxes.len(), 1, "the record waits for the save");
+
+    host.save_held();
+    host.settle(SETTLE).await;
+    assert!(host.standing().boxes.is_empty(), "the save drops the record");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_box_that_dies_at_its_pause_keeps_its_record_until_its_box_gone_is_saved() {
+    let mut host = host("save-pause", 1, Harness::Echo, Boot::DiesAtPause);
+    host.hold_saves();
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    host.settle_until("box gone session-1 box-session-1").await;
+    assert_eq!(host.standing().boxes.len(), 1, "the record waits for the save");
+
+    host.save_held();
+    host.settle(SETTLE).await;
+    assert!(host.standing().boxes.is_empty(), "the save drops the record");
 }
 
 #[tokio::test(start_paused = true)]
