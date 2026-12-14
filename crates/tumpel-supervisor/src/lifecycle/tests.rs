@@ -3594,7 +3594,7 @@ async fn admission_keeps_the_tap_of_an_idle_box_whose_stop_is_not_confirmed() {
 #[tokio::test(start_paused = true)]
 async fn a_box_whose_stop_fails_keeps_its_tap_record_and_heartbeat_while_another_session_runs() {
     let mut host = host("stuck-stop", 2, Harness::Echo, Boot::FailsStop);
-    host.welcome(51);
+    host.welcome(53);
     host.turn("turn-1", "session-1", "one", Vec::new());
     host.settle_until("complete 1").await;
     host.snapshot("session-1");
@@ -3631,6 +3631,80 @@ async fn a_box_whose_stop_fails_keeps_its_tap_record_and_heartbeat_while_another
         host.log()[0],
         "boot session-2 on tumpel1",
         "the stuck box keeps tumpel0"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stuck_box_answers_box_not_stopped_once_and_for_each_later_teardown_and_stays_out_of_the_handover() {
+    let mut host = host("not-stopped", 2, Harness::Echo, Boot::FailsStop);
+    host.welcome(54);
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    host.settle_until("complete 1").await;
+    host.snapshot("session-1");
+    assert_eq!(host.settle_until("snapshot done").await, ["snapshot done"]);
+    let not_stopped = format!(
+        "teardown failed {}: box box-session-1 of session session-1 did not end cleanly, so the host keeps it: BoxNotEnded: systemctl --user stop failed",
+        ChannelBoxTeardownFailureReason::BoxNotStopped
+    );
+
+    host.teardown("session-1");
+    assert_eq!(host.settle(SETTLE).await, [not_stopped.clone()]);
+    host.teardown("session-1");
+    assert_eq!(host.settle(SETTLE).await, [not_stopped.clone()]);
+    host.discard("session-1");
+    assert_eq!(host.settle(SETTLE).await, [not_stopped]);
+
+    host.log();
+    host.turn("turn-2", "session-1", "two", Vec::new());
+    let refused = host.settle(SETTLE).await;
+    assert!(
+        matches!(refused.as_slice(), [line] if line.starts_with(&format!("failed {}", TurnFailureReason::BoxBootFailed))
+            && line.contains("BoxNotEnded: systemctl --user stop failed")),
+        "{refused:?}"
+    );
+    assert_eq!(host.log(), Vec::<String>::new(), "the refused turn boots no box");
+
+    host.turn("turn-3", "session-2", "three", Vec::new());
+    host.settle_until("complete 1").await;
+    let handover = host.ask_handover().await.expect("the handover answers");
+    let handed: Vec<&str> = handover.boxes.iter().map(|handed| handed.session_id.as_str()).collect();
+    assert_eq!(handed, ["session-2"], "the stuck box stays out of the handover");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restart_after_a_crash_adopts_a_stuck_box_that_runs_and_reports_one_that_ended_gone() {
+    let mut old = host("stuck-crash", 2, Harness::Echo, Boot::FailsStop);
+    old.welcome(54);
+    for session in ["session-1", "session-2"] {
+        old.turn(&format!("turn-{session}"), session, "one", Vec::new());
+        old.settle_until("complete 1").await;
+        old.snapshot(session);
+        assert_eq!(old.settle_until("snapshot done").await, ["snapshot done"]);
+        old.teardown(session);
+        let failed = old.settle(SETTLE).await;
+        assert!(
+            matches!(failed.as_slice(), [line] if line.starts_with("teardown failed")),
+            "{failed:?}"
+        );
+    }
+    let mut standing = old.standing();
+    assert_eq!(standing.boxes.len(), 2, "both stuck boxes stay on record");
+    old.keep_guest(&mut standing.boxes[0], 40);
+    standing.boxes[1].machine.guest_fd = 41;
+
+    let mut new = old.crashed(standing, false);
+    assert_eq!(
+        new.settle_until("box gone session-2 box-session-2").await,
+        ["box gone session-2 box-session-2"]
+    );
+    assert_eq!(
+        new.log(),
+        [
+            "reattach session-1 on tumpel0",
+            "discard 99",
+            "keep boxes [0] and stop the rest"
+        ],
+        "the stuck box whose process runs is adopted"
     );
 }
 
