@@ -609,12 +609,10 @@ fn boxes_stopped(ended: Result<Result<(), String>, JoinError>) -> Failure {
 
 async fn hand_over(
     commands: &UnboundedSender<BoxCommand>,
-    layout: &Layout,
-    out: &Out,
     updates: &Updates,
     serving: Pin<&mut Fuse<impl Future<Output = Result<Stopped, Failure>>>>,
     mut exit: Result<Stopped, Failure>,
-) -> Result<Stopped, Failure> {
+) -> (Result<Stopped, Failure>, Option<SupervisorHandover>) {
     updates.updater.close();
     let (reply, mut answer) = oneshot::channel();
     let _ = commands.send(BoxCommand::HandOver(reply));
@@ -632,7 +630,7 @@ async fn hand_over(
         served = served => {
             if let Some(served) = served {
                 if !keeps_boxes(&served) {
-                    return served;
+                    return (served, None);
                 }
                 if let Err(failure) = served {
                     exit = Err(failure);
@@ -641,15 +639,30 @@ async fn hand_over(
             let _ = commands.send(BoxCommand::AnswersLost);
             answer.await
         }
+    };
+    match handover {
+        Ok(handover) => (exit, Some(handover)),
+        Err(_) => (
+            Err(fail(
+                SupervisorFailure::ChannelStateLost,
+                "the box runner stopped before it handed its boxes over",
+            )),
+            None,
+        ),
     }
-    .map_err(|_| {
-        fail(
-            SupervisorFailure::ChannelStateLost,
-            "the box runner stopped before it handed its boxes over",
-        )
-    })?;
-    if let Err(error) = dir::write_json(&layout.handover(), &handover) {
-        for turn_id in handed_turns(&handover) {
+}
+
+fn save_and_write_handover(
+    channel: &mut Channel,
+    from_box: &mut UnboundedReceiver<Outgoing>,
+    lifecycle: &UnboundedSender<Input>,
+    layout: &Layout,
+    out: &Out,
+    handover: &SupervisorHandover,
+) -> Result<(), Failure> {
+    store_unsent(channel, from_box, lifecycle)?;
+    if let Err(error) = dir::write_json(&layout.handover(), handover) {
+        for turn_id in handed_turns(handover) {
             turn_failed(
                 out,
                 &turn_id,
@@ -669,7 +682,7 @@ async fn hand_over(
         "tumpel-supervisor: stopped and left {} boxes running; the next start of the unit takes them over",
         handover.boxes.len()
     );
-    exit
+    Ok(())
 }
 
 fn keeps_boxes(exit: &Result<Stopped, Failure>) -> bool {
@@ -1091,12 +1104,19 @@ pub async fn run(
         Some(()) = terminated.recv() => Ok(Stopped::Terminated),
         ended = &mut runner => Err(boxes_stopped(ended)),
     };
-    let mut exit = if keeps_boxes(&exit) && !runner.is_finished() {
-        hand_over(&commands, &started.layout, &out, &updates, serving.as_mut(), exit).await
+    let (mut exit, handover) = if keeps_boxes(&exit) && !runner.is_finished() {
+        hand_over(&commands, &updates, serving.as_mut(), exit).await
     } else {
-        exit
+        (exit, None)
     };
     drop(serving);
+    if let Some(handover) = &handover {
+        if let Err(failure) =
+            save_and_write_handover(&mut channel, &mut from_box, &lifecycle, &started.layout, &out, handover)
+        {
+            exit = Err(failure);
+        }
+    }
     if exit.is_err() || matches!(exit, Ok(Stopped::Revoked)) {
         abandon(&commands, abandoned()).await;
     }
@@ -1829,16 +1849,21 @@ mod tests {
                 _ = &mut serving => panic!("serving ended before the settle"),
                 _ = welcome => {}
             }
-            hand_over(&commands, layout, &out, updates, serving.as_mut(), Ok(Stopped::Updated)).await
+            hand_over(&commands, updates, serving.as_mut(), Ok(Stopped::Updated)).await
         };
         let (settled, answered, _socket) = tokio::time::timeout(Duration::from_secs(30), async {
             tokio::join!(settle, box_runner, control_plane)
         })
         .await
         .expect("the settle ends");
+        let (settled, handover) = settled;
         assert!(matches!(settled, Ok(Stopped::Updated)));
         assert_eq!(answered, ["snapshot-1", "turn-1"]);
-        assert!(layout.handover().exists());
+        assert!(handover.is_some());
+        assert!(
+            !layout.handover().exists(),
+            "the run writes the handover only after it saves the queue"
+        );
     }
 
     #[tokio::test]
@@ -1952,7 +1977,7 @@ mod tests {
         let (out, _from_box) = unbounded_channel();
         let mut serving = Box::pin(async { Err(fail(SupervisorFailure::ProtocolError, "the socket closed")) }.fuse());
         let exit = (&mut serving).await;
-        let settled = hand_over(&commands, &host.layout, &out, &host.updates, serving.as_mut(), exit).await;
+        let (settled, handover) = hand_over(&commands, &host.updates, serving.as_mut(), exit).await;
         assert!(matches!(
             settled,
             Err(Failure {
@@ -1960,8 +1985,7 @@ mod tests {
                 ..
             })
         ));
-        let text = std::fs::read_to_string(host.layout.handover()).expect("the handover is written");
-        let handover: SupervisorHandover = serde_json::from_str(&text).expect("the handover reads back");
+        let handover = handover.expect("the boxes are handed over");
         assert!(handover.boxes[0].dirty, "no accepted snapshot holds the turn");
     }
 
@@ -2009,7 +2033,7 @@ mod tests {
         let mut serving = Box::pin(std::future::pending::<Result<Stopped, Failure>>().fuse());
         let exit = Err(failure);
         assert!(keeps_boxes(&exit));
-        let settled = hand_over(&commands, &host.layout, &out, &host.updates, serving.as_mut(), exit).await;
+        let (settled, handover) = hand_over(&commands, &host.updates, serving.as_mut(), exit).await;
         assert!(matches!(
             settled,
             Err(Failure {
@@ -2017,8 +2041,7 @@ mod tests {
                 ..
             })
         ));
-        let text = std::fs::read_to_string(host.layout.handover()).expect("the handover is written");
-        let handover: SupervisorHandover = serde_json::from_str(&text).expect("the handover reads back");
+        let handover = handover.expect("the boxes are handed over");
         assert_eq!(handover.boxes.len(), 1);
     }
 
@@ -2100,13 +2123,14 @@ mod tests {
                 _ = &mut serving => panic!("serving ended before the settle"),
                 _ = welcome => {}
             }
-            hand_over(&commands, layout, &out, updates, serving.as_mut(), Ok(Stopped::Updated)).await
+            hand_over(&commands, updates, serving.as_mut(), Ok(Stopped::Updated)).await
         };
         let (settled, (), ()) = tokio::time::timeout(Duration::from_secs(30), async {
             tokio::join!(settle, box_runner, control_plane)
         })
         .await
         .expect("the settle ends");
+        let (settled, handover) = settled;
         assert!(matches!(
             settled,
             Err(Failure {
@@ -2114,7 +2138,7 @@ mod tests {
                 ..
             })
         ));
-        assert!(layout.handover().exists());
+        assert!(handover.is_some());
     }
 
     #[test]
@@ -2174,6 +2198,59 @@ mod tests {
             "a frame that was not saved is never acked"
         );
         std::fs::remove_dir_all(&dir).expect("removing the state directory");
+    }
+
+    #[tokio::test]
+    async fn the_queue_is_saved_before_handover_json_is_written_and_an_unsaved_queue_writes_none() {
+        let mut host = host("save-then-hand-over");
+        let (lifecycle, _inputs) = unbounded_channel();
+        let (out, mut from_box) = unbounded_channel();
+        let gone = || -> Outgoing {
+            Outgoing::from(
+                serde_json::from_value::<ChannelHostMessage>(
+                    json!({"type": "BoxGone", "sessionId": "session-1", "boxId": "box-1"}),
+                )
+                .expect("a BoxGone frame"),
+            )
+        };
+        let handover = SupervisorHandover {
+            boxes: Vec::new(),
+            handed_at: chrono::Utc::now().fixed_offset(),
+        };
+
+        out.send(gone()).expect("the frame is queued");
+        assert!(save_and_write_handover(
+            &mut host.channel,
+            &mut from_box,
+            &lifecycle,
+            &host.layout,
+            &out,
+            &handover
+        )
+        .is_ok());
+        let saved = std::fs::read_to_string(host.dir.join(CHANNEL_FILE)).expect("channel.json");
+        assert!(saved.contains("box-1"), "{saved}");
+        assert!(host.layout.handover().exists());
+
+        std::fs::remove_file(host.layout.handover()).expect("removing the handover");
+        let blocked = host.dir.join("a-file");
+        std::fs::write(&blocked, "").expect("a file where the state directory goes");
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).expect("a host key");
+        let mut unsaved = HostChannel::new(
+            tumpel_channel::empty_state(),
+            ChannelFile(blocked.join(CHANNEL_FILE)),
+            HostKey(Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).expect("the host key parses")),
+            "host-1".try_into().expect("host id"),
+            "0.1.0".to_string(),
+        );
+        out.send(gone()).expect("the frame is queued");
+        assert!(
+            save_and_write_handover(&mut unsaved, &mut from_box, &lifecycle, &host.layout, &out, &handover).is_err()
+        );
+        assert!(
+            !host.layout.handover().exists(),
+            "no handover is written while the queue is unsaved"
+        );
     }
 
     fn restarted(host: &mut Wired) {
