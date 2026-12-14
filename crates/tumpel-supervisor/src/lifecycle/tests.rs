@@ -3958,7 +3958,7 @@ async fn a_box_that_cannot_be_handed_over_answers_its_queued_teardown_with_box_g
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_box_that_cannot_be_handed_over_or_stopped_keeps_its_disk_and_record_and_reports_nothing() {
+async fn a_box_that_cannot_be_handed_over_or_stopped_keeps_its_disk_and_record_and_fails_only_its_turn() {
     let mut old = host(
         "handover-refused-stop-fails",
         1,
@@ -3974,21 +3974,59 @@ async fn a_box_that_cannot_be_handed_over_or_stopped_keeps_its_disk_and_record_a
     old.teardown("session-1");
     let handover = old.ask_handover().await.expect("the handover answers");
     assert_eq!(handover.boxes.len(), 0);
-    let stopped = tokio::time::timeout(SETTLE, &mut old.runner)
-        .await
-        .expect("the box runner stops")
-        .expect("the box runner ends without a panic");
-    assert_eq!(
-        stopped,
-        Err("box box-session-1 of session session-1 could not be handed to the new supervisor binary (its Firecracker process refused the handover), and stopping it failed: BoxNotEnded: systemctl --user stop failed".to_string())
+    let failed = format!(
+        "failed {}: box box-session-1 of session session-1 could not be handed to the new supervisor binary (its Firecracker process refused the handover) and could not be stopped: BoxNotEnded: systemctl --user stop failed; send the turn again",
+        TurnFailureReason::HarnessExited
     );
     assert_eq!(
         old.settle(SETTLE).await,
-        Vec::<String>::new(),
-        "neither the turn nor the box is reported as ended"
+        [failed],
+        "the turn ends and the box is not reported gone"
     );
+    assert!(!old.runner.is_finished(), "the box runner keeps serving");
     assert_eq!(old.standing().boxes.len(), 1, "the record keeps the box");
     assert!(overlay.exists(), "the disk stays");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_setup_box_whose_stop_fails_keeps_its_tap_and_fails_with_the_stop_while_a_second_setup_starts() {
+    let mut host = host("setup-stop-fails", 2, Harness::Echo, Boot::FailsStop);
+    let image = host.setup_image();
+    let offer = |id: &str| {
+        json!({
+            "type": "ClaudeSetupBoxOffer",
+            "claudeSetupId": id,
+            "tenantId": "tenant-1",
+            "boxId": format!("box-{id}"),
+            "harnessVersion": "1",
+            "image": image,
+            "tokenUrl": format!("https://api.example.test/v1/claude-setups/{id}/token"),
+            "tokenCredential": "t".repeat(43),
+            "expiresAt": in_seconds(900).to_rfc3339(),
+            "urlSeconds": 300,
+            "codeSeconds": 600
+        })
+    };
+    host.setup(offer("setup-1"));
+    host.settle(SETTLE).await;
+    assert_eq!(host.log(), ["boot setup-1 on tumpel0"]);
+
+    host.setups
+        .send(SetupCommand::Discard {
+            claude_setup_id: "setup-1".try_into().expect("id"),
+        })
+        .expect("the lifecycle reads its setups");
+    let seen = host.settle(SETTLE).await;
+    assert!(
+        seen.iter()
+            .any(|line| line.starts_with("setup failed") && line.contains("BoxNotEnded: systemctl --user stop failed")),
+        "{seen:?}"
+    );
+    host.log();
+
+    host.setup(offer("setup-2"));
+    host.settle(SETTLE).await;
+    assert_eq!(host.log(), ["boot setup-2 on tumpel1"], "setup-1 still holds tumpel0");
 }
 
 #[tokio::test(start_paused = true)]

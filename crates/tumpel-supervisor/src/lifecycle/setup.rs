@@ -146,15 +146,20 @@ impl<V: Vmm, S: Store> Runner<V, S> {
                 let stopped = end_box(machine, tap.index(), &id, &order.box_id, BoxEnd::SetupEnded).await;
                 drop(hold);
                 let failure = match ended {
-                    Ended::Stored | Ended::Discarded => None,
+                    Ended::Stored | Ended::Discarded => stopped.clone().err().map(|error| {
+                        stop(
+                            ClaudeSetupFailureReason::ClaudeCodeExited,
+                            format!("the setup box could not be stopped: {error}"),
+                        )
+                    }),
                     Ended::Failed(failed) => Some(Stop {
-                        detail: format!("{} Console: {tail}", failed.detail),
+                        detail: then(format!("{} Console: {tail}", failed.detail), stopped.clone()),
                         ..failed
                     }),
                 };
                 (failure, stopped)
             }
-            Err(failed) => (Some(failed), Ok(())),
+            Err((failed, stopped)) => (Some(failed), stopped),
         };
         if let Some(failed) = failure {
             emit(
@@ -175,16 +180,18 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         &self,
         tap: &Tap,
         order: &SetupOrder,
-    ) -> Result<(V::Machine, <V::Machine as Machine>::Guest, Hold), Stop> {
+    ) -> Result<(V::Machine, <V::Machine as Machine>::Guest, Hold), (Stop, Result<(), String>)> {
         let missing = |detail: String| stop(ClaudeSetupFailureReason::SetupUrlMissing, detail);
         let (image, hold) = self
             .boot(&order.image, |_| {})
             .await
-            .map_err(|refusal| missing(refusal.detail))?;
-        let mut machine = self
-            .vmm
-            .machine(&order.claude_setup_id, tap)
-            .map_err(|error| missing(format!("preparing setup box {}: {error}", *order.box_id)))?;
+            .map_err(|refusal| (missing(refusal.detail), Ok(())))?;
+        let mut machine = self.vmm.machine(&order.claude_setup_id, tap).map_err(|error| {
+            (
+                missing(format!("preparing setup box {}: {error}", *order.box_id)),
+                Ok(()),
+            )
+        })?;
         let seconds = self.settings.budgets.boot.as_secs();
         let failed = match timeout(self.settings.budgets.boot, machine.start(&image, None)).await {
             Ok(Ok((guest, hello))) => match mismatch(&hello, &image) {
@@ -211,7 +218,10 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             BoxEnd::SetupBootFailed,
         )
         .await;
-        Err(missing(then(format!("{failed}. Console: {tail}"), stopped)))
+        Err((
+            missing(then(format!("{failed}. Console: {tail}"), stopped.clone())),
+            stopped,
+        ))
     }
 
     async fn hand_setup(
@@ -220,7 +230,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         mut guest: <V::Machine as Machine>::Guest,
         index: u8,
         order: &SetupOrder,
-    ) -> Result<(V::Machine, <V::Machine as Machine>::Guest), Stop> {
+    ) -> Result<(V::Machine, <V::Machine as Machine>::Guest), (Stop, Result<(), String>)> {
         let token_credential: Result<GuestClaudeSetupStartTokenCredential, _> =
             order.token_credential.to_string().try_into();
         let Ok(token_credential) = token_credential else {
@@ -232,9 +242,12 @@ impl<V: Vmm, S: Store> Runner<V, S> {
                 BoxEnd::SetupNotHanded,
             )
             .await;
-            return Err(stop(
-                ClaudeSetupFailureReason::SetupUrlMissing,
-                then(format!("the offer of Claude setup {} carried a token credential the guest protocol refuses; update the supervisor and the control plane together", *order.claude_setup_id), stopped),
+            return Err((
+                stop(
+                    ClaudeSetupFailureReason::SetupUrlMissing,
+                    then(format!("the offer of Claude setup {} carried a token credential the guest protocol refuses; update the supervisor and the control plane together", *order.claude_setup_id), stopped.clone()),
+                ),
+                stopped,
             ));
         };
         let start = GuestInput::ClaudeSetupStart(GuestClaudeSetupStart {
@@ -254,15 +267,18 @@ impl<V: Vmm, S: Store> Runner<V, S> {
                 BoxEnd::SetupNotHanded,
             )
             .await;
-            return Err(stop(
-                ClaudeSetupFailureReason::SetupUrlMissing,
-                then(
-                    format!(
-                        "handing Claude setup {} to the guest failed: {error}. Console: {tail}",
-                        *order.claude_setup_id
+            return Err((
+                stop(
+                    ClaudeSetupFailureReason::SetupUrlMissing,
+                    then(
+                        format!(
+                            "handing Claude setup {} to the guest failed: {error}. Console: {tail}",
+                            *order.claude_setup_id
+                        ),
+                        stopped.clone(),
                     ),
-                    stopped,
                 ),
+                stopped,
             ));
         }
         Ok((machine, guest))
