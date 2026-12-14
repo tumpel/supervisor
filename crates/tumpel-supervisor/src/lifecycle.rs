@@ -4314,6 +4314,28 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         )
     }
 
+    fn adoption_failed(&self, handed: SupervisorHandoverBox, error: &str, was_suspended: bool) {
+        let detail = format!(
+            "box {} of session {} was lost in the handover to this supervisor binary: {error}",
+            *handed.box_id, *handed.session_id
+        );
+        eprintln!("tumpel-supervisor: {detail}");
+        if let SupervisorHandoverBoxState::Turn(turn) = &handed.state {
+            turn_failed(
+                &self.runner.out,
+                &turn.turn_id,
+                TurnFailureReason::HarnessExited,
+                format!("{detail}; send the turn again"),
+            );
+        }
+        if !was_suspended {
+            self.box_gone(TeardownOrder {
+                session_id: handed.session_id,
+                box_id: handed.box_id,
+            });
+        }
+    }
+
     fn adopt(
         &mut self,
         handed: SupervisorHandoverBox,
@@ -4326,25 +4348,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         let (((machine, guest, tap), oom_kills), (record, image, queue)) = match attached {
             Ok(attached) => attached,
             Err(error) => {
-                let detail = format!(
-                    "box {} of session {session} was lost in the handover to this supervisor binary: {error}",
-                    *handed.box_id
-                );
-                eprintln!("tumpel-supervisor: {detail}");
-                if let SupervisorHandoverBoxState::Turn(turn) = &handed.state {
-                    turn_failed(
-                        &self.runner.out,
-                        &turn.turn_id,
-                        TurnFailureReason::HarnessExited,
-                        format!("{detail}; send the turn again"),
-                    );
-                }
-                if !was_suspended {
-                    self.box_gone(TeardownOrder {
-                        session_id: handed.session_id,
-                        box_id: handed.box_id,
-                    });
-                }
+                self.adoption_failed(handed, &error, was_suspended);
                 return None;
             }
         };
