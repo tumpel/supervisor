@@ -452,11 +452,17 @@ fn a_vibe_turn_names_its_model_only_on_the_first_turn_and_continues_after_it() {
     let session = "ddacd0bb-1f4e-4c55-9a4f-8d3c2b1a0e9f";
     assert_eq!(
         turn_arguments(&VIBE, &turn, false, None, &forwarder).expect("a first Vibe turn"),
-        ["--model", "mistral-medium-3.5"].map(String::from)
+        [
+            "--model",
+            "mistral-medium-3.5",
+            "--output-dir",
+            "/var/lib/tumpel/vibe-export"
+        ]
+        .map(String::from)
     );
     assert_eq!(
         turn_arguments(&VIBE, &turn, true, Some(session), &forwarder).expect("a later Vibe turn"),
-        ["--continue"].map(String::from)
+        ["--output-dir", "/var/lib/tumpel/vibe-export", "--continue"].map(String::from)
     );
     let opencode = GuestHarnessProtocol::PromptOnStdin;
     assert_eq!(
@@ -486,7 +492,13 @@ fn a_vibe_turn_after_a_first_turn_that_saved_no_session_starts_a_new_session() {
     );
     assert_eq!(
         turn_arguments(&VIBE, &turn, true, None, &forwarder()).expect("a Vibe turn"),
-        ["--model", "mistral-medium-3.5"].map(String::from),
+        [
+            "--model",
+            "mistral-medium-3.5",
+            "--output-dir",
+            "/var/lib/tumpel/vibe-export"
+        ]
+        .map(String::from),
         "the harness started before, but Vibe saved no session, so --continue would exit 1"
     );
 }

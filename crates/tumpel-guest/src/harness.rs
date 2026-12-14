@@ -602,6 +602,9 @@ fn turn_arguments(
             if !continues || *protocol != GuestHarnessProtocol::VibeStreaming {
                 arguments.extend(["--model".to_string(), model]);
             }
+            if *protocol == GuestHarnessProtocol::VibeStreaming {
+                arguments.extend(["--output-dir".to_string(), usage::VIBE_EXPORT_DIR.to_string()]);
+            }
             if continues {
                 arguments.push("--continue".to_string());
             }
@@ -802,6 +805,9 @@ fn with_spend(
     if *protocol == GuestHarnessProtocol::CodexExecJson {
         spend.read_codex_limits(codex_limits);
     }
+    if *protocol == GuestHarnessProtocol::VibeStreaming {
+        spend.read_vibe_export(Path::new(usage::VIBE_EXPORT_FILE));
+    }
     *plan_limit_resets_at = spend.plan_limit_resets_at;
     if let Some(read) = spend.usage() {
         let used = if *protocol == GuestHarnessProtocol::CodexExecJson {
@@ -912,6 +918,13 @@ impl GuestState {
                 Err(error) => return Err(format!("removing {}: {error}", usage::CODEX_LIMITS_FILE)),
             }
             usage::install_codex_hook()?;
+        }
+        if self.config.protocol == GuestHarnessProtocol::VibeStreaming {
+            match std::fs::remove_dir_all(usage::VIBE_EXPORT_DIR) {
+                Ok(()) => {}
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => return Err(format!("removing {}: {error}", usage::VIBE_EXPORT_DIR)),
+            }
         }
         let mut variables = environment(&self.config, start, &self.forwarder);
         if let Some((_, path)) = variables.iter_mut().rev().find(|(name, _)| name == "PATH") {

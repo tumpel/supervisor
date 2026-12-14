@@ -38,6 +38,8 @@ const WINDOWS: [(&str, QuotaWindow); 6] = [
 ];
 
 pub const CODEX_LIMITS_FILE: &str = "/var/lib/tumpel/codex-limits.json";
+pub const VIBE_EXPORT_DIR: &str = "/var/lib/tumpel/vibe-export";
+pub const VIBE_EXPORT_FILE: &str = "/var/lib/tumpel/vibe-export/export.json";
 
 struct QuotaReading {
     percent: f64,
@@ -362,6 +364,18 @@ struct CodexTurnCompleted {
 }
 
 #[derive(Deserialize)]
+struct VibeTokens {
+    input_tokens: u64,
+    output_tokens: u64,
+    cached_input_tokens: u64,
+}
+
+#[derive(Deserialize)]
+struct VibeExport {
+    usage: VibeTokens,
+}
+
+#[derive(Deserialize)]
 struct GeminiStats {
     input: u64,
     output_tokens: u64,
@@ -539,6 +553,32 @@ impl Spend {
     #[must_use]
     pub fn usage(&self) -> Option<Usage> {
         self.usage
+    }
+
+    pub fn read_vibe_export(&mut self, path: &Path) {
+        let export =
+            match fs::read(path).and_then(|bytes| serde_json::from_slice::<VibeExport>(&bytes).map_err(Into::into)) {
+                Ok(export) => export,
+                Err(error) => {
+                    let warning = if error.kind() == ErrorKind::NotFound {
+                        "Vibe did not report token usage at turn end"
+                    } else {
+                        "Could not read the token usage Vibe reported at turn end"
+                    };
+                    self.warning.get_or_insert_with(|| warning.to_owned());
+                    return;
+                }
+            };
+        let usage = export.usage;
+        self.usage = Some(Usage {
+            tokens: Tokens {
+                input: usage.input_tokens.saturating_sub(usage.cached_input_tokens),
+                output: usage.output_tokens,
+                cache_read: usage.cached_input_tokens,
+                cache_write: 0,
+            },
+            cost: Cost::NotReported,
+        });
     }
 
     pub fn read_codex_limits(&mut self, path: &Path) {
