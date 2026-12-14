@@ -177,21 +177,16 @@ pub trait Machine: Send + 'static {
     fn pause(&mut self) -> impl Future<Output = Result<(), String>> + Send;
     fn resume(&mut self) -> impl Future<Output = Result<(), String>> + Send;
     fn drive(&self) -> PathBuf;
-    fn stop(self) -> impl Future<Output = Stopped> + Send;
+    fn stop(self) -> impl Future<Output = Result<String, String>> + Send;
     fn console_tail(&self) -> String;
     fn instance_started(&self) -> Option<Instant>;
     fn clear_console(&mut self);
     fn restore_records(&self) -> watch::Receiver<Vec<RestoreRecord>>;
-    fn hand_over(self, guest: Self::Guest) -> Result<SupervisorHandoverMachine, String>;
+    fn hand_over(self, guest: Self::Guest) -> Result<SupervisorHandoverMachine, (Self, String)>;
     fn record(&self) -> Result<SupervisorHandoverMachine, String>;
     fn reconnect(&mut self, guest: &mut Self::Guest) -> impl Future<Output = Result<(), String>> + Send;
     fn exit(&self) -> Self::Exit;
     fn in_slice(&self, slice: &str) -> bool;
-}
-
-pub struct Stopped {
-    pub exit: String,
-    pub cleared: Result<(), String>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -211,6 +206,7 @@ pub(crate) enum BoxEnd {
     PauseFailed,
     SnapshotNotRecorded,
     SetupBootFailed,
+    NotHanded,
     SetupNotHanded,
     SetupEnded,
     Exited,
@@ -223,12 +219,18 @@ pub(crate) async fn end_box<M: Machine>(
     box_id: &EntityId,
     end: BoxEnd,
 ) -> Result<(), String> {
-    let Stopped { exit, cleared } = machine.stop().await;
-    eprintln!(
-        "tumpel-supervisor: box {index} of session {}, box id {}, ended on {end:?}: Firecracker {exit}",
-        **session_id, **box_id
-    );
-    cleared
+    let stopped = machine.stop().await;
+    match &stopped {
+        Ok(exit) => eprintln!(
+            "tumpel-supervisor: box {index} of session {}, box id {}, ended on {end:?}: Firecracker {exit}",
+            **session_id, **box_id
+        ),
+        Err(error) => eprintln!(
+            "tumpel-supervisor: box {index} of session {}, box id {}, did not end on {end:?}: {error}",
+            **session_id, **box_id
+        ),
+    }
+    stopped.map(drop)
 }
 
 pub trait Vmm: Send + Sync + 'static {
@@ -3608,7 +3610,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 Some(setup) = setups.recv() => self.setup_command(setup),
                 Some(event) = finished.recv() => self.event(event).await?,
             }
-            self.settle_handover()?;
+            self.settle_handover().await?;
             self.publish();
         }
         for inputs in self.setups.values() {
@@ -3712,11 +3714,11 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         .abort_handle()
     }
 
-    fn settle_handover(&mut self) -> Result<(), String> {
+    async fn settle_handover(&mut self) -> Result<(), String> {
         if self.handing.is_none() || !self.setups.is_empty() || self.slots.values().any(Slot::settling) {
             return Ok(());
         }
-        self.finish_handover()
+        self.finish_handover().await
     }
 
     async fn handover_expired(&mut self) -> Result<(), String> {
@@ -3732,7 +3734,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         }
         let busy = self.slots.values().filter(|slot| slot.settling()).count();
         if busy == 0 {
-            return self.finish_handover();
+            return self.finish_handover().await;
         }
         eprintln!(
             "tumpel-supervisor: HandoverTimedOut: {busy} boxes are still booting, snapshotting or waiting for the control plane to accept a snapshot {} s into the handover; this supervisor keeps them running and hands every box over once each reaches a point it can be handed over",
@@ -3823,7 +3825,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         }
     }
 
-    fn finish_handover(&mut self) -> Result<(), String> {
+    async fn finish_handover(&mut self) -> Result<(), String> {
         let Some((reply, timer)) = self.handing.take() else {
             return Ok(());
         };
@@ -3862,15 +3864,13 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 ..
             } = live;
             let tap_index = i32::from(tap.index());
-            let handed = queued.and_then(|queued| {
-                let credential_file = credential_record(credential_file)?;
-                let image = image.record()?;
-                machine
-                    .hand_over(guest)
-                    .map(|machine| (machine, queued, credential_file, image))
-            });
+            let recorded = queued.and_then(|queued| Ok((queued, credential_record(credential_file)?, image.record()?)));
+            let handed = match recorded {
+                Ok(recorded) => machine.hand_over(guest).map(|machine| (machine, recorded)),
+                Err(error) => Err((machine, error)),
+            };
             match handed {
-                Ok((machine, queued, credential_file, image)) => {
+                Ok((machine, (queued, credential_file, image))) => {
                     boxes.push(SupervisorHandoverBox {
                         box_id,
                         box_retention,
@@ -3886,7 +3886,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                         tap_index,
                     });
                 }
-                Err(error) => {
+                Err((machine, error)) => {
                     let detail = format!(
                         "box {} of session {session} could not be handed to the new supervisor binary and was stopped: {error}",
                         *box_id
@@ -3900,8 +3900,9 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                             format!("{detail}; send the turn again"),
                         );
                     }
+                    let stopped = end_box(machine, tap.index(), &session_id, &box_id, BoxEnd::NotHanded).await;
                     self.pool.release(tap);
-                    freed = freed.and(self.free_disk(&session));
+                    freed = freed.and(stopped).and(self.free_disk(&session));
                     self.answer_lost(&session, queue);
                 }
             }

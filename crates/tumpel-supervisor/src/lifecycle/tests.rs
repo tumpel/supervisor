@@ -25,8 +25,8 @@ use tumpel_channel::{Ask, Key};
 
 use super::{
     oom_sentence, restore_budget, victim, BoxTurn, Budgets, Command, Guest, Input, Left, Lifecycle, LiveBox, Machine,
-    Parked, Running, ScannedBoxes, Settings, SetupCommand, SliceSample, Slot, SnapshotOrder, Stopped, Taken,
-    TeardownOrder, Victim, Vmm,
+    Parked, Running, ScannedBoxes, Settings, SetupCommand, SliceSample, Slot, SnapshotOrder, Taken, TeardownOrder,
+    Victim, Vmm,
 };
 use crate::boot::{BootOrder, Holds};
 use crate::dir;
@@ -438,17 +438,13 @@ impl Machine for MemoryMachine {
         self.drive.clone()
     }
 
-    fn stop(self) -> impl Future<Output = Stopped> + Send {
+    fn stop(self) -> impl Future<Output = Result<String, String>> + Send {
         self.drives.lock().expect("drives").remove(&self.drive);
         note(&self.log, format!("stop {}", self.session));
-        let cleared = if self.boot == Boot::FailsStop {
+        std::future::ready(if self.boot == Boot::FailsStop {
             Err("BoxNotEnded: systemctl --user stop failed".to_string())
         } else {
-            Ok(())
-        };
-        std::future::ready(Stopped {
-            exit: "was stopped".to_string(),
-            cleared,
+            Ok("was stopped".to_string())
         })
     }
 
@@ -471,9 +467,9 @@ impl Machine for MemoryMachine {
         self.records.subscribe()
     }
 
-    fn hand_over(self, guest: MemoryGuest) -> Result<SupervisorHandoverMachine, String> {
+    fn hand_over(self, guest: MemoryGuest) -> Result<SupervisorHandoverMachine, (Self, String)> {
         if self.boot == Boot::RefusesHandover {
-            return Err("its Firecracker process refused the handover".to_string());
+            return Err((self, "its Firecracker process refused the handover".to_string()));
         }
         let mut hands = self.hands.lock().expect("hands");
         let guest_fd = i32::try_from(hands.len()).expect("a descriptor") + 3;
@@ -3903,6 +3899,10 @@ async fn a_box_that_cannot_be_handed_over_answers_its_queued_teardown_with_box_g
     old.teardown("session-1");
     let handover = old.ask_handover().await.expect("the handover answers");
     assert_eq!(handover.boxes.len(), 0);
+    assert!(
+        old.log().contains(&"stop session-1".to_string()),
+        "the refused box is stopped"
+    );
     let failed = format!(
         "failed {}: box box-session-1 of session session-1 could not be handed to the new supervisor binary and was stopped: its Firecracker process refused the handover; send the turn again",
         TurnFailureReason::HarnessExited
