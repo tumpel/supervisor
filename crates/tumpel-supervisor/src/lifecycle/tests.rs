@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::future::Future;
 use std::io::{Cursor, Read};
 use std::num::NonZeroU32;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -6399,7 +6399,6 @@ fn a_crash_before_a_suspend_is_saved_keeps_the_disk_and_reports_the_suspension_o
             std::fs::create_dir_all(&bin).expect("the command fixture directory");
             let systemctl = bin.join("systemctl");
             std::fs::write(&systemctl, "#!/bin/sh\nexit 0\n").expect("the systemctl fixture");
-            use std::os::unix::fs::PermissionsExt;
             let mut permissions = std::fs::metadata(&systemctl)
                 .expect("the systemctl metadata")
                 .permissions();
@@ -6441,7 +6440,7 @@ fn a_crash_before_a_suspend_is_saved_keeps_the_disk_and_reports_the_suspension_o
             );
 
             let (commands, inputs) = unbounded_channel();
-            let (setups, setup_commands) = unbounded_channel();
+            let (_setups, setup_commands) = unbounded_channel();
             let runner = tokio::spawn(lifecycle.run(inputs, setup_commands));
             let holds = serde_json::from_value(json!([
                 {"sessionId": "session-1", "boxId": "box-session-1", "boxRetention": "Auto", "idleSeconds": 900, "snapshotCurrent": true}
