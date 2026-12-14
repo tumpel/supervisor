@@ -51,10 +51,7 @@ fn zombie(pid: libc::pid_t) {
 
 const SCOPE: &str = "tumpel-box0.scope";
 
-fn in_notified_child<F: std::future::Future<Output = ()>>(
-    test: &str,
-    body: impl FnOnce(std::os::unix::net::UnixDatagram) -> F,
-) {
+fn in_notified_child(test: &str, body: impl std::future::Future<Output = ()>) {
     const CHILD: &str = "TUMPEL_TEST_NOTIFIED_CHILD";
     if std::env::var_os(CHILD).is_none() {
         let output = std::process::Command::new(std::env::current_exe().expect("this test binary"))
@@ -78,7 +75,7 @@ fn in_notified_child<F: std::future::Future<Output = ()>>(
         .enable_all()
         .build()
         .expect("a runtime")
-        .block_on(body(systemd.try_clone().expect("a copy of the stand-in")));
+        .block_on(body);
     drop(systemd);
     std::fs::remove_file(&socket).expect("removing the stand-in socket");
 }
@@ -242,7 +239,7 @@ fn closed(handed: &mut Handed) -> bool {
 fn reattach_adopts_a_live_child_and_its_guest_connection_where_the_old_binary_left_off() {
     in_notified_child(
         "firecracker::tests::reattach_adopts_a_live_child_and_its_guest_connection_where_the_old_binary_left_off",
-        |_| async {
+        async {
             let vmm = firecracker("reattach-live");
             let tap = TapPool::new(4096, BOX).claim(BOX, ROOMY).expect("tap");
             let pid = sleeper();
@@ -276,43 +273,56 @@ fn reattach_adopts_a_live_child_and_its_guest_connection_where_the_old_binary_le
     );
 }
 
-#[test]
-fn a_reconnect_that_cannot_reach_the_guest_leaves_systemd_holding_the_guest_descriptor() {
-    in_notified_child(
-        "firecracker::tests::a_reconnect_that_cannot_reach_the_guest_leaves_systemd_holding_the_guest_descriptor",
-        |systemd| async move {
-            let vmm = firecracker("reconnect-fails");
-            let tap = TapPool::new(4096, BOX).claim(BOX, ROOMY).expect("tap");
-            let pid = sleeper();
-            let handed = handed(&vmm, pid, true);
-            let session = "session-1".try_into().expect("session id");
-            let (mut machine, mut guest) = vmm
-                .attach_box(
-                    &session,
-                    &tap,
-                    &handed.machine,
-                    &pin(pid).expect("pinned"),
-                    &mut Taken::from(&handed.machine),
-                )
-                .expect("the box is adopted");
-            let error = machine
-                .reconnect(&mut guest)
-                .await
-                .expect_err("no guest listens on the vsock");
-            assert!(error.contains("connecting to the box's vsock"), "{error}");
-            systemd.set_nonblocking(true).expect("a non-blocking stand-in");
-            let mut buffer = [0u8; 256];
-            let told: Vec<String> = std::iter::from_fn(|| {
-                systemd
-                    .recv(&mut buffer)
-                    .ok()
-                    .map(|read| String::from_utf8_lossy(&buffer[..read]).into_owned())
-            })
-            .collect();
-            assert_eq!(told, Vec::<String>::new(), "systemd keeps the stored guest descriptor");
-            machine.stop().await.expect("the adopted box stops");
-            assert!(reaped(pid));
-        },
+#[tokio::test]
+async fn a_restart_adopts_the_live_box_whose_reconnect_and_stop_failed_without_its_guest_connection() {
+    let vmm = firecracker("reconnect-fails-restart");
+    let tap = TapPool::new(4096, BOX).claim(BOX, ROOMY).expect("tap");
+    let pid = sleeper();
+    let handed = handed(&vmm, pid, true);
+    let session = "session-1".try_into().expect("session id");
+    let (mut machine, mut guest) = vmm
+        .attach_box(
+            &session,
+            &tap,
+            &handed.machine,
+            &pin(pid).expect("pinned"),
+            &mut Taken::from(&handed.machine),
+        )
+        .expect("the box is adopted");
+    let error = machine
+        .reconnect(&mut guest)
+        .await
+        .expect_err("no guest listens on the vsock");
+    assert!(error.contains("connecting to the box's vsock"), "{error}");
+    let Some(Process::Adopted(adopted)) = machine.process.as_mut() else {
+        panic!("the box holds its adopted process");
+    };
+    adopted.owner = Some(Owner::Scope("tumpel-box-missing.scope".to_string()));
+    machine
+        .stop()
+        .await
+        .expect_err("the kill fails, so the box keeps running");
+
+    let mut restored = handed(&vmm, pid, true);
+    restored.machine.guest_fd = -1;
+    let (restarted, _guest) = vmm
+        .attach_box(
+            &session,
+            &tap,
+            &restored.machine,
+            &pin(pid).expect("pinned"),
+            &mut Taken::from(&restored.machine),
+        )
+        .expect("the restart adopts the live box without its guest connection");
+    let record = restarted.record().expect("the adopted box has a record");
+    assert_eq!(
+        i64::from(record.process_id.get()),
+        i64::from(pid),
+        "the same live process is adopted"
+    );
+    assert_eq!(
+        alive(&pin(pid).expect("the process still runs"), pid, SCOPE),
+        Ok(Owner::Child)
     );
 }
 
@@ -352,7 +362,7 @@ async fn a_stop_whose_kill_fails_reports_it_and_leaves_the_process_running() {
 fn a_stop_that_cannot_delete_the_box_directory_reports_it_after_ending_the_process() {
     in_notified_child(
         "firecracker::tests::a_stop_that_cannot_delete_the_box_directory_reports_it_after_ending_the_process",
-        |_| async {
+        async {
             let vmm = firecracker("stop-clear-fails");
             let tap = TapPool::new(4096, BOX).claim(BOX, ROOMY).expect("tap");
             let pid = sleeper();
@@ -842,7 +852,7 @@ fn a_scan_reports_the_step_that_fails_for_each_box_and_scans_the_rest() {
 fn an_adopted_box_signals_its_exit_once_its_child_ends_and_its_stop_reaps_it() {
     in_notified_child(
         "firecracker::tests::an_adopted_box_signals_its_exit_once_its_child_ends_and_its_stop_reaps_it",
-        |_| async {
+        async {
             let vmm = firecracker("exit-after-adoption");
             let tap = TapPool::new(4096, BOX).claim(BOX, ROOMY).expect("tap");
             let Handed { mut machine, peer, .. } = handed(&vmm, 1, true);

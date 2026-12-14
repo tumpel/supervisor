@@ -755,7 +755,12 @@ impl Firecracker {
         }
         let pid = handed_pid(handed).ok_or_else(|| format!("process id {} is out of range", handed.process_id))?;
         let owner = alive(pidfd, pid, &scope_of(tap.index()))?;
-        let guest = adopt(taken.guest.take(), "the guest connection", true)?;
+        let guest = match taken.guest.take() {
+            Some(guest) => adopt(Some(guest), "the guest connection", true)?,
+            None => std::os::unix::net::UnixStream::pair()
+                .map(|(guest, _)| OwnedFd::from(guest))
+                .map_err(|error| format!("opening a closed guest connection for the recovery to replace: {error}"))?,
+        };
         let stdout = adopt(taken.stdout.take(), "the box's standard output", false)?;
         let stderr = adopt(taken.stderr.take(), "the box's standard error", false)?;
         let stream = std::os::unix::net::UnixStream::from(guest);
