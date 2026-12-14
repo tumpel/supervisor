@@ -278,15 +278,15 @@ async fn a_restart_adopts_the_live_box_whose_reconnect_and_stop_failed_without_i
     let vmm = firecracker("reconnect-fails-restart");
     let tap = TapPool::new(4096, BOX).claim(BOX, ROOMY).expect("tap");
     let pid = sleeper();
-    let handed = handed(&vmm, pid, true);
+    let first = handed(&vmm, pid, true);
     let session = "session-1".try_into().expect("session id");
     let (mut machine, mut guest) = vmm
         .attach_box(
             &session,
             &tap,
-            &handed.machine,
+            &first.machine,
             &pin(pid).expect("pinned"),
-            &mut Taken::from(&handed.machine),
+            &mut Taken::from(&first.machine),
         )
         .expect("the box is adopted");
     let error = machine
