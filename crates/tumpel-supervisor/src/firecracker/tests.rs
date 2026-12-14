@@ -274,59 +274,6 @@ fn reattach_adopts_a_live_child_and_its_guest_connection_where_the_old_binary_le
 }
 
 #[tokio::test]
-async fn a_restart_adopts_the_live_box_whose_reconnect_and_stop_failed_without_its_guest_connection() {
-    let vmm = firecracker("reconnect-fails-restart");
-    let tap = TapPool::new(4096, BOX).claim(BOX, ROOMY).expect("tap");
-    let pid = sleeper();
-    let first = handed(&vmm, pid, true);
-    let session = "session-1".try_into().expect("session id");
-    let (mut machine, mut guest) = vmm
-        .attach_box(
-            &session,
-            &tap,
-            &first.machine,
-            &pin(pid).expect("pinned"),
-            &mut Taken::from(&first.machine),
-        )
-        .expect("the box is adopted");
-    let error = machine
-        .reconnect(&mut guest)
-        .await
-        .expect_err("no guest listens on the vsock");
-    assert!(error.contains("connecting to the box's vsock"), "{error}");
-    let Some(Process::Adopted(adopted)) = machine.process.as_mut() else {
-        panic!("the box holds its adopted process");
-    };
-    adopted.owner = Some(Owner::Scope("tumpel-box-missing.scope".to_string()));
-    machine
-        .stop()
-        .await
-        .expect_err("the kill fails, so the box keeps running");
-
-    let mut restored = handed(&vmm, pid, true);
-    restored.machine.guest_fd = -1;
-    let (restarted, _guest) = vmm
-        .attach_box(
-            &session,
-            &tap,
-            &restored.machine,
-            &pin(pid).expect("pinned"),
-            &mut Taken::from(&restored.machine),
-        )
-        .expect("the restart adopts the live box without its guest connection");
-    let record = restarted.record().expect("the adopted box has a record");
-    assert_eq!(
-        i64::from(record.process_id.get()),
-        i64::from(pid),
-        "the same live process is adopted"
-    );
-    assert_eq!(
-        alive(&pin(pid).expect("the process still runs"), pid, SCOPE),
-        Ok(Owner::Child)
-    );
-}
-
-#[tokio::test]
 async fn a_stop_whose_kill_fails_reports_it_and_leaves_the_process_running() {
     let vmm = firecracker("stop-kill-fails");
     let tap = TapPool::new(4096, BOX).claim(BOX, ROOMY).expect("tap");

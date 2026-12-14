@@ -293,7 +293,6 @@ pub const CHANNEL_VERSION: u16 = 54;
 const TOOL_OFFER_PROTOCOL: u16 = 49;
 const DETERIORATED_PROTOCOL: u16 = 50;
 const NOT_STOPPED_PROTOCOL: u16 = 54;
-const STEP_DOWN_LIMIT: u16 = 10;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SnapshotAnswer {
@@ -513,7 +512,7 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
     }
 
     pub fn step_down(&mut self) -> Option<u16> {
-        if self.offering <= ChannelProtocol::OLDEST.max(CHANNEL_VERSION - STEP_DOWN_LIMIT) {
+        if self.offering <= ChannelProtocol::OLDEST {
             return None;
         }
         self.hello_version = self.offering - 1;

@@ -903,7 +903,20 @@ fn a_channel_that_negotiates_down_to_43_sends_its_hello_and_heartbeat_without_th
     }
 
     channel.disconnect();
-    assert_eq!(channel.step_down(), None, "the host steps down at most ten versions");
+    assert_eq!(channel.step_down(), Some(43));
+    channel.connect();
+    let Ok(Event::Challenged(nonce)) = channel.receive(&challenge) else {
+        panic!("the challenge asks for a Hello");
+    };
+    channel
+        .hello(&nonce, capacity(), usage(), Vec::new(), &mut wire)
+        .expect("hello");
+    assert_eq!(
+        wire.sent(),
+        [
+            json!({"type": "Hello", "hostId": "host-1", "protocolVersion": 43, "channelProtocolOldest": ChannelProtocol::OLDEST, "supervisorVersion": "0.1.0", "signature": "c2lnbmF0dXJl", "boxCapacity": 8, "usage": usage_json, "heldTurnIds": [], "resendFrom": 1, "guestProtocol": {"guestProtocolOldest": tumpel_api::types::GuestProtocol::OLDEST, "guestProtocolVersion": tumpel_api::types::GuestProtocol::VERSION}})
+        ]
+    );
 }
 
 #[test]
