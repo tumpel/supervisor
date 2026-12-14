@@ -166,7 +166,7 @@ pub trait Guest: Send + 'static {
     fn between_frames(&self) -> bool;
 }
 
-pub trait Machine: Send + 'static {
+pub trait Machine: Send + Sized + 'static {
     type Guest: Guest;
     type Exit: Future<Output = Result<(), String>> + Send + 'static;
     fn start(
