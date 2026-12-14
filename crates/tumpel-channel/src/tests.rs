@@ -2074,6 +2074,9 @@ fn an_offer_after_negotiating_down_to_48_keeps_the_old_wire_and_advances_the_cur
         .as_object_mut()
         .expect("message object")
         .remove("tools");
+    for field in ["personaId", "personaName"] {
+        older["message"].as_object_mut().expect("message object").remove(field);
+    }
     let frozen: tumpel_api::frozen::v48::types::ChannelControlEnvelope =
         serde_json::from_value(older.clone()).expect("the version 48 offer");
     assert_eq!(serde_json::to_value(frozen).expect("old envelope writes"), older);
@@ -2084,6 +2087,10 @@ fn an_offer_after_negotiating_down_to_48_keeps_the_old_wire_and_advances_the_cur
         panic!("the delivered message is a turn offer");
     };
     assert_eq!(accepted.tools, Vec::<tumpel_api::types::ChannelToolDownload>::new());
+    assert_eq!(
+        (accepted.persona_id.as_str(), accepted.persona_name.as_str()),
+        ("unknown", "Unknown")
+    );
     assert_eq!(disk.0.borrow().as_ref().expect("state").received.0, 1);
     assert!(matches!(channel.receive(&older.to_string()), Ok(Event::None)));
     assert!(matches!(channel.receive(&frame(2, 0, "snap-2")), Ok(Event::Message(_))));
