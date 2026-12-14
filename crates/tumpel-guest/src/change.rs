@@ -55,7 +55,7 @@ impl Counting {
         let limit = self
             .turn_limit
             .map_or(self.clone_limit, |limit| limit.saturating_sub(self.began.elapsed()));
-        repository::git(&self.directory, arguments, &self.environment, &self.confinement, limit)
+        repository::git_output(&self.directory, arguments, &self.environment, &self.confinement, limit)
             .map_err(|failure| failure.detail)
     }
 
