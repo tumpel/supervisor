@@ -6357,39 +6357,107 @@ fn protocol_digit(protocol: &GuestHarnessProtocol) -> usize {
     .expect("a known harness protocol")
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_crash_before_a_suspend_is_saved_keeps_the_suspended_disk_and_reports_no_box_gone() {
-    let mut old = host("crash-unsaved-suspend", 1, Harness::Echo, Boot::Works);
-    old.idle_seconds = NonZeroU32::new(60).expect("one minute");
-    let overlay = old.overlay("session-1");
-    std::fs::create_dir_all(overlay.parent().expect("session dir")).expect("session dir");
-    std::fs::write(&overlay, vec![5u8; 4096]).expect("overlay");
-    old.welcome(52);
-    old.turn("turn-1", "session-1", "one", Vec::new());
-    old.settle_until("complete 1").await;
-    old.snapshot("session-1");
-    assert_eq!(old.settle_until("snapshot done").await, ["snapshot done"]);
-    old.hold_saves();
-    let suspended = old.settle(Duration::from_secs(61)).await;
-    assert!(
-        matches!(suspended.as_slice(), [frame] if frame.starts_with("box suspended session-1 box-session-1 ")),
-        "{suspended:?}"
-    );
-    old.runner.abort();
-    let standing = old.standing();
-    assert_eq!(standing.boxes.len(), 1, "the unsaved suspend keeps the running record");
+#[test]
+fn a_crash_before_a_suspend_is_saved_keeps_the_disk_and_reports_the_suspension_on_reconnect() {
+    crate::firecracker::tests::in_notified_child(
+        "lifecycle::tests::a_crash_before_a_suspend_is_saved_keeps_the_disk_and_reports_the_suspension_on_reconnect",
+        async {
+            let mut old = host("crash-unsaved-suspend", 1, Harness::Echo, Boot::Works);
+            let old_overlay = old.overlay("session-1");
+            std::fs::create_dir_all(old_overlay.parent().expect("session dir")).expect("session dir");
+            std::fs::write(&old_overlay, vec![5u8; 4096]).expect("overlay");
+            old.welcome(52);
+            old.turn("turn-1", "session-1", "one", Vec::new());
+            old.settle_until("complete 1").await;
+            old.snapshot("session-1");
+            assert_eq!(old.settle_until("snapshot done").await, ["snapshot done"]);
+            old.hold_saves();
+            old.suspend("session-1");
+            let suspended = old.settle(SETTLE).await;
+            assert!(
+                matches!(suspended.as_slice(), [frame] if frame.starts_with("box suspended session-1 box-session-1 ")),
+                "{suspended:?}"
+            );
+            let mut standing = old.standing();
+            assert_eq!(standing.boxes.len(), 1, "the unsaved suspend keeps the running record");
+            old.runner.abort();
 
-    let mut new = old.crashed(standing, false);
-    let seen = new.settle(SETTLE).await;
-    assert!(
-        !seen.iter().any(|frame| frame.starts_with("box gone session-1")),
-        "{seen:?}"
-    );
-    assert!(overlay.exists(), "the retained disk stays");
-    assert_eq!(
-        new.holdings.borrow().suspended_drives,
-        ["session-1"],
-        "the suspension is recovered"
+            let vmm = crate::firecracker::tests::firecracker_on(old.vmm.staging.clone());
+            let overlay = crate::firecracker::tests::overlay(&old.vmm.staging, "session-1", 32);
+            let pid = crate::firecracker::tests::sleeper();
+            crate::firecracker::tests::zombie(pid);
+            let mut handed = crate::firecracker::tests::handed_at(&vmm, pid, true, 0);
+            standing.boxes[0].machine = handed.machine.clone();
+            let api = crate::firecracker::tests::answer_machine_config(Path::new(&handed.machine.api_socket), 4096);
+            let bin = old.vmm.staging.join("test-bin");
+            std::fs::create_dir_all(&bin).expect("the command fixture directory");
+            let systemctl = bin.join("systemctl");
+            std::fs::write(&systemctl, "#!/bin/sh\nexit 0\n").expect("the systemctl fixture");
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = std::fs::metadata(&systemctl)
+                .expect("the systemctl metadata")
+                .permissions();
+            permissions.set_mode(0o755);
+            std::fs::set_permissions(&systemctl, permissions).expect("the systemctl fixture runs");
+            let path = std::env::var_os("PATH").expect("PATH");
+            let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path)))
+                .expect("the fixture PATH");
+            std::env::set_var("PATH", path);
+
+            let (out, mut received) = unbounded_channel();
+            let size = Size {
+                memory_mib: NonZeroU32::new(4096).expect("memory"),
+                disk_mib: NonZeroU32::new(32).expect("disk"),
+            };
+            let mut lifecycle = Lifecycle::new(
+                vmm,
+                old.store.clone(),
+                old.settings,
+                TapPool::new(4096, size),
+                out,
+                old.vmm.staging.join("boxes.json"),
+            );
+            lifecycle
+                .start(Some((standing, Taken::Crashed)))
+                .expect("the real Firecracker startup recovers the suspended disk");
+            api.join().expect("the machine config answer");
+            assert!(crate::firecracker::tests::reaped(pid), "the ended child is reaped");
+            assert!(
+                crate::firecracker::tests::closed(&mut handed),
+                "reattach closes every inherited descriptor"
+            );
+            assert!(overlay.exists(), "the retained disk stays");
+            let holdings = lifecycle.holdings();
+            assert_eq!(
+                holdings.borrow().suspended_drives,
+                ["session-1"],
+                "the suspension is recovered"
+            );
+
+            let (commands, inputs) = unbounded_channel();
+            let (setups, setup_commands) = unbounded_channel();
+            let runner = tokio::spawn(lifecycle.run(inputs, setup_commands));
+            let holds = serde_json::from_value(json!([
+                {"sessionId": "session-1", "boxId": "box-session-1", "boxRetention": "Auto", "idleSeconds": 900, "snapshotCurrent": true}
+            ]))
+            .expect("box holds");
+            commands
+                .send(Input::Welcomed(52, Some(holds)))
+                .expect("the reconnect carries the box holds");
+            let reported = tokio::time::timeout(SETTLE, received.recv())
+                .await
+                .expect("the recovered suspension is reported")
+                .expect("the channel stays open");
+            assert!(
+                matches!(&reported.message, ChannelHostMessage::BoxSuspended(suspended)
+                    if suspended.session_id.as_str() == "session-1"
+                        && suspended.box_id.as_str() == "box-session-1"
+                        && suspended.disk_bytes == 32 * 1024 * 1024),
+                "{:?}",
+                describe(reported.message.clone())
+            );
+            runner.abort();
+        },
     );
 }
 

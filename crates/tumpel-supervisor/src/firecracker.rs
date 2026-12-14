@@ -1539,7 +1539,7 @@ impl Machine for FirecrackerBox {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(all(test, feature = "host-tests"))]
 mod host_tests;
