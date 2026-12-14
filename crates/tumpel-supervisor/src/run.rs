@@ -1136,12 +1136,16 @@ pub async fn run(
             exit = Err(failure);
         }
     }
-    if exit.is_err() || matches!(exit, Ok(Stopped::Revoked)) {
-        abandon(&commands, abandoned()).await;
-    }
+    abandon_unkept(&commands, &exit).await;
     let exit = stop_unkept(exit, &started.runtime);
     store_unsent(&mut channel, &mut from_box, &lifecycle)?;
     exit.map_err(Into::into)
+}
+
+async fn abandon_unkept(commands: &UnboundedSender<BoxCommand>, exit: &Result<Stopped, Failure>) {
+    if exit.is_err() || matches!(exit, Ok(Stopped::Revoked)) {
+        abandon(commands, abandoned()).await;
+    }
 }
 
 fn stop_unkept(exit: Result<Stopped, Failure>, runtime: &SupervisorRuntime) -> Result<Stopped, Failure> {
