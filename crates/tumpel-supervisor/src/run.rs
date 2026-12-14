@@ -1120,20 +1120,26 @@ pub async fn run(
     if exit.is_err() || matches!(exit, Ok(Stopped::Revoked)) {
         abandon(&commands, abandoned()).await;
     }
-    if !keeps_boxes(&exit) {
-        if let Err(error) = stop_refused(&Firecracker::new(&started.runtime)) {
-            if matches!(exit, Ok(Stopped::Revoked)) {
-                exit = Err(fail(
-                    SupervisorFailure::HostRevoked,
-                    format!("{error}; the tumpel-box scopes of the revoked host are still running"),
-                ));
-            } else {
-                eprintln!("tumpel-supervisor: {error}; stop the tumpel-box scopes by hand");
-            }
-        }
-    }
+    let exit = stop_unkept(exit, &started.runtime);
     store_unsent(&mut channel, &mut from_box, &lifecycle)?;
     exit.map_err(Into::into)
+}
+
+fn stop_unkept(exit: Result<Stopped, Failure>, runtime: &SupervisorRuntime) -> Result<Stopped, Failure> {
+    if keeps_boxes(&exit) {
+        return exit;
+    }
+    let Err(error) = stop_refused(&Firecracker::new(runtime)) else {
+        return exit;
+    };
+    if matches!(exit, Ok(Stopped::Revoked)) {
+        return Err(fail(
+            SupervisorFailure::HostRevoked,
+            format!("{error}; the tumpel-box scopes of the revoked host are still running"),
+        ));
+    }
+    eprintln!("tumpel-supervisor: {error}; stop the tumpel-box scopes by hand");
+    exit
 }
 
 fn store_unsent(
@@ -1771,7 +1777,7 @@ mod tests {
         let mut host = host("live-settle");
         let url = format!("ws://{address}");
         let (commands, mut boxes) = unbounded_channel();
-        let (out, mut from_box) = unbounded_channel();
+        let (_out, mut from_box) = unbounded_channel();
         let (settling, settle_started) = oneshot::channel();
         let (beat, beaten) = oneshot::channel();
         let (welcomed, welcome) = oneshot::channel();
@@ -1974,7 +1980,6 @@ mod tests {
             lifecycle.commands.clone(),
             unbounded_channel().0,
         ));
-        let (out, _from_box) = unbounded_channel();
         let mut serving = Box::pin(async { Err(fail(SupervisorFailure::ProtocolError, "the socket closed")) }.fuse());
         let exit = (&mut serving).await;
         let (settled, handover) = hand_over(&commands, &host.updates, serving.as_mut(), exit).await;
@@ -2029,7 +2034,6 @@ mod tests {
             panic!("a missing pressure file ends the readings");
         };
         assert!(failure.detail.contains("pressure/memory"), "{}", failure.detail);
-        let (out, _from_box) = unbounded_channel();
         let mut serving = Box::pin(std::future::pending::<Result<Stopped, Failure>>().fuse());
         let exit = Err(failure);
         assert!(keeps_boxes(&exit));
@@ -2053,7 +2057,7 @@ mod tests {
         let mut host = host("refused-settle");
         let url = format!("ws://{address}");
         let (commands, mut boxes) = unbounded_channel();
-        let (out, mut from_box) = unbounded_channel();
+        let (_out, mut from_box) = unbounded_channel();
         let (settling, settle_started) = oneshot::channel();
         let (refused, all_refused) = oneshot::channel();
         let (welcomed, welcome) = oneshot::channel();
@@ -2139,6 +2143,7 @@ mod tests {
             })
         ));
         assert!(handover.is_some());
+        assert!(!layout.handover().exists());
     }
 
     #[test]
