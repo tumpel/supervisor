@@ -3605,7 +3605,26 @@ async fn a_box_whose_stop_fails_keeps_its_tap_record_and_heartbeat_while_another
     assert_eq!(host.standing().boxes.len(), 1, "the record keeps the box");
     assert_eq!(*host.sessions.borrow(), [EntityId::try_from("session-1").expect("id")]);
 
+    host.teardown("session-1");
+    assert_eq!(
+        host.settle(SETTLE).await,
+        Vec::<String>::new(),
+        "a later teardown reports nothing gone either"
+    );
     host.log();
+    host.turn("turn-3", "session-1", "three", Vec::new());
+    let refused = host.settle(SETTLE).await;
+    assert!(
+        matches!(refused.as_slice(), [line] if line.starts_with(&format!("failed {}", TurnFailureReason::BoxBootFailed))
+            && line.contains("BoxNotEnded: systemctl --user stop failed")),
+        "{refused:?}"
+    );
+    assert_eq!(
+        host.log(),
+        Vec::<String>::new(),
+        "no second box boots on the stuck disk"
+    );
+
     host.turn("turn-2", "session-2", "two", Vec::new());
     host.settle_until("complete 1").await;
     assert_eq!(
@@ -3975,7 +3994,7 @@ async fn a_box_that_cannot_be_handed_over_or_stopped_keeps_its_disk_and_record_a
     let handover = old.ask_handover().await.expect("the handover answers");
     assert_eq!(handover.boxes.len(), 0);
     let failed = format!(
-        "failed {}: box box-session-1 of session session-1 could not be handed to the new supervisor binary (its Firecracker process refused the handover) and could not be stopped: BoxNotEnded: systemctl --user stop failed; send the turn again",
+        "failed {}: box box-session-1 of session session-1 could not be handed to the new supervisor binary (its Firecracker process refused the handover), and this host keeps it: BoxNotEnded: systemctl --user stop failed; send the turn again",
         TurnFailureReason::HarnessExited
     );
     assert_eq!(
@@ -3991,23 +4010,19 @@ async fn a_box_that_cannot_be_handed_over_or_stopped_keeps_its_disk_and_record_a
 #[tokio::test(start_paused = true)]
 async fn a_setup_box_whose_stop_fails_keeps_its_tap_and_fails_with_the_stop_while_a_second_setup_starts() {
     let mut host = host("setup-stop-fails", 2, Harness::Echo, Boot::FailsStop);
-    let image = host.setup_image();
-    let offer = |id: &str| {
-        json!({
-            "type": "ClaudeSetupBoxOffer",
-            "claudeSetupId": id,
-            "tenantId": "tenant-1",
-            "boxId": format!("box-{id}"),
-            "harnessVersion": "1",
-            "image": image,
-            "tokenUrl": format!("https://api.example.test/v1/claude-setups/{id}/token"),
-            "tokenCredential": "t".repeat(43),
-            "expiresAt": in_seconds(900).to_rfc3339(),
-            "urlSeconds": 300,
-            "codeSeconds": 600
-        })
-    };
-    host.setup(offer("setup-1"));
+    host.setup(json!({
+        "type": "ClaudeSetupBoxOffer",
+        "claudeSetupId": "setup-1",
+        "tenantId": "tenant-1",
+        "boxId": "box-setup-1",
+        "harnessVersion": "1",
+        "image": host.setup_image(),
+        "tokenUrl": "https://api.example.test/v1/claude-setups/setup-1/token",
+        "tokenCredential": "t".repeat(43),
+        "expiresAt": in_seconds(900).to_rfc3339(),
+        "urlSeconds": 300,
+        "codeSeconds": 600
+    }));
     host.settle(SETTLE).await;
     assert_eq!(host.log(), ["boot setup-1 on tumpel0"]);
 
@@ -4024,7 +4039,45 @@ async fn a_setup_box_whose_stop_fails_keeps_its_tap_and_fails_with_the_stop_whil
     );
     host.log();
 
-    host.setup(offer("setup-2"));
+    host.setup(json!({
+        "type": "ClaudeSetupBoxOffer",
+        "claudeSetupId": "setup-1",
+        "tenantId": "tenant-1",
+        "boxId": "box-setup-1-again",
+        "harnessVersion": "1",
+        "image": host.setup_image(),
+        "tokenUrl": "https://api.example.test/v1/claude-setups/setup-1/token",
+        "tokenCredential": "t".repeat(43),
+        "expiresAt": in_seconds(900).to_rfc3339(),
+        "urlSeconds": 300,
+        "codeSeconds": 600
+    }));
+    let refused = host.settle(SETTLE).await;
+    assert!(
+        matches!(refused.as_slice(), [line] if line.starts_with("setup failed")
+            && line.contains("did not end cleanly")
+            && line.contains("BoxNotEnded: systemctl --user stop failed")),
+        "{refused:?}"
+    );
+    assert_eq!(
+        host.log(),
+        Vec::<String>::new(),
+        "the stuck setup disk gets no second box"
+    );
+
+    host.setup(json!({
+        "type": "ClaudeSetupBoxOffer",
+        "claudeSetupId": "setup-2",
+        "tenantId": "tenant-1",
+        "boxId": "box-setup-2",
+        "harnessVersion": "1",
+        "image": host.setup_image(),
+        "tokenUrl": "https://api.example.test/v1/claude-setups/setup-2/token",
+        "tokenCredential": "t".repeat(43),
+        "expiresAt": in_seconds(900).to_rfc3339(),
+        "urlSeconds": 300,
+        "codeSeconds": 600
+    }));
     host.settle(SETTLE).await;
     assert_eq!(host.log(), ["boot setup-2 on tumpel1"], "setup-1 still holds tumpel0");
 }

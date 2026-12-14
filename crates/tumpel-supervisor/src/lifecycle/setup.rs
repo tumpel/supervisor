@@ -146,20 +146,26 @@ impl<V: Vmm, S: Store> Runner<V, S> {
                 let stopped = end_box(machine, tap.index(), &id, &order.box_id, BoxEnd::SetupEnded).await;
                 drop(hold);
                 let failure = match ended {
-                    Ended::Stored | Ended::Discarded => stopped.clone().err().map(|error| {
-                        stop(
-                            ClaudeSetupFailureReason::ClaudeCodeExited,
-                            format!("the setup box could not be stopped: {error}"),
-                        )
-                    }),
+                    Ended::Stored | Ended::Discarded => None,
                     Ended::Failed(failed) => Some(Stop {
-                        detail: then(format!("{} Console: {tail}", failed.detail), stopped.clone()),
+                        detail: format!("{} Console: {tail}", failed.detail),
                         ..failed
                     }),
                 };
                 (failure, stopped)
             }
             Err((failed, stopped)) => (Some(failed), stopped),
+        };
+        let failure = match (failure, &stopped) {
+            (Some(failed), _) => Some(Stop {
+                detail: then(failed.detail, stopped.clone()),
+                ..failed
+            }),
+            (None, Err(error)) => Some(stop(
+                ClaudeSetupFailureReason::ClaudeCodeExited,
+                format!("the setup box could not be stopped: {error}"),
+            )),
+            (None, Ok(())) => None,
         };
         if let Some(failed) = failure {
             emit(
@@ -218,10 +224,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             BoxEnd::SetupBootFailed,
         )
         .await;
-        Err((
-            missing(then(format!("{failed}. Console: {tail}"), stopped.clone())),
-            stopped,
-        ))
+        Err((missing(format!("{failed}. Console: {tail}")), stopped))
     }
 
     async fn hand_setup(
@@ -245,7 +248,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             return Err((
                 stop(
                     ClaudeSetupFailureReason::SetupUrlMissing,
-                    then(format!("the offer of Claude setup {} carried a token credential the guest protocol refuses; update the supervisor and the control plane together", *order.claude_setup_id), stopped.clone()),
+                    format!("the offer of Claude setup {} carried a token credential the guest protocol refuses; update the supervisor and the control plane together", *order.claude_setup_id),
                 ),
                 stopped,
             ));
@@ -270,12 +273,9 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             return Err((
                 stop(
                     ClaudeSetupFailureReason::SetupUrlMissing,
-                    then(
-                        format!(
-                            "handing Claude setup {} to the guest failed: {error}. Console: {tail}",
-                            *order.claude_setup_id
-                        ),
-                        stopped.clone(),
+                    format!(
+                        "handing Claude setup {} to the guest failed: {error}. Console: {tail}",
+                        *order.claude_setup_id
                     ),
                 ),
                 stopped,
