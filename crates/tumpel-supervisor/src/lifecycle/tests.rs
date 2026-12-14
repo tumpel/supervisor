@@ -5881,7 +5881,16 @@ async fn a_turn_for_another_box_of_the_session_stops_the_warm_box_and_boots_fres
     host.settle(SETTLE).await;
     host.log();
     host.turn_in_box("turn-2", "session-1", "box-session-1-again", "two");
-    assert_eq!(host.settle(SETTLE).await, ["claim turn-2", "line 1 two", "complete 1"]);
+    assert_eq!(
+        host.settle(SETTLE).await,
+        [
+            "box gone session-1 box-session-1",
+            "claim turn-2",
+            "line 1 two",
+            "complete 1"
+        ],
+        "the replaced box reports its end before the new box takes the turn"
+    );
     assert_eq!(
         host.log(),
         [

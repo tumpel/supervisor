@@ -4021,12 +4021,16 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             let suspended = self.suspended_boxes()?;
             for mut handed in handover.boxes {
                 let session = handed.session_id.to_string();
-                let was_suspended = suspended.contains(&(session.clone(), handed.box_id.to_string()));
+                let was_suspended = matches!(handed.state, SupervisorHandoverBoxState::Warm(_))
+                    && suspended.contains(&(session.clone(), handed.box_id.to_string()));
                 if matches!(handed.state, SupervisorHandoverBoxState::Warm(_)) {
                     handed.idle_milliseconds = handed.idle_milliseconds.saturating_sub(age).max(0);
                 }
-                if let Some(record) = self.adopt(handed, taken, was_suspended) {
+                let adopted = self.adopt(handed, taken, was_suspended);
+                if adopted.is_some() || !was_suspended {
                     handed_sessions.insert(session);
+                }
+                if let Some(record) = adopted {
                     standing.insert(record.tap_index, record);
                 }
             }
@@ -5116,7 +5120,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
     ) -> Result<Claimed, String> {
         loop {
             let claimed = self.claim(memory_mib, disk_mib);
-            if !matches!(claimed, Ok(Err(_))) {
+            if !matches!(claimed, Ok(Err(_))) || !self.ending.is_empty() {
                 return Ok(claimed);
             }
             let Some((idle, box_id)) = self.least_recently_used_idle(session) else {
