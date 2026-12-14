@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use serde_json::json;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
-use tokio::sync::Notify;
+use tokio::sync::{oneshot, Notify};
 use tumpel_api::types::{
     BoxRetention, ChannelBoxTeardownFailureReason, ChannelChunkPlacement, ChannelHostMessage, ChannelPackUrl,
     ChannelRestoreDownloads, ChannelRestoreDownloadsType, ChannelSnapshotChunkCheck, ChannelSnapshotChunkCheckHeld,
@@ -25,8 +25,8 @@ use tumpel_channel::{Ask, Key};
 
 use super::{
     oom_sentence, restore_budget, victim, BoxTurn, Budgets, Command, Guest, Input, Left, Lifecycle, LiveBox, Machine,
-    Parked, Running, ScannedBoxes, Settings, SetupCommand, SliceSample, Slot, SnapshotOrder, Taken, TeardownOrder,
-    Victim, Vmm,
+    Outgoing, Parked, Running, ScannedBoxes, Settings, SetupCommand, SliceSample, Slot, SnapshotOrder, Taken,
+    TeardownOrder, Victim, Vmm,
 };
 use crate::boot::{BootOrder, Holds};
 use crate::dir;
@@ -933,7 +933,7 @@ pub(crate) struct Host {
     pub(crate) commands: UnboundedSender<Input>,
     setups: UnboundedSender<SetupCommand>,
     pub(crate) cancels: Cancels,
-    pub(crate) received: UnboundedReceiver<crate::lifecycle::Outgoing>,
+    pub(crate) received: UnboundedReceiver<Outgoing>,
     pub(crate) store: MemoryStore,
     log: Log,
     seq: i64,
@@ -1012,20 +1012,10 @@ pub(crate) fn claim_answer(turn_id: EntityId) -> Answer {
     })
 }
 
-fn forward(sender: &UnboundedSender<ChannelHostMessage>, message: ChannelHostMessage) {
+fn forward(sender: &UnboundedSender<Outgoing>, message: ChannelHostMessage, saved: Option<oneshot::Sender<()>>) {
     sender
-        .send(message)
+        .send(Outgoing { message, saved })
         .expect("the host reads what the control plane forwards");
-}
-
-fn channel(mut from_lifecycle: UnboundedReceiver<crate::lifecycle::Outgoing>) -> UnboundedReceiver<ChannelHostMessage> {
-    let (sender, sent) = unbounded_channel();
-    tokio::spawn(async move {
-        while let Some(outgoing) = from_lifecycle.recv().await {
-            let _ = sender.send(outgoing.message);
-        }
-    });
-    sent
 }
 
 pub(crate) fn check_answer(index: &Index, check: &ChannelSnapshotChunkCheck) -> Answer {
@@ -1130,24 +1120,24 @@ fn control_plane(
     answers: Answers,
     log: Log,
     answering: Arc<AtomicBool>,
-    mut from_lifecycle: UnboundedReceiver<ChannelHostMessage>,
-) -> UnboundedReceiver<ChannelHostMessage> {
+    mut from_lifecycle: UnboundedReceiver<Outgoing>,
+) -> UnboundedReceiver<Outgoing> {
     let (sender, received) = unbounded_channel();
     tokio::spawn(async move {
-        while let Some(message) = from_lifecycle.recv().await {
+        while let Some(Outgoing { message, saved }) = from_lifecycle.recv().await {
             let mut index = store.2.lock().expect("index");
             match message {
                 ChannelHostMessage::SnapshotChunkCheck(check) => {
                     answers.deliver(check_answer(&index, &check));
-                    forward(&sender, ChannelHostMessage::SnapshotChunkCheck(check));
+                    forward(&sender, ChannelHostMessage::SnapshotChunkCheck(check), saved);
                 }
                 ChannelHostMessage::SnapshotIndexAsk(ask) => {
                     answers.deliver(index_answer(&store, &index, &ask));
-                    forward(&sender, ChannelHostMessage::SnapshotIndexAsk(ask));
+                    forward(&sender, ChannelHostMessage::SnapshotIndexAsk(ask), saved);
                 }
                 ChannelHostMessage::SnapshotPacks(packs) => {
                     answers.deliver(packs_answer(&store, &mut index, &packs));
-                    forward(&sender, ChannelHostMessage::SnapshotPacks(packs));
+                    forward(&sender, ChannelHostMessage::SnapshotPacks(packs), saved);
                 }
                 ChannelHostMessage::SnapshotUploadsRenew(renew) => {
                     let answer = renewal_answer(&store, &mut index, renew);
@@ -1185,7 +1175,7 @@ fn control_plane(
                 }
                 ChannelHostMessage::TurnClaim(claim) => {
                     let turn_id = claim.turn_id.clone();
-                    forward(&sender, ChannelHostMessage::TurnClaim(claim));
+                    forward(&sender, ChannelHostMessage::TurnClaim(claim), saved);
                     let delay = if turn_id.starts_with("late") {
                         LATE_CLAIM
                     } else if turn_id.starts_with("stalled") {
@@ -1209,7 +1199,7 @@ fn control_plane(
                         answers.deliver(claim_answer(turn_id));
                     });
                 }
-                other => forward(&sender, other),
+                other => forward(&sender, other, saved),
             }
         }
     });
@@ -1217,20 +1207,20 @@ fn control_plane(
 }
 
 fn acking(
-    mut received: UnboundedReceiver<ChannelHostMessage>,
+    mut received: UnboundedReceiver<Outgoing>,
     accepting: Arc<AtomicBool>,
     commands: UnboundedSender<Input>,
-) -> UnboundedReceiver<crate::lifecycle::Outgoing> {
+) -> UnboundedReceiver<Outgoing> {
     let (forward, acked) = unbounded_channel();
     tokio::spawn(async move {
-        while let Some(message) = received.recv().await {
-            let accepted = match &message {
+        while let Some(outgoing) = received.recv().await {
+            let accepted = match &outgoing.message {
                 ChannelHostMessage::SnapshotDone(done) if accepting.load(Ordering::SeqCst) => {
                     Some(Input::SnapshotAccepted(done.snapshot_id.clone()))
                 }
                 _ => None,
             };
-            let _ = forward.send(message.into());
+            let _ = forward.send(outgoing);
             if let Some(accepted) = accepted {
                 let _ = commands.send(accepted);
             }
@@ -1315,7 +1305,7 @@ fn start_host(
             answers.clone(),
             Arc::clone(&log),
             Arc::clone(&answering),
-            channel(from_lifecycle),
+            from_lifecycle,
         );
         acking(received, Arc::clone(&accepting), commands.clone())
     };

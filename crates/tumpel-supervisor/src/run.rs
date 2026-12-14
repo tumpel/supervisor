@@ -279,18 +279,26 @@ fn retired_disk(message: &ChannelHostMessage) -> Option<(EntityId, EntityId)> {
     }
 }
 
-fn store_frame(
+fn save(
     channel: &mut Channel,
     Outgoing { message, saved }: Outgoing,
     outbox: &mut Outbox,
-    commands: &UnboundedSender<BoxCommand>,
-) -> Result<(), Failure> {
+) -> Result<Option<(EntityId, EntityId)>, Failure> {
     let retired = retired_disk(&message);
     channel.send(message, outbox).map_err(|error| store_lost(&error))?;
     if let Some(saved) = saved {
         let _ = saved.send(());
     }
-    if let Some((session_id, box_id)) = retired {
+    Ok(retired)
+}
+
+fn store_frame(
+    channel: &mut Channel,
+    outgoing: Outgoing,
+    outbox: &mut Outbox,
+    commands: &UnboundedSender<BoxCommand>,
+) -> Result<(), Failure> {
+    if let Some((session_id, box_id)) = save(channel, outgoing, outbox)? {
         let _ = commands.send(BoxCommand::RetiredStored(session_id, box_id));
     }
     Ok(())
@@ -1113,15 +1121,8 @@ fn store_unsent(
     from_box: &mut UnboundedReceiver<Outgoing>,
     lifecycle: &UnboundedSender<Input>,
 ) -> Result<(), Failure> {
-    while let Ok(Outgoing { message, saved }) = from_box.try_recv() {
-        let retired = retired_disk(&message);
-        channel
-            .send(message, &mut Outbox::default())
-            .map_err(|error| store_lost(&error))?;
-        if let Some(saved) = saved {
-            let _ = saved.send(());
-        }
-        if let Some((session_id, box_id)) = retired {
+    while let Ok(outgoing) = from_box.try_recv() {
+        if let Some((session_id, box_id)) = save(channel, outgoing, &mut Outbox::default())? {
             let _ = lifecycle.send(Input::RetiredStored(session_id, box_id));
         }
     }
