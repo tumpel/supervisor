@@ -11,7 +11,6 @@ use crate::harness::STDERR_TAIL;
 use crate::memory::Confinement;
 
 pub const TOKEN: &str = "GITHUB_TOKEN";
-pub const OWNER_TOKENS: &str = "TUMPEL_GITHUB_TOKENS";
 pub const GH_WRAPPER: &str = include_str!("repository/gh.sh");
 const OWNER_HELPER: &str = include_str!("repository/owner-helper.sh");
 const HELPER_KEY: &str = "credential.https://github.com.helper";
