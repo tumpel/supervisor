@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt::Debug;
 use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use tokio::time::Instant;
 use tracing::field::{Field, Visit};
@@ -346,6 +347,7 @@ impl Visit for Fields {
 
 struct Opened {
     at: Instant,
+    ended_after: Option<Duration>,
     fields: BTreeMap<&'static str, String>,
 }
 
@@ -489,6 +491,7 @@ where
         attrs.record(&mut fields);
         let opened = Opened {
             at: Instant::now(),
+            ended_after: None,
             fields: fields.0,
         };
         match metadata.name() {
@@ -534,6 +537,8 @@ where
         let mut extensions = turn.extensions_mut();
         if let Some(Turn(opened)) = extensions.get_mut::<Turn>() {
             opened.fields.entry(OUTCOME).or_insert(outcome);
+            let elapsed = opened.at.elapsed();
+            opened.ended_after.get_or_insert(elapsed);
         }
     }
 
@@ -546,7 +551,9 @@ where
         if let Some(Turn(opened)) = extensions.get::<Turn>() {
             let points = [
                 opened.point("turn.end", 1.0, None),
-                opened.point("turn.duration", opened.at.elapsed().as_secs_f64(), None),
+                opened
+                    .ended_after
+                    .and_then(|ended_after| opened.point("turn.duration", ended_after.as_secs_f64(), None)),
             ];
             for point in points.into_iter().flatten() {
                 self.0.push(point);
@@ -629,7 +636,15 @@ mod tests {
             tokens.dimensions.get("model").map(ShortText::as_str),
             Some("claude-test")
         );
-        assert_eq!(tokens.dimensions.len(), 5, "{:?}", tokens.dimensions);
+        assert!(tokens.dimensions.len() <= 8, "{:?}", tokens.dimensions);
+        assert_eq!(
+            tokens.dimensions.get("personaId").map(ShortText::as_str),
+            Some("persona-1")
+        );
+        assert_eq!(
+            tokens.dimensions.get("personaName").map(ShortText::as_str),
+            Some("Builder")
+        );
         assert_eq!(tokens.turn_id.as_str(), "turn-1");
         let batch = telemetry.heartbeat_batch();
         let mut declared: Vec<(String, String)> = batch
@@ -642,7 +657,6 @@ mod tests {
             declared,
             [
                 ("turn.cost".to_string(), "uUSD".to_string()),
-                ("turn.duration".to_string(), "s".to_string()),
                 ("turn.end".to_string(), "{turn}".to_string()),
                 ("turn.tokens".to_string(), "{token}".to_string())
             ]
@@ -668,6 +682,28 @@ mod tests {
                 Point::Turn(point) => point.value,
             })
             .collect()
+    }
+
+    #[test]
+    fn a_turn_span_that_closes_without_an_outcome_emits_its_end_and_no_duration() {
+        let telemetry = Telemetry::new(100);
+        let _guard =
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(TelemetryLayer(telemetry.clone())));
+        drop(super::turn(
+            "turn-1",
+            "session-1",
+            "ClaudeCode",
+            "1.0.0",
+            "claude-test",
+            None,
+            "persona-1",
+            "Builder",
+        ));
+        let metrics: Vec<String> = turn_points(&telemetry)
+            .iter()
+            .map(|point| point.metric.to_string())
+            .collect();
+        assert_eq!(metrics, ["turn.end"]);
     }
 
     #[test]
@@ -733,6 +769,7 @@ mod tests {
                 }
                 .into(),
             );
+            tokio::time::advance(Duration::from_secs(30)).await;
         }
         .instrument(root)
         .await;

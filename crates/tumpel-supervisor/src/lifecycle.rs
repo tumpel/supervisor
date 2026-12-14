@@ -451,20 +451,6 @@ fn idles_out(retention: &BoxRetention, max_idle_seconds: Option<NonZeroU32>) -> 
     }
 }
 
-fn turn_span(turn: &BoxTurn) -> tracing::Span {
-    let (harness, harness_version) = turn.image.harness();
-    telemetry::turn(
-        &turn.turn_id,
-        &turn.session_id,
-        harness,
-        harness_version,
-        &turn.model,
-        turn.credential.secret_set_id.as_ref().map(EntityId::as_str),
-        &turn.persona_id,
-        &turn.persona_name,
-    )
-}
-
 fn idle_limit(turn: &BoxTurn) -> Option<Duration> {
     let offered = (turn.box_retention == BoxRetention::Auto).then_some(turn.idle_seconds);
     let seconds = offered.into_iter().chain(turn.max_idle_seconds).min()?;
@@ -4585,8 +4571,22 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         Ok(true)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one sequence: the turn span, the credential check, the stuck-box refusal, then the warm or cold start"
+    )]
     async fn start_turn(&mut self, session: String, turn: BoxTurn) -> Result<(), String> {
-        let root = turn_span(&turn);
+        let (harness, harness_version) = turn.image.harness();
+        let root = telemetry::turn(
+            &turn.turn_id,
+            &turn.session_id,
+            harness,
+            harness_version,
+            &turn.model,
+            turn.credential.secret_set_id.as_ref().map(EntityId::as_str),
+            &turn.persona_id,
+            &turn.persona_name,
+        );
         let out = &self.runner.out;
         if let Some(detail) = expired(&turn.credential, "before the turn reached a box") {
             root.in_scope(|| turn_failed(out, &turn.turn_id, TurnFailureReason::DispatchCredentialExpired, detail));
