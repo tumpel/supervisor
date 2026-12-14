@@ -501,6 +501,10 @@ impl Process {
         clippy::expect_used,
         reason = "ending an adopted process never panics, and a stop runs on a live runtime that runs every blocking task it spawns"
     )]
+    #[expect(
+        clippy::result_large_err,
+        reason = "a failed kill hands the process back once so the stop can keep it"
+    )]
     async fn kill(self) -> Result<String, (Self, String)> {
         match self {
             Self::Spawned(mut child) => kill_child(&mut child)
