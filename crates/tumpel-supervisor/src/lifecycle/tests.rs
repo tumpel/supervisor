@@ -3648,11 +3648,11 @@ async fn a_stuck_box_answers_box_not_stopped_once_and_for_each_later_teardown_an
     );
 
     host.teardown("session-1");
-    assert_eq!(host.settle(SETTLE).await, [not_stopped.clone()]);
+    assert_eq!(host.settle(SETTLE).await, [not_stopped.as_str()]);
     host.teardown("session-1");
-    assert_eq!(host.settle(SETTLE).await, [not_stopped.clone()]);
+    assert_eq!(host.settle(SETTLE).await, [not_stopped.as_str()]);
     host.discard("session-1");
-    assert_eq!(host.settle(SETTLE).await, [not_stopped]);
+    assert_eq!(host.settle(SETTLE).await, [not_stopped.as_str()]);
 
     host.log();
     host.turn("turn-2", "session-1", "two", Vec::new());
