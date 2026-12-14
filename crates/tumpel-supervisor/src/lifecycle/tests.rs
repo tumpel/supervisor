@@ -3578,23 +3578,65 @@ async fn admission_keeps_the_tap_of_an_idle_box_whose_stop_is_not_confirmed() {
     assert_eq!(host.settle_until("snapshot done").await, ["snapshot done"]);
 
     host.turn("turn-2", "session-2", "two", Vec::new());
-    let stopped = tokio::time::timeout(SETTLE, &mut host.runner)
-        .await
-        .expect("the box runner stops")
-        .expect("the box runner ends without a panic");
-    assert_eq!(stopped, Err("BoxNotEnded: systemctl --user stop failed".to_string()));
-    assert_eq!(
-        host.settle(SETTLE).await,
-        [format!(
-            "failed {}: stopping a box to make room for this turn failed: BoxNotEnded: systemctl --user stop failed",
-            TurnFailureReason::BoxBootFailed
-        )],
-        "turn-2 is answered and never claimed"
+    let refused = host.settle(SETTLE).await;
+    assert!(
+        matches!(refused.as_slice(), [line] if line.starts_with(&format!("failed {}", TurnFailureReason::PoolExhausted))),
+        "turn-2 is refused and the stuck box is not reported gone: {refused:?}"
     );
+    assert!(!host.runner.is_finished(), "the box runner keeps serving");
     assert_eq!(
         host.standing().boxes.len(),
         1,
         "the record keeps the box whose exit is unconfirmed"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_box_whose_stop_fails_keeps_its_tap_record_and_heartbeat_while_another_session_runs() {
+    let mut host = host("stuck-stop", 2, Harness::Echo, Boot::FailsStop);
+    host.welcome(51);
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    host.settle_until("complete 1").await;
+    host.snapshot("session-1");
+    assert_eq!(host.settle_until("snapshot done").await, ["snapshot done"]);
+
+    host.teardown("session-1");
+    assert_eq!(host.settle(SETTLE).await, Vec::<String>::new(), "no box gone");
+    assert_eq!(host.standing().boxes.len(), 1, "the record keeps the box");
+    assert_eq!(*host.sessions.borrow(), [EntityId::try_from("session-1").expect("id")]);
+
+    host.log();
+    host.turn("turn-2", "session-2", "two", Vec::new());
+    host.settle_until("complete 1").await;
+    assert_eq!(
+        host.log()[0],
+        "boot session-2 on tumpel1",
+        "the stuck box keeps tumpel0"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_box_whose_disk_cannot_be_freed_keeps_its_tap_record_and_heartbeat() {
+    let mut host = host("stuck-disk", 1, Harness::Echo, Boot::Works);
+    host.welcome(51);
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    host.settle_until("complete 1").await;
+    host.snapshot("session-1");
+    assert_eq!(host.settle_until("snapshot done").await, ["snapshot done"]);
+    let dir = host.vmm.staging.join("session-1");
+    std::fs::remove_dir_all(&dir).expect("the disk directory goes");
+    std::fs::write(&dir, b"a file where the disk directory goes").expect("a file");
+
+    host.teardown("session-1");
+    assert_eq!(host.settle(SETTLE).await, Vec::<String>::new(), "no box gone");
+    assert_eq!(host.standing().boxes.len(), 1, "the record keeps the box");
+    assert_eq!(*host.sessions.borrow(), [EntityId::try_from("session-1").expect("id")]);
+
+    host.turn("turn-2", "session-2", "two", Vec::new());
+    let refused = host.settle(SETTLE).await;
+    assert!(
+        matches!(refused.as_slice(), [line] if line.starts_with(&format!("failed {}", TurnFailureReason::PoolExhausted))),
+        "the only TAP stays with the stuck box: {refused:?}"
     );
 }
 
