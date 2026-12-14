@@ -279,10 +279,12 @@ fn claude_rejects_an_unreadable_event_and_keeps_only_the_first_fixed_diagnostic(
 #[test]
 fn a_vibe_export_reports_all_four_token_kinds_with_cached_input_split_out_of_input() {
     let mut spend = Spend::new(&GuestHarnessProtocol::VibeStreaming);
-    spend.read_vibe_export(std::path::Path::new(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/src/usage/fixtures/vibe-export.json"
-    )));
+    spend
+        .read_vibe_export(std::path::Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/usage/fixtures/vibe-export.json"
+        )))
+        .expect("the fixture export decodes");
     assert_eq!(spend.warning(), None);
     let usage = spend.usage().expect("the export carries usage");
     assert_eq!(usage.tokens, tokens(2_048, 812, 3_072, 0));
@@ -301,7 +303,21 @@ fn a_vibe_export_reports_all_four_token_kinds_with_cached_input_split_out_of_inp
 #[test]
 fn a_vibe_turn_without_an_export_reports_no_tokens_and_a_warning() {
     let mut spend = Spend::new(&GuestHarnessProtocol::VibeStreaming);
-    spend.read_vibe_export(std::path::Path::new("/nonexistent/export.json"));
+    spend
+        .read_vibe_export(std::path::Path::new("/nonexistent/export.json"))
+        .expect("a missing export is a warning, not a failure");
     assert_eq!(spend.usage(), None);
     assert_eq!(spend.warning(), Some("Vibe did not report token usage at turn end"));
+}
+
+#[test]
+fn a_vibe_export_that_does_not_decode_fails_the_turn() {
+    let mut spend = Spend::new(&GuestHarnessProtocol::VibeStreaming);
+    let error = spend
+        .read_vibe_export(std::path::Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/usage/fixtures/claude-code.jsonl"
+        )))
+        .expect_err("a file that is not a Vibe export");
+    assert!(error.starts_with("decoding Vibe export"), "{error}");
 }

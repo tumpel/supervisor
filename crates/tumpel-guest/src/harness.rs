@@ -806,7 +806,7 @@ fn with_spend(
         spend.read_codex_limits(codex_limits);
     }
     if *protocol == GuestHarnessProtocol::VibeStreaming {
-        spend.read_vibe_export(Path::new(usage::VIBE_EXPORT_FILE));
+        spend.read_vibe_export(Path::new(usage::VIBE_EXPORT_FILE))?;
     }
     *plan_limit_resets_at = spend.plan_limit_resets_at;
     if let Some(read) = spend.usage() {
