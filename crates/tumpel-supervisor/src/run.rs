@@ -1122,17 +1122,17 @@ pub async fn run(
     };
     drop(serving);
     if let Some(handover) = &handover {
-        if let Err(failure) = publish_handover(
+        let layout = &started.layout;
+        let published = publish_handover(
             &commands,
             &mut channel,
             &mut from_box,
             &lifecycle,
-            &started.layout,
+            layout,
             &out,
             handover,
-        )
-        .await
-        {
+        );
+        if let Err(failure) = published.await {
             exit = Err(failure);
         }
     }
