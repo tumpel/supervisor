@@ -1,9 +1,12 @@
 use std::path::Path;
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use tumpel_api::types::MetricKind;
 
-use super::{metrics, remote_tips};
+use crate::memory::Confinement;
+
+use super::Counting;
 
 fn git(directory: &Path, arguments: &[&str]) {
     let status = Command::new("git")
@@ -48,9 +51,21 @@ fn counts_the_lines_a_turn_pushed_by_kind_and_nothing_pushed_before_or_to_the_de
     commit(&work, "earlier", &[("old.rs", "fn old() {}\n")]);
     git(&work, &["push", "--quiet", "origin", "earlier-turn"]);
 
-    let before = remote_tips(&work).expect("the tips are read");
+    let counting = Counting::begin(
+        work.clone(),
+        vec![
+            ("PATH".to_string(), "/usr/local/bin:/usr/bin:/bin".to_string()),
+            ("HOME".to_string(), root.path().display().to_string()),
+            ("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string()),
+        ],
+        Confinement::Score {
+            score: c"/proc/self/oom_score_adj".to_owned(),
+        },
+        (None, Duration::from_secs(60)),
+        Instant::now(),
+    );
     assert!(
-        metrics(&work, &before).expect("the lines are counted").is_empty(),
+        counting.metrics().expect("the lines are counted").is_empty(),
         "a turn that pushed nothing counts nothing"
     );
 
@@ -74,7 +89,7 @@ fn counts_the_lines_a_turn_pushed_by_kind_and_nothing_pushed_before_or_to_the_de
     );
     git(&work, &["push", "--quiet", "origin", "this-turn"]);
 
-    let counted = metrics(&work, &before).expect("the lines are counted");
+    let counted = counting.metrics().expect("the lines are counted");
     assert!(counted
         .iter()
         .all(|point| point.metric.as_str() == "change.lines" && point.kind == MetricKind::Turn));

@@ -1203,3 +1203,40 @@ fn a_vibe_export_without_readable_usage_ends_the_turn_with_a_warning_and_keeps_i
         }
     }
 }
+
+#[test]
+fn a_line_count_that_fails_keeps_the_turn_result_and_its_metrics_and_warns() {
+    let counting = super::Counting::begin(
+        Path::new("/nonexistent/workspace").to_path_buf(),
+        vec![("PATH".to_string(), "/usr/local/bin:/usr/bin:/bin".to_string())],
+        crate::memory::Confinement::Score {
+            score: c"/proc/self/oom_score_adj".to_owned(),
+        },
+        (None, Duration::from_secs(5)),
+        std::time::Instant::now(),
+    );
+    let tokens = super::usage::metric(("turn.tokens", "{token}", "Tokens"), 7.0, &[]).expect("a metric");
+    let super::Ending::Turn {
+        reason,
+        metrics,
+        warning,
+        ..
+    } = super::with_change(
+        super::Ending::Turn {
+            reason: GuestTurnEndReason::Completed,
+            detail: String::new(),
+            metrics: vec![tokens.clone()],
+            plan_limit_resets_at: None,
+            warning: Some("the box disk is full".to_string()),
+        },
+        &counting,
+    )
+    else {
+        panic!("a turn ending");
+    };
+    assert_eq!(reason, GuestTurnEndReason::Completed);
+    assert_eq!(metrics, vec![tokens]);
+    assert!(warning
+        .expect("a warning")
+        .starts_with("the box disk is full; counting the lines the turn pushed failed"));
+}
