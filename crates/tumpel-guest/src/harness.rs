@@ -827,6 +827,13 @@ fn with_spend(
     Ok(ending)
 }
 
+fn spent(ending: Ending, spend: &mut Spend, protocol: &GuestHarnessProtocol, priced: bool) -> Result<Ending, String> {
+    if *protocol == GuestHarnessProtocol::VibeStreaming {
+        spend.read_vibe_export(Path::new(usage::VIBE_EXPORT_FILE));
+    }
+    with_spend(ending, spend, protocol, priced, Path::new(usage::CODEX_LIMITS_FILE))
+}
+
 impl GuestState {
     pub fn new(config: GuestHarness, memory: Memory, forwarder: Forwarder) -> Result<Self, String> {
         let home = PathBuf::from(&*config.environment.home);
@@ -1235,16 +1242,7 @@ impl GuestState {
         };
         self.last_line_seq = last_line_seq;
         let ending = self.box_ending(ending, killed)?;
-        if protocol == GuestHarnessProtocol::VibeStreaming {
-            spend.read_vibe_export(Path::new(usage::VIBE_EXPORT_FILE));
-        }
-        with_spend(
-            ending,
-            &mut spend,
-            &protocol,
-            priced,
-            Path::new(usage::CODEX_LIMITS_FILE),
-        )
+        spent(ending, &mut spend, &protocol, priced)
     }
 
     fn box_ending(&mut self, ending: Ending, killed: Option<(u32, String)>) -> Result<Ending, String> {

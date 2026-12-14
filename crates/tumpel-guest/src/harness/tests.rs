@@ -1198,7 +1198,7 @@ fn a_vibe_export_without_readable_usage_ends_the_turn_with_a_warning_and_keeps_i
             };
             assert_eq!(kept, reason);
             assert_eq!(detail, "stderr tail");
-            assert!(metrics.is_empty());
+            assert_eq!(metrics, Vec::<tumpel_api::types::GuestMetric>::new());
             assert!(reported.expect("a warning").starts_with(warning));
         }
     }
