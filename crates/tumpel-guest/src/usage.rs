@@ -657,7 +657,7 @@ impl Spend {
     }
 }
 
-fn metric(
+pub fn metric(
     (name, unit, description): (&str, &str, &str),
     value: f64,
     dimensions: &[(&str, String)],

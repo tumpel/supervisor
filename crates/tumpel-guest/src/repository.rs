@@ -141,6 +141,13 @@ pub fn prepare(
     guard_pushes(dir)
 }
 
+struct Task<'a> {
+    fix: &'a str,
+    capture: bool,
+}
+
+const GIT_FIX: &str = "check that the guest image has git on its PATH and that the repository host answers from the box within cloneSeconds of the harness";
+
 fn git(
     dir: &Path,
     args: &[&str],
@@ -148,8 +155,31 @@ fn git(
     confinement: &Confinement,
     limit: Duration,
 ) -> Result<(), CloneFailure> {
-    let fix = "check that the guest image has git on its PATH and that the repository host answers from the box";
-    run(dir, "git", args, fix, environment, confinement, limit)
+    let task = Task {
+        fix: GIT_FIX,
+        capture: false,
+    };
+    run(dir, "git", args, &task, environment, confinement, limit).map(drop)
+}
+
+pub fn git_output(
+    dir: &Path,
+    args: &[&str],
+    environment: &[(String, String)],
+    confinement: &Confinement,
+    limit: Duration,
+) -> Result<String, CloneFailure> {
+    let task = Task {
+        fix: GIT_FIX,
+        capture: true,
+    };
+    let stdout = run(dir, "git", args, &task, environment, confinement, limit)?;
+    String::from_utf8(stdout).map_err(|error| {
+        failure(
+            RepositoryCloneFailureCause::Other,
+            format!("git {} printed invalid UTF-8: {error}", args.join(" ")),
+        )
+    })
 }
 
 fn run_start(
@@ -160,26 +190,32 @@ fn run_start(
     limit: Duration,
 ) -> Result<(), CloneFailure> {
     let program = start.display().to_string();
-    let fix = "make postStartCommand in devcontainer.json pass within cloneSeconds; the next turn runs it again";
+    let task = Task {
+        fix: "make postStartCommand in devcontainer.json pass within cloneSeconds; the next turn runs it again",
+        capture: false,
+    };
     let budget = limit.as_secs().saturating_sub(1).max(1).to_string();
     let mut started = environment.to_vec();
     started.push((START_BUDGET.to_string(), budget));
-    run(dir, &program, &["start"], fix, &started, confinement, limit).map_err(|failed| match failed.cause {
-        RepositoryCloneFailureCause::Other => failure(failed.cause, format!("PostStartFailed: {}", failed.detail)),
-        _ => failed,
-    })
+    run(dir, &program, &["start"], &task, &started, confinement, limit)
+        .map(drop)
+        .map_err(|failed| match failed.cause {
+            RepositoryCloneFailureCause::Other => failure(failed.cause, format!("PostStartFailed: {}", failed.detail)),
+            _ => failed,
+        })
 }
 
 fn run(
     dir: &Path,
     program: &str,
     args: &[&str],
-    fix: &str,
+    task: &Task,
     environment: &[(String, String)],
     confinement: &Confinement,
     limit: Duration,
-) -> Result<(), CloneFailure> {
+) -> Result<Vec<u8>, CloneFailure> {
     use RepositoryCloneFailureCause::{Other, TimedOut};
+    let fix = task.fix;
     let shown = args.join(" ");
     let mut command = Command::new(program);
     confinement.apply(&mut command);
@@ -190,7 +226,7 @@ fn run(
         .envs(environment.iter().map(|(name, value)| (name, value)))
         .process_group(0)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(if task.capture { Stdio::piped() } else { Stdio::null() })
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|error| failure(Other, format!("starting {program} {shown}: {error}; {fix}")))?;
@@ -206,7 +242,7 @@ fn run(
         return Err(failure(
             TimedOut,
             format!(
-                "{program} {shown} in {} did not finish within {} s (cloneSeconds of the harness), so {program} was stopped; {fix}",
+                "{program} {shown} in {} did not finish within {} s, so {program} was stopped; {fix}",
                 dir.display(),
                 limit.as_secs()
             ),
@@ -214,7 +250,7 @@ fn run(
     };
     let output = output.map_err(|error| failure(Other, format!("waiting for {program} {shown}: {error}")))?;
     if output.status.success() {
-        return Ok(());
+        return Ok(output.stdout);
     }
     let stderr = String::from_utf8_lossy(&output.stderr);
     Err(failure(
