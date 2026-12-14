@@ -365,9 +365,12 @@ struct CodexTurnCompleted {
 
 #[derive(Deserialize)]
 struct VibeTokens {
-    input_tokens: u64,
-    output_tokens: u64,
-    cached_input_tokens: u64,
+    #[serde(rename = "input_tokens")]
+    input: u64,
+    #[serde(rename = "output_tokens")]
+    output: u64,
+    #[serde(rename = "cached_input_tokens")]
+    cached_input: u64,
 }
 
 #[derive(Deserialize)]
@@ -570,9 +573,9 @@ impl Spend {
             .usage;
         self.usage = Some(Usage {
             tokens: Tokens {
-                input: usage.input_tokens.saturating_sub(usage.cached_input_tokens),
-                output: usage.output_tokens,
-                cache_read: usage.cached_input_tokens,
+                input: usage.input.saturating_sub(usage.cached_input),
+                output: usage.output,
+                cache_read: usage.cached_input,
                 cache_write: 0,
             },
             cost: Cost::NotReported,
