@@ -1073,24 +1073,32 @@ pub fn instant_at(at: DateTime<FixedOffset>) -> Instant {
     Instant::now() + (at - now()).to_std().unwrap_or(Duration::ZERO)
 }
 
-fn emit(out: &UnboundedSender<ChannelHostMessage>, message: impl Into<ChannelHostMessage>) {
+pub struct Outgoing {
+    pub message: ChannelHostMessage,
+    pub saved: Option<oneshot::Sender<()>>,
+}
+
+impl From<ChannelHostMessage> for Outgoing {
+    fn from(message: ChannelHostMessage) -> Self {
+        Self { message, saved: None }
+    }
+}
+
+pub type Out = UnboundedSender<Outgoing>;
+
+fn emit(out: &Out, message: impl Into<ChannelHostMessage>) {
     let message = message.into();
     telemetry::ended(&message);
     send_out(out, message);
 }
 
-fn send_out(out: &UnboundedSender<ChannelHostMessage>, outgoing: ChannelHostMessage) {
-    if out.send(outgoing).is_err() {
+fn send_out(out: &Out, outgoing: ChannelHostMessage) {
+    if out.send(outgoing.into()).is_err() {
         eprintln!("tumpel-supervisor: the channel stopped taking box messages; the supervisor is shutting down");
     }
 }
 
-pub(crate) fn turn_failed(
-    out: &UnboundedSender<ChannelHostMessage>,
-    turn_id: &EntityId,
-    reason: TurnFailureReason,
-    detail: impl AsRef<str>,
-) {
+pub(crate) fn turn_failed(out: &Out, turn_id: &EntityId, reason: TurnFailureReason, detail: impl AsRef<str>) {
     emit(
         out,
         ChannelTurnFailed {
@@ -1205,7 +1213,7 @@ fn gone_order<M: Machine>(live: &LiveBox<M>) -> TeardownOrder {
     }
 }
 
-fn box_gone(out: &UnboundedSender<ChannelHostMessage>, order: TeardownOrder) {
+fn box_gone(out: &Out, order: TeardownOrder) {
     emit(
         out,
         ChannelBoxGone {
@@ -1216,7 +1224,7 @@ fn box_gone(out: &UnboundedSender<ChannelHostMessage>, order: TeardownOrder) {
     );
 }
 
-fn box_suspended(out: &UnboundedSender<ChannelHostMessage>, order: TeardownOrder, disk_bytes: i64) {
+fn box_suspended(out: &Out, order: TeardownOrder, disk_bytes: i64) {
     emit(
         out,
         ChannelBoxSuspended {
@@ -1228,7 +1236,7 @@ fn box_suspended(out: &UnboundedSender<ChannelHostMessage>, order: TeardownOrder
     );
 }
 
-fn suspended_disk_evicted(out: &UnboundedSender<ChannelHostMessage>, order: TeardownOrder, disk_bytes: i64) {
+fn suspended_disk_evicted(out: &Out, order: TeardownOrder, disk_bytes: i64) {
     emit(
         out,
         ChannelSuspendedDiskEvicted {
@@ -1370,7 +1378,7 @@ struct Runner<V: Vmm, S: Store> {
     vmm: Arc<V>,
     store: Arc<S>,
     settings: Settings,
-    out: UnboundedSender<ChannelHostMessage>,
+    out: Out,
     answers: Answers,
     fetching: Arc<Mutex<()>>,
     layers: LayerCache,
@@ -3241,14 +3249,7 @@ pub struct Lifecycle<V: Vmm, S: Store> {
 }
 
 impl<V: Vmm, S: Store> Lifecycle<V, S> {
-    pub fn new(
-        vmm: V,
-        store: S,
-        settings: Settings,
-        pool: TapPool,
-        out: UnboundedSender<ChannelHostMessage>,
-        standing: PathBuf,
-    ) -> Self {
+    pub fn new(vmm: V, store: S, settings: Settings, pool: TapPool, out: Out, standing: PathBuf) -> Self {
         let (events, finished) = unbounded_channel();
         let layers = LayerCache::new(&vmm.image_cache(), settings.layer_cache_mib);
         let (parking, parked) = watch::channel(false);

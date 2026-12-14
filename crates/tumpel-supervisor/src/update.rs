@@ -14,7 +14,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
-use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::Mutex;
 use tokio::time::timeout;
 use tumpel_api::types::{
@@ -29,6 +28,7 @@ use crate::bounded::reported;
 use crate::dir;
 use crate::firecracker::BOX_SLICE;
 use crate::install::supervisor_unit_text;
+use crate::lifecycle::{Out, Outgoing};
 use crate::report::CHANNEL_PROTOCOL_LINE;
 use crate::snapshot::hex;
 
@@ -358,7 +358,7 @@ pub struct Updater<S: Source, I: Idle> {
     running: Sha256Digest,
     version: ChannelSupervisorUpdateStepReleaseVersion,
     idle: I,
-    out: UnboundedSender<ChannelHostMessage>,
+    out: Out,
     running_update: Mutex<()>,
     online: AtomicBool,
     closed: AtomicBool,
@@ -372,7 +372,7 @@ impl<S: Source, I: Idle> Updater<S, I> {
         running: Sha256Digest,
         version: ChannelSupervisorUpdateStepReleaseVersion,
         idle: I,
-        out: UnboundedSender<ChannelHostMessage>,
+        out: Out,
     ) -> Self {
         Self {
             source,
@@ -528,9 +528,8 @@ impl<S: Source, I: Idle> Updater<S, I> {
         phase: SupervisorUpdatePhase,
         boxes: u32,
     ) {
-        let _ = self
-            .out
-            .send(ChannelHostMessage::SupervisorUpdateStep(ChannelSupervisorUpdateStep {
+        let _ = self.out.send(Outgoing::from(ChannelHostMessage::SupervisorUpdateStep(
+            ChannelSupervisorUpdateStep {
                 type_: ChannelSupervisorUpdateStepType::SupervisorUpdateStep,
                 from_sha256: self.running.clone(),
                 to_sha256: to.clone(),
@@ -538,13 +537,14 @@ impl<S: Source, I: Idle> Updater<S, I> {
                 boxes_running: i32::try_from(boxes).unwrap_or(i32::MAX),
                 phase,
                 at: Utc::now().fixed_offset(),
-            }));
+            },
+        )));
     }
 
     fn fail(&self, to: &Sha256Digest, stopped: Stop) {
         let detail = redacted(&stopped.detail);
         eprintln!("tumpel-supervisor: {}: {detail}", stopped.reason);
-        let _ = self.out.send(ChannelHostMessage::SupervisorUpdateFailed(
+        let _ = self.out.send(Outgoing::from(ChannelHostMessage::SupervisorUpdateFailed(
             ChannelSupervisorUpdateFailed {
                 type_: ChannelSupervisorUpdateFailedType::SupervisorUpdateFailed,
                 from_sha256: self.running.clone(),
@@ -558,7 +558,7 @@ impl<S: Source, I: Idle> Updater<S, I> {
                     .collect(),
                 failed_at: Utc::now().fixed_offset(),
             },
-        ));
+        )));
     }
 
     fn refuse(&self, to: &Sha256Digest, stopped: Stop) -> Stop {

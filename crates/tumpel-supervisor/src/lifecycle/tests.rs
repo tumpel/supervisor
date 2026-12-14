@@ -1018,11 +1018,11 @@ fn forward(sender: &UnboundedSender<ChannelHostMessage>, message: ChannelHostMes
         .expect("the host reads what the control plane forwards");
 }
 
-fn channel(mut from_lifecycle: UnboundedReceiver<ChannelHostMessage>) -> UnboundedReceiver<ChannelHostMessage> {
+fn channel(mut from_lifecycle: UnboundedReceiver<crate::lifecycle::Outgoing>) -> UnboundedReceiver<ChannelHostMessage> {
     let (sender, sent) = unbounded_channel();
     tokio::spawn(async move {
-        while let Some(message) = from_lifecycle.recv().await {
-            let _ = sender.send(message);
+        while let Some(outgoing) = from_lifecycle.recv().await {
+            let _ = sender.send(outgoing.message);
         }
     });
     sent
@@ -1380,7 +1380,7 @@ fn image(image_digest: &str, clone_seconds: u32, protocol: &GuestHarnessProtocol
 pub(crate) fn quota_lifecycle(
     dir: &Path,
     image_digest: &str,
-    out: UnboundedSender<ChannelHostMessage>,
+    out: crate::lifecycle::Out,
 ) -> Lifecycle<impl Vmm<Machine: Machine<Guest: Sync> + Sync>, HttpStore> {
     let vmm = memory_vmm(dir.to_path_buf(), Harness::Quota, Boot::Works);
     let cache = vmm.image_cache();
