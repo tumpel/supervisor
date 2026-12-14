@@ -1200,8 +1200,12 @@ fn next<S: Store, K: Signer>(
         Ended::Revoked(reason) => Next::Revoked(reason),
         Ended::Refused(reason) => match channel.step_down() {
             Some(version) => {
-                eprintln!("the control plane refused this supervisor's newest protocol ({reason}); reconnecting with protocol {version}");
-                Next::Reconnect(Duration::ZERO)
+                let wait = backoff.next(false, jitter);
+                eprintln!(
+                    "the control plane refused this supervisor's newest protocol ({reason}); reconnecting with protocol {version} in {:.1}s",
+                    wait.as_secs_f64()
+                );
+                Next::Reconnect(wait)
             }
             None => Next::Update(reason),
         },
@@ -1449,7 +1453,6 @@ mod tests {
     use super::*;
     use serde_json::json;
     use tracing_subscriber::layer::SubscriberExt;
-    use tumpel_api::types::ChannelProtocol;
 
     struct Wired {
         _release_lookup: std::net::TcpListener,
@@ -2019,9 +2022,8 @@ mod tests {
         assert_eq!(handover.boxes.len(), 1);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_protocol_refusal_during_a_settle_still_waits_for_the_handover() {
-        use tumpel_api::types::ChannelProtocol;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("listener");
         let address = listener.local_addr().expect("address");
         let mut host = host("refused-settle");
@@ -2044,7 +2046,7 @@ mod tests {
             settle_started.await.expect("the settle starts");
             socket.send(refusal()).await.expect("refusal");
             while let Some(Ok(_)) = socket.next().await {}
-            for _ in ChannelProtocol::OLDEST..tumpel_channel::CHANNEL_VERSION {
+            for _ in 44..tumpel_channel::CHANNEL_VERSION {
                 let mut socket = greeted(&listener).await;
                 socket.send(refusal()).await.expect("refusal");
                 while let Some(Ok(_)) = socket.next().await {}
@@ -2626,7 +2628,8 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_protocol_steps_down_one_version_at_a_time_and_a_dropped_connection_goes_back_to_the_newest() {
+    fn a_refused_protocol_steps_down_ten_versions_at_most_with_backoff_and_a_dropped_connection_goes_back_to_the_newest(
+    ) {
         let mut channel = HostChannel::new(
             tumpel_channel::empty_state(),
             Unsaved,
@@ -2642,16 +2645,21 @@ mod tests {
             code: CloseCode::from(4426),
             reason: "this control plane speaks 34 to 34, update the supervisor".into(),
         };
-        for version in (ChannelProtocol::OLDEST..tumpel_channel::CHANNEL_VERSION).rev() {
+        let mut waits = Vec::new();
+        for version in (44..54).rev() {
             let Ok(ended) = closed_by_peer(Some(&refusal), false) else {
                 panic!("a refusal ends the session");
             };
             let Next::Reconnect(wait) = next(&mut channel, &mut backoff, url, ended, 0) else {
-                panic!("a refusal above the oldest protocol reconnects one version lower");
+                panic!("a refusal within ten versions reconnects one version lower");
             };
-            assert_eq!(wait, Duration::ZERO);
+            waits.push(wait.as_millis());
             assert_eq!(hello_version(&mut channel), serde_json::json!(version));
         }
+        assert_eq!(
+            waits,
+            [500, 1000, 2000, 4000, 8000, 15_000, 15_000, 15_000, 15_000, 15_000]
+        );
 
         let Ok(ended) = closed_by_peer(Some(&refusal), false) else {
             panic!("a refusal ends the session");
@@ -2663,7 +2671,7 @@ mod tests {
 
         let Next::Reconnect(wait) = next(
             &mut channel,
-            &mut backoff,
+            &mut Backoff::default(),
             url,
             dropped(false, "the connection ended"),
             u16::MAX,

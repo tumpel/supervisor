@@ -292,6 +292,8 @@ impl RateLimit {
 pub const CHANNEL_VERSION: u16 = 54;
 const TOOL_OFFER_PROTOCOL: u16 = 49;
 const DETERIORATED_PROTOCOL: u16 = 50;
+const NOT_STOPPED_PROTOCOL: u16 = 54;
+const STEP_DOWN_LIMIT: u16 = 10;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SnapshotAnswer {
@@ -511,7 +513,7 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
     }
 
     pub fn step_down(&mut self) -> Option<u16> {
-        if self.offering <= ChannelProtocol::OLDEST {
+        if self.offering <= ChannelProtocol::OLDEST.max(CHANNEL_VERSION - STEP_DOWN_LIMIT) {
             return None;
         }
         self.hello_version = self.offering - 1;
@@ -598,10 +600,16 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
     }
 
     fn wire(&self, frame: &ChannelStoredHostFrame) -> Result<String, ChannelError> {
-        let sent = ChannelStoredHostFrame {
+        let mut sent = ChannelStoredHostFrame {
             ack: Sequence(self.state.received.0),
             ..frame.clone()
         };
+        if self.version < NOT_STOPPED_PROTOCOL
+            && sent.message.get("type").and_then(Value::as_str) == Some("BoxTeardownFailed")
+            && sent.message.get("reason").and_then(Value::as_str) == Some("BoxNotStopped")
+        {
+            sent.message["reason"] = Value::from("BoxDirty");
+        }
         serde_json::to_string(&sent).map_err(|error| protocol(format!("encoding a stored frame: {error}")))
     }
 

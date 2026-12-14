@@ -1508,7 +1508,6 @@ impl Machine for FirecrackerBox {
                 std::io::Error::last_os_error()
             ));
         }
-        fd_store::forget(self.index, fd_store::GUEST)?;
         let (fresh, _) = self.connect().await?;
         fd_store::keep(self.index, fd_store::GUEST, fresh.stream.as_fd())?;
         *guest = fresh;

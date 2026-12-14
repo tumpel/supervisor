@@ -3580,8 +3580,9 @@ async fn admission_keeps_the_tap_of_an_idle_box_whose_stop_is_not_confirmed() {
     host.turn("turn-2", "session-2", "two", Vec::new());
     let refused = host.settle(SETTLE).await;
     assert!(
-        matches!(refused.as_slice(), [line] if line.starts_with(&format!("failed {}", TurnFailureReason::PoolExhausted))),
-        "turn-2 is refused and the stuck box is not reported gone: {refused:?}"
+        matches!(refused.as_slice(), [kept, line] if kept.starts_with("teardown failed BoxNotStopped")
+            && line.starts_with(&format!("failed {}", TurnFailureReason::PoolExhausted))),
+        "the stuck box is reported kept, not gone, and turn-2 is refused: {refused:?}"
     );
     assert!(!host.runner.is_finished(), "the box runner keeps serving");
     assert_eq!(
@@ -3601,15 +3602,19 @@ async fn a_box_whose_stop_fails_keeps_its_tap_record_and_heartbeat_while_another
     assert_eq!(host.settle_until("snapshot done").await, ["snapshot done"]);
 
     host.teardown("session-1");
-    assert_eq!(host.settle(SETTLE).await, Vec::<String>::new(), "no box gone");
+    let kept = host.settle(SETTLE).await;
+    assert!(
+        matches!(kept.as_slice(), [line] if line.starts_with("teardown failed BoxNotStopped")),
+        "{kept:?}"
+    );
     assert_eq!(host.standing().boxes.len(), 1, "the record keeps the box");
     assert_eq!(*host.sessions.borrow(), [EntityId::try_from("session-1").expect("id")]);
 
     host.teardown("session-1");
-    assert_eq!(
-        host.settle(SETTLE).await,
-        Vec::<String>::new(),
-        "a later teardown reports nothing gone either"
+    let kept = host.settle(SETTLE).await;
+    assert!(
+        matches!(kept.as_slice(), [line] if line.starts_with("teardown failed BoxNotStopped")),
+        "a later teardown reports the box kept, not gone: {kept:?}"
     );
     host.log();
     host.turn("turn-3", "session-1", "three", Vec::new());
@@ -3643,7 +3648,7 @@ async fn a_stuck_box_answers_box_not_stopped_once_and_for_each_later_teardown_an
     host.snapshot("session-1");
     assert_eq!(host.settle_until("snapshot done").await, ["snapshot done"]);
     let not_stopped = format!(
-        "teardown failed {}: box box-session-1 of session session-1 did not end cleanly, so the host keeps it: BoxNotEnded: systemctl --user stop failed",
+        "teardown failed {}: box box-session-1 of session session-1 did not end cleanly, so the host keeps it: BoxNotEnded: systemctl --user stop failed; stop it with systemctl --user stop tumpel-box0.scope, then restart the supervisor",
         ChannelBoxTeardownFailureReason::BoxNotStopped
     );
 
@@ -3654,21 +3659,33 @@ async fn a_stuck_box_answers_box_not_stopped_once_and_for_each_later_teardown_an
     host.discard("session-1");
     assert_eq!(host.settle(SETTLE).await, [not_stopped.as_str()]);
 
-    host.log();
-    host.turn("turn-2", "session-1", "two", Vec::new());
-    let refused = host.settle(SETTLE).await;
-    assert!(
-        matches!(refused.as_slice(), [line] if line.starts_with(&format!("failed {}", TurnFailureReason::BoxBootFailed))
-            && line.contains("BoxNotEnded: systemctl --user stop failed")),
-        "{refused:?}"
-    );
-    assert_eq!(host.log(), Vec::<String>::new(), "the refused turn boots no box");
-
     host.turn("turn-3", "session-2", "three", Vec::new());
     host.settle_until("complete 1").await;
     let handover = host.ask_handover().await.expect("the handover answers");
     let handed: Vec<&str> = handover.boxes.iter().map(|handed| handed.session_id.as_str()).collect();
     assert_eq!(handed, ["session-2"], "the stuck box stays out of the handover");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_teardown_whose_clean_record_and_stop_both_fail_reports_the_box_kept_once_and_never_gone() {
+    let mut host = host("stuck-clean", 1, Harness::Echo, Boot::FailsStop);
+    host.welcome(54);
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    host.settle_until("complete 1").await;
+    host.accepting.store(false, Ordering::SeqCst);
+    host.snapshot("session-1");
+    assert_eq!(host.settle_until("snapshot done").await, ["snapshot done"]);
+    let boxes = host.vmm.staging.join("boxes.json");
+    std::fs::remove_file(&boxes).expect("boxes.json goes");
+    std::fs::create_dir_all(&boxes).expect("a directory where boxes.json goes");
+
+    host.teardown("session-1");
+    let kept = host.settle(SETTLE).await;
+    assert!(
+        matches!(kept.as_slice(), [line] if line.starts_with("teardown failed BoxNotStopped")),
+        "{kept:?}"
+    );
+    assert!(!host.runner.is_finished(), "the box runner keeps serving");
 }
 
 #[tokio::test(start_paused = true)]
@@ -3721,7 +3738,11 @@ async fn a_box_whose_disk_cannot_be_freed_keeps_its_tap_record_and_heartbeat() {
     std::fs::write(&dir, b"a file where the disk directory goes").expect("a file");
 
     host.teardown("session-1");
-    assert_eq!(host.settle(SETTLE).await, Vec::<String>::new(), "no box gone");
+    let kept = host.settle(SETTLE).await;
+    assert!(
+        matches!(kept.as_slice(), [line] if line.starts_with("teardown failed BoxNotStopped") && line.contains("DiskNotFreed")),
+        "{kept:?}"
+    );
     assert_eq!(host.standing().boxes.len(), 1, "the record keeps the box");
     assert_eq!(*host.sessions.borrow(), [EntityId::try_from("session-1").expect("id")]);
 
@@ -4068,16 +4089,16 @@ async fn a_box_that_cannot_be_handed_over_or_stopped_keeps_its_disk_and_record_a
     let handover = old.ask_handover().await.expect("the handover answers");
     assert_eq!(handover.boxes.len(), 0);
     let failed = format!(
-        "failed {}: box box-session-1 of session session-1 could not be handed to the new supervisor binary (its Firecracker process refused the handover), and this host keeps it: BoxNotEnded: systemctl --user stop failed; send the turn again",
+        "failed {}: box box-session-1 of session session-1 could not be handed to the new supervisor binary (its Firecracker process refused the handover), and this host keeps it: BoxNotEnded: systemctl --user stop failed; stop it with systemctl --user stop tumpel-box0.scope, then restart the supervisor; send the turn again",
         TurnFailureReason::HarnessExited
     );
     let not_stopped = format!(
-        "teardown failed {}: box box-session-1 of session session-1 did not end cleanly, so the host keeps it: BoxNotEnded: systemctl --user stop failed",
+        "teardown failed {}: box box-session-1 of session session-1 did not end cleanly, so the host keeps it: BoxNotEnded: systemctl --user stop failed; stop it with systemctl --user stop tumpel-box0.scope, then restart the supervisor",
         ChannelBoxTeardownFailureReason::BoxNotStopped
     );
     assert_eq!(
         old.settle(SETTLE).await,
-        [not_stopped, failed],
+        [not_stopped.clone(), failed, not_stopped],
         "the box is reported kept, the turn ends and the box is not reported gone"
     );
     assert!(!old.runner.is_finished(), "the box runner keeps serving");

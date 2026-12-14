@@ -51,7 +51,10 @@ fn zombie(pid: libc::pid_t) {
 
 const SCOPE: &str = "tumpel-box0.scope";
 
-fn in_notified_child(test: &str, body: impl std::future::Future<Output = ()>) {
+fn in_notified_child<F: std::future::Future<Output = ()>>(
+    test: &str,
+    body: impl FnOnce(std::os::unix::net::UnixDatagram) -> F,
+) {
     const CHILD: &str = "TUMPEL_TEST_NOTIFIED_CHILD";
     if std::env::var_os(CHILD).is_none() {
         let output = std::process::Command::new(std::env::current_exe().expect("this test binary"))
@@ -75,8 +78,7 @@ fn in_notified_child(test: &str, body: impl std::future::Future<Output = ()>) {
         .enable_all()
         .build()
         .expect("a runtime")
-        .block_on(body);
-    drop(systemd);
+        .block_on(body(systemd));
     std::fs::remove_file(&socket).expect("removing the stand-in socket");
 }
 
@@ -239,7 +241,7 @@ fn closed(handed: &mut Handed) -> bool {
 fn reattach_adopts_a_live_child_and_its_guest_connection_where_the_old_binary_left_off() {
     in_notified_child(
         "firecracker::tests::reattach_adopts_a_live_child_and_its_guest_connection_where_the_old_binary_left_off",
-        async {
+        |_| async {
             let vmm = firecracker("reattach-live");
             let tap = TapPool::new(4096, BOX).claim(BOX, ROOMY).expect("tap");
             let pid = sleeper();
@@ -269,6 +271,46 @@ fn reattach_adopts_a_live_child_and_its_guest_connection_where_the_old_binary_le
                 .expect("the stop ends the process and clears the box");
             assert!(stopped.contains("was stopped and ended with signal 9"), "{stopped}");
             assert!(reaped(pid), "stopping an adopted box kills and reaps its process");
+        },
+    );
+}
+
+#[test]
+fn a_reconnect_that_cannot_reach_the_guest_leaves_systemd_holding_the_guest_descriptor() {
+    in_notified_child(
+        "firecracker::tests::a_reconnect_that_cannot_reach_the_guest_leaves_systemd_holding_the_guest_descriptor",
+        |systemd| async move {
+            let vmm = firecracker("reconnect-fails");
+            let tap = TapPool::new(4096, BOX).claim(BOX, ROOMY).expect("tap");
+            let pid = sleeper();
+            let handed = handed(&vmm, pid, true);
+            let session = "session-1".try_into().expect("session id");
+            let (mut machine, mut guest) = vmm
+                .attach_box(
+                    &session,
+                    &tap,
+                    &handed.machine,
+                    &pin(pid).expect("pinned"),
+                    &mut Taken::from(&handed.machine),
+                )
+                .expect("the box is adopted");
+            let error = machine
+                .reconnect(&mut guest)
+                .await
+                .expect_err("no guest listens on the vsock");
+            assert!(error.contains("connecting to the box's vsock"), "{error}");
+            systemd.set_nonblocking(true).expect("a non-blocking stand-in");
+            let mut buffer = [0u8; 256];
+            let told: Vec<String> = std::iter::from_fn(|| {
+                systemd
+                    .recv(&mut buffer)
+                    .ok()
+                    .map(|read| String::from_utf8_lossy(&buffer[..read]).into_owned())
+            })
+            .collect();
+            assert_eq!(told, Vec::<String>::new(), "systemd keeps the stored guest descriptor");
+            machine.stop().await.expect("the adopted box stops");
+            assert!(reaped(pid));
         },
     );
 }
@@ -309,7 +351,7 @@ async fn a_stop_whose_kill_fails_reports_it_and_leaves_the_process_running() {
 fn a_stop_that_cannot_delete_the_box_directory_reports_it_after_ending_the_process() {
     in_notified_child(
         "firecracker::tests::a_stop_that_cannot_delete_the_box_directory_reports_it_after_ending_the_process",
-        async {
+        |_| async {
             let vmm = firecracker("stop-clear-fails");
             let tap = TapPool::new(4096, BOX).claim(BOX, ROOMY).expect("tap");
             let pid = sleeper();
@@ -799,7 +841,7 @@ fn a_scan_reports_the_step_that_fails_for_each_box_and_scans_the_rest() {
 fn an_adopted_box_signals_its_exit_once_its_child_ends_and_its_stop_reaps_it() {
     in_notified_child(
         "firecracker::tests::an_adopted_box_signals_its_exit_once_its_child_ends_and_its_stop_reaps_it",
-        async {
+        |_| async {
             let vmm = firecracker("exit-after-adoption");
             let tap = TapPool::new(4096, BOX).claim(BOX, ROOMY).expect("tap");
             let Handed { mut machine, peer, .. } = handed(&vmm, 1, true);
