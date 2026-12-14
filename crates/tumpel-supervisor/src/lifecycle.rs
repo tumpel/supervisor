@@ -282,6 +282,8 @@ pub struct BoxTurn {
     pub idle_seconds: NonZeroU32,
     pub max_idle_seconds: Option<NonZeroU32>,
     pub box_retention: BoxRetention,
+    pub persona_id: EntityId,
+    pub persona_name: DisplayName,
 }
 
 pub struct SnapshotOrder {
@@ -4578,6 +4580,8 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             harness_version,
             &turn.model,
             turn.credential.secret_set_id.as_ref().map(EntityId::as_str),
+            &turn.persona_id,
+            &turn.persona_name,
         );
         let out = &self.runner.out;
         if let Some(detail) = expired(&turn.credential, "before the turn reached a box") {

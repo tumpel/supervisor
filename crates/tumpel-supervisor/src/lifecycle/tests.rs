@@ -1672,6 +1672,8 @@ impl Host {
             idle_seconds: self.idle_seconds,
             max_idle_seconds: None,
             box_retention: BoxRetention::Auto,
+            persona_id: "persona-1".try_into().expect("persona id"),
+            persona_name: "Builder".try_into().expect("persona name"),
         }
     }
 
