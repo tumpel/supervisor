@@ -2435,6 +2435,58 @@ mod tests {
         router.await.expect("the router exits");
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_torn_down_box_keeps_its_record_until_channel_json_holds_its_box_gone() {
+        use crate::lifecycle::tests::{Boot, Harness};
+        let mut lifecycle = crate::lifecycle::tests::host("run-save-gone", 1, Harness::Echo, Boot::Works);
+        lifecycle.turn("turn-1", "session-1", "one", Vec::new());
+        lifecycle.settle_until("complete 1").await;
+        lifecycle.snapshot("session-1");
+        lifecycle.settle_until("snapshot done").await;
+        lifecycle.hold_saves();
+        lifecycle.teardown("session-1");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(lifecycle.standing().boxes.len(), 1, "the record waits for the save");
+
+        let mut host = host("save-gone");
+        assert!(store_unsent(&mut host.channel, &mut lifecycle.received, &lifecycle.commands).is_ok());
+        let saved = std::fs::read_to_string(host.dir.join(CHANNEL_FILE)).expect("channel.json");
+        assert!(saved.contains("\"BoxGone\""), "{saved}");
+        assert_eq!(
+            lifecycle.standing().boxes.len(),
+            1,
+            "the end frame is on disk before the record goes"
+        );
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(lifecycle.standing().boxes.is_empty(), "the saved end drops the record");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_box_that_dies_at_its_resume_has_turn_failed_then_box_gone_on_disk_before_its_record_goes() {
+        use crate::lifecycle::tests::{Boot, Harness};
+        let mut lifecycle = crate::lifecycle::tests::host("run-save-resume", 1, Harness::Echo, Boot::DiesAtResume);
+        lifecycle.turn("turn-1", "session-1", "one", Vec::new());
+        lifecycle.settle_until("complete 1").await;
+        lifecycle.hold_saves();
+        lifecycle.turn("turn-2", "session-1", "two", Vec::new());
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(lifecycle.standing().boxes.len(), 1, "the record waits for the save");
+
+        let mut host = host("save-resume");
+        assert!(store_unsent(&mut host.channel, &mut lifecycle.received, &lifecycle.commands).is_ok());
+        let saved = std::fs::read_to_string(host.dir.join(CHANNEL_FILE)).expect("channel.json");
+        let failed = saved.find("\"TurnFailed\"").expect("TurnFailed is saved");
+        let gone = saved.find("\"BoxGone\"").expect("BoxGone is saved");
+        assert!(failed < gone, "TurnFailed is saved before BoxGone: {saved}");
+        assert_eq!(
+            lifecycle.standing().boxes.len(),
+            1,
+            "both frames are on disk before the record goes"
+        );
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(lifecycle.standing().boxes.is_empty(), "the saved end drops the record");
+    }
+
     fn restarted(host: &mut Wired) {
         let text = std::fs::read_to_string(host.dir.join(CHANNEL_FILE)).expect("channel.json");
         let saved: SupervisorChannelState = serde_json::from_str(&text).expect("channel.json reads back");
