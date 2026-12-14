@@ -800,7 +800,7 @@ enum Outcome<M: Machine> {
     Unused(LiveBox<M>),
     SnapshotFailed(LiveBox<M>),
     Parked(LiveBox<M>, Box<Parked>),
-    Gone(Tap, Result<(), String>, bool),
+    Gone(Tap, Result<(), String>, bool, Option<TeardownOrder>),
 }
 
 struct Follow {
@@ -1257,7 +1257,7 @@ fn disk_bytes(drive: &Path) -> Result<Option<i64>, String> {
     Ok((bytes > 0).then_some(bytes))
 }
 
-async fn stop_box<M: Machine>(standing: &Standing, live: LiveBox<M>, end: BoxEnd) -> (Tap, String, Result<(), String>) {
+async fn stop_box<M: Machine>(live: LiveBox<M>, end: BoxEnd) -> (Tap, String, Result<(), String>) {
     let tail = live.machine.console_tail();
     let LiveBox {
         machine,
@@ -1267,18 +1267,12 @@ async fn stop_box<M: Machine>(standing: &Standing, live: LiveBox<M>, end: BoxEnd
         ..
     } = live;
     let stopped = end_box(machine, tap.index(), &session_id, &box_id, end).await;
-    let index = i32::from(tap.index());
-    if stopped.is_err() {
-        return (tap, tail, stopped);
-    }
-    if let Err(error) = standing.write(|boxes| {
-        boxes.remove(&index);
-    }) {
-        eprintln!(
-            "tumpel-supervisor: forgetting stopped box {index} in the record of running boxes failed: {error}; the next start finds it gone"
-        );
-    }
     (tap, tail, stopped)
+}
+
+struct Stuck {
+    detail: String,
+    setup: bool,
 }
 
 struct Asking {
@@ -1579,15 +1573,14 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             },
         };
         let gone = gone_order(&live);
-        let (tap, tail, stopped) = stop_box(&self.standing, live, BoxEnd::ResumeFailed).await;
+        let (tap, tail, stopped) = stop_box(live, BoxEnd::ResumeFailed).await;
         turn_failed(
             &self.out,
             &turn.turn_id,
             TurnFailureReason::BoxBootFailed,
             with_count(format!("{failed}. Console: {tail}"), counted),
         );
-        box_gone(&self.out, gone);
-        Outcome::Gone(tap, stopped, false)
+        Outcome::Gone(tap, stopped, false, Some(gone))
     }
 
     async fn restore_for_turn(&self, turn: &BoxTurn, tap: &Tap) -> Result<Option<Restored>, RestoreFailure> {
@@ -1618,7 +1611,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
                     TurnFailureReason::BoxBootFailed,
                     format!("preparing box {}: {error}", *turn.box_id),
                 );
-                return Outcome::Gone(tap, Ok(()), false);
+                return Outcome::Gone(tap, Ok(()), false, None);
             }
         };
         let drive = machine.drive();
@@ -1635,7 +1628,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
                         *turn.box_id
                     ),
                 );
-                return Outcome::Gone(tap, Ok(()), true);
+                return Outcome::Gone(tap, Ok(()), true, None);
             }
         };
         self.cold_boot(tap, turn, machine, retained).await
@@ -1651,10 +1644,10 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         let mut claiming = self.claim(turn);
         let files = match claiming.during(self.attachments(turn)).await {
             Ok(Some(files)) => files,
-            Ok(None) => return Outcome::Gone(tap, Ok(()), retained),
+            Ok(None) => return Outcome::Gone(tap, Ok(()), retained, None),
             Err(()) => {
                 self.cancels.forget(&turn.turn_id);
-                return Outcome::Gone(tap, Ok(()), retained);
+                return Outcome::Gone(tap, Ok(()), retained, None);
             }
         };
         let restored = if retained {
@@ -1667,11 +1660,11 @@ impl<V: Vmm, S: Store> Runner<V, S> {
                     detail,
                 })) => {
                     turn_failed(&self.out, &turn.turn_id, reason, detail);
-                    return Outcome::Gone(tap, Ok(()), false);
+                    return Outcome::Gone(tap, Ok(()), false, None);
                 }
                 Ok(Err(RestoreFailure { report: None, .. })) | Err(()) => {
                     self.cancels.forget(&turn.turn_id);
-                    return Outcome::Gone(tap, Ok(()), false);
+                    return Outcome::Gone(tap, Ok(()), false, None);
                 }
             }
         };
@@ -1683,11 +1676,11 @@ impl<V: Vmm, S: Store> Runner<V, S> {
                     _ => refusal.detail,
                 };
                 turn_failed(&self.out, &turn.turn_id, refusal.reason, detail);
-                return Outcome::Gone(tap, Ok(()), retained);
+                return Outcome::Gone(tap, Ok(()), retained, None);
             }
             Err(()) => {
                 self.cancels.forget(&turn.turn_id);
-                return Outcome::Gone(tap, Ok(()), retained);
+                return Outcome::Gone(tap, Ok(()), retained, None);
             }
         };
         let (restore, base, archived, entries, charge) = restored.map_or(
@@ -1717,7 +1710,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             )
             .await;
             self.cancels.forget(&turn.turn_id);
-            return Outcome::Gone(tap, stopped.and(cleaned), retained);
+            return Outcome::Gone(tap, stopped.and(cleaned), retained, None);
         };
         let failed = match (started, cleaned) {
             (Ok(Booted::Started(Ok((guest, hello)))), Ok(())) => match mismatch(&hello, &image) {
@@ -1755,7 +1748,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             TurnFailureReason::BoxBootFailed,
             with_count(format!("{failed}. Console: {tail}"), counted),
         );
-        Outcome::Gone(tap, stopped, retained)
+        Outcome::Gone(tap, stopped, retained, None)
     }
 
     async fn first_turn(
@@ -1769,7 +1762,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         let Err(error) = self.standing.put(&live, Some(&turn.turn_id)) else {
             return self.run_turn(live, turn, attachments, claiming).await;
         };
-        let (tap, tail, stopped) = stop_box(&self.standing, live, BoxEnd::NotRecorded).await;
+        let (tap, tail, stopped) = stop_box(live, BoxEnd::NotRecorded).await;
         turn_failed(
             &self.out,
             &turn.turn_id,
@@ -1779,7 +1772,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
                 *turn.box_id
             ),
         );
-        Outcome::Gone(tap, stopped, retained)
+        Outcome::Gone(tap, stopped, retained, None)
     }
 
     fn send(&self, key: Key, message: impl Into<ChannelHostMessage>, deadline: Option<Instant>) -> Asking {
@@ -2488,12 +2481,11 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         };
         let session = live.session_id.to_string();
         let gone = gone_order(&live);
-        let (tap, tail, stopped) = stop_box(&self.standing, live, BoxEnd::RecoverFailed).await;
-        box_gone(&self.out, gone);
+        let (tap, tail, stopped) = stop_box(live, BoxEnd::RecoverFailed).await;
         eprintln!(
             "tumpel-supervisor: the box of session {session} did not take a new guest connection and was stopped: {failed}. Console: {tail}"
         );
-        Outcome::Gone(tap, stopped, false)
+        Outcome::Gone(tap, stopped, false, Some(gone))
     }
 
     async fn pause(
@@ -2513,12 +2505,11 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             ),
         };
         let gone = gone_order(&live);
-        let (tap, tail, stopped) = stop_box(&self.standing, live, BoxEnd::PauseFailed).await;
-        box_gone(&self.out, gone);
+        let (tap, tail, stopped) = stop_box(live, BoxEnd::PauseFailed).await;
         eprintln!(
             "tumpel-supervisor: a box could not be paused after its turn and was stopped: {failed}. Console: {tail}"
         );
-        Outcome::Gone(tap, stopped, false)
+        Outcome::Gone(tap, stopped, false, Some(gone))
     }
 
     fn no_first_output(&self, turn_id: &EntityId, clone: Duration, repository_ready: bool) -> Failure {
@@ -3221,6 +3212,7 @@ pub struct Lifecycle<V: Vmm, S: Store> {
     runner: Runner<V, S>,
     pool: TapPool,
     slots: HashMap<String, Slot<V::Machine>>,
+    stuck: HashMap<String, Stuck>,
     suspended_path: PathBuf,
     suspended: BTreeMap<String, SuspendedDisk>,
     pending_lost: Vec<SuspendedDisk>,
@@ -3292,6 +3284,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             },
             pool,
             slots: HashMap::new(),
+            stuck: HashMap::new(),
             suspended_path,
             suspended: BTreeMap::new(),
             pending_lost: Vec::new(),
@@ -3429,7 +3422,9 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
     fn lru_suspended(&self) -> Option<String> {
         self.suspended
             .iter()
-            .filter(|(session, _)| !self.slots.contains_key(session.as_str()))
+            .filter(|(session, _)| {
+                !self.slots.contains_key(session.as_str()) && !self.stuck.contains_key(session.as_str())
+            })
             .min_by(|(session_a, disk_a), (session_b, disk_b)| {
                 disk_a
                     .last_used_at
@@ -3545,7 +3540,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         self.boxes.send_replace(u32::try_from(boxes).unwrap_or(u32::MAX));
         self.busy.send_replace(u32::try_from(boxes - warm).unwrap_or(u32::MAX));
         self.sessions
-            .send_replace(self.slots.keys().map(|session| held_session(session)).collect());
+            .send_replace(self.held_sessions().map(|session| held_session(session)).collect());
         self.claude_setups.send_replace(
             self.setups
                 .keys()
@@ -3620,10 +3615,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 stopped,
             } = event
             {
-                self.setups.remove(&claude_setup_id);
-                stopped?;
-                self.pool.release(tap);
-                self.free_disk(&claude_setup_id)?;
+                self.setup_finished(&claude_setup_id, tap, stopped)?;
             }
         }
         let sessions: Vec<String> = self.slots.keys().cloned().collect();
@@ -3824,7 +3816,6 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             return Ok(());
         };
         self.save_suspended()?;
-        let mut freed = Ok(());
         timer.abort();
         let mut boxes = Vec::new();
         let sessions: Vec<String> = self.slots.keys().cloned().collect();
@@ -3833,7 +3824,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 continue;
             };
             slot.paused = false;
-            let queue = std::mem::take(&mut slot.queue);
+            let mut queue = std::mem::take(&mut slot.queue);
             let Some(live) = slot.take_live() else {
                 self.answer_lost(&session, queue);
                 continue;
@@ -3882,18 +3873,20 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 }
                 Err((machine, error)) => {
                     let stopped = end_box(machine, tap.index(), &session_id, &box_id, BoxEnd::NotHanded).await;
-                    if let Err(stop) = stopped {
-                        freed = freed.and(Err(format!(
-                            "box {} of session {session} could not be handed to the new supervisor binary ({error}), and stopping it failed: {stop}",
+                    let kept = self.ended(&session, tap, stopped, false)?;
+                    let detail = match &kept {
+                        None => format!(
+                            "box {} of session {session} could not be handed to the new supervisor binary and was stopped: {error}",
                             *box_id
-                        )));
-                        continue;
+                        ),
+                        Some(kept) => format!(
+                            "box {} of session {session} could not be handed to the new supervisor binary ({error}), and this host keeps it: {kept}",
+                            *box_id
+                        ),
+                    };
+                    if kept.is_none() {
+                        eprintln!("tumpel-supervisor: {detail}");
                     }
-                    let detail = format!(
-                        "box {} of session {session} could not be handed to the new supervisor binary and was stopped: {error}",
-                        *box_id
-                    );
-                    eprintln!("tumpel-supervisor: {detail}");
                     if let SupervisorHandoverBoxState::Turn(turn) = state {
                         turn_failed(
                             &self.runner.out,
@@ -3902,8 +3895,9 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                             format!("{detail}; send the turn again"),
                         );
                     }
-                    self.pool.release(tap);
-                    freed = freed.and(self.free_disk(&session));
+                    if kept.is_some() {
+                        queue.retain(|command| matches!(command, Command::Turn(_) | Command::Snapshot(_)));
+                    }
                     self.answer_lost(&session, queue);
                 }
             }
@@ -3912,7 +3906,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             boxes,
             handed_at: now(),
         });
-        freed
+        Ok(())
     }
 
     fn resume(&mut self, session: String) {
@@ -4411,6 +4405,10 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 self.start_snapshot(session, order);
                 Ok(())
             }
+            Command::Teardown(_) | Command::Discard(_) | Command::Suspend(_) if self.stuck.contains_key(&session) => {
+                self.prune(&session);
+                Ok(())
+            }
             Command::Teardown(order) => self.start_teardown(session, order).await,
             Command::Discard(order) => self.start_discard(session, order).await,
             Command::Suspend(order) => self.start_suspend(session, order).await,
@@ -4453,6 +4451,16 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             reason: tumpel_api::types::ClaudeSetupFailureReason::NoHostOnline,
             type_: tumpel_api::types::ChannelClaudeSetupBoxFailedType::ClaudeSetupBoxFailed,
         };
+        if let Some(stuck) = self.stuck.get(&id) {
+            emit(
+                &self.runner.out,
+                refused(format!(
+                    "the earlier setup box of this Claude setup did not end cleanly, so this host takes no new one on its disk: {}",
+                    stuck.detail
+                )),
+            );
+            return;
+        }
         if let Some((_, why)) = self.refusal() {
             emit(
                 &self.runner.out,
@@ -4534,6 +4542,29 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         self.slots.entry(session).or_default().task = Some((running, handle));
     }
 
+    async fn refuse_stuck(&mut self, session: &str, turn: &BoxTurn, root: &tracing::Span) -> Result<bool, String> {
+        if self.live_box(session).is_some_and(|live| live.box_id != turn.box_id) {
+            self.teardown(session, BoxEnd::NewBox).await?;
+        }
+        let Some(stuck) = self.stuck.get(session) else {
+            return Ok(false);
+        };
+        let detail = format!(
+            "the box of session {session} did not end cleanly, so this host boots no new box on its disk: {}",
+            stuck.detail
+        );
+        root.in_scope(|| {
+            turn_failed(
+                &self.runner.out,
+                &turn.turn_id,
+                TurnFailureReason::BoxBootFailed,
+                detail,
+            );
+        });
+        self.prune(session);
+        Ok(true)
+    }
+
     async fn start_turn(&mut self, session: String, turn: BoxTurn) -> Result<(), String> {
         let (harness, harness_version) = turn.image.harness();
         let root = telemetry::turn(
@@ -4550,8 +4581,8 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             self.prune(&session);
             return Ok(());
         }
-        if self.live_box(&session).is_some_and(|live| live.box_id != turn.box_id) {
-            self.teardown(&session, BoxEnd::NewBox).await?;
+        if self.refuse_stuck(&session, &turn, &root).await? {
+            return Ok(());
         }
         let warm = self.slots.get_mut(&session).and_then(|slot| {
             if let Some(armed) = slot.idle.take() {
@@ -4826,14 +4857,19 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
     }
 
     async fn start_discard(&mut self, session: String, order: TeardownOrder) -> Result<(), String> {
-        match self.live_box(&session) {
+        let ended = match self.live_box(&session) {
             Some(live) if live.box_id == order.box_id => self.teardown(&session, BoxEnd::Discard).await?,
-            Some(_) => {}
-            None if self.suspended_other(&session, &order.box_id) => {}
-            None => self.free_disk(&session)?,
-        }
+            Some(_) => true,
+            None if self.suspended_other(&session, &order.box_id) => true,
+            None => {
+                self.free_disk(&session)?;
+                true
+            }
+        };
         self.prune(&session);
-        self.box_gone(order);
+        if ended {
+            self.box_gone(order);
+        }
         Ok(())
     }
 
@@ -4855,9 +4891,11 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             self.box_dirty(order);
             return Ok(());
         }
-        self.teardown(&session, BoxEnd::Teardown).await?;
+        let ended = self.teardown(&session, BoxEnd::Teardown).await?;
         self.prune(&session);
-        self.box_gone(order);
+        if ended {
+            self.box_gone(order);
+        }
         Ok(())
     }
 
@@ -4922,9 +4960,18 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         }
     }
 
+    fn held_sessions(&self) -> impl Iterator<Item = &String> {
+        self.slots.keys().chain(
+            self.stuck
+                .iter()
+                .filter(|(session, stuck)| !stuck.setup && !self.slots.contains_key(*session))
+                .map(|(session, _)| session),
+        )
+    }
+
     fn current_holdings(&self) -> Held {
         Held {
-            drives: self.slots.keys().chain(self.setups.keys()).cloned().collect(),
+            drives: self.held_sessions().chain(self.setups.keys()).cloned().collect(),
             suspended_drives: self
                 .suspended
                 .keys()
@@ -4957,54 +5004,108 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
     }
 
     fn free_disk(&mut self, session: &str) -> Result<(), String> {
+        if self.stuck.contains_key(session) {
+            return Ok(());
+        }
         self.free_disk_dir(session)?;
         self.forget_suspended(session).map(|_| ())
     }
 
-    async fn stop_live(&mut self, session: &str, end: BoxEnd) -> Result<Option<PathBuf>, String> {
-        let Some(slot) = self.slots.get_mut(session) else {
-            return Ok(None);
-        };
+    async fn stop_live(&mut self, session: &str, end: BoxEnd) -> Option<(Tap, PathBuf, Result<(), String>)> {
+        let slot = self.slots.get_mut(session)?;
         if let Some(armed) = slot.idle.take() {
             armed.abort();
         }
         slot.idle_end = None;
         slot.last_used_at = None;
         slot.paused = false;
-        let Some(live) = slot.take_live() else {
-            return Ok(None);
-        };
+        let live = slot.take_live()?;
         slot.snapshots.clear();
         self.runner.standing.idle_until(session, None);
         let drive = live.machine.drive();
-        let (tap, _, stopped) = stop_box(&self.runner.standing, live, end).await;
-        stopped?;
-        self.pool.release(tap);
-        Ok(Some(drive))
+        let (tap, _, stopped) = stop_box(live, end).await;
+        Some((tap, drive, stopped))
     }
 
-    async fn teardown(&mut self, session: &str, end: BoxEnd) -> Result<(), String> {
-        if self.stop_live(session, end).await?.is_none() {
-            return Ok(());
-        }
-        self.free_disk(session)?;
+    async fn teardown(&mut self, session: &str, end: BoxEnd) -> Result<bool, String> {
+        let Some((tap, _, stopped)) = self.stop_live(session, end).await else {
+            return Ok(true);
+        };
+        let ended = self.ended(session, tap, stopped, false)?.is_none();
         self.prune(session);
-        Ok(())
+        Ok(ended)
     }
 
     async fn suspend(&mut self, session: &str, end: BoxEnd, order: TeardownOrder) -> Result<(), String> {
         let last_used_at = self.slots.get(session).and_then(|slot| slot.last_used_at);
-        let Some(drive) = self.stop_live(session, end).await? else {
+        let Some((tap, drive, stopped)) = self.stop_live(session, end).await else {
             return Ok(());
         };
         self.prune(session);
-        if let Some(disk_bytes) = disk_bytes(&drive)? {
-            self.record_suspended(&order, last_used_at)?;
-            self.box_suspended(order, disk_bytes);
-        } else {
-            self.free_disk(session)?;
-            self.box_gone(order);
+        let kept = match stopped {
+            Ok(()) => disk_bytes(&drive)?,
+            Err(_) => None,
+        };
+        match kept {
+            Some(disk_bytes) => {
+                self.record_suspended(&order, last_used_at)?;
+                if self.ended(session, tap, stopped, true)?.is_none() {
+                    self.box_suspended(order, disk_bytes);
+                }
+            }
+            None => {
+                if self.ended(session, tap, stopped, false)?.is_none() {
+                    self.box_gone(order);
+                }
+            }
         }
+        Ok(())
+    }
+
+    fn ended(
+        &mut self,
+        key: &str,
+        tap: Tap,
+        stopped: Result<(), String>,
+        retained: bool,
+    ) -> Result<Option<String>, String> {
+        let freed = stopped.and_then(|()| if retained { Ok(()) } else { self.free_disk(key) });
+        if let Err(detail) = freed {
+            eprintln!(
+                "tumpel-supervisor: box {} of {key} did not end cleanly, so this host keeps its device, disk and record until a person stops it or the supervisor starts again: {detail}",
+                tap.index()
+            );
+            let setup = self.setups.contains_key(key);
+            self.stuck.insert(
+                key.to_string(),
+                Stuck {
+                    detail: detail.clone(),
+                    setup,
+                },
+            );
+            return Ok(Some(detail));
+        }
+        let index = i32::from(tap.index());
+        let recorded = self
+            .runner
+            .standing
+            .boxes
+            .lock()
+            .map_err(|_| "the record of running boxes was poisoned by a panic".to_string())?
+            .contains_key(&index);
+        if recorded {
+            self.runner.standing.write(|boxes| {
+                boxes.remove(&index);
+            })?;
+        }
+        self.pool.release(tap);
+        Ok(None)
+    }
+
+    fn setup_finished(&mut self, claude_setup_id: &str, tap: Tap, stopped: Result<(), String>) -> Result<(), String> {
+        self.ended(claude_setup_id, tap, stopped, false)?;
+        self.setups.remove(claude_setup_id);
+        self.setup_tasks.remove(claude_setup_id);
         Ok(())
     }
 
@@ -5025,13 +5126,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 claude_setup_id,
                 tap,
                 stopped,
-            } => {
-                self.setups.remove(&claude_setup_id);
-                self.setup_tasks.remove(&claude_setup_id);
-                stopped?;
-                self.pool.release(tap);
-                self.free_disk(&claude_setup_id)
-            }
+            } => self.setup_finished(&claude_setup_id, tap, stopped),
             Event::HandoverExpired => self.handover_expired().await,
             Event::Exited { session, wait, exited } => {
                 let Some(slot) = self
@@ -5116,15 +5211,17 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             eprintln!(
                 "tumpel-supervisor: this host deteriorated ({signals}), so it stops the box of session {session}"
             );
-            self.teardown(session, BoxEnd::Evicted).await?;
-            self.box_gone(order);
+            if self.teardown(session, BoxEnd::Evicted).await? {
+                self.box_gone(order);
+            }
             return Ok(());
         }
         if self.can_suspend() {
             return self.suspend(session, BoxEnd::Idle, order).await;
         }
-        self.teardown(session, BoxEnd::Idle).await?;
-        self.box_gone(order);
+        if self.teardown(session, BoxEnd::Idle).await? {
+            self.box_gone(order);
+        }
         Ok(())
     }
 
@@ -5164,10 +5261,10 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 drop_base(slot, &self.runner.standing)?;
                 booted = true;
             }
-            Outcome::Gone(tap, stopped, retained) => {
+            Outcome::Gone(tap, stopped, retained, gone) => {
                 slot.paused = false;
                 slot.snapshots.clear();
-                freed = Some((tap, stopped, retained));
+                freed = Some((tap, stopped, retained, gone));
             }
         }
         let saved = if booted {
@@ -5178,11 +5275,11 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         if used_at.is_some() && !saved {
             self.save_suspended()?;
         }
-        if let Some((tap, stopped, retained)) = freed {
-            stopped?;
-            self.pool.release(tap);
-            if !retained {
-                self.free_disk(&session)?;
+        if let Some((tap, stopped, retained, gone)) = freed {
+            if self.ended(&session, tap, stopped, retained)?.is_none() {
+                if let Some(order) = gone {
+                    self.box_gone(order);
+                }
             }
         }
         self.watch_exit(&session);
@@ -5239,11 +5336,12 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 ),
             );
         }
-        self.box_gone(TeardownOrder {
-            session_id: held_session(&session),
-            box_id,
-        });
-        self.teardown(&session, BoxEnd::Exited).await?;
+        if self.teardown(&session, BoxEnd::Exited).await? {
+            self.box_gone(TeardownOrder {
+                session_id: held_session(&session),
+                box_id,
+            });
+        }
         self.drain(session).await
     }
 
@@ -5355,7 +5453,9 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             return Ok(());
         };
         let box_id = live.box_id.clone();
-        self.teardown(session, BoxEnd::SnapshotNotRecorded).await?;
+        if !self.teardown(session, BoxEnd::SnapshotNotRecorded).await? {
+            return Ok(());
+        }
         eprintln!(
             "tumpel-supervisor: recording session {session} box {} as clean for a supervisor restart failed and the box was stopped: {error}",
             *box_id

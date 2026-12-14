@@ -3578,23 +3578,84 @@ async fn admission_keeps_the_tap_of_an_idle_box_whose_stop_is_not_confirmed() {
     assert_eq!(host.settle_until("snapshot done").await, ["snapshot done"]);
 
     host.turn("turn-2", "session-2", "two", Vec::new());
-    let stopped = tokio::time::timeout(SETTLE, &mut host.runner)
-        .await
-        .expect("the box runner stops")
-        .expect("the box runner ends without a panic");
-    assert_eq!(stopped, Err("BoxNotEnded: systemctl --user stop failed".to_string()));
-    assert_eq!(
-        host.settle(SETTLE).await,
-        [format!(
-            "failed {}: stopping a box to make room for this turn failed: BoxNotEnded: systemctl --user stop failed",
-            TurnFailureReason::BoxBootFailed
-        )],
-        "turn-2 is answered and never claimed"
+    let refused = host.settle(SETTLE).await;
+    assert!(
+        matches!(refused.as_slice(), [line] if line.starts_with(&format!("failed {}", TurnFailureReason::PoolExhausted))),
+        "turn-2 is refused and the stuck box is not reported gone: {refused:?}"
     );
+    assert!(!host.runner.is_finished(), "the box runner keeps serving");
     assert_eq!(
         host.standing().boxes.len(),
         1,
         "the record keeps the box whose exit is unconfirmed"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_box_whose_stop_fails_keeps_its_tap_record_and_heartbeat_while_another_session_runs() {
+    let mut host = host("stuck-stop", 2, Harness::Echo, Boot::FailsStop);
+    host.welcome(51);
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    host.settle_until("complete 1").await;
+    host.snapshot("session-1");
+    assert_eq!(host.settle_until("snapshot done").await, ["snapshot done"]);
+
+    host.teardown("session-1");
+    assert_eq!(host.settle(SETTLE).await, Vec::<String>::new(), "no box gone");
+    assert_eq!(host.standing().boxes.len(), 1, "the record keeps the box");
+    assert_eq!(*host.sessions.borrow(), [EntityId::try_from("session-1").expect("id")]);
+
+    host.teardown("session-1");
+    assert_eq!(
+        host.settle(SETTLE).await,
+        Vec::<String>::new(),
+        "a later teardown reports nothing gone either"
+    );
+    host.log();
+    host.turn("turn-3", "session-1", "three", Vec::new());
+    let refused = host.settle(SETTLE).await;
+    assert!(
+        matches!(refused.as_slice(), [line] if line.starts_with(&format!("failed {}", TurnFailureReason::BoxBootFailed))
+            && line.contains("BoxNotEnded: systemctl --user stop failed")),
+        "{refused:?}"
+    );
+    assert_eq!(
+        host.log(),
+        Vec::<String>::new(),
+        "no second box boots on the stuck disk"
+    );
+
+    host.turn("turn-2", "session-2", "two", Vec::new());
+    host.settle_until("complete 1").await;
+    assert_eq!(
+        host.log()[0],
+        "boot session-2 on tumpel1",
+        "the stuck box keeps tumpel0"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_box_whose_disk_cannot_be_freed_keeps_its_tap_record_and_heartbeat() {
+    let mut host = host("stuck-disk", 1, Harness::Echo, Boot::Works);
+    host.welcome(51);
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    host.settle_until("complete 1").await;
+    host.snapshot("session-1");
+    assert_eq!(host.settle_until("snapshot done").await, ["snapshot done"]);
+    let dir = host.vmm.staging.join("session-1");
+    std::fs::remove_dir_all(&dir).expect("the disk directory goes");
+    std::fs::write(&dir, b"a file where the disk directory goes").expect("a file");
+
+    host.teardown("session-1");
+    assert_eq!(host.settle(SETTLE).await, Vec::<String>::new(), "no box gone");
+    assert_eq!(host.standing().boxes.len(), 1, "the record keeps the box");
+    assert_eq!(*host.sessions.borrow(), [EntityId::try_from("session-1").expect("id")]);
+
+    host.turn("turn-2", "session-2", "two", Vec::new());
+    let refused = host.settle(SETTLE).await;
+    assert!(
+        matches!(refused.as_slice(), [line] if line.starts_with(&format!("failed {}", TurnFailureReason::PoolExhausted))),
+        "the only TAP stays with the stuck box: {refused:?}"
     );
 }
 
@@ -3904,7 +3965,7 @@ async fn a_box_that_cannot_be_handed_over_answers_its_queued_teardown_with_box_g
         old.log().contains(&"stop session-1".to_string()),
         "the refused box is stopped"
     );
-    assert_eq!(old.standing().boxes.len(), 1);
+    assert_eq!(old.standing().boxes.len(), 0, "a box that ended drops its record");
     let failed = format!(
         "failed {}: box box-session-1 of session session-1 could not be handed to the new supervisor binary and was stopped: its Firecracker process refused the handover; send the turn again",
         TurnFailureReason::HarnessExited
@@ -3916,7 +3977,7 @@ async fn a_box_that_cannot_be_handed_over_answers_its_queued_teardown_with_box_g
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_box_that_cannot_be_handed_over_or_stopped_keeps_its_disk_and_record_and_reports_nothing() {
+async fn a_box_that_cannot_be_handed_over_or_stopped_keeps_its_disk_and_record_and_fails_only_its_turn() {
     let mut old = host(
         "handover-refused-stop-fails",
         1,
@@ -3932,21 +3993,93 @@ async fn a_box_that_cannot_be_handed_over_or_stopped_keeps_its_disk_and_record_a
     old.teardown("session-1");
     let handover = old.ask_handover().await.expect("the handover answers");
     assert_eq!(handover.boxes.len(), 0);
-    let stopped = tokio::time::timeout(SETTLE, &mut old.runner)
-        .await
-        .expect("the box runner stops")
-        .expect("the box runner ends without a panic");
-    assert_eq!(
-        stopped,
-        Err("box box-session-1 of session session-1 could not be handed to the new supervisor binary (its Firecracker process refused the handover), and stopping it failed: BoxNotEnded: systemctl --user stop failed".to_string())
+    let failed = format!(
+        "failed {}: box box-session-1 of session session-1 could not be handed to the new supervisor binary (its Firecracker process refused the handover), and this host keeps it: BoxNotEnded: systemctl --user stop failed; send the turn again",
+        TurnFailureReason::HarnessExited
     );
     assert_eq!(
         old.settle(SETTLE).await,
-        Vec::<String>::new(),
-        "neither the turn nor the box is reported as ended"
+        [failed],
+        "the turn ends and the box is not reported gone"
     );
+    assert!(!old.runner.is_finished(), "the box runner keeps serving");
     assert_eq!(old.standing().boxes.len(), 1, "the record keeps the box");
     assert!(overlay.exists(), "the disk stays");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_setup_box_whose_stop_fails_keeps_its_tap_and_fails_with_the_stop_while_a_second_setup_starts() {
+    let mut host = host("setup-stop-fails", 2, Harness::Echo, Boot::FailsStop);
+    host.setup(json!({
+        "type": "ClaudeSetupBoxOffer",
+        "claudeSetupId": "setup-1",
+        "tenantId": "tenant-1",
+        "boxId": "box-setup-1",
+        "harnessVersion": "1",
+        "image": host.setup_image(),
+        "tokenUrl": "https://api.example.test/v1/claude-setups/setup-1/token",
+        "tokenCredential": "t".repeat(43),
+        "expiresAt": in_seconds(900).to_rfc3339(),
+        "urlSeconds": 300,
+        "codeSeconds": 600
+    }));
+    host.settle(SETTLE).await;
+    assert_eq!(host.log(), ["boot setup-1 on tumpel0"]);
+
+    host.setups
+        .send(SetupCommand::Discard {
+            claude_setup_id: "setup-1".try_into().expect("id"),
+        })
+        .expect("the lifecycle reads its setups");
+    let seen = host.settle(SETTLE).await;
+    assert!(
+        seen.iter()
+            .any(|line| line.starts_with("setup failed") && line.contains("BoxNotEnded: systemctl --user stop failed")),
+        "{seen:?}"
+    );
+    host.log();
+
+    host.setup(json!({
+        "type": "ClaudeSetupBoxOffer",
+        "claudeSetupId": "setup-1",
+        "tenantId": "tenant-1",
+        "boxId": "box-setup-1-again",
+        "harnessVersion": "1",
+        "image": host.setup_image(),
+        "tokenUrl": "https://api.example.test/v1/claude-setups/setup-1/token",
+        "tokenCredential": "t".repeat(43),
+        "expiresAt": in_seconds(900).to_rfc3339(),
+        "urlSeconds": 300,
+        "codeSeconds": 600
+    }));
+    let refused = host.settle(SETTLE).await;
+    assert!(
+        matches!(refused.as_slice(), [line] if line.starts_with("setup failed")
+            && line.contains("did not end cleanly")
+            && line.contains("BoxNotEnded: systemctl --user stop failed")),
+        "{refused:?}"
+    );
+    assert_eq!(
+        host.log(),
+        Vec::<String>::new(),
+        "the stuck setup disk gets no second box"
+    );
+
+    host.setup(json!({
+        "type": "ClaudeSetupBoxOffer",
+        "claudeSetupId": "setup-2",
+        "tenantId": "tenant-1",
+        "boxId": "box-setup-2",
+        "harnessVersion": "1",
+        "image": host.setup_image(),
+        "tokenUrl": "https://api.example.test/v1/claude-setups/setup-2/token",
+        "tokenCredential": "t".repeat(43),
+        "expiresAt": in_seconds(900).to_rfc3339(),
+        "urlSeconds": 300,
+        "codeSeconds": 600
+    }));
+    host.settle(SETTLE).await;
+    assert_eq!(host.log(), ["boot setup-2 on tumpel1"], "setup-1 still holds tumpel0");
 }
 
 #[tokio::test(start_paused = true)]
