@@ -805,9 +805,6 @@ fn with_spend(
     if *protocol == GuestHarnessProtocol::CodexExecJson {
         spend.read_codex_limits(codex_limits);
     }
-    if *protocol == GuestHarnessProtocol::VibeStreaming {
-        spend.read_vibe_export(Path::new(usage::VIBE_EXPORT_FILE))?;
-    }
     *plan_limit_resets_at = spend.plan_limit_resets_at;
     if let Some(read) = spend.usage() {
         let used = if *protocol == GuestHarnessProtocol::CodexExecJson {
@@ -1238,6 +1235,9 @@ impl GuestState {
         };
         self.last_line_seq = last_line_seq;
         let ending = self.box_ending(ending, killed)?;
+        if protocol == GuestHarnessProtocol::VibeStreaming {
+            spend.read_vibe_export(Path::new(usage::VIBE_EXPORT_FILE));
+        }
         with_spend(
             ending,
             &mut spend,
