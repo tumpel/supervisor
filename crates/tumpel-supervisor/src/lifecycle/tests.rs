@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::future::Future;
 use std::io::{Cursor, Read};
 use std::num::NonZeroU32;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -6405,13 +6405,7 @@ fn a_crash_before_a_suspend_is_saved_keeps_the_disk_and_reports_the_suspension_o
             let api = crate::firecracker::tests::answer_machine_config(Path::new(&handed.machine.api_socket), 4096);
             let bin = data.join("test-bin");
             std::fs::create_dir_all(&bin).expect("the command fixture directory");
-            let systemctl = bin.join("systemctl");
-            std::fs::write(&systemctl, "#!/bin/sh\nexit 0\n").expect("the systemctl fixture");
-            let mut permissions = std::fs::metadata(&systemctl)
-                .expect("the systemctl metadata")
-                .permissions();
-            permissions.set_mode(0o755);
-            std::fs::set_permissions(&systemctl, permissions).expect("the systemctl fixture runs");
+            std::os::unix::fs::symlink("/bin/true", bin.join("systemctl")).expect("the systemctl fixture");
             let path = std::env::var_os("PATH").expect("PATH");
             let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path)))
                 .expect("the fixture PATH");
