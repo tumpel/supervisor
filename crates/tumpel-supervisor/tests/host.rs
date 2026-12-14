@@ -12,8 +12,8 @@ use tumpel_api::types::{
 };
 use tumpel_supervisor::{
     restored_descriptors, sha256_file, take_notify_socket, BootOrder, BoxTurn, Budgets, Command, Ext4Upper,
-    Firecracker, HttpStore, ImageOrder, Input, Lifecycle, Settings, Size, Store, Taken, TapPool, TeardownOrder,
-    TransferError, Upper,
+    Firecracker, HttpStore, ImageOrder, Input, Lifecycle, Outgoing, Settings, Size, Store, Taken, TapPool,
+    TeardownOrder, TransferError, Upper,
 };
 
 const BOX: Size = Size {
@@ -79,13 +79,14 @@ fn turn(image: &GuestImageManifest, turn_id: &str, prompt: &str, last_line_seq: 
 }
 
 #[cfg(test)]
-async fn until_complete(received: &mut UnboundedReceiver<ChannelHostMessage>) -> Vec<String> {
+async fn until_complete(received: &mut UnboundedReceiver<Outgoing>) -> Vec<String> {
     let mut seen = Vec::new();
     loop {
         let message = tokio::time::timeout(Duration::from_mins(1), received.recv())
             .await
             .expect("a message within 60 s")
-            .expect("the channel stays open");
+            .expect("the channel stays open")
+            .message;
         let done = matches!(message, ChannelHostMessage::TurnComplete(_));
         seen.push(match message {
             ChannelHostMessage::TurnClaim(claim) => format!("claim {}", *claim.turn_id),
@@ -312,7 +313,7 @@ async fn crashing_supervisor() {
     commands
         .send(turn(&image, "turn-1", "sleep 60\necho too late", 0))
         .expect("send");
-    while let Some(message) = received.recv().await {
+    while let Some(Outgoing { message, .. }) = received.recv().await {
         if matches!(message, ChannelHostMessage::TurnRepositoryReady(_)) {
             println!("TURN RUNNING");
             std::future::pending::<()>().await;
@@ -378,7 +379,7 @@ async fn a_supervisor_started_after_a_crash_takes_over_a_box_mid_turn_and_runs_i
     taker
         .start(Some((record, Taken::Crashed)))
         .expect("the next supervisor takes the box over");
-    let failed = received.recv().await.expect("the cut turn is reported");
+    let failed = received.recv().await.expect("the cut turn is reported").message;
     assert!(
         matches!(&failed, ChannelHostMessage::TurnFailed(failed) if *failed.turn_id == "turn-1"),
         "{failed:?}"
@@ -589,11 +590,12 @@ fn clean_hold(session: &str, idle_seconds: u32) -> Input {
 }
 
 #[cfg(test)]
-async fn until_suspended(received: &mut UnboundedReceiver<ChannelHostMessage>, session: &str) -> i64 {
+async fn until_suspended(received: &mut UnboundedReceiver<Outgoing>, session: &str) -> i64 {
     let message = tokio::time::timeout(Duration::from_mins(1), received.recv())
         .await
         .expect("a message within 60 s")
-        .expect("the channel stays open");
+        .expect("the channel stays open")
+        .message;
     match message {
         ChannelHostMessage::BoxSuspended(suspended)
             if suspended.session_id.as_str() == session && suspended.box_id.as_str() == format!("{session}-box") =>
@@ -605,11 +607,12 @@ async fn until_suspended(received: &mut UnboundedReceiver<ChannelHostMessage>, s
 }
 
 #[cfg(test)]
-async fn until_gone(received: &mut UnboundedReceiver<ChannelHostMessage>, session: &str) {
+async fn until_gone(received: &mut UnboundedReceiver<Outgoing>, session: &str) {
     let message = tokio::time::timeout(Duration::from_mins(1), received.recv())
         .await
         .expect("a message within 60 s")
-        .expect("the channel stays open");
+        .expect("the channel stays open")
+        .message;
     assert!(
         matches!(&message, ChannelHostMessage::BoxGone(gone) if gone.session_id.as_str() == session),
         "discarding {session}: {message:?}"
@@ -1145,7 +1148,8 @@ async fn a_layered_box_reads_its_retained_file_on_wake_and_starts_without_it_aft
         let message = tokio::time::timeout(Duration::from_mins(1), received.recv())
             .await
             .expect("the unreadable retained wake fails within 60 s")
-            .expect("the channel stays open");
+            .expect("the channel stays open")
+            .message;
         match message {
             ChannelHostMessage::TurnClaim(_) => {}
             ChannelHostMessage::TurnFailed(failed) => break failed,

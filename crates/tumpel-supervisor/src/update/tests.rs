@@ -127,7 +127,7 @@ fn limits() -> Limits {
 
 struct Run<'a> {
     updater: Updater<FakeSource, &'a FakeIdle>,
-    events: UnboundedReceiver<ChannelHostMessage>,
+    events: UnboundedReceiver<crate::lifecycle::Outgoing>,
 }
 
 fn updater<'a>(layout: &Layout, source: FakeSource, idle: &'a FakeIdle, limits: Limits) -> Run<'a> {
@@ -153,8 +153,8 @@ enum Seen {
     Failed(SupervisorUpdateFailureReason),
 }
 
-fn seen(events: &mut UnboundedReceiver<ChannelHostMessage>) -> Vec<Seen> {
-    std::iter::from_fn(|| events.try_recv().ok())
+fn seen(events: &mut UnboundedReceiver<crate::lifecycle::Outgoing>) -> Vec<Seen> {
+    std::iter::from_fn(|| events.try_recv().ok().map(|outgoing| outgoing.message))
         .filter_map(|event| match event {
             ChannelHostMessage::SupervisorUpdateStep(step) => Some(Seen::Step(step.phase)),
             ChannelHostMessage::SupervisorUpdateFailed(failed) => Some(Seen::Failed(failed.reason)),
@@ -163,8 +163,8 @@ fn seen(events: &mut UnboundedReceiver<ChannelHostMessage>) -> Vec<Seen> {
         .collect()
 }
 
-fn failure(events: &mut UnboundedReceiver<ChannelHostMessage>) -> (String, Vec<String>) {
-    std::iter::from_fn(|| events.try_recv().ok())
+fn failure(events: &mut UnboundedReceiver<crate::lifecycle::Outgoing>) -> (String, Vec<String>) {
+    std::iter::from_fn(|| events.try_recv().ok().map(|outgoing| outgoing.message))
         .find_map(|event| match event {
             ChannelHostMessage::SupervisorUpdateFailed(failed) => Some((
                 failed.detail.into(),
@@ -449,7 +449,7 @@ async fn the_supervisor_started_after_a_swap_reports_online_once_with_its_own_ve
     );
     assert!(new.first_online());
     assert!(!new.first_online());
-    let steps: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
+    let steps: Vec<_> = std::iter::from_fn(|| events.try_recv().ok().map(|outgoing| outgoing.message))
         .map(|event| match event {
             ChannelHostMessage::SupervisorUpdateStep(step) => step,
             _ => panic!("only update steps are sent"),
