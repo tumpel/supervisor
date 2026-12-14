@@ -35,6 +35,8 @@ pub fn take_changed(target: &Path, written: &str) -> Result<Option<String>, Stri
     Ok((!left.trim().is_empty() && left != written).then_some(left))
 }
 
+pub const OWNER_TOKENS: &str = "TUMPEL_GITHUB_TOKENS";
+
 pub struct CredentialRedaction {
     matcher: aho_corasick::AhoCorasick,
     labels: Vec<String>,
@@ -62,7 +64,7 @@ impl CredentialRedaction {
             };
             for variable in &grant.variables {
                 let name = variable.name.as_str();
-                if name == "TUMPEL_GITHUB_TOKENS" {
+                if name == OWNER_TOKENS {
                     for (_, token) in variable
                         .value
                         .split_whitespace()

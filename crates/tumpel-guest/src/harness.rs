@@ -23,7 +23,7 @@ use tumpel_api::types::{
     GuestTurnRepositoryCloneFailed, GuestTurnRepositoryCloneFailedType, GuestTurnRepositoryReady,
     GuestTurnRepositoryReadyType, GuestTurnStart, LongText, Sequence,
 };
-use tumpel_guest::credential_file::CredentialRedaction;
+use tumpel_guest::credential_file::{CredentialRedaction, OWNER_TOKENS};
 use tumpel_guest::disk::{self, Space};
 use tumpel_guest::{credential_file, encode, Decoder};
 
@@ -196,7 +196,7 @@ fn owner_tokens(start: &GuestTurnStart) -> bool {
         .credential
         .variables
         .iter()
-        .any(|variable| variable.name.as_str() == repository::OWNER_TOKENS)
+        .any(|variable| variable.name.as_str() == OWNER_TOKENS)
 }
 
 fn environment(config: &GuestHarness, start: &GuestTurnStart, forwarder: &Forwarder) -> Vec<(String, String)> {
@@ -1002,14 +1002,21 @@ impl GuestState {
     pub fn run(&mut self, start: &GuestTurnStart, host: &mut (impl Write + AsFd)) -> Result<(), String> {
         self.last_line_seq = start.last_line_seq.0;
         let first = self.last_line_seq;
-        let redaction = CredentialRedaction::new(&start.credential)?;
-        let prepared = self
-            .forwarder
-            .begin(&start.credential.connectors)
-            .and_then(|()| crate::tools::publish(Path::new(STATE_DIR), &start.tools));
+        let redaction = CredentialRedaction::new(&start.credential);
+        let prepared = redaction.as_ref().map_err(String::clone).and_then(|redaction| {
+            self.forwarder
+                .begin(&start.credential.connectors)
+                .and_then(|()| crate::tools::publish(Path::new(STATE_DIR), &start.tools))
+                .map(|()| redaction)
+        });
         let ending = match prepared {
-            Ok(()) => self.turn(start, host, &redaction),
+            Ok(redaction) => self.turn(start, host, redaction),
             Err(error) => Ok(ended(GuestTurnEndReason::HarnessStartFailed, error)),
+        };
+        let redact = |text: &str| {
+            redaction
+                .as_ref()
+                .map_or_else(|_| text.to_string(), |redaction| redaction.apply(text))
         };
         self.forwarder.end()?;
         let credential_file = self.take_credential()?;
@@ -1020,7 +1027,7 @@ impl GuestState {
                     harness.stop();
                 }
                 unsafe { libc::sync() };
-                return Err(redaction.apply(&error));
+                return Err(redact(&error));
             }
         };
         if !matches!(
@@ -1052,7 +1059,7 @@ impl GuestState {
                     .map(TryInto::try_into)
                     .transpose()
                     .map_err(|error| format!("the credential file the harness left: {error}"))?,
-                detail: tumpel_guest::tail(&redaction.apply(&detail), 16384)
+                detail: tumpel_guest::tail(&redact(&detail), 16384)
                     .try_into()
                     .map_err(|error| format!("the turn end detail: {error}"))?,
                 last_line_seq: Sequence(self.last_line_seq),
@@ -1062,14 +1069,14 @@ impl GuestState {
                 turn_id: start.turn_id.clone(),
                 type_: GuestTurnEndType::TurnEnd,
                 warning: warning
-                    .map(|warning| tumpel_guest::tail(&redaction.apply(&warning), 16384).try_into())
+                    .map(|warning| tumpel_guest::tail(&redact(&warning), 16384).try_into())
                     .transpose()
                     .map_err(|error| format!("the turn warning: {error}"))?,
             }
             .into(),
             Ending::Clone(failure) => GuestTurnRepositoryCloneFailed {
                 cause: failure.cause,
-                detail: tumpel_guest::tail(&redaction.apply(&failure.detail), 16384)
+                detail: tumpel_guest::tail(&redact(&failure.detail), 16384)
                     .try_into()
                     .map_err(|error| format!("the repository clone failure detail: {error}"))?,
                 turn_id: start.turn_id.clone(),
