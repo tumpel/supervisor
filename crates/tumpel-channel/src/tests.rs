@@ -1003,6 +1003,37 @@ fn a_control_plane_that_closes_after_every_welcome_is_reconnected_with_growing_g
 }
 
 #[test]
+fn a_not_stopped_failure_saved_on_54_goes_out_as_box_dirty_at_its_seq_after_a_reconnect_on_53() {
+    let disk = Disk::default();
+    let mut channel = channel(&disk, &Recorder::default());
+    let mut wire = Wire::default();
+    open_at(&mut channel, &mut wire, 54);
+    let failed: ChannelHostMessage = serde_json::from_value(json!({
+        "type": "BoxTeardownFailed", "sessionId": "session-1", "boxId": "box-1", "reason": "BoxNotStopped",
+        "detail": "the host keeps it", "failedAt": "2026-12-14T10:00:00+00:00"
+    }))
+    .expect("a teardown failure");
+    channel.send(failed, &mut wire).expect("send");
+    let sent = wire.sent();
+    assert_eq!(
+        (sent[0]["seq"].clone(), sent[0]["message"]["reason"].clone()),
+        (json!(1), json!("BoxNotStopped"))
+    );
+
+    channel.disconnect();
+    open_at(&mut channel, &mut wire, 53);
+    let resent = wire.sent();
+    assert_eq!(
+        (
+            resent[0]["seq"].clone(),
+            resent[0]["message"]["reason"].clone(),
+            resent[0]["message"]["detail"].clone()
+        ),
+        (json!(1), json!("BoxDirty"), json!("the host keeps it"))
+    );
+}
+
+#[test]
 fn a_frame_the_control_plane_never_acks_is_resent_unchanged_after_every_welcome_and_after_a_restart() {
     let disk = Disk::default();
     let mut channel = channel(&disk, &Recorder::default());

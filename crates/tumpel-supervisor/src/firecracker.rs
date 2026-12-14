@@ -376,7 +376,7 @@ fn session_dir(data: &Path, session_id: &EntityId) -> Result<PathBuf, String> {
     Ok(data.join("sessions").join(&**session_id))
 }
 
-fn scope_of(index: u8) -> String {
+pub(crate) fn scope_of(index: u8) -> String {
     format!("tumpel-box{index}.scope")
 }
 
