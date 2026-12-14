@@ -6388,14 +6388,22 @@ fn a_crash_before_a_suspend_is_saved_keeps_the_disk_and_reports_the_suspension_o
             assert_eq!(standing.boxes.len(), 1, "the unsaved suspend keeps the running record");
             old.runner.abort();
 
-            let vmm = crate::firecracker::tests::firecracker_on(old.vmm.staging.clone());
-            let overlay = crate::firecracker::tests::overlay(&old.vmm.staging, "session-1", 32);
+            let data = std::env::temp_dir().join(format!("tumpel-suspend-{}", std::process::id()));
+            if data.exists() {
+                std::fs::remove_dir_all(&data).expect("clearing the last run");
+            }
+            std::fs::create_dir_all(&data).expect("the short Firecracker data directory");
+            for file in ["boxes.json", super::SUSPENDED_FILE] {
+                std::fs::copy(old.vmm.staging.join(file), data.join(file)).expect("the startup state copies");
+            }
+            let vmm = crate::firecracker::tests::firecracker_on(data.clone());
+            let overlay = crate::firecracker::tests::overlay(&data, "session-1", 32);
             let pid = crate::firecracker::tests::sleeper();
             crate::firecracker::tests::zombie(pid);
             let mut handed = crate::firecracker::tests::handed_at(&vmm, pid, true, 0);
             standing.boxes[0].machine = handed.machine.clone();
             let api = crate::firecracker::tests::answer_machine_config(Path::new(&handed.machine.api_socket), 4096);
-            let bin = old.vmm.staging.join("test-bin");
+            let bin = data.join("test-bin");
             std::fs::create_dir_all(&bin).expect("the command fixture directory");
             let systemctl = bin.join("systemctl");
             std::fs::write(&systemctl, "#!/bin/sh\nexit 0\n").expect("the systemctl fixture");
@@ -6420,7 +6428,7 @@ fn a_crash_before_a_suspend_is_saved_keeps_the_disk_and_reports_the_suspension_o
                 old.settings,
                 TapPool::new(4096, size),
                 out,
-                old.vmm.staging.join("boxes.json"),
+                data.join("boxes.json"),
             );
             lifecycle
                 .start(Some((standing, Taken::Crashed)))
@@ -6462,6 +6470,7 @@ fn a_crash_before_a_suspend_is_saved_keeps_the_disk_and_reports_the_suspension_o
                 describe(reported.message.clone())
             );
             runner.abort();
+            std::fs::remove_dir_all(&data).expect("removing the Firecracker fixture");
         },
     );
 }
