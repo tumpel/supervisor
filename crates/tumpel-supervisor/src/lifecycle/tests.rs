@@ -3922,6 +3922,9 @@ async fn a_box_that_cannot_be_handed_over_or_stopped_keeps_its_disk_and_record_a
         Harness::SlowClone,
         Boot::RefusesHandoverAndStop,
     );
+    let overlay = old.overlay("session-1");
+    std::fs::create_dir_all(overlay.parent().expect("session dir")).expect("session dir");
+    std::fs::write(&overlay, vec![1u8; 4096]).expect("overlay");
     old.turn("turn-1", "session-1", "one", Vec::new());
     old.settle_until("claim turn-1").await;
     tokio::time::sleep(SLOW_CLONE / 2).await;
@@ -3942,7 +3945,7 @@ async fn a_box_that_cannot_be_handed_over_or_stopped_keeps_its_disk_and_record_a
         "neither the turn nor the box is reported as ended"
     );
     assert_eq!(old.standing().boxes.len(), 1, "the record keeps the box");
-    assert!(old.overlay("session-1").exists(), "the disk stays");
+    assert!(overlay.exists(), "the disk stays");
 }
 
 #[tokio::test(start_paused = true)]
