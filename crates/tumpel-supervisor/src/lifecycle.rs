@@ -1266,20 +1266,11 @@ async fn stop_box<M: Machine>(standing: &Standing, live: LiveBox<M>, end: BoxEnd
         box_id,
         ..
     } = live;
-    let stopped = end_recorded(standing, machine, &tap, &session_id, &box_id, end).await;
-    (tap, tail, stopped)
-}
-
-async fn end_recorded<M: Machine>(
-    standing: &Standing,
-    machine: M,
-    tap: &Tap,
-    session_id: &EntityId,
-    box_id: &EntityId,
-    end: BoxEnd,
-) -> Result<(), String> {
-    end_box(machine, tap.index(), session_id, box_id, end).await?;
+    let stopped = end_box(machine, tap.index(), &session_id, &box_id, end).await;
     let index = i32::from(tap.index());
+    if stopped.is_err() {
+        return (tap, tail, stopped);
+    }
     if let Err(error) = standing.write(|boxes| {
         boxes.remove(&index);
     }) {
@@ -1287,7 +1278,7 @@ async fn end_recorded<M: Machine>(
             "tumpel-supervisor: forgetting stopped box {index} in the record of running boxes failed: {error}; the next start finds it gone"
         );
     }
-    Ok(())
+    (tap, tail, stopped)
 }
 
 struct Asking {
@@ -3890,8 +3881,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                     });
                 }
                 Err((machine, error)) => {
-                    let standing = &self.runner.standing;
-                    let stopped = end_recorded(standing, machine, &tap, &session_id, &box_id, BoxEnd::NotHanded).await;
+                    let stopped = end_box(machine, tap.index(), &session_id, &box_id, BoxEnd::NotHanded).await;
                     if let Err(stop) = stopped {
                         freed = freed.and(Err(format!(
                             "box {} of session {session} could not be handed to the new supervisor binary ({error}), and stopping it failed: {stop}",

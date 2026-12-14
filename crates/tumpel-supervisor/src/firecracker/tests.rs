@@ -235,33 +235,42 @@ fn closed(handed: &mut Handed) -> bool {
     pipes && socket
 }
 
-#[tokio::test]
-async fn reattach_adopts_a_live_child_and_its_guest_connection_where_the_old_binary_left_off() {
-    let vmm = firecracker("reattach-live");
-    let tap = TapPool::new(4096, BOX).claim(BOX, ROOMY).expect("tap");
-    let pid = sleeper();
-    let mut handed = handed(&vmm, pid, true);
-    let session = "session-1".try_into().expect("session id");
-    let (machine, mut guest) = vmm
-        .attach_box(
-            &session,
-            &tap,
-            &handed.machine,
-            &pin(pid).expect("pinned"),
-            &mut Taken::from(&handed.machine),
-        )
-        .expect("the box is adopted");
-    handed
-        .peer
-        .write_all(&handed.rest)
-        .expect("the guest writes the rest of its frame");
-    let GuestMessage::TurnLine(line) = guest.receive().await.expect("a message") else {
-        panic!("the guest sent its line");
-    };
-    assert_eq!(line.text.as_str(), "one");
-    assert!(machine.console_tail().contains("booted"));
-    let _ = machine.stop().await;
-    assert!(reaped(pid), "stopping an adopted box kills and reaps its process");
+#[test]
+fn reattach_adopts_a_live_child_and_its_guest_connection_where_the_old_binary_left_off() {
+    in_notified_child(
+        "firecracker::tests::reattach_adopts_a_live_child_and_its_guest_connection_where_the_old_binary_left_off",
+        async {
+            let vmm = firecracker("reattach-live");
+            let tap = TapPool::new(4096, BOX).claim(BOX, ROOMY).expect("tap");
+            let pid = sleeper();
+            let mut handed = handed(&vmm, pid, true);
+            let session = "session-1".try_into().expect("session id");
+            let (machine, mut guest) = vmm
+                .attach_box(
+                    &session,
+                    &tap,
+                    &handed.machine,
+                    &pin(pid).expect("pinned"),
+                    &mut Taken::from(&handed.machine),
+                )
+                .expect("the box is adopted");
+            handed
+                .peer
+                .write_all(&handed.rest)
+                .expect("the guest writes the rest of its frame");
+            let GuestMessage::TurnLine(line) = guest.receive().await.expect("a message") else {
+                panic!("the guest sent its line");
+            };
+            assert_eq!(line.text.as_str(), "one");
+            assert!(machine.console_tail().contains("booted"));
+            let stopped = machine
+                .stop()
+                .await
+                .expect("the stop ends the process and clears the box");
+            assert!(stopped.contains("was stopped and ended with signal 9"), "{stopped}");
+            assert!(reaped(pid), "stopping an adopted box kills and reaps its process");
+        },
+    );
 }
 
 #[tokio::test]

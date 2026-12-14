@@ -3904,6 +3904,7 @@ async fn a_box_that_cannot_be_handed_over_answers_its_queued_teardown_with_box_g
         old.log().contains(&"stop session-1".to_string()),
         "the refused box is stopped"
     );
+    assert_eq!(old.standing().boxes.len(), 1);
     let failed = format!(
         "failed {}: box box-session-1 of session session-1 could not be handed to the new supervisor binary and was stopped: its Firecracker process refused the handover; send the turn again",
         TurnFailureReason::HarnessExited
