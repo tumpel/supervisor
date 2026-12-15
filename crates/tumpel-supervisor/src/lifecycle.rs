@@ -37,8 +37,8 @@ use tumpel_api::types::{
     SupervisorHandoverBox, SupervisorHandoverBoxState, SupervisorHandoverCommand, SupervisorHandoverDiscard,
     SupervisorHandoverDiscardKind, SupervisorHandoverMachine, SupervisorHandoverSnapshot,
     SupervisorHandoverSnapshotKind, SupervisorHandoverTeardown, SupervisorHandoverTeardownKind, SupervisorHandoverTurn,
-    SupervisorHandoverTurnError, SupervisorHandoverTurnKind, SupervisorHandoverWarm, SupervisorHandoverWarmKind,
-    TurnFailureReason,
+    SupervisorHandoverTurnError, SupervisorHandoverTurnKind, SupervisorHandoverTurnTelemetry, SupervisorHandoverWarm,
+    SupervisorHandoverWarmKind, TurnFailureReason,
 };
 use tumpel_channel::{Ask, Key, SnapshotAnswer};
 
@@ -282,6 +282,8 @@ pub struct BoxTurn {
     pub idle_seconds: NonZeroU32,
     pub max_idle_seconds: Option<NonZeroU32>,
     pub box_retention: BoxRetention,
+    pub persona_id: EntityId,
+    pub persona_name: DisplayName,
 }
 
 pub struct SnapshotOrder {
@@ -667,6 +669,7 @@ fn standing_state(turn_id: Option<EntityId>) -> SupervisorHandoverBoxState {
             seen_line: false,
             error: None,
             cancelled: None,
+            telemetry: None,
             turn_id,
         }),
         None => SupervisorHandoverBoxState::Warm(SupervisorHandoverWarm {
@@ -856,6 +859,23 @@ type Adopted<M> = (Attached<M>, Option<u64>);
 struct Parked {
     turn_id: EntityId,
     left: Left,
+    telemetry: Option<SupervisorHandoverTurnTelemetry>,
+}
+
+impl Parked {
+    fn from_record(turn: SupervisorHandoverTurn) -> Self {
+        Self {
+            turn_id: turn.turn_id,
+            left: Left {
+                turn: duration(turn.turn_milliseconds),
+                first_line: duration(turn.first_line_milliseconds),
+                repository_ready: turn.repository_ready,
+                seen_line: turn.seen_line,
+                error: turn.error.map(|error| (error.reason, error.detail.into())),
+            },
+            telemetry: turn.telemetry,
+        }
+    }
 }
 
 enum Running {
@@ -2282,10 +2302,17 @@ impl<V: Vmm, S: Store> Runner<V, S> {
 
     async fn resume_turn(&self, mut live: LiveBox<V::Machine>, parked: Box<Parked>) -> Outcome<V::Machine> {
         let parked = *parked;
-        let followed = self
-            .follow(&mut live, &parked.turn_id, parked.left.resume(), (None, None))
-            .await;
-        self.end_turn(live, &parked.turn_id, followed).await
+        let span = parked.telemetry.as_ref().map_or_else(tracing::Span::none, |carried| {
+            telemetry::resumed(&parked.turn_id, &live.session_id, carried)
+        });
+        async {
+            let followed = self
+                .follow(&mut live, &parked.turn_id, parked.left.resume(), (None, None))
+                .await;
+            self.end_turn(live, &parked.turn_id, followed).await
+        }
+        .instrument(span)
+        .await
     }
 
     async fn run_turn(
@@ -2398,6 +2425,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
                     Box::new(Parked {
                         turn_id: turn_id.clone(),
                         left,
+                        telemetry: telemetry::parked(),
                     }),
                 )
             }
@@ -3807,6 +3835,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                     reason,
                 }),
                 cancelled: self.runner.cancels.contains(&parked.turn_id).then_some(true),
+                telemetry: parked.telemetry,
                 turn_id: parked.turn_id,
             }),
             None => SupervisorHandoverBoxState::Warm(SupervisorHandoverWarm {
@@ -4306,16 +4335,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 if turn.cancelled == Some(true) {
                     self.runner.cancels.cancel(turn.turn_id.clone());
                 }
-                slot.parked = Some(Box::new(Parked {
-                    turn_id: turn.turn_id,
-                    left: Left {
-                        turn: duration(turn.turn_milliseconds),
-                        first_line: duration(turn.first_line_milliseconds),
-                        repository_ready: turn.repository_ready,
-                        seen_line: turn.seen_line,
-                        error: turn.error.map(|error| (error.reason, error.detail.into())),
-                    },
-                }));
+                slot.parked = Some(Box::new(Parked::from_record(turn)));
                 self.resume(session);
             }
         }
@@ -4569,6 +4589,10 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         Ok(true)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one sequence: the turn span, the credential check, the stuck-box refusal, then the warm or cold start"
+    )]
     async fn start_turn(&mut self, session: String, turn: BoxTurn) -> Result<(), String> {
         let (harness, harness_version) = turn.image.harness();
         let root = telemetry::turn(
@@ -4578,6 +4602,8 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             harness_version,
             &turn.model,
             turn.credential.secret_set_id.as_ref().map(EntityId::as_str),
+            &turn.persona_id,
+            &turn.persona_name,
         );
         let out = &self.runner.out;
         if let Some(detail) = expired(&turn.credential, "before the turn reached a box") {

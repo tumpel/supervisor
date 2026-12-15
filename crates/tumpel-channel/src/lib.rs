@@ -289,10 +289,13 @@ impl RateLimit {
     }
 }
 
-pub const CHANNEL_VERSION: u16 = 54;
+pub const CHANNEL_VERSION: u16 = 55;
 const TOOL_OFFER_PROTOCOL: u16 = 49;
 const DETERIORATED_PROTOCOL: u16 = 50;
 const NOT_STOPPED_PROTOCOL: u16 = 54;
+const PERSONA_PROTOCOL: u16 = 55;
+const UNKNOWN_PERSONA_ID: &str = "unknown";
+const UNKNOWN_PERSONA_NAME: &str = "Unknown";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SnapshotAnswer {
@@ -801,7 +804,7 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
         if self.phase == Phase::Closed {
             return Ok(Event::None);
         }
-        let envelope = decode_envelope(text, self.phase == Phase::Open && self.version < TOOL_OFFER_PROTOCOL)?;
+        let envelope = decode_envelope(text, (self.phase == Phase::Open).then_some(self.version))?;
         let outcome = self.handle(envelope);
         if outcome.is_err() {
             self.phase = Phase::Closed;
@@ -997,11 +1000,11 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
     }
 }
 
-fn decode_envelope(text: &str, before_tools: bool) -> Result<ChannelControlEnvelope, ChannelError> {
+fn decode_envelope(text: &str, open_version: Option<u16>) -> Result<ChannelControlEnvelope, ChannelError> {
     let bad = |error| protocol(format!("the message matches no channel envelope: {error}"));
-    if !before_tools {
+    let Some(version) = open_version.filter(|version| *version < PERSONA_PROTOCOL) else {
         return serde_json::from_str(text).map_err(bad);
-    }
+    };
     let mut envelope: Value = serde_json::from_str(text).map_err(bad)?;
     if let Some(offer) = envelope
         .as_object_mut()
@@ -1010,10 +1013,18 @@ fn decode_envelope(text: &str, before_tools: bool) -> Result<ChannelControlEnvel
         .and_then(Value::as_object_mut)
         .filter(|message| message.get("type").is_some_and(|kind| kind == "TurnOffer"))
     {
-        if offer.contains_key("tools") {
-            return Err(protocol("a TurnOffer before channel 49 carried a tools field"));
+        if version < TOOL_OFFER_PROTOCOL {
+            if offer.contains_key("tools") {
+                return Err(protocol("a TurnOffer before channel 49 carried a tools field"));
+            }
+            offer.insert("tools".to_string(), Value::Array(Vec::new()));
         }
-        offer.insert("tools".to_string(), Value::Array(Vec::new()));
+        offer
+            .entry("personaId")
+            .or_insert_with(|| Value::from(UNKNOWN_PERSONA_ID));
+        offer
+            .entry("personaName")
+            .or_insert_with(|| Value::from(UNKNOWN_PERSONA_NAME));
     }
     serde_json::from_value(envelope).map_err(bad)
 }

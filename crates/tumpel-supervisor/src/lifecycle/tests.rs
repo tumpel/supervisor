@@ -1672,6 +1672,8 @@ impl Host {
             idle_seconds: self.idle_seconds,
             max_idle_seconds: None,
             box_retention: BoxRetention::Auto,
+            persona_id: "persona-1".try_into().expect("persona id"),
+            persona_name: "Builder".try_into().expect("persona name"),
         }
     }
 
@@ -7010,6 +7012,7 @@ async fn warm_off_snapshotting_parked_and_queued_boxes_are_no_victims() {
             seen_line: true,
             error: None,
         },
+        telemetry: None,
     }));
     slots.insert("parked".to_string(), parked);
     let mut queued = idle_box(&vmm, "queued", BoxRetention::Auto, 600, 1);

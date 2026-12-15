@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt::Debug;
 use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use tokio::time::Instant;
 use tracing::field::{Field, Visit};
@@ -11,7 +12,7 @@ use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
 use tracing_subscriber::registry::{LookupSpan, Registry};
 use tumpel_api::types::{
     ChannelHostMessage, EntityId, GuestMetric, MetricBatch, MetricInstrument, MetricKind, MetricName, SamplePoint,
-    ShortText, TurnPoint,
+    ShortText, SupervisorHandoverTurnTelemetry, TurnPoint, TurnStartKind,
 };
 
 use crate::bounded::bounded;
@@ -25,8 +26,9 @@ const TURN: &str = "turn";
 const PHASE: &str = "phase";
 const OUTCOME: &str = "outcome";
 const REACHED: &str = "reached";
+const STARTED_AT: &str = "started_at";
 
-const INSTRUMENTS: [(&str, &str, MetricKind, &str); 12] = [
+const INSTRUMENTS: [(&str, &str, MetricKind, &str); 13] = [
     (
         "turn.phase",
         "s",
@@ -38,6 +40,12 @@ const INSTRUMENTS: [(&str, &str, MetricKind, &str); 12] = [
         "s",
         MetricKind::Turn,
         "From the host taking a turn to its harness's first line",
+    ),
+    (
+        "turn.duration",
+        "s",
+        MetricKind::Turn,
+        "Wall-clock run time of one turn, from the host taking it to its end",
     ),
     (
         "turn.end",
@@ -119,6 +127,10 @@ impl Phase {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument is one dimension the turn span carries"
+)]
 pub fn turn(
     turn_id: &str,
     session_id: &str,
@@ -126,6 +138,8 @@ pub fn turn(
     harness_version: &str,
     model: &str,
     secret_set_id: Option<&str>,
+    persona_id: &str,
+    persona_name: &str,
 ) -> Span {
     tracing::info_span!(
         target: TARGET,
@@ -136,8 +150,41 @@ pub fn turn(
         harness_version,
         model,
         secret_set_id,
+        persona_id,
+        persona_name,
         start_kind = tracing::field::Empty
     )
+}
+
+pub fn resumed(turn_id: &str, session_id: &str, carried: &SupervisorHandoverTurnTelemetry) -> Span {
+    tracing::info_span!(
+        target: TARGET,
+        TURN,
+        turn_id,
+        session_id,
+        harness = carried.harness.as_str(),
+        harness_version = carried.harness_version.as_str(),
+        model = carried.model.as_str(),
+        secret_set_id = carried.secret_set_id.as_ref().map(EntityId::as_str),
+        persona_id = carried.persona_id.as_str(),
+        persona_name = carried.persona_name.as_str(),
+        start_kind = %carried.start_kind,
+        started_at = carried.started_at.to_rfc3339()
+    )
+}
+
+pub fn parked() -> Option<SupervisorHandoverTurnTelemetry> {
+    Span::current()
+        .with_subscriber(|(id, dispatch)| {
+            let registry = dispatch.downcast_ref::<Registry>()?;
+            let turn = registry
+                .span(id)
+                .and_then(|span| span.scope().find(|span| span.name() == TURN))?;
+            let extensions = turn.extensions();
+            let Turn(opened) = extensions.get::<Turn>()?;
+            opened.handed()
+        })
+        .flatten()
 }
 
 pub fn start_kind(turn: &Span, warm: bool) {
@@ -332,24 +379,48 @@ impl Visit for Fields {
 
 struct Opened {
     at: Instant,
+    started_at: chrono::DateTime<chrono::FixedOffset>,
+    ended_after: Option<Duration>,
     fields: BTreeMap<&'static str, String>,
 }
 
-const DIMENSIONS: [(&str, &str); 5] = [
+const DIMENSIONS: [(&str, &str); 7] = [
     ("harness", "harness"),
     ("harness_version", "harnessVersion"),
     ("model", "model"),
     ("start_kind", "startKind"),
     (OUTCOME, "outcome"),
+    ("persona_id", "personaId"),
+    ("persona_name", "personaName"),
 ];
 
-const GUEST_DIMENSIONS: [(&str, &str); 3] = [
+const GUEST_DIMENSIONS: [(&str, &str); 5] = [
     ("harness", "harness"),
     ("model", "model"),
     ("secret_set_id", "secretSetId"),
+    ("persona_id", "personaId"),
+    ("persona_name", "personaName"),
 ];
 
 impl Opened {
+    fn handed(&self) -> Option<SupervisorHandoverTurnTelemetry> {
+        let field = |name: &str| self.fields.get(name).map(String::as_str);
+        Some(SupervisorHandoverTurnTelemetry {
+            started_at: self.started_at,
+            harness: field("harness")?.try_into().ok()?,
+            harness_version: field("harness_version")?.try_into().ok()?,
+            model: field("model")?.try_into().ok()?,
+            secret_set_id: field("secret_set_id").map(EntityId::try_from).transpose().ok()?,
+            persona_id: field("persona_id")?.try_into().ok()?,
+            persona_name: field("persona_name")?.try_into().ok()?,
+            start_kind: match field("start_kind")? {
+                "Warm" => TurnStartKind::Warm,
+                "Cold" => TurnStartKind::Cold,
+                _ => return None,
+            },
+        })
+    }
+
     fn dimensions(&self) -> HashMap<String, String> {
         self.dimensions_of(&DIMENSIONS)
     }
@@ -469,8 +540,17 @@ where
         };
         let mut fields = Fields::default();
         attrs.record(&mut fields);
+        let started_at = fields
+            .0
+            .get(STARTED_AT)
+            .and_then(|text| chrono::DateTime::parse_from_rfc3339(text).ok())
+            .unwrap_or_else(now);
+        let waited = (self::now() - started_at).to_std().unwrap_or(Duration::ZERO);
+        let instant = Instant::now();
         let opened = Opened {
-            at: Instant::now(),
+            at: instant.checked_sub(waited).unwrap_or(instant),
+            started_at,
+            ended_after: None,
             fields: fields.0,
         };
         match metadata.name() {
@@ -516,6 +596,8 @@ where
         let mut extensions = turn.extensions_mut();
         if let Some(Turn(opened)) = extensions.get_mut::<Turn>() {
             opened.fields.entry(OUTCOME).or_insert(outcome);
+            let elapsed = opened.at.elapsed();
+            opened.ended_after.get_or_insert(elapsed);
         }
     }
 
@@ -526,8 +608,14 @@ where
         };
         let extensions = span.extensions();
         if let Some(Turn(opened)) = extensions.get::<Turn>() {
-            if let Some(point) = opened.point("turn.end", 1.0, None) {
-                self.0.push(point);
+            if let Some(ended_after) = opened.ended_after {
+                let points = [
+                    opened.point("turn.end", 1.0, None),
+                    opened.point("turn.duration", ended_after.as_secs_f64(), None),
+                ];
+                for point in points.into_iter().flatten() {
+                    self.0.push(point);
+                }
             }
             return;
         }
@@ -566,7 +654,8 @@ mod tests {
     use tracing::Instrument;
     use tracing_subscriber::layer::SubscriberExt;
     use tumpel_api::types::{
-        ChannelTurnComplete, ChannelTurnCompleteType, SamplePoint, Sequence, ShortText, TurnPoint,
+        ChannelTurnComplete, ChannelTurnCompleteType, SamplePoint, Sequence, ShortText,
+        SupervisorHandoverTurnTelemetry, TurnPoint, TurnStartKind,
     };
 
     use super::{instrument, metric, Phase, Point, Telemetry, TelemetryLayer, INSTRUMENTS};
@@ -581,7 +670,17 @@ mod tests {
             { "metric": "turn.cost", "unit": "uUSD", "kind": "Turn", "description": "Cost", "value": 233.0, "dimensions": {} }
         ]))
         .expect("guest metrics");
-        super::turn("turn-1", "session-1", "ClaudeCode", "1.0.0", "claude-test", None).in_scope(|| {
+        super::turn(
+            "turn-1",
+            "session-1",
+            "ClaudeCode",
+            "1.0.0",
+            "claude-test",
+            None,
+            "persona-1",
+            "Builder",
+        )
+        .in_scope(|| {
             let _phase = super::phase(Phase::FirstOutput).entered();
             super::guest_metrics(&metrics);
         });
@@ -597,7 +696,15 @@ mod tests {
             tokens.dimensions.get("model").map(ShortText::as_str),
             Some("claude-test")
         );
-        assert_eq!(tokens.dimensions.len(), 3, "{:?}", tokens.dimensions);
+        assert!(tokens.dimensions.len() <= 8, "{:?}", tokens.dimensions);
+        assert_eq!(
+            tokens.dimensions.get("personaId").map(ShortText::as_str),
+            Some("persona-1")
+        );
+        assert_eq!(
+            tokens.dimensions.get("personaName").map(ShortText::as_str),
+            Some("Builder")
+        );
         assert_eq!(tokens.turn_id.as_str(), "turn-1");
         let batch = telemetry.heartbeat_batch();
         let mut declared: Vec<(String, String)> = batch
@@ -610,7 +717,6 @@ mod tests {
             declared,
             [
                 ("turn.cost".to_string(), "uUSD".to_string()),
-                ("turn.end".to_string(), "{turn}".to_string()),
                 ("turn.tokens".to_string(), "{token}".to_string())
             ]
         );
@@ -635,6 +741,126 @@ mod tests {
                 Point::Turn(point) => point.value,
             })
             .collect()
+    }
+
+    #[test]
+    fn a_turn_span_that_closes_without_an_outcome_emits_no_points() {
+        let telemetry = Telemetry::new(100);
+        let _guard =
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(TelemetryLayer(telemetry.clone())));
+        drop(super::turn(
+            "turn-1",
+            "session-1",
+            "ClaudeCode",
+            "1.0.0",
+            "claude-test",
+            None,
+            "persona-1",
+            "Builder",
+        ));
+        let metrics: Vec<String> = turn_points(&telemetry)
+            .iter()
+            .map(|point| point.metric.to_string())
+            .collect();
+        assert_eq!(metrics, Vec::<String>::new());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_parked_turn_resumes_with_its_dimensions_and_reports_its_whole_duration_at_its_outcome() {
+        let telemetry = Telemetry::new(100);
+        let _guard =
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(TelemetryLayer(telemetry.clone())));
+        let old = super::turn(
+            "turn-1",
+            "session-1",
+            "ClaudeCode",
+            "1.0.0",
+            "claude-test",
+            Some("set-a"),
+            "persona-1",
+            "Builder",
+        );
+        super::start_kind(&old, true);
+        let carried = async {
+            tokio::time::advance(Duration::from_secs(5)).await;
+            super::parked().expect("the turn span is carried")
+        }
+        .instrument(old)
+        .await;
+        assert_eq!(turn_points(&telemetry), Vec::new());
+        assert!(carried.started_at <= super::now());
+        assert_eq!(carried.persona_id.as_str(), "persona-1");
+        assert_eq!(carried.persona_name.as_str(), "Builder");
+        assert_eq!(carried.start_kind, TurnStartKind::Warm);
+
+        let metrics: Vec<tumpel_api::types::GuestMetric> = serde_json::from_value(serde_json::json!([
+            { "metric": "turn.tokens", "unit": "{token}", "kind": "Turn", "description": "Tokens", "value": 12.0, "dimensions": { "tokenKind": "Input" } }
+        ]))
+        .expect("guest metrics");
+        let carried = SupervisorHandoverTurnTelemetry {
+            started_at: super::now() - chrono::Duration::seconds(5),
+            ..carried
+        };
+        async {
+            tokio::time::advance(Duration::from_secs(3)).await;
+            super::guest_metrics(&metrics);
+            super::ended(
+                &ChannelTurnComplete {
+                    completed_at: super::now(),
+                    credential_file: None,
+                    last_line_seq: Sequence(1),
+                    turn_id: "turn-1".try_into().expect("turn id"),
+                    type_: ChannelTurnCompleteType::TurnComplete,
+                    warning: None,
+                }
+                .into(),
+            );
+            tokio::time::advance(Duration::from_secs(20)).await;
+        }
+        .instrument(super::resumed("turn-1", "session-1", &carried))
+        .await;
+
+        let points = turn_points(&telemetry);
+        let summary: Vec<(String, f64)> = points
+            .iter()
+            .map(|point| (point.metric.to_string(), point.value.round()))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("turn.tokens".to_string(), 12.0),
+                ("turn.end".to_string(), 1.0),
+                ("turn.duration".to_string(), 8.0),
+            ]
+        );
+        for point in &points {
+            assert_eq!(
+                point.dimensions.get("personaId").map(ShortText::as_str),
+                Some("persona-1"),
+                "{}",
+                point.metric
+            );
+            assert_eq!(
+                point.dimensions.get("personaName").map(ShortText::as_str),
+                Some("Builder"),
+                "{}",
+                point.metric
+            );
+        }
+        let tokens = points
+            .iter()
+            .find(|point| point.metric.as_str() == "turn.tokens")
+            .expect("turn.tokens");
+        assert_eq!(
+            tokens.dimensions.get("secretSetId").map(ShortText::as_str),
+            Some("set-a")
+        );
+        let end = points
+            .iter()
+            .find(|point| point.metric.as_str() == "turn.end")
+            .expect("turn.end");
+        assert_eq!(end.dimensions.get("startKind").map(ShortText::as_str), Some("Warm"));
+        assert_eq!(end.dimensions.get("outcome").map(ShortText::as_str), Some("Completed"));
     }
 
     #[test]
@@ -671,7 +897,16 @@ mod tests {
         let telemetry = Telemetry::new(100);
         let _guard =
             tracing::subscriber::set_default(tracing_subscriber::registry().with(TelemetryLayer(telemetry.clone())));
-        let root = super::turn("turn-1", "session-1", "ClaudeCode", "1.0.0", "claude-test", None);
+        let root = super::turn(
+            "turn-1",
+            "session-1",
+            "ClaudeCode",
+            "1.0.0",
+            "claude-test",
+            None,
+            "persona-1",
+            "Builder",
+        );
         super::start_kind(&root, false);
         async {
             super::timed(Phase::Boot, tokio::time::sleep(Duration::from_secs(2)), |()| true).await;
@@ -691,6 +926,7 @@ mod tests {
                 }
                 .into(),
             );
+            tokio::time::advance(Duration::from_secs(30)).await;
         }
         .instrument(root)
         .await;
@@ -713,9 +949,28 @@ mod tests {
                 ("turn.phase".to_string(), Some("FirstOutput".to_string()), 3.0),
                 ("turn.startup".to_string(), None, 6.0),
                 ("turn.end".to_string(), None, 1.0),
+                ("turn.duration".to_string(), None, 6.0),
             ]
         );
-        let end = points.last().expect("turn.end");
+        for point in &points {
+            assert!(point.dimensions.len() <= 8, "{}: {:?}", point.metric, point.dimensions);
+            assert_eq!(
+                point.dimensions.get("personaId").map(ShortText::as_str),
+                Some("persona-1"),
+                "{}",
+                point.metric
+            );
+            assert_eq!(
+                point.dimensions.get("personaName").map(ShortText::as_str),
+                Some("Builder"),
+                "{}",
+                point.metric
+            );
+        }
+        let end = points
+            .iter()
+            .find(|point| point.metric.as_str() == "turn.end")
+            .expect("turn.end");
         assert_eq!(end.dimensions.get("outcome").map(ShortText::as_str), Some("Completed"));
         assert_eq!(end.dimensions.get("startKind").map(ShortText::as_str), Some("Cold"));
         assert_eq!(

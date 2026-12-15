@@ -414,6 +414,8 @@ fn command(files_dir: &Path, offer: ChannelTurnOffer, image: BootOrder) -> Comma
         idle_seconds: offer.idle_seconds,
         max_idle_seconds: offer.max_idle_seconds,
         box_retention: offer.box_retention,
+        persona_id: offer.persona_id,
+        persona_name: offer.persona_name,
     }))
 }
 
@@ -1557,7 +1559,8 @@ mod tests {
             },
             "gitAuthorName": "Tumpel Agent", "gitAuthorEmail": "agent@tumpel.invalid",
             "boxRetention": "Auto", "lastLineSeq": 0, "turnSeconds": 30, "idleSeconds": 900,
-            "snapshots": [], "personaFiles": [], "tools": []
+            "snapshots": [], "personaFiles": [], "tools": [],
+            "personaId": "persona-1", "personaName": "Builder"
         })
     }
 
@@ -2698,7 +2701,7 @@ mod tests {
         );
         let mut backoff = Backoff::default();
         let url = "wss://control.example.test/v1/channel";
-        assert_eq!(hello_version(&mut channel), serde_json::json!(54));
+        assert_eq!(hello_version(&mut channel), serde_json::json!(55));
 
         let refusal = CloseFrame {
             code: CloseCode::from(4426),
@@ -2733,7 +2736,7 @@ mod tests {
             panic!("a dropped connection reconnects");
         };
         assert_eq!(wait, Duration::from_secs(1));
-        assert_eq!(hello_version(&mut channel), serde_json::json!(54));
+        assert_eq!(hello_version(&mut channel), serde_json::json!(55));
     }
 
     #[test]
