@@ -26,7 +26,7 @@ const TURN: &str = "turn";
 const PHASE: &str = "phase";
 const OUTCOME: &str = "outcome";
 const REACHED: &str = "reached";
-const ELAPSED: &str = "elapsed_milliseconds";
+const STARTED_AT: &str = "started_at";
 
 const INSTRUMENTS: [(&str, &str, MetricKind, &str); 13] = [
     (
@@ -169,7 +169,7 @@ pub fn resumed(turn_id: &str, session_id: &str, carried: &SupervisorHandoverTurn
         persona_id = carried.persona_id.as_str(),
         persona_name = carried.persona_name.as_str(),
         start_kind = %carried.start_kind,
-        elapsed_milliseconds = carried.elapsed_milliseconds.unsigned_abs()
+        started_at = carried.started_at.to_rfc3339()
     )
 }
 
@@ -361,17 +361,9 @@ fn metric_batch(
 }
 
 #[derive(Default)]
-struct Fields(BTreeMap<&'static str, String>, Option<Duration>);
+struct Fields(BTreeMap<&'static str, String>);
 
 impl Visit for Fields {
-    fn record_u64(&mut self, field: &Field, value: u64) {
-        if field.name() == ELAPSED {
-            self.1 = Some(Duration::from_millis(value));
-            return;
-        }
-        self.0.insert(field.name(), value.to_string());
-    }
-
     fn record_str(&mut self, field: &Field, value: &str) {
         self.0.insert(field.name(), value.to_string());
     }
@@ -387,6 +379,7 @@ impl Visit for Fields {
 
 struct Opened {
     at: Instant,
+    started_at: chrono::DateTime<chrono::FixedOffset>,
     ended_after: Option<Duration>,
     fields: BTreeMap<&'static str, String>,
 }
@@ -413,7 +406,7 @@ impl Opened {
     fn handed(&self) -> Option<SupervisorHandoverTurnTelemetry> {
         let field = |name: &str| self.fields.get(name).map(String::as_str);
         Some(SupervisorHandoverTurnTelemetry {
-            elapsed_milliseconds: i64::try_from(self.at.elapsed().as_millis()).ok()?,
+            started_at: self.started_at,
             harness: field("harness")?.try_into().ok()?,
             harness_version: field("harness_version")?.try_into().ok()?,
             model: field("model")?.try_into().ok()?,
@@ -547,9 +540,16 @@ where
         };
         let mut fields = Fields::default();
         attrs.record(&mut fields);
-        let now = Instant::now();
+        let started_at = fields
+            .0
+            .get(STARTED_AT)
+            .and_then(|text| chrono::DateTime::parse_from_rfc3339(text).ok())
+            .unwrap_or_else(now);
+        let waited = (self::now() - started_at).to_std().unwrap_or(Duration::ZERO);
+        let instant = Instant::now();
         let opened = Opened {
-            at: fields.1.and_then(|carried| now.checked_sub(carried)).unwrap_or(now),
+            at: instant.checked_sub(waited).unwrap_or(instant),
+            started_at,
             ended_after: None,
             fields: fields.0,
         };
@@ -654,7 +654,8 @@ mod tests {
     use tracing::Instrument;
     use tracing_subscriber::layer::SubscriberExt;
     use tumpel_api::types::{
-        ChannelTurnComplete, ChannelTurnCompleteType, SamplePoint, Sequence, ShortText, TurnPoint, TurnStartKind,
+        ChannelTurnComplete, ChannelTurnCompleteType, SamplePoint, Sequence, ShortText,
+        SupervisorHandoverTurnTelemetry, TurnPoint, TurnStartKind,
     };
 
     use super::{instrument, metric, Phase, Point, Telemetry, TelemetryLayer, INSTRUMENTS};
@@ -787,7 +788,7 @@ mod tests {
         .instrument(old)
         .await;
         assert_eq!(turn_points(&telemetry), Vec::new());
-        assert_eq!(carried.elapsed_milliseconds, 5000);
+        assert!(carried.started_at <= super::now());
         assert_eq!(carried.persona_id.as_str(), "persona-1");
         assert_eq!(carried.persona_name.as_str(), "Builder");
         assert_eq!(carried.start_kind, TurnStartKind::Warm);
@@ -796,6 +797,10 @@ mod tests {
             { "metric": "turn.tokens", "unit": "{token}", "kind": "Turn", "description": "Tokens", "value": 12.0, "dimensions": { "tokenKind": "Input" } }
         ]))
         .expect("guest metrics");
+        let carried = SupervisorHandoverTurnTelemetry {
+            started_at: super::now() - chrono::Duration::seconds(5),
+            ..carried
+        };
         async {
             tokio::time::advance(Duration::from_secs(3)).await;
             super::guest_metrics(&metrics);
