@@ -12,7 +12,7 @@ use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
 use tracing_subscriber::registry::{LookupSpan, Registry};
 use tumpel_api::types::{
     ChannelHostMessage, EntityId, GuestMetric, MetricBatch, MetricInstrument, MetricKind, MetricName, SamplePoint,
-    ShortText, TurnPoint,
+    ShortText, SupervisorHandoverTurnTelemetry, TurnPoint, TurnStartKind,
 };
 
 use crate::bounded::bounded;
@@ -26,6 +26,7 @@ const TURN: &str = "turn";
 const PHASE: &str = "phase";
 const OUTCOME: &str = "outcome";
 const REACHED: &str = "reached";
+const ELAPSED: &str = "elapsed_milliseconds";
 
 const INSTRUMENTS: [(&str, &str, MetricKind, &str); 13] = [
     (
@@ -153,6 +154,37 @@ pub fn turn(
         persona_name,
         start_kind = tracing::field::Empty
     )
+}
+
+pub fn resumed(turn_id: &str, session_id: &str, carried: &SupervisorHandoverTurnTelemetry) -> Span {
+    tracing::info_span!(
+        target: TARGET,
+        TURN,
+        turn_id,
+        session_id,
+        harness = carried.harness.as_str(),
+        harness_version = carried.harness_version.as_str(),
+        model = carried.model.as_str(),
+        secret_set_id = carried.secret_set_id.as_ref().map(EntityId::as_str),
+        persona_id = carried.persona_id.as_str(),
+        persona_name = carried.persona_name.as_str(),
+        start_kind = %carried.start_kind,
+        elapsed_milliseconds = carried.elapsed_milliseconds.unsigned_abs()
+    )
+}
+
+pub fn parked() -> Option<SupervisorHandoverTurnTelemetry> {
+    Span::current()
+        .with_subscriber(|(id, dispatch)| {
+            let registry = dispatch.downcast_ref::<Registry>()?;
+            let turn = registry
+                .span(id)
+                .and_then(|span| span.scope().find(|span| span.name() == TURN))?;
+            let extensions = turn.extensions();
+            let Turn(opened) = extensions.get::<Turn>()?;
+            opened.handed()
+        })
+        .flatten()
 }
 
 pub fn start_kind(turn: &Span, warm: bool) {
@@ -329,9 +361,17 @@ fn metric_batch(
 }
 
 #[derive(Default)]
-struct Fields(BTreeMap<&'static str, String>);
+struct Fields(BTreeMap<&'static str, String>, Option<Duration>);
 
 impl Visit for Fields {
+    fn record_u64(&mut self, field: &Field, value: u64) {
+        if field.name() == ELAPSED {
+            self.1 = Some(Duration::from_millis(value));
+            return;
+        }
+        self.0.insert(field.name(), value.to_string());
+    }
+
     fn record_str(&mut self, field: &Field, value: &str) {
         self.0.insert(field.name(), value.to_string());
     }
@@ -370,6 +410,24 @@ const GUEST_DIMENSIONS: [(&str, &str); 5] = [
 ];
 
 impl Opened {
+    fn handed(&self) -> Option<SupervisorHandoverTurnTelemetry> {
+        let field = |name: &str| self.fields.get(name).map(String::as_str);
+        Some(SupervisorHandoverTurnTelemetry {
+            elapsed_milliseconds: i64::try_from(self.at.elapsed().as_millis()).ok()?,
+            harness: field("harness")?.try_into().ok()?,
+            harness_version: field("harness_version")?.try_into().ok()?,
+            model: field("model")?.try_into().ok()?,
+            secret_set_id: field("secret_set_id").map(EntityId::try_from).transpose().ok()?,
+            persona_id: field("persona_id")?.try_into().ok()?,
+            persona_name: field("persona_name")?.try_into().ok()?,
+            start_kind: match field("start_kind")? {
+                "Warm" => TurnStartKind::Warm,
+                "Cold" => TurnStartKind::Cold,
+                _ => return None,
+            },
+        })
+    }
+
     fn dimensions(&self) -> HashMap<String, String> {
         self.dimensions_of(&DIMENSIONS)
     }
@@ -489,8 +547,9 @@ where
         };
         let mut fields = Fields::default();
         attrs.record(&mut fields);
+        let now = Instant::now();
         let opened = Opened {
-            at: Instant::now(),
+            at: fields.1.and_then(|carried| now.checked_sub(carried)).unwrap_or(now),
             ended_after: None,
             fields: fields.0,
         };
@@ -549,14 +608,14 @@ where
         };
         let extensions = span.extensions();
         if let Some(Turn(opened)) = extensions.get::<Turn>() {
-            let points = [
-                opened.point("turn.end", 1.0, None),
-                opened
-                    .ended_after
-                    .and_then(|ended_after| opened.point("turn.duration", ended_after.as_secs_f64(), None)),
-            ];
-            for point in points.into_iter().flatten() {
-                self.0.push(point);
+            if let Some(ended_after) = opened.ended_after {
+                let points = [
+                    opened.point("turn.end", 1.0, None),
+                    opened.point("turn.duration", ended_after.as_secs_f64(), None),
+                ];
+                for point in points.into_iter().flatten() {
+                    self.0.push(point);
+                }
             }
             return;
         }
@@ -595,7 +654,7 @@ mod tests {
     use tracing::Instrument;
     use tracing_subscriber::layer::SubscriberExt;
     use tumpel_api::types::{
-        ChannelTurnComplete, ChannelTurnCompleteType, SamplePoint, Sequence, ShortText, TurnPoint,
+        ChannelTurnComplete, ChannelTurnCompleteType, SamplePoint, Sequence, ShortText, TurnPoint, TurnStartKind,
     };
 
     use super::{instrument, metric, Phase, Point, Telemetry, TelemetryLayer, INSTRUMENTS};
@@ -657,7 +716,6 @@ mod tests {
             declared,
             [
                 ("turn.cost".to_string(), "uUSD".to_string()),
-                ("turn.end".to_string(), "{turn}".to_string()),
                 ("turn.tokens".to_string(), "{token}".to_string())
             ]
         );
@@ -685,7 +743,7 @@ mod tests {
     }
 
     #[test]
-    fn a_turn_span_that_closes_without_an_outcome_emits_its_end_and_no_duration() {
+    fn a_turn_span_that_closes_without_an_outcome_emits_no_points() {
         let telemetry = Telemetry::new(100);
         let _guard =
             tracing::subscriber::set_default(tracing_subscriber::registry().with(TelemetryLayer(telemetry.clone())));
@@ -703,7 +761,99 @@ mod tests {
             .iter()
             .map(|point| point.metric.to_string())
             .collect();
-        assert_eq!(metrics, ["turn.end"]);
+        assert_eq!(metrics, Vec::<String>::new());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_parked_turn_resumes_with_its_dimensions_and_reports_its_whole_duration_at_its_outcome() {
+        let telemetry = Telemetry::new(100);
+        let _guard =
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(TelemetryLayer(telemetry.clone())));
+        let old = super::turn(
+            "turn-1",
+            "session-1",
+            "ClaudeCode",
+            "1.0.0",
+            "claude-test",
+            Some("set-a"),
+            "persona-1",
+            "Builder",
+        );
+        super::start_kind(&old, true);
+        let carried = async {
+            tokio::time::advance(Duration::from_secs(5)).await;
+            super::parked().expect("the turn span is carried")
+        }
+        .instrument(old)
+        .await;
+        assert_eq!(turn_points(&telemetry), Vec::new());
+        assert_eq!(carried.elapsed_milliseconds, 5000);
+        assert_eq!(carried.persona_id.as_str(), "persona-1");
+        assert_eq!(carried.persona_name.as_str(), "Builder");
+        assert_eq!(carried.start_kind, TurnStartKind::Warm);
+
+        let metrics: Vec<tumpel_api::types::GuestMetric> = serde_json::from_value(serde_json::json!([
+            { "metric": "turn.tokens", "unit": "{token}", "kind": "Turn", "description": "Tokens", "value": 12.0, "dimensions": { "tokenKind": "Input" } }
+        ]))
+        .expect("guest metrics");
+        async {
+            tokio::time::advance(Duration::from_secs(3)).await;
+            super::guest_metrics(&metrics);
+            super::ended(
+                &ChannelTurnComplete {
+                    completed_at: super::now(),
+                    credential_file: None,
+                    last_line_seq: Sequence(1),
+                    turn_id: "turn-1".try_into().expect("turn id"),
+                    type_: ChannelTurnCompleteType::TurnComplete,
+                    warning: None,
+                }
+                .into(),
+            );
+            tokio::time::advance(Duration::from_secs(20)).await;
+        }
+        .instrument(super::resumed("turn-1", "session-1", &carried))
+        .await;
+
+        let points = turn_points(&telemetry);
+        let summary: Vec<(String, f64)> = points
+            .iter()
+            .map(|point| (point.metric.to_string(), point.value.round()))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("turn.tokens".to_string(), 12.0),
+                ("turn.end".to_string(), 1.0),
+                ("turn.duration".to_string(), 8.0),
+            ]
+        );
+        for point in &points {
+            assert_eq!(
+                point.dimensions.get("personaId").map(ShortText::as_str),
+                Some("persona-1"),
+                "{}",
+                point.metric
+            );
+            assert_eq!(
+                point.dimensions.get("personaName").map(ShortText::as_str),
+                Some("Builder"),
+                "{}",
+                point.metric
+            );
+            assert_eq!(
+                point.dimensions.get("secretSetId").map(ShortText::as_str),
+                Some("set-a"),
+                "{}",
+                point.metric
+            );
+        }
+        let end = points
+            .iter()
+            .find(|point| point.metric.as_str() == "turn.end")
+            .expect("turn.end");
+        assert_eq!(end.dimensions.get("startKind").map(ShortText::as_str), Some("Warm"));
+        assert_eq!(end.dimensions.get("outcome").map(ShortText::as_str), Some("Completed"));
     }
 
     #[test]

@@ -37,8 +37,8 @@ use tumpel_api::types::{
     SupervisorHandoverBox, SupervisorHandoverBoxState, SupervisorHandoverCommand, SupervisorHandoverDiscard,
     SupervisorHandoverDiscardKind, SupervisorHandoverMachine, SupervisorHandoverSnapshot,
     SupervisorHandoverSnapshotKind, SupervisorHandoverTeardown, SupervisorHandoverTeardownKind, SupervisorHandoverTurn,
-    SupervisorHandoverTurnError, SupervisorHandoverTurnKind, SupervisorHandoverWarm, SupervisorHandoverWarmKind,
-    TurnFailureReason,
+    SupervisorHandoverTurnError, SupervisorHandoverTurnKind, SupervisorHandoverTurnTelemetry, SupervisorHandoverWarm,
+    SupervisorHandoverWarmKind, TurnFailureReason,
 };
 use tumpel_channel::{Ask, Key, SnapshotAnswer};
 
@@ -669,6 +669,7 @@ fn standing_state(turn_id: Option<EntityId>) -> SupervisorHandoverBoxState {
             seen_line: false,
             error: None,
             cancelled: None,
+            telemetry: None,
             turn_id,
         }),
         None => SupervisorHandoverBoxState::Warm(SupervisorHandoverWarm {
@@ -858,6 +859,7 @@ type Adopted<M> = (Attached<M>, Option<u64>);
 struct Parked {
     turn_id: EntityId,
     left: Left,
+    telemetry: Option<SupervisorHandoverTurnTelemetry>,
 }
 
 enum Running {
@@ -2284,10 +2286,17 @@ impl<V: Vmm, S: Store> Runner<V, S> {
 
     async fn resume_turn(&self, mut live: LiveBox<V::Machine>, parked: Box<Parked>) -> Outcome<V::Machine> {
         let parked = *parked;
-        let followed = self
-            .follow(&mut live, &parked.turn_id, parked.left.resume(), (None, None))
-            .await;
-        self.end_turn(live, &parked.turn_id, followed).await
+        let span = parked.telemetry.as_ref().map_or_else(tracing::Span::none, |carried| {
+            telemetry::resumed(&parked.turn_id, &live.session_id, carried)
+        });
+        async {
+            let followed = self
+                .follow(&mut live, &parked.turn_id, parked.left.resume(), (None, None))
+                .await;
+            self.end_turn(live, &parked.turn_id, followed).await
+        }
+        .instrument(span)
+        .await
     }
 
     async fn run_turn(
@@ -2400,6 +2409,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
                     Box::new(Parked {
                         turn_id: turn_id.clone(),
                         left,
+                        telemetry: telemetry::parked(),
                     }),
                 )
             }
@@ -3809,6 +3819,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                     reason,
                 }),
                 cancelled: self.runner.cancels.contains(&parked.turn_id).then_some(true),
+                telemetry: parked.telemetry,
                 turn_id: parked.turn_id,
             }),
             None => SupervisorHandoverBoxState::Warm(SupervisorHandoverWarm {
@@ -4317,6 +4328,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                         seen_line: turn.seen_line,
                         error: turn.error.map(|error| (error.reason, error.detail.into())),
                     },
+                    telemetry: turn.telemetry,
                 }));
                 self.resume(session);
             }

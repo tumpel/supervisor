@@ -7012,6 +7012,7 @@ async fn warm_off_snapshotting_parked_and_queued_boxes_are_no_victims() {
             seen_line: true,
             error: None,
         },
+        telemetry: None,
     }));
     slots.insert("parked".to_string(), parked);
     let mut queued = idle_box(&vmm, "queued", BoxRetention::Auto, 600, 1);
