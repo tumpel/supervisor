@@ -862,6 +862,22 @@ struct Parked {
     telemetry: Option<SupervisorHandoverTurnTelemetry>,
 }
 
+impl Parked {
+    fn from_record(turn: SupervisorHandoverTurn) -> Self {
+        Self {
+            turn_id: turn.turn_id,
+            left: Left {
+                turn: duration(turn.turn_milliseconds),
+                first_line: duration(turn.first_line_milliseconds),
+                repository_ready: turn.repository_ready,
+                seen_line: turn.seen_line,
+                error: turn.error.map(|error| (error.reason, error.detail.into())),
+            },
+            telemetry: turn.telemetry,
+        }
+    }
+}
+
 enum Running {
     Turn {
         turn_id: EntityId,
@@ -4319,17 +4335,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 if turn.cancelled == Some(true) {
                     self.runner.cancels.cancel(turn.turn_id.clone());
                 }
-                slot.parked = Some(Box::new(Parked {
-                    turn_id: turn.turn_id,
-                    left: Left {
-                        turn: duration(turn.turn_milliseconds),
-                        first_line: duration(turn.first_line_milliseconds),
-                        repository_ready: turn.repository_ready,
-                        seen_line: turn.seen_line,
-                        error: turn.error.map(|error| (error.reason, error.detail.into())),
-                    },
-                    telemetry: turn.telemetry,
-                }));
+                slot.parked = Some(Box::new(Parked::from_record(turn)));
                 self.resume(session);
             }
         }
