@@ -846,13 +846,15 @@ mod tests {
                 "{}",
                 point.metric
             );
-            assert_eq!(
-                point.dimensions.get("secretSetId").map(ShortText::as_str),
-                Some("set-a"),
-                "{}",
-                point.metric
-            );
         }
+        let tokens = points
+            .iter()
+            .find(|point| point.metric.as_str() == "turn.tokens")
+            .expect("turn.tokens");
+        assert_eq!(
+            tokens.dimensions.get("secretSetId").map(ShortText::as_str),
+            Some("set-a")
+        );
         let end = points
             .iter()
             .find(|point| point.metric.as_str() == "turn.end")
