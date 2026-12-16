@@ -1652,6 +1652,9 @@ mod tests {
         boxes.await.expect("the lifecycle stops").expect("the lifecycle runs");
 
         let batch = telemetry.heartbeat_batch();
+        for point in &batch.turns {
+            assert_eq!(point.dimensions["model"].as_str(), "claude-test");
+        }
         for metric in ["claude.quota.used", "turn.tokens", "turn.cost"] {
             let point = batch
                 .turns
