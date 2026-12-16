@@ -667,7 +667,8 @@ mod tests {
             tracing::subscriber::set_default(tracing_subscriber::registry().with(TelemetryLayer(telemetry.clone())));
         let metrics: Vec<tumpel_api::types::GuestMetric> = serde_json::from_value(serde_json::json!([
             { "metric": "turn.tokens", "unit": "{token}", "kind": "Turn", "description": "Tokens", "value": 12.0, "dimensions": { "tokenKind": "Input" } },
-            { "metric": "turn.cost", "unit": "uUSD", "kind": "Turn", "description": "Cost", "value": 233.0, "dimensions": {} }
+            { "metric": "turn.cost", "unit": "uUSD", "kind": "Turn", "description": "Cost", "value": 233.0, "dimensions": {} },
+            { "metric": "change.lines", "unit": "{line}", "kind": "Turn", "description": "Lines", "value": 7.0, "dimensions": { "lineKind": "Code" } }
         ]))
         .expect("guest metrics");
         super::turn(
@@ -706,6 +707,17 @@ mod tests {
             Some("Builder")
         );
         assert_eq!(tokens.turn_id.as_str(), "turn-1");
+        let lines = points
+            .iter()
+            .find(|point| point.metric.as_str() == "change.lines")
+            .expect("change.lines");
+        assert_eq!(lines.value, 7.0);
+        assert_eq!(lines.dimensions.get("lineKind").map(ShortText::as_str), Some("Code"));
+        assert_eq!(
+            lines.dimensions.get("model").map(ShortText::as_str),
+            Some("claude-test")
+        );
+        assert!(lines.dimensions.len() <= 8, "{:?}", lines.dimensions);
         let batch = telemetry.heartbeat_batch();
         let mut declared: Vec<(String, String)> = batch
             .instruments
@@ -716,6 +728,7 @@ mod tests {
         assert_eq!(
             declared,
             [
+                ("change.lines".to_string(), "{line}".to_string()),
                 ("turn.cost".to_string(), "uUSD".to_string()),
                 ("turn.tokens".to_string(), "{token}".to_string())
             ]
@@ -834,6 +847,12 @@ mod tests {
             ]
         );
         for point in &points {
+            assert_eq!(
+                point.dimensions.get("model").map(ShortText::as_str),
+                Some("claude-test"),
+                "{}",
+                point.metric
+            );
             assert_eq!(
                 point.dimensions.get("personaId").map(ShortText::as_str),
                 Some("persona-1"),
@@ -954,6 +973,12 @@ mod tests {
         );
         for point in &points {
             assert!(point.dimensions.len() <= 8, "{}: {:?}", point.metric, point.dimensions);
+            assert_eq!(
+                point.dimensions.get("model").map(ShortText::as_str),
+                Some("claude-test"),
+                "{}",
+                point.metric
+            );
             assert_eq!(
                 point.dimensions.get("personaId").map(ShortText::as_str),
                 Some("persona-1"),
