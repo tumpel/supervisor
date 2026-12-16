@@ -1656,19 +1656,11 @@ mod tests {
             assert_eq!(point.dimensions["model"].as_str(), "claude-test");
         }
         for metric in ["claude.quota.used", "turn.tokens", "turn.cost"] {
-            let point = batch
-                .turns
-                .iter()
-                .find(|point| point.metric.as_str() == metric)
-                .expect(metric);
+            let point = batch.turns.iter().find(|point| point.metric.as_str() == metric).expect(metric);
             assert_eq!(point.turn_id.as_str(), "turn-1");
             assert_eq!(point.dimensions["secretSetId"].as_str(), "set-a");
         }
-        let end = batch
-            .turns
-            .iter()
-            .find(|point| point.metric.as_str() == "turn.end")
-            .expect("supervisor turn metric");
+        let end = batch.turns.iter().find(|point| point.metric.as_str() == "turn.end").expect("turn.end");
         assert!(!end.dimensions.contains_key("secretSetId"));
     }
 
