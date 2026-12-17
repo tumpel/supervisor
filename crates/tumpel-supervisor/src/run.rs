@@ -1652,6 +1652,10 @@ mod tests {
         boxes.await.expect("the lifecycle stops").expect("the lifecycle runs");
 
         let batch = telemetry.heartbeat_batch();
+        assert_guest_metrics_carry_the_offered_model(&batch);
+    }
+
+    fn assert_guest_metrics_carry_the_offered_model(batch: &tumpel_api::types::MetricBatch) {
         for point in &batch.turns {
             assert_eq!(point.dimensions["model"].as_str(), "claude-test");
         }
@@ -1660,7 +1664,11 @@ mod tests {
             assert_eq!(point.turn_id.as_str(), "turn-1");
             assert_eq!(point.dimensions["secretSetId"].as_str(), "set-a");
         }
-        let end = batch.turns.iter().find(|p| p.metric.as_str() == "turn.end").expect("turn.end");
+        let end = batch
+            .turns
+            .iter()
+            .find(|p| p.metric.as_str() == "turn.end")
+            .expect("turn.end");
         assert!(!end.dimensions.contains_key("secretSetId"));
     }
 
