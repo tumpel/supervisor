@@ -8,6 +8,8 @@ pub const TAP_POOL: u8 = 64;
 
 pub const BOX_DISK_RESERVE_MIB: u32 = 8192;
 
+pub const MAX_MEMORY_OVERSUBSCRIPTION_PERCENT: u64 = 100;
+
 #[must_use]
 pub fn reserve_mib(disk_mib: NonZeroU32) -> u64 {
     u64::from(disk_mib.get().min(BOX_DISK_RESERVE_MIB))
@@ -57,6 +59,26 @@ pub fn headroom_mib(total_mib: u64) -> u64 {
 #[must_use]
 pub fn memory_budget_mib(total_mib: u64) -> u64 {
     total_mib.saturating_sub(headroom_mib(total_mib))
+}
+
+#[must_use]
+pub fn oversubscribed_memory_budget_mib(budget_mib: u64) -> u64 {
+    budget_mib.saturating_mul(100 + MAX_MEMORY_OVERSUBSCRIPTION_PERCENT) / 100
+}
+
+fn boxes_for_budget(budget_mib: u64, box_memory_mib: NonZeroU32, max_devices: u8) -> NonZeroU32 {
+    let boxes =
+        u8::try_from(budget_mib / u64::from(box_memory_mib.get())).map_or(max_devices, |boxes| boxes.min(max_devices));
+    NonZeroU32::MIN.saturating_add(u32::from(boxes.saturating_sub(1)))
+}
+
+#[must_use]
+pub fn default_box_capacity(total_mib: u64, box_memory_mib: NonZeroU32) -> NonZeroU32 {
+    boxes_for_budget(
+        oversubscribed_memory_budget_mib(memory_budget_mib(total_mib)),
+        box_memory_mib,
+        TAP_POOL,
+    )
 }
 
 #[must_use]
@@ -358,9 +380,12 @@ impl TapPool {
 
     #[must_use]
     pub fn capacity(&self) -> NonZeroU32 {
-        let boxes = u8::try_from(self.budget_mib / u64::from(self.box_size.memory_mib.get()))
-            .map_or(self.devices, |boxes| boxes.min(self.devices));
-        NonZeroU32::MIN.saturating_add(u32::from(boxes.saturating_sub(1)))
+        let budget_mib = if self.slice.is_some() {
+            oversubscribed_memory_budget_mib(self.budget_mib)
+        } else {
+            self.budget_mib
+        };
+        boxes_for_budget(budget_mib, self.box_size.memory_mib, self.devices)
     }
 }
 
@@ -368,7 +393,10 @@ impl TapPool {
 mod tests {
     use std::num::NonZeroU32;
 
-    use super::{headroom_mib, memory_budget_mib, reserve_mib, Disk, PoolExhausted, Size, TapPool};
+    use super::{
+        default_box_capacity, headroom_mib, memory_budget_mib, reserve_mib, Disk, PoolExhausted, Size, TapPool,
+        TAP_POOL,
+    };
 
     fn memory(memory_mib: u32) -> Size {
         Size {
@@ -556,6 +584,42 @@ mod tests {
         assert_eq!(pool.claim(BOX, ROOMY), Err(PoolExhausted::Devices { devices: 2 }));
         pool.release(second);
         assert_eq!(pool.claim(BOX, ROOMY).expect("the returned device").device(), "tumpel1");
+    }
+
+    #[test]
+    fn default_box_capacity_scales_with_oversubscribed_memory_and_caps_at_tap_pool() {
+        let two_gib = NonZeroU32::new(2048).expect("2048");
+        let four_gib = NonZeroU32::new(4096).expect("4096");
+        assert_eq!(default_box_capacity(44_032, two_gib).get(), 32);
+        assert_eq!(default_box_capacity(44_032, four_gib).get(), 16);
+        assert_eq!(default_box_capacity(8192, two_gib).get(), 4);
+        assert_eq!(default_box_capacity(4096, two_gib).get(), 1);
+        assert_eq!(default_box_capacity(131_072, two_gib).get(), u32::from(TAP_POOL));
+    }
+
+    #[test]
+    fn slice_capped_pool_reports_oversubscribed_capacity_within_its_device_limit() {
+        let two_gib = memory(2048);
+        let budget = memory_budget_mib(44_032);
+        let mut pool = TapPool::new(budget, two_gib);
+        pool.limit_devices(default_box_capacity(44_032, two_gib.memory_mib));
+        assert_eq!(pool.capacity().get(), 16);
+        pool.slice_caps_memory("/user.slice/tumpel-boxes.slice".to_string());
+        assert_eq!(pool.capacity().get(), 32);
+        let taps: Vec<_> = (0..20)
+            .map(|_| pool.claim(two_gib, ROOMY).expect("a 2 GiB box"))
+            .collect();
+        assert_eq!(taps.len(), 20);
+
+        let mut capped = TapPool::new(budget, two_gib);
+        capped.limit_devices(NonZeroU32::new(8).expect("eight boxes"));
+        capped.slice_caps_memory("/user.slice/tumpel-boxes.slice".to_string());
+        assert_eq!(capped.capacity().get(), 8);
+        let held: Vec<_> = (0..8)
+            .map(|_| capped.claim(two_gib, ROOMY).expect("a capped box"))
+            .collect();
+        assert_eq!(held.len(), 8);
+        assert_eq!(capped.claim(two_gib, ROOMY), Err(PoolExhausted::Devices { devices: 8 }));
     }
 
     #[test]
