@@ -521,6 +521,7 @@ struct MemoryVmm {
     free_disk: Arc<Mutex<Result<u64, String>>>,
     bounded_disk_mib: Arc<Mutex<Option<u64>>>,
     sizes: Sizes,
+    fails_reattach: Arc<Mutex<BTreeSet<String>>>,
     ext4: Arc<Mutex<Option<PathBuf>>>,
     upper_gate: Arc<Mutex<Option<UpperGate>>>,
     line_gate: Arc<tokio::sync::Semaphore>,
@@ -606,6 +607,17 @@ impl Vmm for MemoryVmm {
                     handed.process_id
                 )
             })?;
+        if self
+            .fails_reattach
+            .lock()
+            .expect("failed reattaches")
+            .contains(session_id.as_str())
+        {
+            return Err(format!(
+                "its Firecracker process {} refused the reattach",
+                handed.process_id
+            ));
+        }
         note(&self.log, format!("reattach {} on {}", **session_id, tap.device()));
         Ok((self.machine(session_id, tap)?, guest))
     }
@@ -1275,6 +1287,7 @@ fn memory_vmm(staging: PathBuf, harness: Harness, boot: Boot) -> MemoryVmm {
         upper_gate: Arc::default(),
         line_gate: Arc::new(tokio::sync::Semaphore::new(0)),
         sizes: Arc::default(),
+        fails_reattach: Arc::default(),
     }
 }
 
@@ -3747,6 +3760,63 @@ async fn a_restart_after_a_crash_adopts_a_stuck_box_that_runs_and_reports_one_th
             "keep boxes [0] and stop the rest"
         ],
         "the stuck box whose process runs is adopted"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_adoption_whose_disk_cleanup_fails_stays_stuck_without_aborting_startup() {
+    let mut old = host("stuck-startup-cleanup", 3, Harness::Echo, Boot::Works);
+    for session in ["session-1", "session-2"] {
+        old.turn(&format!("turn-{session}"), session, "one", Vec::new());
+        old.settle_until("complete 1").await;
+    }
+    old.runner.abort();
+    let mut standing = old.standing();
+    old.keep_guest(&mut standing.boxes[0], 40);
+    old.keep_guest(&mut standing.boxes[1], 41);
+    old.vmm
+        .fails_reattach
+        .lock()
+        .expect("failed reattaches")
+        .insert("session-2".to_string());
+    let disk = old.vmm.staging.join("session-2");
+    if disk.exists() {
+        std::fs::remove_dir_all(&disk).expect("the old disk fixture goes");
+    }
+    std::fs::write(&disk, b"a file where the disk directory goes").expect("an undeletable disk fixture");
+    let leftovers = old.vmm.staging.join("sessions");
+    std::fs::create_dir_all(&leftovers).expect("the sessions fixture");
+    let leftover = leftovers.join("session-2");
+    std::fs::write(&leftover, b"a file where the session directory goes").expect("an undeletable leftover fixture");
+    let box_dir = old.vmm.staging.join(format!("box{}", standing.boxes[1].tap_index));
+    std::fs::write(&box_dir, b"a file where the box directory goes").expect("an undeletable box fixture");
+
+    let mut new = old.crashed(standing, false);
+    let startup = new.settle(SETTLE).await;
+    assert!(
+        startup
+            .iter()
+            .any(|frame| frame.starts_with("teardown failed BoxNotStopped") && frame.contains("DiskNotFreed")),
+        "{startup:?}"
+    );
+    assert!(!new.runner.is_finished(), "the stuck box does not abort startup");
+    assert_eq!(
+        new.standing().boxes.len(),
+        2,
+        "the adopted and stuck boxes stay recorded"
+    );
+    assert!(
+        leftover.exists() && box_dir.exists(),
+        "startup keeps both directories of the stuck box"
+    );
+
+    new.turn("turn-3", "session-3", "three", Vec::new());
+    new.settle_until("complete 1").await;
+    let log = new.log();
+    assert!(log.contains(&"keep boxes [0] and stop the rest".to_string()), "{log:?}");
+    assert!(
+        log.contains(&"boot session-3 on tumpel2".to_string()),
+        "another session runs while the failed adoption keeps its TAP"
     );
 }
 
@@ -6666,6 +6736,7 @@ fn host_in_slice(name: &str, boot: Boot, slice: &Path) -> Host {
         upper_gate: Arc::default(),
         line_gate: Arc::new(tokio::sync::Semaphore::new(0)),
         sizes: Arc::default(),
+        fails_reattach: Arc::default(),
     };
     start_host(
         vmm,
