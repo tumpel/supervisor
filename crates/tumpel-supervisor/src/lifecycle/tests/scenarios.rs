@@ -55,25 +55,3 @@ async fn credit_that_runs_out_mid_turn_fails_the_turn_credit_exhausted_after_the
         ]
     );
 }
-
-#[tokio::test(start_paused = true)]
-async fn a_box_stopped_at_its_idle_time_runs_the_next_turn_of_its_session_on_a_fresh_box() {
-    let mut host = host("idle-teardown", 1, Harness::Echo, Boot::Works);
-    host.idle_seconds = NonZeroU32::new(300).expect("five minutes");
-    host.turn("turn-1", "session-1", "one", Vec::new());
-    host.settle(SETTLE).await;
-    let first = host.snapshot("session-1");
-    assert_eq!(host.settle_until("snapshot done").await, ["snapshot done"]);
-    host.log();
-    assert_eq!(host.settle(Duration::from_mins(4)).await, Vec::<String>::new());
-    assert_eq!(
-        host.settle(Duration::from_mins(2)).await,
-        ["box gone session-1 box-session-1"]
-    );
-    assert_eq!(host.log(), ["stop session-1"]);
-    assert!(!host.vmm.staging.join("session-1").exists());
-
-    host.turn("turn-2", "session-1", "two", vec![first]);
-    assert_eq!(host.settle(SETTLE).await, ["claim turn-2", "line 1 two", "complete 1"]);
-    assert_eq!(host.log()[0], "restore session-1 root/turn-1");
-}

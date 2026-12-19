@@ -2866,13 +2866,20 @@ mod tests {
 
         async fn until(&mut self, kind: &str) -> Vec<serde_json::Value> {
             let mut read = Vec::new();
+            let mut beat = tokio::time::interval(HEARTBEAT_DEADLINE / 3);
             loop {
-                let message = self
-                    .socket
-                    .next()
-                    .await
-                    .expect("the host stays connected")
-                    .expect("a frame");
+                let message = tokio::select! {
+                    message = self.socket.next() => Some(message.expect("the host stays connected").expect("a frame")),
+                    _ = beat.tick() => None,
+                };
+                let Some(message) = message else {
+                    let heartbeat = json!({"type": "Heartbeat", "sentAt": chrono::Utc::now().to_rfc3339()});
+                    self.socket
+                        .send(Message::text(heartbeat.to_string()))
+                        .await
+                        .expect("a heartbeat");
+                    continue;
+                };
                 let wire: serde_json::Value =
                     serde_json::from_str(message.to_text().expect("a text frame")).expect("a JSON frame");
                 if wire["type"] != "Frame" {

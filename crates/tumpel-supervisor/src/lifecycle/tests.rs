@@ -1615,7 +1615,7 @@ impl Host {
         self.send(Command::Turn(Box::new(turn)));
     }
 
-    fn cached_image(&self, protocol: &GuestHarnessProtocol) -> ImageOrder {
+    pub(crate) fn cached_image(&self, protocol: &GuestHarnessProtocol) -> ImageOrder {
         let image_digest = format!("{:0>64}", format!("{}{}", self.clone_seconds, protocol_digit(protocol)));
         std::fs::create_dir_all(&self.images).expect("the image cache is created");
         std::fs::write(
@@ -5260,6 +5260,28 @@ async fn an_expired_grant_is_refused_before_any_box_boots() {
         "{seen:?}"
     );
     assert_eq!(host.log(), Vec::<String>::new());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_snapshotted_box_idle_for_the_offered_idle_time_is_stopped_and_answers_box_gone() {
+    let mut host = host("idle-teardown", 1, Harness::Echo, Boot::Works);
+    host.idle_seconds = NonZeroU32::new(300).expect("five minutes");
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    host.settle(SETTLE).await;
+    let first = host.snapshot("session-1");
+    assert_eq!(host.settle_until("snapshot done").await, ["snapshot done"]);
+    host.log();
+    assert_eq!(host.settle(Duration::from_mins(4)).await, Vec::<String>::new());
+    assert_eq!(
+        host.settle(Duration::from_mins(2)).await,
+        ["box gone session-1 box-session-1"]
+    );
+    assert_eq!(host.log(), ["stop session-1"]);
+    assert!(!host.vmm.staging.join("session-1").exists());
+
+    host.turn("turn-2", "session-1", "two", vec![first]);
+    assert_eq!(host.settle(SETTLE).await, ["claim turn-2", "line 1 two", "complete 1"]);
+    assert_eq!(host.log()[0], "restore session-1 root/turn-1");
 }
 
 #[tokio::test(start_paused = true)]

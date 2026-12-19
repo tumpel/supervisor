@@ -1,31 +1,50 @@
 use super::*;
 use crate::lifecycle::tests::{host_on_socket, Boot, Harness};
+use tumpel_api::types::{ChannelGuestImageDownload, GuestHarnessProtocol};
+
+fn offer(
+    image: &ChannelGuestImageDownload,
+    turn_id: &str,
+    session_id: &str,
+    prompt: &str,
+    snapshots: &serde_json::Value,
+) -> serde_json::Value {
+    let expires_at = (chrono::Utc::now() + chrono::Duration::minutes(5)).to_rfc3339();
+    json!({
+        "type": "TurnOffer", "turnId": turn_id, "sessionId": session_id, "boxId": format!("box-{session_id}"),
+        "harness": "ClaudeCode", "harnessVersion": "1", "model": "test-model", "prompt": prompt,
+        "repository": "https://github.com/acme/app.git",
+        "credential": {
+            "credentialHandoverId": "handover-1", "secretSetId": "set-1",
+            "expiresAt": expires_at, "variables": [], "connectors": []
+        },
+        "image": image,
+        "gitAuthorName": "Tumpel Agent", "gitAuthorEmail": "agent@tumpel.invalid",
+        "boxRetention": "Auto", "lastLineSeq": 0, "turnSeconds": 3600, "idleSeconds": 300,
+        "snapshots": snapshots, "personaFiles": [], "tools": [],
+        "personaId": "persona-1", "personaName": "Builder"
+    })
+}
+
+fn completed(read: &[serde_json::Value]) -> Vec<&str> {
+    read.iter()
+        .filter(|wire| wire["message"]["type"] == "TurnComplete")
+        .map(|wire| wire["message"]["turnId"].as_str().expect("a turn id"))
+        .collect()
+}
 
 #[tokio::test(start_paused = true)]
-async fn a_turn_claimed_as_the_host_goes_offline_for_eighteen_minutes_claims_again_and_runs_once_it_returns() {
+async fn turns_offered_while_the_host_is_offline_for_eighteen_minutes_run_once_it_returns() {
     tokio::time::timeout(Duration::from_hours(24), async {
         let mut lifecycle = host_on_socket("run-scenario-offline", 1, Harness::Echo, Boot::Works);
         let mut host = host("scenario-offline");
-        lifecycle.send(off_turn(&lifecycle, "turn-1", "session-1"));
+        let image = lifecycle.cached_image(&GuestHarnessProtocol::ShellLines).download;
+        let first = offer(&image, "turn-1", "session-1", "one", &json!([]));
+        let second = offer(&image, "turn-2", "session-1", "two", &json!([]));
         let store = lifecycle.store.clone();
         let (listener, url) = listening().await;
-        let claim = served(&mut host, &mut lifecycle, &url, async {
-            let mut peer = Peer::welcome(&listener, store, None).await;
-            let claim = loop {
-                let message = peer
-                    .socket
-                    .next()
-                    .await
-                    .expect("the host stays connected")
-                    .expect("a frame");
-                let wire: serde_json::Value =
-                    serde_json::from_str(message.to_text().expect("a text frame")).expect("a JSON frame");
-                if wire["message"]["type"] == "TurnClaim" {
-                    break wire;
-                }
-            };
-            peer.hang_up().await;
-            claim
+        served(&mut host, &mut lifecycle, &url, async {
+            Peer::welcome(&listener, store, None).await.hang_up().await;
         })
         .await;
 
@@ -35,23 +54,75 @@ async fn a_turn_claimed_as_the_host_goes_offline_for_eighteen_minutes_claims_aga
         let (listener, url) = listening().await;
         let read = served(&mut host, &mut lifecycle, &url, async {
             let mut peer = Peer::welcome(&listener, store, None).await;
-            let read = peer.until("TurnComplete").await;
+            peer.send(&first).await;
+            peer.send(&second).await;
+            let mut read = peer.until("TurnComplete").await;
+            read.extend(peer.until("TurnComplete").await);
             peer.hang_up().await;
             read
         })
         .await;
-        assert_eq!(
-            kinds(&read),
-            ["TurnClaim", "TurnRepositoryReady", "TurnLines", "TurnComplete"]
-        );
-        assert_eq!(
-            read[0]["seq"], claim["seq"],
-            "the TurnClaim is the one sent before the host went offline"
-        );
-        assert_eq!(read[0]["message"]["turnId"], "turn-1");
+        assert_eq!(completed(&read), ["turn-1", "turn-2"]);
         assert_eq!(
             lifecycle.log().iter().filter(|line| line.starts_with("boot ")).count(),
             1
+        );
+    })
+    .await
+    .expect("the scenario ends within its bound");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_turn_offered_after_idle_suspended_its_sessions_box_wakes_the_box_and_completes() {
+    tokio::time::timeout(Duration::from_hours(24), async {
+        let mut lifecycle = host_on_socket("run-scenario-idle", 1, Harness::Echo, Boot::Works);
+        let mut host = host("scenario-idle");
+        let overlay = lifecycle.overlay("session-1");
+        std::fs::create_dir_all(overlay.parent().expect("session dir")).expect("session dir");
+        std::fs::write(&overlay, vec![1u8; 4096]).expect("overlay");
+        let image = lifecycle.cached_image(&GuestHarnessProtocol::ShellLines).download;
+        let request = lifecycle.snapshot_request(1, "session-1", 60);
+        let download = json!([{
+            "snapshotId": "snapshot-1", "snapshotSeq": 1, "format": "LegacyRoot",
+            "storageKey": "tenant/session-1/1", "downloadUrl": "https://store.example/session-1/1",
+            "downloadExpiresAt": (chrono::Utc::now() + chrono::Duration::minutes(5)).to_rfc3339()
+        }]);
+        let first = offer(&image, "turn-1", "session-1", "one", &json!([]));
+        let crew_event = offer(&image, "turn-2", "session-1", "two", &download);
+        let store = lifecycle.store.clone();
+        let (listener, url) = listening().await;
+        let (suspended, read) = served(&mut host, &mut lifecycle, &url, async {
+            let mut peer = Peer::welcome(&listener, store, None).await;
+            peer.send(&first).await;
+            peer.until("TurnComplete").await;
+            peer.send(&request).await;
+            let done = peer.until("SnapshotDone").await;
+            peer.ack(&done.last().expect("SnapshotDone")["seq"]).await;
+            let suspended = peer.until("BoxSuspended").await;
+            peer.send(&crew_event).await;
+            let read = peer.until("TurnComplete").await;
+            peer.hang_up().await;
+            (suspended, read)
+        })
+        .await;
+
+        assert_eq!(
+            suspended.last().expect("BoxSuspended")["message"]["boxId"],
+            "box-session-1"
+        );
+        assert_eq!(completed(&read), ["turn-2"]);
+        let log = lifecycle.log();
+        let stop = log
+            .iter()
+            .position(|line| line == "stop session-1")
+            .expect("idle stops the box");
+        assert_eq!(
+            log[stop + 1..]
+                .iter()
+                .filter(|line| line.starts_with("boot session-1"))
+                .count(),
+            1,
+            "{log:?}"
         );
     })
     .await
