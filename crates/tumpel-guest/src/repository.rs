@@ -20,6 +20,7 @@ const ASKED: &str = "TUMPEL_CLONE_CREDENTIAL_LOG";
 const RECORDER: &str = "credential.helper=!f() { printf '%s\\n' \"$1\" >> \"$TUMPEL_CLONE_CREDENTIAL_LOG\"; }; f";
 const BLOB_FILTER: &str = "--filter=blob:none";
 const PREBUILT: &str = ".git/tumpel-prebuilt";
+const SET_ASIDE: &str = ".git/tumpel-setup";
 const START_BUDGET: &str = "TUMPEL_PREBUILD_SECONDS";
 
 #[derive(Debug)]
@@ -147,7 +148,7 @@ pub fn restore(
     confinement: &Confinement,
     limit: Duration,
 ) -> Result<(), String> {
-    use tumpel_guest::snapshot::{BUNDLE, HEAD, STAGED, UNSTAGED, UNTRACKED};
+    use tumpel_guest::snapshot::{BUNDLE, HEAD, STAGED};
     let head = match std::fs::read_to_string(work.join(HEAD)) {
         Ok(head) => head,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -170,6 +171,54 @@ pub fn restore(
     };
     git(at)?;
     git(&["reset", "--quiet", "--hard"])?;
+    let output =
+        |args: &[&str]| git_output(dir, args, environment, confinement, limit).map_err(|failure| failure.detail);
+    let staged = work.join(STAGED);
+    let size = std::fs::metadata(&staged).map_err(|error| format!("reading {}: {error}", staged.display()))?;
+    let paths = if size.len() == 0 {
+        String::new()
+    } else {
+        output(&["apply", "--numstat", "-z", staged.display().to_string().as_str()])?
+    };
+    let paths: Vec<&str> = paths
+        .split('\0')
+        .filter_map(|field| field.rsplit('\t').next())
+        .filter(|path| !path.is_empty())
+        .collect();
+    let collisions = if paths.is_empty() {
+        String::new()
+    } else {
+        output(&[&["--literal-pathspecs", "ls-files", "-z", "--others", "--"][..], &paths].concat())?
+    };
+    let collisions: Vec<&str> = collisions.split_terminator('\0').collect();
+    let aside = dir.join(SET_ASIDE);
+    move_paths(dir, &aside, &collisions)?;
+    if let Err(error) = apply_work(dir, work, &git) {
+        git(&["reset", "--quiet"])
+            .and_then(|()| move_paths(&aside, dir, &collisions))
+            .map_err(|undo| format!("{error}; putting the setup files back: {undo}"))?;
+        return Err(error);
+    }
+    match std::fs::remove_dir_all(&aside) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            return Err(format!("removing {}: {error}", aside.display()))
+        }
+        _ => {}
+    }
+    let done = work.with_extension("restored");
+    match std::fs::remove_dir_all(&done) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            return Err(format!("removing {}: {error}", done.display()))
+        }
+        _ => {}
+    }
+    std::fs::rename(work, &done)
+        .map_err(|error| format!("moving {} to {}: {error}", work.display(), done.display()))?;
+    std::fs::remove_dir_all(&done).map_err(|error| format!("removing {}: {error}", done.display()))
+}
+
+fn apply_work(dir: &Path, work: &Path, git: &dyn Fn(&[&str]) -> Result<(), String>) -> Result<(), String> {
+    use tumpel_guest::snapshot::{STAGED, UNSTAGED, UNTRACKED};
     for (patch, index) in [(STAGED, true), (UNSTAGED, false)] {
         let patch = work.join(patch);
         let size = std::fs::metadata(&patch).map_err(|error| format!("reading {}: {error}", patch.display()))?;
@@ -183,17 +232,19 @@ pub fn restore(
             git(&["apply", patch.as_str()])?;
         }
     }
-    copy_tree(&work.join(UNTRACKED), dir)?;
-    let done = work.with_extension("restored");
-    match std::fs::remove_dir_all(&done) {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-            return Err(format!("removing {}: {error}", done.display()))
+    copy_tree(&work.join(UNTRACKED), dir)
+}
+
+fn move_paths(from: &Path, to: &Path, paths: &[&str]) -> Result<(), String> {
+    for path in paths {
+        let (source, target) = (from.join(path), to.join(path));
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| format!("creating {}: {error}", parent.display()))?;
         }
-        _ => {}
+        std::fs::rename(&source, &target)
+            .map_err(|error| format!("moving {} to {}: {error}", source.display(), target.display()))?;
     }
-    std::fs::rename(work, &done)
-        .map_err(|error| format!("moving {} to {}: {error}", work.display(), done.display()))?;
-    std::fs::remove_dir_all(&done).map_err(|error| format!("removing {}: {error}", done.display()))
+    Ok(())
 }
 
 fn copy_tree(from: &Path, to: &Path) -> Result<(), String> {

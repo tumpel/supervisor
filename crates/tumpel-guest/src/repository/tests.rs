@@ -832,6 +832,7 @@ fn a_restore_that_fails_keeps_its_work_and_the_next_restore_applies_it_once() {
     let fresh = root.join("fresh");
     prepare(&fresh, &url, &environment, LIMIT).expect("a fresh clone");
     std::fs::write(fresh.join("setup.log"), "made by postStartCommand\n").expect("a setup file is written");
+    std::fs::write(fresh.join("ADDED.md"), "made by postStartCommand\n").expect("a staged setup file is written");
     let confinement = Confinement::Score {
         score: c"/proc/self/oom_score_adj".to_owned(),
     };
@@ -840,6 +841,10 @@ fn a_restore_that_fails_keeps_its_work_and_the_next_restore_applies_it_once() {
     for name in ["head", "staged.patch", "untracked/notes.txt"] {
         assert!(restored.join(name).exists(), "{name} is kept");
     }
+    assert_eq!(
+        std::fs::read_to_string(fresh.join("ADDED.md")).expect("the staged setup file is kept"),
+        "made by postStartCommand\n"
+    );
     std::fs::write(&unstaged, patch).expect("the unstaged patch is mended");
     super::restore(&fresh, &restored, &environment, &confinement, LIMIT).expect("the work restores");
 
