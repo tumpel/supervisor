@@ -10,12 +10,12 @@ use futures_util::FutureExt;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use serde_json::json;
-use tumpel_api::types::{EntityId, GuestMessage, SupervisorHandoverMachine};
+use tumpel_api::types::{EntityId, GuestMessage, SupervisorHandoverBox, SupervisorHandoverMachine};
 use tumpel_guest::encode;
 
 use super::{
-    adopt, alive, booted_memory, end_child, keep_tail, memory_controller, own_uid, pin, take, Firecracker, Owner,
-    Process, Records, Taken,
+    adopt, alive, booted_memory, end_child, keep_tail, memory_controller, own_uid, pin, record_memory, take,
+    Firecracker, Owner, Process, Records, Taken, API_ANSWER,
 };
 use crate::lifecycle::{Guest, Machine, Vmm};
 use crate::pool::{Disk, Size, TapPool};
@@ -399,6 +399,99 @@ fn booted_memory_reads_mem_size_mib_from_the_firecracker_api_of_a_running_box() 
 }
 
 #[test]
+fn recorded_memory_skips_a_missing_api_during_startup_recovery() {
+    let vmm = firecracker("recorded-memory-offline");
+    let dir = vmm.data.join("box0");
+    std::fs::create_dir_all(&dir).expect("the box directory");
+    let socket = dir.join("api.sock");
+    let handed: SupervisorHandoverBox = serde_json::from_value(json!({
+        "boxId": "box-session-1",
+        "boxRetention": "Auto",
+        "dirty": false,
+        "idleMilliseconds": 600_000,
+        "image": { "kind": "Full", "manifest": {
+            "imageDigest": "a".repeat(64), "kernelUrl": "https://example.com/vmlinux", "kernelDigest": "a".repeat(64),
+            "baseRootfsUrl": "https://example.com/rootfs.squashfs", "baseRootfsDigest": "a".repeat(64),
+            "harness": { "harness": "Shell", "harnessVersion": "1", "protocol": "ShellLines",
+                "command": ["/bin/sh", "-s"], "workingDirectory": "/root",
+                "environment": { "PATH": "/usr/bin:/bin", "HOME": "/root", "LANG": "C.UTF-8" }, "fixedVariables": [], "cloneSeconds": 120 },
+            "components": []
+        } },
+        "machine": {
+            "processId": 99, "apiSocket": socket.display().to_string(), "vsock": dir.join("v.sock").display().to_string(),
+            "guestFd": -1, "guestBuffer": "", "stdoutFd": -1, "stderrFd": -1, "consoleTail": ""
+        },
+        "queued": [],
+        "sessionId": "session-1",
+        "state": { "kind": "Warm" },
+        "tapIndex": 0
+    }))
+    .expect("a running-box record");
+    let memory = NonZeroU32::new(2048).expect("2048");
+    record_memory(&dir, memory).expect("the configured memory is recorded");
+    assert!(!socket.exists(), "the legacy API is unavailable");
+    assert_eq!(vmm.retained_memory(&handed), Ok(memory));
+}
+
+#[test]
+fn legacy_booted_memory_waits_for_a_slot_in_a_full_api_listen_queue() {
+    let socket = std::env::temp_dir().join(format!("tumpel-draining-machine-config-{}.sock", std::process::id()));
+    if socket.exists() {
+        std::fs::remove_file(&socket).expect("clearing the last run");
+    }
+    let listener = std::os::unix::net::UnixListener::bind(&socket).expect("the API socket");
+    rustix::net::listen(&listener, 0).expect("the listen queue holds one connection");
+    rustix::net::sockopt::set_socket_timeout(&listener, rustix::net::sockopt::Timeout::Recv, Some(API_ANSWER))
+        .expect("accepting the lookup has a timeout");
+    let filler = UnixStream::connect(&socket).expect("filling the queue");
+    let (answered, answer) = std::sync::mpsc::channel();
+    let lookup_socket = socket.clone();
+    let lookup = std::thread::spawn(move || {
+        answered.send(booted_memory(&lookup_socket)).expect("the lookup result");
+    });
+
+    assert_eq!(
+        answer.recv_timeout(Duration::from_millis(100)),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout),
+        "the lookup waits while the queue is full"
+    );
+    drop(listener.accept().expect("draining the filler"));
+    drop(filler);
+    let (stream, _) = listener.accept().expect("the lookup connects after the queue drains");
+    reply_machine_config(stream, 8192);
+    assert_eq!(
+        answer.recv_timeout(API_ANSWER).expect("the lookup ends"),
+        Ok(NonZeroU32::new(8192).expect("8192"))
+    );
+    lookup.join().expect("the bounded lookup ends");
+    std::fs::remove_file(&socket).expect("clearing the API socket");
+}
+
+#[test]
+fn legacy_booted_memory_is_bounded_when_the_api_listen_queue_is_full() {
+    let socket = std::env::temp_dir().join(format!("tumpel-full-machine-config-{}.sock", std::process::id()));
+    if socket.exists() {
+        std::fs::remove_file(&socket).expect("clearing the last run");
+    }
+    let listener = std::os::unix::net::UnixListener::bind(&socket).expect("the API socket");
+    rustix::net::listen(&listener, 0).expect("the listen queue holds one connection");
+    let filler = UnixStream::connect(&socket).expect("filling the queue");
+    let (answered, answer) = std::sync::mpsc::channel();
+    let lookup_socket = socket.clone();
+    let lookup = std::thread::spawn(move || {
+        let memory = booted_memory(&lookup_socket);
+        answered.send(memory).expect("the lookup result");
+    });
+    let memory = answer
+        .recv_timeout(API_ANSWER + Duration::from_secs(1))
+        .expect("a full Firecracker API listen queue does not block the legacy lookup past its deadline");
+    assert!(memory.is_err(), "a full queue answers no machine config: {memory:?}");
+    lookup.join().expect("the bounded lookup ends");
+    drop(filler);
+    std::fs::remove_file(&socket).expect("clearing the API socket");
+}
+
+#[test]
 fn a_start_deletes_the_disk_of_a_box_it_did_not_take_over_and_keeps_the_one_it_did() {
     let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/firecracker-tests/leftovers");
     if data.exists() {
@@ -592,18 +685,22 @@ pub(crate) fn answer_machine_config(socket: &Path, mem_size_mib: u32) -> std::th
     std::fs::create_dir_all(socket.parent().expect("the box directory")).expect("the box directory");
     let listener = std::os::unix::net::UnixListener::bind(socket).expect("the API socket");
     std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().expect("a connection");
-        let mut request = [0u8; 256];
-        let read = stream.read(&mut request).expect("the request");
-        assert!(request[..read].starts_with(b"GET /machine-config "));
-        let body = format!(r#"{{"vcpu_count":2,"mem_size_mib":{mem_size_mib},"smt":false}}"#);
-        write!(
-            stream,
-            "HTTP/1.1 200 \r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-            body.len()
-        )
-        .expect("the answer");
+        let (stream, _) = listener.accept().expect("a connection");
+        reply_machine_config(stream, mem_size_mib);
     })
+}
+
+fn reply_machine_config(mut stream: UnixStream, mem_size_mib: u32) {
+    let mut request = [0u8; 256];
+    let read = stream.read(&mut request).expect("the request");
+    assert!(request[..read].starts_with(b"GET /machine-config "));
+    let body = format!(r#"{{"vcpu_count":2,"mem_size_mib":{mem_size_mib},"smt":false}}"#);
+    write!(
+        stream,
+        "HTTP/1.1 200 \r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .expect("the answer");
 }
 
 pub(crate) fn overlay(data: &Path, session: &str, mib: u64) -> PathBuf {

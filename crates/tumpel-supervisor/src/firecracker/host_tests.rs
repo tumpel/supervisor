@@ -13,7 +13,7 @@ use super::tests::{answer_machine_config, firecracker, handed, handed_at, overla
 use super::{scope_args, Firecracker, Process};
 use crate::boot::BootOrder;
 use crate::images::ImageOrder;
-use crate::lifecycle::{BoxTurn, Budgets, Command, Input, Lifecycle, Settings, Taken as Handover, Vmm};
+use crate::lifecycle::{BoxTurn, Budgets, Command, Input, Lifecycle, Settings, Startup, Taken as Handover, Vmm};
 use crate::pool::{Size, TapPool};
 use crate::store::HttpStore;
 use crate::update::Layout;
@@ -415,7 +415,11 @@ async fn a_live_pre_slice_box_adopted_at_start_keeps_the_memory_budget() {
         data.join("boxes.json"),
     );
     lifecycle
-        .start(Some((handover, Handover::Handed)))
+        .start(Some(Startup {
+            handover,
+            standing: None,
+            taken: Handover::Handed,
+        }))
         .expect("the start adopts the pre-slice box");
     api.join().expect("the box answered its machine config");
     let (commands, from_test) = tokio::sync::mpsc::unbounded_channel();
@@ -604,7 +608,11 @@ async fn an_oom_kill_in_one_box_scope_notes_the_slice_count_in_that_turn_and_the
         data.join("boxes.json"),
     );
     lifecycle
-        .start(Some((handover, Handover::Handed)))
+        .start(Some(Startup {
+            handover,
+            standing: None,
+            taken: Handover::Handed,
+        }))
         .expect("the start adopts both boxes");
     victim_api.join().expect("the victim answered its machine config");
     calm_api.join().expect("the calm box answered its machine config");

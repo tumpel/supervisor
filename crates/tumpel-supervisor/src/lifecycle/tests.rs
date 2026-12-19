@@ -25,8 +25,8 @@ use tumpel_channel::{Ask, Key};
 
 use super::{
     oom_sentence, restore_budget, victim, BoxTurn, Budgets, Command, Guest, Input, Left, Lifecycle, LiveBox, Machine,
-    Outgoing, Parked, Running, ScannedBoxes, Settings, SetupCommand, SliceSample, Slot, SnapshotOrder, Taken,
-    TeardownOrder, Victim, Vmm,
+    Outgoing, Parked, Running, ScannedBoxes, Settings, SetupCommand, SliceSample, Slot, SnapshotOrder, Startup, Taken,
+    TeardownOrder, Unstopped, Victim, Vmm,
 };
 use crate::boot::{BootOrder, Holds};
 use crate::dir;
@@ -622,22 +622,36 @@ impl Vmm for MemoryVmm {
         Ok((self.machine(session_id, tap)?, guest))
     }
 
-    fn booted_memory(&self, handed: &SupervisorHandoverMachine) -> Result<NonZeroU32, String> {
+    fn retained_memory(&self, handed: &SupervisorHandoverBox) -> Result<NonZeroU32, String> {
+        if let Some(size) = self
+            .sizes
+            .lock()
+            .expect("sizes")
+            .get(handed.session_id.as_str())
+            .copied()
+        {
+            return Ok(size.memory_mib);
+        }
         self.hands
             .lock()
             .expect("hands")
-            .get(&handed.guest_fd)
+            .get(&handed.machine.guest_fd)
             .map(|(_, memory_mib)| *memory_mib)
             .ok_or_else(|| {
                 format!(
                     "its Firecracker process {} ended during the handover",
-                    handed.process_id
+                    handed.machine.process_id
                 )
             })
     }
 
-    fn booted_disk(&self, _: &EntityId) -> Result<NonZeroU32, String> {
-        Ok(BOX.disk_mib)
+    fn booted_disk(&self, session_id: &EntityId) -> Result<NonZeroU32, String> {
+        Ok(self
+            .sizes
+            .lock()
+            .expect("sizes")
+            .get(session_id.as_str())
+            .map_or(BOX.disk_mib, |size| size.disk_mib))
     }
 
     fn disk(&self, _: &[String]) -> Result<Disk, String> {
@@ -663,9 +677,15 @@ impl Vmm for MemoryVmm {
         note(&self.log, format!("discard {}", handed.process_id));
     }
 
-    fn end_unclaimed(&self, claimed: &[u8]) -> Result<(), String> {
+    fn end_unclaimed(&self, claimed: &[u8]) -> Result<Vec<Unstopped>, String> {
         note(&self.log, format!("keep boxes {claimed:?} and stop the rest"));
-        Ok(())
+        if self.boot == Boot::RefusesHandoverAndStop && !claimed.contains(&0) {
+            return Ok(vec![Unstopped {
+                index: 0,
+                detail: "BoxNotEnded: systemctl --user stop failed".to_string(),
+            }]);
+        }
+        Ok(Vec::new())
     }
 
     fn scan(&self) -> Result<ScannedBoxes, String> {
@@ -1298,7 +1318,7 @@ fn start_host(
     capacity: u32,
     settings: Settings,
     clone_seconds: u32,
-    taken: Option<(SupervisorHandover, Taken)>,
+    taken: Option<Startup>,
     welcome: Option<u16>,
     slice: Option<PathBuf>,
     socket: bool,
@@ -1445,13 +1465,18 @@ impl Host {
             clone_seconds,
             ..
         } = self;
+        let standing = crate::run::read_standing(&vmm.staging.join("boxes.json"));
         start_host(
             vmm,
             store,
             capacity,
             settings,
             clone_seconds,
-            Some((record, Taken::Handed)),
+            Some(Startup {
+                handover: record,
+                standing,
+                taken: Taken::Handed,
+            }),
             welcome,
             None,
             false,
@@ -1464,17 +1489,28 @@ impl Host {
     }
 
     pub(crate) fn keep_guest(&self, handed: &mut SupervisorHandoverBox, fd: i32) {
-        let memory_mib = NonZeroU32::new(4096).expect("4096");
-        let size = Size {
-            memory_mib,
-            disk_mib: BOX.disk_mib,
-        };
+        let size = self
+            .vmm
+            .sizes
+            .lock()
+            .expect("sizes")
+            .get(handed.session_id.as_str())
+            .copied()
+            .unwrap_or(BOX);
         let tap = TapPool::new(u64::from(self.capacity) * 4096, size)
             .claim_device(handed.tap_index, size)
             .expect("tap");
         let guest = self.vmm.machine(&handed.session_id, &tap).expect("machine").guest();
-        self.vmm.hands.lock().expect("hands").insert(fd, (guest, memory_mib));
+        self.vmm
+            .hands
+            .lock()
+            .expect("hands")
+            .insert(fd, (guest, size.memory_mib));
         handed.machine.guest_fd = fd;
+    }
+
+    pub(crate) fn lose_recorded_size(&self, session: &str) {
+        self.vmm.sizes.lock().expect("sizes").remove(session);
     }
 
     pub(crate) fn crashed(&self, standing: SupervisorHandover, on_socket: bool) -> Host {
@@ -1488,7 +1524,11 @@ impl Host {
             self.capacity,
             self.settings,
             self.clone_seconds,
-            Some((standing, Taken::Crashed)),
+            Some(Startup {
+                handover: standing,
+                standing: None,
+                taken: Taken::Crashed,
+            }),
             (!on_socket).then_some(tumpel_channel::CHANNEL_VERSION),
             None,
             on_socket,
@@ -3754,11 +3794,7 @@ async fn a_restart_after_a_crash_adopts_a_stuck_box_that_runs_and_reports_one_th
     );
     assert_eq!(
         new.log(),
-        [
-            "reattach session-1 on tumpel0",
-            "discard 99",
-            "keep boxes [0] and stop the rest"
-        ],
+        ["reattach session-1 on tumpel0", "keep boxes [0] and stop the rest"],
         "the stuck box whose process runs is adopted"
     );
 }
@@ -3827,6 +3863,7 @@ async fn a_box_missing_at_startup_stays_stuck_when_its_disk_cannot_be_freed() {
     old.settle_until("complete 1").await;
     old.runner.abort();
     let standing = old.standing();
+    old.lose_recorded_size("session-1");
     let disk = old.vmm.staging.join("session-1");
     if disk.exists() {
         std::fs::remove_dir_all(&disk).expect("the old disk fixture goes");
@@ -4187,11 +4224,7 @@ async fn a_box_on_record_that_cannot_be_reattached_after_a_crash_is_stopped_with
     tokio::time::sleep(Duration::from_millis(1)).await;
     assert_eq!(
         new.log(),
-        [
-            "reattach session-1 on tumpel0",
-            "discard 99",
-            "keep boxes [0] and stop the rest"
-        ],
+        ["reattach session-1 on tumpel0", "keep boxes [0] and stop the rest"],
         "the box of session-2 on tumpel1 is not kept, so its scope is stopped"
     );
 }
@@ -4221,17 +4254,22 @@ async fn a_box_that_cannot_be_handed_over_answers_its_queued_teardown_with_box_g
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_box_that_cannot_be_handed_over_or_stopped_keeps_its_disk_and_record_and_fails_only_its_turn() {
+async fn a_box_that_cannot_be_handed_over_or_stopped_stays_kept_through_successor_startup() {
     let mut old = host(
         "handover-refused-stop-fails",
-        1,
+        2,
         Harness::SlowClone,
         Boot::RefusesHandoverAndStop,
     );
     let overlay = old.overlay("session-1");
     std::fs::create_dir_all(overlay.parent().expect("session dir")).expect("session dir");
     std::fs::write(&overlay, vec![1u8; 4096]).expect("overlay");
-    old.turn("turn-1", "session-1", "one", Vec::new());
+    let box_dir = old.vmm.staging.join("box0");
+    std::fs::create_dir_all(&box_dir).expect("box dir");
+    let mut turn = old.box_turn("turn-1", "session-1", "one", Vec::new(), 300);
+    turn.box_memory_mib = Some(2048);
+    turn.box_disk_mib = Some(4096);
+    old.send(Command::Turn(Box::new(turn)));
     old.settle_until("claim turn-1").await;
     tokio::time::sleep(SLOW_CLONE / 2).await;
     old.teardown("session-1");
@@ -4247,12 +4285,106 @@ async fn a_box_that_cannot_be_handed_over_or_stopped_keeps_its_disk_and_record_a
     );
     assert_eq!(
         old.settle(SETTLE).await,
-        [not_stopped.clone(), failed, not_stopped],
+        [not_stopped.clone(), failed, not_stopped.clone()],
         "the box is reported kept, the turn ends and the box is not reported gone"
     );
     assert!(!old.runner.is_finished(), "the box runner keeps serving");
     assert_eq!(old.standing().boxes.len(), 1, "the record keeps the box");
     assert!(overlay.exists(), "the disk stays");
+
+    let mut standing = old.standing();
+    old.keep_guest(&mut standing.boxes[0], -1);
+    old.vmm.hands.lock().expect("hands").clear();
+    assert_eq!(old.log(), ["boot session-1 on tumpel0", "stop session-1"]);
+    let mut new = old.successor(&handover);
+    assert_eq!(new.settle(SETTLE).await, [not_stopped]);
+    assert!(!new.runner.is_finished(), "the successor serves with the stuck box");
+    assert_eq!(new.standing().boxes.len(), 1, "the successor keeps the record");
+    let held = new.holdings.borrow();
+    assert_eq!(
+        (held.memory_held_mib, held.disk_reserved_mib),
+        (2048, 4096),
+        "the stuck box keeps its booted memory and disk reservations"
+    );
+    drop(held);
+    assert!(overlay.exists(), "the successor keeps the disk");
+    assert!(box_dir.exists(), "startup cleanup keeps the stuck box's files");
+    assert_eq!(new.log(), ["keep boxes [] and stop the rest"]);
+
+    new.turn("turn-2", "session-2", "two", Vec::new());
+    assert_eq!(
+        new.settle_until("complete 1").await,
+        ["claim turn-2", "line 1 two", "complete 1"]
+    );
+    assert_eq!(new.log()[0], "boot session-2 on tumpel1");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_adoption_whose_scope_cannot_be_stopped_never_reports_the_live_box_gone() {
+    let mut old = host("handover-adoption-stop-fails", 2, Harness::SlowClone, Boot::Works);
+    old.turn("turn-1", "session-1", "one", Vec::new());
+    old.settle_until("claim turn-1").await;
+    tokio::time::sleep(SLOW_CLONE / 2).await;
+    let handover = old.ask_handover().await.expect("the handover answers");
+    assert_eq!(handover.boxes.len(), 1);
+    old.vmm
+        .fails_reattach
+        .lock()
+        .expect("failed reattaches")
+        .insert("session-1".to_string());
+    old.vmm.boot = Boot::RefusesHandoverAndStop;
+    old.log();
+
+    let mut new = old.successor(&handover);
+    let failed = format!(
+        "failed {}: box box-session-1 of session session-1 was lost in the handover to this supervisor binary: its Firecracker process {} refused the reattach; send the turn again",
+        TurnFailureReason::HarnessExited, handover.boxes[0].machine.process_id
+    );
+    let not_stopped = format!(
+        "teardown failed {}: box box-session-1 of session session-1 did not end cleanly, so the host keeps it: BoxNotEnded: systemctl --user stop failed; stop it with systemctl --user stop tumpel-box0.scope, then restart the supervisor",
+        ChannelBoxTeardownFailureReason::BoxNotStopped
+    );
+    assert_eq!(new.settle(SETTLE).await, [failed, not_stopped]);
+    assert!(!new.runner.is_finished(), "the successor keeps serving");
+    assert_eq!(new.standing().boxes.len(), 1, "the failed adoption keeps its record");
+    assert_eq!(new.log(), ["keep boxes [] and stop the rest"]);
+    new.turn("turn-2", "session-2", "two", Vec::new());
+    assert_eq!(
+        new.settle_until("complete 1").await,
+        ["claim turn-2", "line 1 two", "complete 1"]
+    );
+    assert_eq!(new.log()[0], "boot session-2 on tumpel1");
+}
+
+#[tokio::test(start_paused = true)]
+async fn malformed_running_box_records_do_not_abort_startup_when_every_unclaimed_scope_stops() {
+    let mut old = host("malformed-running-boxes", 1, Harness::Echo, Boot::RefusesHandover);
+    old.turn("turn-1", "session-1", "one", Vec::new());
+    old.settle_until("complete 1").await;
+    let handover = old.ask_handover().await.expect("the handover answers");
+    assert_eq!(handover.boxes.len(), 0);
+    assert!(
+        old.standing().boxes.is_empty(),
+        "the stopped box leaves the running-box record"
+    );
+    old.log();
+    std::fs::write(old.vmm.staging.join("boxes.json"), "not JSON").expect("a malformed running-box record");
+
+    let mut new = old.successor(&handover);
+    assert!(!new.runner.is_finished(), "startup survives the malformed record");
+    assert_eq!(new.standing().boxes, [], "startup rewrites the malformed record");
+    new.turn("turn-2", "session-2", "two", Vec::new());
+    let seen = new.settle(SETTLE).await;
+    assert_eq!(
+        new.log(),
+        [
+            "keep boxes [] and stop the rest",
+            "boot session-2 on tumpel0",
+            "reconnect session-2",
+            "pause session-2"
+        ]
+    );
+    assert_eq!(seen, ["claim turn-2", "line 1 two", "complete 1"]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -6549,7 +6681,11 @@ fn a_crash_before_a_suspend_is_saved_keeps_the_disk_and_reports_the_suspension_o
                 data.join("boxes.json"),
             );
             lifecycle
-                .start(Some((standing, Taken::Crashed)))
+                .start(Some(Startup {
+                    handover: standing,
+                    standing: None,
+                    taken: Taken::Crashed,
+                }))
                 .expect("the real Firecracker startup recovers the suspended disk");
             api.join().expect("the machine config answer");
             assert!(crate::firecracker::tests::reaped(pid), "the ended child is reaped");
@@ -6558,12 +6694,7 @@ fn a_crash_before_a_suspend_is_saved_keeps_the_disk_and_reports_the_suspension_o
                 "reattach closes every inherited descriptor"
             );
             assert!(overlay.exists(), "the retained disk stays");
-            let holdings = lifecycle.holdings();
-            assert_eq!(
-                holdings.borrow().suspended_drives,
-                ["session-1"],
-                "the suspension is recovered"
-            );
+            assert_eq!(lifecycle.holdings().borrow().suspended_drives, ["session-1"]);
 
             let (commands, inputs) = unbounded_channel();
             let runner = tokio::spawn(lifecycle.run(inputs));

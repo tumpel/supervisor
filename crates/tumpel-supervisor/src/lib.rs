@@ -35,8 +35,8 @@ pub use firecracker::{Firecracker, FirecrackerBox, VsockGuest};
 pub use images::{sha256_file, ImageOrder, Refusal};
 pub use install::{install, Enrolment};
 pub use lifecycle::{
-    BoxTurn, Budgets, Command, Guest, IdleGate, Input, Lifecycle, Machine, Outgoing, Settings, SnapshotOrder, Taken,
-    TeardownOrder, Vmm,
+    BoxTurn, Budgets, Command, Guest, IdleGate, Input, Lifecycle, Machine, Outgoing, Settings, SnapshotOrder, Startup,
+    Taken, TeardownOrder, Vmm,
 };
 pub use pool::{Disk, PoolExhausted, Size, Tap, TapPool};
 pub use report::report;
