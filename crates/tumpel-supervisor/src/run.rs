@@ -51,6 +51,7 @@ const TICK: Duration = Duration::from_millis(500);
 const UNIT_RELOAD: Duration = Duration::from_secs(30);
 const CONNECT_DEADLINE: Duration = Duration::from_secs(10);
 
+#[derive(Debug)]
 pub struct Failure {
     pub kind: SupervisorFailure,
     pub detail: String,

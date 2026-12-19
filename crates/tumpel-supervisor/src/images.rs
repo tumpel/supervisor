@@ -1,5 +1,5 @@
 use std::collections::{BTreeSet, HashSet};
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
