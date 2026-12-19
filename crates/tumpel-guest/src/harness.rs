@@ -1260,9 +1260,6 @@ impl GuestState {
         redaction: &CredentialRedaction,
     ) -> Result<Ending, String> {
         let began = Instant::now();
-        self.markers += 1;
-        let turn = self.markers;
-        let marker = format!("tumpel-turn-end-{}-{}", std::process::id(), self.markers);
         let setup = start.prebuild_commit_sha.is_some();
         let protocol = if setup {
             GuestHarnessProtocol::PromptOnStdin
@@ -1270,35 +1267,54 @@ impl GuestState {
             self.config.protocol.clone()
         };
         let priced = protocol != GuestHarnessProtocol::ClaudeStreamJson || priced_by_anthropic(start);
-        let mut last_line_seq = self.last_line_seq;
         if let Err(ending) = self.prepare(start, host)? {
             return Ok(ending);
         }
         let counting = self.counting(start, began);
         self.memory.kernel.drain()?;
-        let harness = match self.launched(start, setup) {
-            Ok(harness) => harness,
-            Err(error) => return Ok(ended(GuestTurnEndReason::HarnessStartFailed, error)),
-        };
+        if let Err(error) = self.launched(start, setup) {
+            return Ok(ended(GuestTurnEndReason::HarnessStartFailed, error));
+        }
+        let mut spend = Spend::new(&protocol);
+        let ending = self.exchange(start, host, redaction, &protocol, &mut spend, priced)?;
+        let ending = spent(ending, &mut spend, &protocol, priced)?;
+        Ok(with_change(ending, &counting))
+    }
+
+    fn exchange(
+        &mut self,
+        start: &GuestTurnStart,
+        host: &mut (impl Write + AsFd),
+        redaction: &CredentialRedaction,
+        protocol: &GuestHarnessProtocol,
+        spend: &mut Spend,
+        priced: bool,
+    ) -> Result<Ending, String> {
+        self.markers += 1;
+        let turn = self.markers;
+        let marker = format!("tumpel-turn-end-{}-{turn}", std::process::id());
+        let setup = start.prebuild_commit_sha.is_some();
+        let mut last_line_seq = self.last_line_seq;
+        let harness = self.harness.as_mut().ok_or("the harness did not start")?;
         harness.discard_leftovers(&start.turn_id);
         let _host = HostWatch::watch(host.as_fd(), harness.sender.clone(), turn, start.turn_id.clone())?;
-        let input = prompt_input(&protocol, setup, &start.prompt, &marker);
+        let input = prompt_input(protocol, setup, &start.prompt, &marker);
         let written = harness
             .stdin
             .write_all(input.as_bytes())
             .and_then(|()| harness.stdin.flush());
-        if per_turn(&protocol) {
+        if per_turn(protocol) {
             harness.stdin = Box::new(std::io::sink());
         }
         if let Err(error) = written {
-            return Ok(ended(
+            let ending = ended(
                 GuestTurnEndReason::HarnessExited,
                 format!("writing the prompt failed: {error}; {}", harness.stderr_tail()),
-            ));
+            );
+            return self.box_ending(ending);
         }
-        let mut spend = Spend::new(&protocol);
         let ending = loop {
-            let text = match harness.receive(&protocol, turn) {
+            let text = match harness.receive(protocol, turn) {
                 Ok(Output::Line(text)) => text,
                 Ok(Output::Exited(pid)) => {
                     unsafe { libc::kill(-pid, libc::SIGKILL) };
@@ -1314,7 +1330,7 @@ impl GuestState {
                 }
                 Ok(Output::Closed) | Err(_) => {
                     let waited = harness.child.wait();
-                    let reason = exit_reason(&protocol, &waited);
+                    let reason = exit_reason(protocol, &waited);
                     if reason == GuestTurnEndReason::Completed {
                         break ended(reason, "");
                     }
@@ -1325,13 +1341,13 @@ impl GuestState {
                     );
                 }
             };
-            if protocol == GuestHarnessProtocol::ShellLines && text == marker {
+            if *protocol == GuestHarnessProtocol::ShellLines && text == marker {
                 break ended(GuestTurnEndReason::Completed, "");
             }
-            if skips(&protocol, &text) {
+            if skips(protocol, &text) {
                 continue;
             }
-            if let Err(error) = record_session(&protocol, &text) {
+            if let Err(error) = record_session(protocol, &text) {
                 self.last_line_seq = last_line_seq;
                 return Err(error);
             }
@@ -1339,7 +1355,7 @@ impl GuestState {
             if !setup {
                 spend.read(&text);
             }
-            let finished = ends_turn(&protocol, &text);
+            let finished = ends_turn(protocol, &text);
             let text = if priced { text } else { without_list_price(text) };
             if let Err(error) = send_line(host, &start.turn_id, last_line_seq, redaction.apply(&text)) {
                 self.last_line_seq = last_line_seq;
@@ -1350,9 +1366,7 @@ impl GuestState {
             }
         };
         self.last_line_seq = last_line_seq;
-        let ending = self.box_ending(ending)?;
-        let ending = spent(ending, &mut spend, &protocol, priced)?;
-        Ok(with_change(ending, &counting))
+        self.box_ending(ending)
     }
 
     fn counting(&self, start: &GuestTurnStart, began: Instant) -> Counting {

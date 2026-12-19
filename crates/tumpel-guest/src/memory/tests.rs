@@ -100,14 +100,14 @@ fn the_latest_oom_kill_names_its_victim_whether_a_build_or_the_harness() {
     let records = [
         "6,1500,8312000,-;rustc invoked oom-killer: gfp_mask=0x140cca(GFP_HIGHUSER_MOVABLE|__GFP_COMP), order=0, oom_score_adj=500\n".to_string(),
         build.clone(),
-        "3,1521,8312455,-;Memory cgroup out of memory: Killed process 1100 (claude) total-vm:1200000kB, anon-rss:300000kB, file-rss:0kB, shmem-rss:0kB, UID:0 pgtables:900kB oom_score_adj:500\n".to_string(),
+        "3,1521,8312455,-;Memory cgroup out of memory: Killed process 1100 (test-harness) total-vm:1200000kB, anon-rss:300000kB, file-rss:0kB, shmem-rss:0kB, UID:0 pgtables:900kB oom_score_adj:500\n".to_string(),
         "6,1522,8312460,-;virtio_blk virtio1: [vda] 4194304 512-byte logical blocks\n".to_string(),
     ];
     assert_eq!(
         victim(&records),
         Some(Victim {
-            process: "claude".to_string(),
-            line: "Memory cgroup out of memory: Killed process 1100 (claude) total-vm:1200000kB, anon-rss:300000kB, file-rss:0kB, shmem-rss:0kB, UID:0 pgtables:900kB oom_score_adj:500".to_string(),
+            process: "test-harness".to_string(),
+            line: "Memory cgroup out of memory: Killed process 1100 (test-harness) total-vm:1200000kB, anon-rss:300000kB, file-rss:0kB, shmem-rss:0kB, UID:0 pgtables:900kB oom_score_adj:500".to_string(),
         })
     );
     assert_eq!(
