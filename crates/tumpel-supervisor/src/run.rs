@@ -1536,6 +1536,8 @@ mod tests {
     use tracing_subscriber::layer::SubscriberExt;
     use tumpel_api::types::ChannelProtocol;
 
+    mod scenarios;
+
     struct Wired {
         _release_lookup: std::net::TcpListener,
         channel: Channel,

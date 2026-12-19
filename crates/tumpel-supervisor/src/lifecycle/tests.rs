@@ -39,6 +39,8 @@ use crate::store::{HttpStore, Store, TransferError};
 use crate::telemetry::BoxGuest;
 use crate::test_http::{backed_off, Fault, ObjectServer, Seen, BUCKET};
 
+mod scenarios;
+
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Harness {
     Echo,
@@ -170,7 +172,8 @@ impl MemoryGuest {
         self.pending.push_back(message(
             json!({ "type": "TurnRepositoryReady", "turnId": *start.turn_id }),
         ));
-        let texts: Vec<&str> = match self.harness {
+        let overruns = start.turn_id.starts_with("overrun");
+        let mut texts: Vec<&str> = match self.harness {
             Harness::Echo
             | Harness::PlanRefusal { .. }
             | Harness::Reader
@@ -180,11 +183,17 @@ impl MemoryGuest {
             Harness::StallsAfterFirstLine => start.prompt.lines().take(1).collect(),
             Harness::HangsCloning | Harness::Quota | Harness::RefusesClone | Harness::Silent => Vec::new(),
         };
+        if overruns {
+            texts.truncate(1);
+        }
         for text in texts {
             self.lines += 1;
             self.pending.push_back(message(
                 json!({ "type": "TurnLine", "turnId": *start.turn_id, "lineSeq": self.lines, "text": text }),
             ));
+        }
+        if overruns {
+            return;
         }
         if matches!(self.harness, Harness::Echo | Harness::SlowClone) {
             let file = format!("root/{}", *start.turn_id).into_bytes();
@@ -5251,28 +5260,6 @@ async fn an_expired_grant_is_refused_before_any_box_boots() {
         "{seen:?}"
     );
     assert_eq!(host.log(), Vec::<String>::new());
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_snapshotted_box_idle_for_the_offered_idle_time_is_stopped_and_answers_box_gone() {
-    let mut host = host("idle-teardown", 1, Harness::Echo, Boot::Works);
-    host.idle_seconds = NonZeroU32::new(300).expect("five minutes");
-    host.turn("turn-1", "session-1", "one", Vec::new());
-    host.settle(SETTLE).await;
-    let first = host.snapshot("session-1");
-    assert_eq!(host.settle_until("snapshot done").await, ["snapshot done"]);
-    host.log();
-    assert_eq!(host.settle(Duration::from_mins(4)).await, Vec::<String>::new());
-    assert_eq!(
-        host.settle(Duration::from_mins(2)).await,
-        ["box gone session-1 box-session-1"]
-    );
-    assert_eq!(host.log(), ["stop session-1"]);
-    assert!(!host.vmm.staging.join("session-1").exists());
-
-    host.turn("turn-2", "session-1", "two", vec![first]);
-    assert_eq!(host.settle(SETTLE).await, ["claim turn-2", "line 1 two", "complete 1"]);
-    assert_eq!(host.log()[0], "restore session-1 root/turn-1");
 }
 
 #[tokio::test(start_paused = true)]
