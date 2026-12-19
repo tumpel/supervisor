@@ -344,6 +344,10 @@ impl Machine for MemoryMachine {
     type Guest = MemoryGuest;
     type Exit = std::pin::Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
 
+    fn guest_protocol_version(&self) -> Option<NonZeroU32> {
+        NonZeroU32::new(u32::from(tumpel_api::types::GuestProtocol::VERSION))
+    }
+
     async fn start(
         &mut self,
         _image: &crate::boot::Boot,
@@ -1794,6 +1798,7 @@ impl Host {
         self.store.2.lock().expect("index").root = Some(url.clone());
         json!({
             "type": "SnapshotRequest",
+            "capture": "Work",
             "snapshotId": format!("snapshot-{seq}"),
             "sessionId": session_id,
             "boxId": format!("box-{session_id}"),
@@ -1807,6 +1812,7 @@ impl Host {
 
     fn snapshot_order(&self, seq: i64, session_id: &str, box_id: &str) -> SnapshotOrder {
         SnapshotOrder {
+            capture: Some(tumpel_api::types::ChannelSnapshotCapture::Work),
             snapshot_id: format!("snapshot-{seq}").try_into().expect("snapshot id"),
             session_id: session_id.try_into().expect("session id"),
             box_id: box_id.try_into().expect("box id"),
@@ -1833,6 +1839,7 @@ impl Host {
         serde_json::from_value(json!({
             "snapshotId": format!("snapshot-{}", self.seq),
             "snapshotSeq": self.seq,
+            "format": "LegacyRoot",
             "storageKey": format!("tenant/{session_id}/{}", self.seq),
             "downloadUrl": url,
             "downloadExpiresAt": in_seconds(60).to_rfc3339(),
@@ -2356,6 +2363,7 @@ async fn a_format_2_chunk_list_without_an_idx_restores_its_tar_stream_through_re
     let download: ChannelSnapshotDownload = serde_json::from_value(json!({
         "snapshotId": "snapshot-1",
         "snapshotSeq": 1,
+        "format": "LegacyRoot",
         "storageKey": "tenant/session-1/1",
         "downloadUrl": root_url,
         "downloadExpiresAt": in_seconds(60).to_rfc3339(),
@@ -2412,6 +2420,7 @@ async fn a_format_1_manifest_from_the_old_writer_restores_its_multi_chunk_file()
     let download: ChannelSnapshotDownload = serde_json::from_value(json!({
         "snapshotId": "snapshot-1",
         "snapshotSeq": 1,
+        "format": "LegacyRoot",
         "storageKey": "tenant/session-1/1",
         "downloadUrl": root_url,
         "downloadExpiresAt": in_seconds(60).to_rfc3339(),
@@ -2471,6 +2480,7 @@ fn publish_stream(host: &Host, name: &str, stream: &[u8]) -> ChannelSnapshotDown
     serde_json::from_value(json!({
         "snapshotId": name,
         "snapshotSeq": 1,
+        "format": "LegacyRoot",
         "storageKey": format!("tenant/session-1/{name}"),
         "downloadUrl": root_url,
         "downloadExpiresAt": in_seconds(60).to_rfc3339(),
@@ -3053,6 +3063,7 @@ async fn a_retained_overlay_wakes_without_downloading_an_offered_snapshot() {
     let snapshot = serde_json::from_value(json!({
         "snapshotId": "snapshot-1",
         "snapshotSeq": 1,
+        "format": "LegacyRoot",
         "storageKey": "tenant/session-1/1",
         "downloadUrl": "https://store.example/session-1/expired",
         "downloadExpiresAt": "2000-01-01T00:00:00Z"
@@ -3172,7 +3183,7 @@ async fn a_refused_warm_claim_cancels_the_files_stage_and_keeps_the_box() {
     let mut turn = host.box_turn("refused-claim", "session-1", "two", Vec::new(), 300);
     turn.files_dir = host.vmm.staging.join("persona-files");
     turn.persona_files = vec![serde_json::from_value(json!({
-        "path": "README.md", "digest": "a".repeat(64), "sizeBytes": 1,
+        "path": "README.md", "digest": "a".repeat(64), "sizeBytes": 1, "mediaType": "text/markdown",
         "downloadUrl": PERSONA_FILE_URL, "downloadExpiresAt": in_seconds(300),
     }))
     .expect("a persona file")];
@@ -3313,6 +3324,7 @@ async fn a_restore_part_whose_packs_answer_403_asks_once_for_fresh_urls_and_fail
     let download: ChannelSnapshotDownload = serde_json::from_value(json!({
         "snapshotId": "snapshot-1",
         "snapshotSeq": 1,
+        "format": "LegacyRoot",
         "storageKey": "tenant/session-1/1",
         "downloadUrl": root_url,
         "downloadExpiresAt": in_seconds(60).to_rfc3339(),
@@ -4830,6 +4842,7 @@ async fn a_snapshot_handed_over_in_the_queue_waits_for_the_control_plane_welcome
     handover.boxes[0]
         .queued
         .push(SupervisorHandoverCommand::Snapshot(SupervisorHandoverSnapshot {
+            capture: Some(tumpel_api::types::ChannelSnapshotCapture::Work),
             kind: SupervisorHandoverSnapshotKind::Snapshot,
             snapshot_id: "snapshot-9".try_into().expect("snapshot id"),
             snapshot_seq: Sequence(9),

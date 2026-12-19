@@ -177,6 +177,7 @@ pub trait Machine: Send + Sized + 'static {
     fn pause(&mut self) -> impl Future<Output = Result<(), String>> + Send;
     fn resume(&mut self) -> impl Future<Output = Result<(), String>> + Send;
     fn drive(&self) -> PathBuf;
+    fn guest_protocol_version(&self) -> Option<NonZeroU32>;
     fn stop(self) -> impl Future<Output = Result<String, String>> + Send;
     fn console_tail(&self) -> String;
     fn instance_started(&self) -> Option<Instant>;
@@ -292,6 +293,7 @@ pub struct BoxTurn {
 }
 
 pub struct SnapshotOrder {
+    pub capture: Option<tumpel_api::types::ChannelSnapshotCapture>,
     pub snapshot_id: EntityId,
     pub session_id: EntityId,
     pub box_id: EntityId,
@@ -317,6 +319,7 @@ pub enum Command {
 impl SnapshotOrder {
     pub(crate) fn new(request: ChannelSnapshotRequest, answered: Option<SnapshotAnswer>) -> Self {
         Self {
+            capture: Some(request.capture),
             snapshot_id: request.snapshot_id,
             session_id: request.session_id,
             box_id: request.box_id,
@@ -333,6 +336,7 @@ impl Command {
         Ok(match self {
             Self::Turn(_) => None,
             Self::Snapshot(order) => Some(SupervisorHandoverCommand::Snapshot(SupervisorHandoverSnapshot {
+                capture: order.capture.clone(),
                 kind: SupervisorHandoverSnapshotKind::Snapshot,
                 snapshot_id: order.snapshot_id.clone(),
                 snapshot_seq: order.snapshot_seq.clone(),
@@ -375,6 +379,7 @@ impl Command {
                 return None;
             }
             SupervisorHandoverCommand::Snapshot(snapshot) => Self::Snapshot(SnapshotOrder {
+                capture: snapshot.capture,
                 snapshot_id: snapshot.snapshot_id,
                 session_id: session_id.clone(),
                 box_id: box_id.clone(),
@@ -2363,6 +2368,10 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         attachments: Attachments,
         mut claiming: Claiming,
     ) -> Outcome<V::Machine> {
+        let typed_files = live
+            .machine
+            .guest_protocol_version()
+            .is_some_and(|version| version.get() >= tumpel_guest::PERSONA_FILE_MEDIA_PROTOCOL);
         let start = turn
             .prebuild_commit_sha
             .as_deref()
@@ -2370,7 +2379,12 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             .transpose()
             .map(|prebuild_commit_sha| GuestTurnStart {
                 credential: turn.credential.clone(),
-                files: attachments.files,
+                files: if typed_files { Vec::new() } else { attachments.files },
+                files_with_media_type: if typed_files {
+                    attachments.files_with_media_type
+                } else {
+                    Vec::new()
+                },
                 tools: attachments.tools,
                 git_author_email: turn.git_author_email.clone(),
                 git_author_name: turn.git_author_name.clone(),

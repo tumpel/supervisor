@@ -12,6 +12,24 @@ pub const GUEST_PORT: u32 = 1024;
 pub const READY_PORT: u32 = 1025;
 pub const GUEST_CID: u32 = 3;
 pub const MAX_FRAME: usize = 4 * 1024 * 1024;
+pub const PERSONA_FILE_MEDIA_PROTOCOL: u32 = 18;
+
+#[must_use]
+pub fn persona_file_is_text(media_type: &tumpel_api::types::PersonaFileMediaType) -> bool {
+    let media_type = media_type.as_str().to_ascii_lowercase();
+    let Some((kind, subtype)) = media_type.split_once('/') else {
+        return false;
+    };
+    kind == "text"
+        || matches!(subtype, "json" | "xml")
+        || subtype.ends_with("+json")
+        || subtype.ends_with("+xml")
+        || (kind == "application"
+            && matches!(
+                subtype,
+                "javascript" | "ecmascript" | "yaml" | "toml" | "csv" | "x-www-form-urlencoded"
+            ))
+}
 
 #[must_use]
 pub fn tail(text: &str, limit: usize) -> &str {

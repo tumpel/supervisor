@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroU64};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -106,8 +106,8 @@ fn channel(disk: &Disk, signer: &Recorder) -> HostChannel<Disk, Recorder> {
 fn done(snapshot: &str) -> ChannelHostMessage {
     let message = ChannelSnapshotDone {
         snapshot_id: snapshot.try_into().expect("snapshot id"),
-        uploaded_bytes: 10,
-        chunk_count: 3,
+        digest: "a".repeat(64).try_into().expect("snapshot digest"),
+        size_bytes: NonZeroU64::new(10).expect("snapshot size"),
         type_: ChannelSnapshotDoneType::SnapshotDone,
     };
     message.into()
@@ -120,6 +120,7 @@ fn frame(seq: i64, ack: i64, snapshot: &str) -> String {
         "ack": ack,
         "message": {
             "type": "SnapshotRequest",
+            "capture": "Work",
             "snapshotId": snapshot,
             "sessionId": "session-1",
             "boxId": "box-1",
@@ -1967,7 +1968,7 @@ async fn unfamiliar_commands_advance_the_cursor_and_every_known_command_keeps_it
         json!({"type":"TurnWithdrawn","turnId":"turn-1"}),
         json!({"type":"TurnClaimed","turnId":"turn-1"}),
         json!({"type":"TurnCancel","turnId":"turn-1"}),
-        json!({"type":"SnapshotRequest","snapshotId":"snap-1","sessionId":"session-1","boxId":"box-1","turnId":"turn-1","snapshotSeq":1,"storageKey":"snapshots/snap-1","uploadUrl":"https://example.test/upload","uploadExpiresAt":"2026-11-23T12:00:00Z"}),
+        json!({"type":"SnapshotRequest","capture":"Work","snapshotId":"snap-1","sessionId":"session-1","boxId":"box-1","turnId":"turn-1","snapshotSeq":1,"storageKey":"snapshots/snap-1","uploadUrl":"https://example.test/upload","uploadExpiresAt":"2026-11-23T12:00:00Z"}),
         json!({"type":"SnapshotChunksHeld","snapshotId":"snap-1","part":1,"held":[]}),
         json!({"type":"SnapshotPackUploads","snapshotId":"snap-1","part":1,"uploads":[],"uploadExpiresAt":"2026-11-23T12:00:00Z"}),
         json!({"type":"RestoreDownloads","turnId":"turn-1","part":1,"packs":[],"downloadExpiresAt":"2026-11-23T12:00:00Z"}),

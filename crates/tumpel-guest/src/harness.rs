@@ -19,10 +19,10 @@ use chrono::{DateTime, Utc};
 use rustix::time::{clock_gettime, ClockId};
 use serde_json::{json, Value};
 use tumpel_api::types::{
-    EntityId, GuestHarness, GuestHarnessProtocol, GuestInput, GuestMessage, GuestMetric, GuestPersonaFile,
-    GuestTurnEnd, GuestTurnEndReason, GuestTurnEndType, GuestTurnLine, GuestTurnLineType,
-    GuestTurnRepositoryCloneFailed, GuestTurnRepositoryCloneFailedType, GuestTurnRepositoryReady,
-    GuestTurnRepositoryReadyType, GuestTurnStart, LongText, Sequence,
+    EntityId, GuestHarness, GuestHarnessProtocol, GuestInput, GuestMessage, GuestMetric, GuestTurnEnd,
+    GuestTurnEndReason, GuestTurnEndType, GuestTurnLine, GuestTurnLineType, GuestTurnRepositoryCloneFailed,
+    GuestTurnRepositoryCloneFailedType, GuestTurnRepositoryReady, GuestTurnRepositoryReadyType, GuestTurnStart,
+    LongText, Sequence,
 };
 use tumpel_guest::credential_file::{CredentialRedaction, OWNER_TOKENS};
 use tumpel_guest::disk::{self, Space};
@@ -159,6 +159,12 @@ fn launch(keys: &RandomState, start: &GuestTurnStart) -> Launch {
         .files
         .iter()
         .map(|file| (file.path.as_str(), file.digest.as_str()))
+        .chain(
+            start
+                .files_with_media_type
+                .iter()
+                .map(|file| (file.path.as_str(), file.digest.as_str())),
+        )
         .collect();
     files.sort_unstable();
     Launch {
@@ -266,18 +272,32 @@ fn home_path(home: &Path, path: &str) -> Result<PathBuf, String> {
     Ok(home.join(relative))
 }
 
-fn write_files(home: &Path, files: &[GuestPersonaFile], previous: &[String]) -> Result<Vec<String>, String> {
-    let mut written = Vec::with_capacity(files.len());
-    for file in files {
-        let target = home_path(home, &file.path)?;
-        let bytes = STANDARD
-            .decode(file.content.as_bytes())
-            .map_err(|error| format!("persona file {} is not base64: {error}", *file.path))?;
+fn write_files(home: &Path, start: &GuestTurnStart, previous: &[String]) -> Result<Vec<String>, String> {
+    let legacy = start.files.iter().map(|file| (&file.path, &file.content, false));
+    let typed = start.files_with_media_type.iter().map(|file| {
+        (
+            &file.path,
+            &file.content,
+            tumpel_guest::persona_file_is_text(&file.media_type),
+        )
+    });
+    let mut written = Vec::with_capacity(start.files.len() + start.files_with_media_type.len());
+    for (path, content, text) in legacy.chain(typed) {
+        let target = home_path(home, path)?;
+        let bytes = if text {
+            std::borrow::Cow::Borrowed(content.as_bytes())
+        } else {
+            std::borrow::Cow::Owned(
+                STANDARD
+                    .decode(content.as_bytes())
+                    .map_err(|error| format!("persona file {path} is not base64: {error}"))?,
+            )
+        };
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent).map_err(|error| format!("creating {}: {error}", parent.display()))?;
         }
         std::fs::write(&target, bytes).map_err(|error| format!("writing {}: {error}", target.display()))?;
-        written.push(file.path.to_string());
+        written.push(path.to_string());
     }
     for stale in previous.iter().filter(|path| !written.contains(path)) {
         let target = home_path(home, stale)?;
@@ -903,8 +923,8 @@ impl GuestState {
     }
 
     fn spawn(&mut self, start: &GuestTurnStart) -> Result<Harness, String> {
-        let written = write_files(&self.home, &start.files, &read_written()?)?;
-        let persona_files: Vec<&str> = start.files.iter().map(|file| file.path.as_str()).collect();
+        let written = write_files(&self.home, start, &read_written()?)?;
+        let persona_files: Vec<&str> = written.iter().map(String::as_str).collect();
         let connectors = &start.credential.connectors;
         connectors::refuse_reserved(&self.config.protocol, &self.home, &persona_files, connectors)?;
         if self.config.protocol == GuestHarnessProtocol::PiRpc && !connectors.is_empty() {

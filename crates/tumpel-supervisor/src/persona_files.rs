@@ -5,7 +5,10 @@ use base64::Engine;
 use chrono::{DateTime, FixedOffset};
 use ring::digest::{digest, SHA256};
 use tokio::time::timeout_at;
-use tumpel_api::types::{ChannelPersonaFileDownload, ChannelToolDownload, GuestPersonaFile, GuestTool, ToolLimit};
+use tumpel_api::types::{
+    ChannelPersonaFileDownload, ChannelToolDownload, GuestPersonaFile, GuestPersonaFileWithMediaType, GuestTool,
+    ToolLimit,
+};
 
 use crate::bounded::bounded;
 use crate::lifecycle::remove_dir;
@@ -74,6 +77,7 @@ async fn blob(
 #[derive(Default)]
 pub struct Attachments {
     pub files: Vec<GuestPersonaFile>,
+    pub files_with_media_type: Vec<GuestPersonaFileWithMediaType>,
     pub tools: Vec<GuestTool>,
 }
 
@@ -104,9 +108,26 @@ pub async fn fetch(
             u64::try_from(file.size_bytes.0).map_err(|error| format!("{name} has an invalid size: {error}"))?,
         )
         .await?;
+        let encoded = STANDARD.encode(&bytes);
         fetched.files.push(GuestPersonaFile {
-            content: bounded(&name, STANDARD.encode(bytes))?,
+            content: bounded(&name, encoded.clone())?,
             digest: file.digest.clone(),
+            path: file.path.clone(),
+        });
+        let content = if tumpel_guest::persona_file_is_text(&file.media_type) {
+            String::from_utf8(bytes).map_err(|error| {
+                format!(
+                    "{name} has media type {} but contains invalid UTF-8: {error}",
+                    file.media_type
+                )
+            })?
+        } else {
+            encoded
+        };
+        fetched.files_with_media_type.push(GuestPersonaFileWithMediaType {
+            content: bounded(&name, content)?,
+            digest: file.digest.clone(),
+            media_type: file.media_type.clone(),
             path: file.path.clone(),
         });
     }
