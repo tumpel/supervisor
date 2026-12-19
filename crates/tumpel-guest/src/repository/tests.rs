@@ -803,7 +803,12 @@ fn a_restore_that_fails_keeps_its_work_and_the_next_restore_applies_it_once() {
     prepare(&work, &url, &environment, LIMIT).expect("the repository clones");
     std::fs::write(work.join("README.md"), "staged\n").expect("a file is written");
     std::fs::write(work.join("ADDED.md"), "added\n").expect("a file is written");
-    git(&work, &environment, &["add", "README.md", "ADDED.md"]);
+    std::fs::write(work.join("report\tsetup.log"), "a tab in the name\n").expect("a file is written");
+    git(
+        &work,
+        &environment,
+        &["add", "README.md", "ADDED.md", "report\tsetup.log"],
+    );
     std::fs::write(work.join("README.md"), "staged\nunstaged\n").expect("a file is written");
     std::fs::write(work.join("notes.txt"), "untracked\n").expect("a file is written");
     let state = root.join("state");
@@ -858,6 +863,10 @@ fn a_restore_that_fails_keeps_its_work_and_the_next_restore_applies_it_once() {
     assert_eq!(
         std::fs::read_to_string(fresh.join("setup.log")).expect("the setup file is kept"),
         "made by postStartCommand\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(fresh.join("report\tsetup.log")).expect("the staged file with a tab is restored"),
+        "a tab in the name\n"
     );
     assert!(!restored.exists());
 }

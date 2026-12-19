@@ -1,3 +1,5 @@
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -171,26 +173,37 @@ pub fn restore(
     };
     git(at)?;
     git(&["reset", "--quiet", "--hard"])?;
-    let output =
-        |args: &[&str]| git_output(dir, args, environment, confinement, limit).map_err(|failure| failure.detail);
+    let output = |args: &[&OsStr]| {
+        let task = Task {
+            fix: GIT_FIX,
+            capture: true,
+        };
+        run(dir, "git", args, &task, environment, confinement, limit).map_err(|failure| failure.detail)
+    };
     let staged = work.join(STAGED);
     let size = std::fs::metadata(&staged).map_err(|error| format!("reading {}: {error}", staged.display()))?;
-    let paths = if size.len() == 0 {
-        String::new()
+    let numstat = if size.len() == 0 {
+        Vec::new()
     } else {
-        output(&["apply", "--numstat", "-z", staged.display().to_string().as_str()])?
+        output(&[
+            OsStr::new("apply"),
+            OsStr::new("--numstat"),
+            OsStr::new("-z"),
+            staged.as_os_str(),
+        ])?
     };
-    let paths: Vec<&str> = paths
-        .split('\0')
-        .filter_map(|field| field.rsplit('\t').next())
-        .filter(|path| !path.is_empty())
-        .collect();
+    let paths = numstat_paths(&numstat)?;
     let collisions = if paths.is_empty() {
-        String::new()
+        Vec::new()
     } else {
-        output(&[&["--literal-pathspecs", "ls-files", "-z", "--others", "--"][..], &paths].concat())?
+        let listed = ["--literal-pathspecs", "ls-files", "-z", "--others", "--"].map(OsStr::new);
+        output(&[&listed[..], &paths].concat())?
     };
-    let collisions: Vec<&str> = collisions.split_terminator('\0').collect();
+    let collisions: Vec<&OsStr> = collisions
+        .split(|byte| *byte == 0)
+        .filter(|path| !path.is_empty())
+        .map(OsStr::from_bytes)
+        .collect();
     let aside = dir.join(SET_ASIDE);
     move_paths(dir, &aside, &collisions)?;
     if let Err(error) = apply_work(dir, work, &git) {
@@ -235,7 +248,33 @@ fn apply_work(dir: &Path, work: &Path, git: &dyn Fn(&[&str]) -> Result<(), Strin
     copy_tree(&work.join(UNTRACKED), dir)
 }
 
-fn move_paths(from: &Path, to: &Path, paths: &[&str]) -> Result<(), String> {
+fn numstat_paths(numstat: &[u8]) -> Result<Vec<&OsStr>, String> {
+    let mut fields = numstat.split(|byte| *byte == 0);
+    let mut paths = Vec::new();
+    while let Some(field) = fields.next() {
+        if field.is_empty() {
+            continue;
+        }
+        let mut parts = field.splitn(3, |byte| *byte == b'\t');
+        let (Some(_), Some(_), Some(path)) = (parts.next(), parts.next(), parts.next()) else {
+            return Err(format!(
+                "git apply --numstat printed {:?}, which is not added, deleted and path separated by tabs",
+                String::from_utf8_lossy(field)
+            ));
+        };
+        if !path.is_empty() {
+            paths.push(OsStr::from_bytes(path));
+            continue;
+        }
+        let (Some(source), Some(target)) = (fields.next(), fields.next()) else {
+            return Err("git apply --numstat printed a rename without its source and destination".to_string());
+        };
+        paths.extend([source, target].map(OsStr::from_bytes));
+    }
+    Ok(paths)
+}
+
+fn move_paths(from: &Path, to: &Path, paths: &[&OsStr]) -> Result<(), String> {
     for path in paths {
         let (source, target) = (from.join(path), to.join(path));
         if let Some(parent) = target.parent() {
@@ -340,10 +379,10 @@ fn run_start(
         })
 }
 
-fn run(
+fn run<S: AsRef<OsStr>>(
     dir: &Path,
     program: &str,
-    args: &[&str],
+    args: &[S],
     task: &Task,
     environment: &[(String, String)],
     confinement: &Confinement,
@@ -351,7 +390,11 @@ fn run(
 ) -> Result<Vec<u8>, CloneFailure> {
     use RepositoryCloneFailureCause::{Other, TimedOut};
     let fix = task.fix;
-    let shown = args.join(" ");
+    let shown = args
+        .iter()
+        .map(|arg| arg.as_ref().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join(" ");
     let mut command = Command::new(program);
     confinement.apply(&mut command);
     let child = command
