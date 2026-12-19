@@ -315,133 +315,12 @@ struct MachineConfig {
     mem_size_mib: NonZeroU32,
 }
 
-struct ApiStream {
-    stream: std::os::unix::net::UnixStream,
-    deadline: std::time::Instant,
-}
-
-impl ApiStream {
-    fn connect(socket: &Path, budget: Duration) -> std::io::Result<Self> {
-        use std::os::unix::ffi::OsStrExt;
-
-        let deadline = std::time::Instant::now() + budget;
-        let bytes = socket.as_os_str().as_bytes();
-        let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
-        if bytes.is_empty() || bytes.contains(&0) || bytes.len() >= address.sun_path.len() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "the Firecracker API socket path is empty, holds a null byte or is too long",
-            ));
-        }
-        address.sun_family = libc::sa_family_t::try_from(libc::AF_UNIX)
-            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
-        unsafe {
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), address.sun_path.as_mut_ptr().cast::<u8>(), bytes.len());
-        }
-        let raw = unsafe {
-            libc::socket(
-                libc::AF_UNIX,
-                libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
-                0,
-            )
-        };
-        if raw < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        let descriptor = unsafe { OwnedFd::from_raw_fd(raw) };
-        let length = libc::socklen_t::try_from(std::mem::size_of::<libc::sockaddr_un>())
-            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
-        let connected = unsafe {
-            libc::connect(
-                descriptor.as_raw_fd(),
-                (&raw const address).cast::<libc::sockaddr>(),
-                length,
-            )
-        };
-        if connected != 0 {
-            let error = std::io::Error::last_os_error();
-            let pending = error
-                .raw_os_error()
-                .is_some_and(|code| matches!(code, libc::EINPROGRESS | libc::EAGAIN | libc::EINTR));
-            if !pending {
-                return Err(error);
-            }
-            wait_api(descriptor.as_raw_fd(), libc::POLLOUT, deadline)?;
-            let mut code = 0;
-            let mut code_length = libc::socklen_t::try_from(std::mem::size_of::<libc::c_int>())
-                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
-            let answered = unsafe {
-                libc::getsockopt(
-                    descriptor.as_raw_fd(),
-                    libc::SOL_SOCKET,
-                    libc::SO_ERROR,
-                    (&raw mut code).cast::<libc::c_void>(),
-                    &raw mut code_length,
-                )
-            };
-            if answered != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            if code != 0 {
-                return Err(std::io::Error::from_raw_os_error(code));
-            }
-        }
-        Ok(Self {
-            stream: std::os::unix::net::UnixStream::from(descriptor),
-            deadline,
-        })
-    }
-}
-
-fn wait_api(fd: std::os::fd::RawFd, events: libc::c_short, deadline: std::time::Instant) -> std::io::Result<()> {
-    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-    let timeout = i32::try_from(remaining.as_millis()).unwrap_or(i32::MAX);
-    let mut poll = libc::pollfd { fd, events, revents: 0 };
-    let ready = unsafe { libc::poll(&raw mut poll, 1, timeout) };
-    if ready > 0 {
-        return Ok(());
-    }
-    if ready == 0 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            "the Firecracker API deadline elapsed",
-        ));
-    }
-    Err(std::io::Error::last_os_error())
-}
-
-impl std::io::Read for ApiStream {
-    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        loop {
-            match std::io::Read::read(&mut self.stream, buffer) {
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    wait_api(self.stream.as_raw_fd(), libc::POLLIN, self.deadline)?;
-                }
-                result => return result,
-            }
-        }
-    }
-}
-
-impl std::io::Write for ApiStream {
-    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
-        loop {
-            match std::io::Write::write(&mut self.stream, buffer) {
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    wait_api(self.stream.as_raw_fd(), libc::POLLOUT, self.deadline)?;
-                }
-                result => return result,
-            }
-        }
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 fn booted_memory(socket: &Path) -> Result<NonZeroU32, String> {
+    use rustix::net::sockopt::{set_socket_timeout, Timeout};
+    use rustix::net::{connect, socket_with, AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
     use std::io::{BufRead, Read, Write};
+    use std::os::unix::net::UnixStream;
+
     let failed = |error: std::io::Error| {
         format!(
             "Firecracker did not answer GET /machine-config on {} within {} s: {error}",
@@ -449,7 +328,15 @@ fn booted_memory(socket: &Path) -> Result<NonZeroU32, String> {
             API_ANSWER.as_secs()
         )
     };
-    let mut stream = ApiStream::connect(socket, API_ANSWER).map_err(failed)?;
+    let open = || -> std::io::Result<UnixStream> {
+        let address = SocketAddrUnix::new(socket)?;
+        let fd = socket_with(AddressFamily::UNIX, SocketType::STREAM, SocketFlags::CLOEXEC, None)?;
+        set_socket_timeout(&fd, Timeout::Send, Some(API_ANSWER))?;
+        set_socket_timeout(&fd, Timeout::Recv, Some(API_ANSWER))?;
+        connect(&fd, &address)?;
+        Ok(UnixStream::from(fd))
+    };
+    let mut stream = open().map_err(failed)?;
     stream
         .write_all(b"GET /machine-config HTTP/1.1\r\nHost: localhost\r\nAccept: application/json\r\n\r\n")
         .map_err(failed)?;

@@ -525,7 +525,6 @@ struct MemoryVmm {
     ext4: Arc<Mutex<Option<PathBuf>>>,
     upper_gate: Arc<Mutex<Option<UpperGate>>>,
     line_gate: Arc<tokio::sync::Semaphore>,
-    fails_memory_lookup: Arc<AtomicBool>,
 }
 
 struct UpperGate {
@@ -632,9 +631,6 @@ impl Vmm for MemoryVmm {
             .copied()
         {
             return Ok(size.memory_mib);
-        }
-        if self.fails_memory_lookup.load(Ordering::SeqCst) {
-            return Err("its Firecracker API is unavailable".to_string());
         }
         self.hands
             .lock()
@@ -1310,7 +1306,6 @@ fn memory_vmm(staging: PathBuf, harness: Harness, boot: Boot) -> MemoryVmm {
         ext4: Arc::default(),
         upper_gate: Arc::default(),
         line_gate: Arc::new(tokio::sync::Semaphore::new(0)),
-        fails_memory_lookup: Arc::new(AtomicBool::new(false)),
         sizes: Arc::default(),
         fails_reattach: Arc::default(),
     }
@@ -3769,25 +3764,6 @@ async fn a_teardown_whose_clean_record_and_stop_both_fail_reports_the_box_kept_o
         "{kept:?}"
     );
     assert!(!host.runner.is_finished(), "the box runner keeps serving");
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_crash_restart_adopts_a_box_from_recorded_memory_without_its_api() {
-    let mut old = host("crash-recorded-memory", 1, Harness::Echo, Boot::Works);
-    old.turn("turn-1", "session-1", "one", Vec::new());
-    old.settle_until("complete 1").await;
-    let mut standing = old.standing();
-    old.keep_guest(&mut standing.boxes[0], 40);
-    old.vmm.fails_memory_lookup.store(true, Ordering::SeqCst);
-    old.log();
-
-    let mut new = old.crashed(standing, false);
-    assert_eq!(new.settle(SETTLE).await, Vec::<String>::new());
-    assert_eq!(new.standing().boxes.len(), 1, "the running box is adopted");
-    assert_eq!(
-        new.log(),
-        ["reattach session-1 on tumpel0", "keep boxes [0] and stop the rest"]
-    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -6944,7 +6920,6 @@ fn host_in_slice(name: &str, boot: Boot, slice: &Path) -> Host {
         ext4: Arc::default(),
         upper_gate: Arc::default(),
         line_gate: Arc::new(tokio::sync::Semaphore::new(0)),
-        fails_memory_lookup: Arc::new(AtomicBool::new(false)),
         sizes: Arc::default(),
         fails_reattach: Arc::default(),
     };

@@ -434,29 +434,48 @@ fn recorded_memory_skips_a_missing_api_during_startup_recovery() {
 }
 
 #[test]
+fn legacy_booted_memory_waits_for_a_slot_in_a_full_api_listen_queue() {
+    let socket = std::env::temp_dir().join(format!("tumpel-draining-machine-config-{}.sock", std::process::id()));
+    if socket.exists() {
+        std::fs::remove_file(&socket).expect("clearing the last run");
+    }
+    let listener = std::os::unix::net::UnixListener::bind(&socket).expect("the API socket");
+    rustix::net::listen(&listener, 0).expect("the listen queue holds one connection");
+    rustix::net::sockopt::set_socket_timeout(&listener, rustix::net::sockopt::Timeout::Recv, Some(API_ANSWER))
+        .expect("accepting the lookup has a timeout");
+    let filler = UnixStream::connect(&socket).expect("filling the queue");
+    let (answered, answer) = std::sync::mpsc::channel();
+    let lookup_socket = socket.clone();
+    let lookup = std::thread::spawn(move || {
+        answered.send(booted_memory(&lookup_socket)).expect("the lookup result");
+    });
+
+    assert_eq!(
+        answer.recv_timeout(Duration::from_millis(100)),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout),
+        "the lookup waits while the queue is full"
+    );
+    drop(listener.accept().expect("draining the filler"));
+    drop(filler);
+    let (stream, _) = listener.accept().expect("the lookup connects after the queue drains");
+    reply_machine_config(stream, 8192);
+    assert_eq!(
+        answer.recv_timeout(API_ANSWER).expect("the lookup ends"),
+        Ok(NonZeroU32::new(8192).expect("8192"))
+    );
+    lookup.join().expect("the bounded lookup ends");
+    std::fs::remove_file(&socket).expect("clearing the API socket");
+}
+
+#[test]
 fn legacy_booted_memory_is_bounded_when_the_api_listen_queue_is_full() {
     let socket = std::env::temp_dir().join(format!("tumpel-full-machine-config-{}.sock", std::process::id()));
     if socket.exists() {
         std::fs::remove_file(&socket).expect("clearing the last run");
     }
     let listener = std::os::unix::net::UnixListener::bind(&socket).expect("the API socket");
-    assert_eq!(
-        unsafe { libc::listen(listener.as_raw_fd(), 0) },
-        0,
-        "the listen queue holds one connection"
-    );
-    let (filled, filled_answer) = std::sync::mpsc::channel();
-    let filler_socket = socket.clone();
-    let queue_thread = std::thread::spawn(move || {
-        let connected = std::os::unix::net::UnixStream::connect(filler_socket);
-        filled.send(connected).expect("the filler result");
-    });
-    let queued = match filled_answer.recv_timeout(Duration::from_millis(100)) {
-        Ok(Ok(stream)) => Some(stream),
-        Ok(Err(error)) => panic!("filling the API listen queue failed: {error}"),
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => panic!("the queue filler ended"),
-    };
+    rustix::net::listen(&listener, 0).expect("the listen queue holds one connection");
+    let filler = UnixStream::connect(&socket).expect("filling the queue");
     let (answered, answer) = std::sync::mpsc::channel();
     let lookup_socket = socket.clone();
     let lookup = std::thread::spawn(move || {
@@ -468,9 +487,7 @@ fn legacy_booted_memory_is_bounded_when_the_api_listen_queue_is_full() {
         .expect("a full Firecracker API listen queue does not block the legacy lookup past its deadline");
     assert!(memory.is_err(), "a full queue answers no machine config: {memory:?}");
     lookup.join().expect("the bounded lookup ends");
-    drop(queued);
-    drop(listener);
-    queue_thread.join().expect("the queue filler ends");
+    drop(filler);
     std::fs::remove_file(&socket).expect("clearing the API socket");
 }
 
@@ -668,18 +685,22 @@ pub(crate) fn answer_machine_config(socket: &Path, mem_size_mib: u32) -> std::th
     std::fs::create_dir_all(socket.parent().expect("the box directory")).expect("the box directory");
     let listener = std::os::unix::net::UnixListener::bind(socket).expect("the API socket");
     std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().expect("a connection");
-        let mut request = [0u8; 256];
-        let read = stream.read(&mut request).expect("the request");
-        assert!(request[..read].starts_with(b"GET /machine-config "));
-        let body = format!(r#"{{"vcpu_count":2,"mem_size_mib":{mem_size_mib},"smt":false}}"#);
-        write!(
-            stream,
-            "HTTP/1.1 200 \r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-            body.len()
-        )
-        .expect("the answer");
+        let (stream, _) = listener.accept().expect("a connection");
+        reply_machine_config(stream, mem_size_mib);
     })
+}
+
+fn reply_machine_config(mut stream: UnixStream, mem_size_mib: u32) {
+    let mut request = [0u8; 256];
+    let read = stream.read(&mut request).expect("the request");
+    assert!(request[..read].starts_with(b"GET /machine-config "));
+    let body = format!(r#"{{"vcpu_count":2,"mem_size_mib":{mem_size_mib},"smt":false}}"#);
+    write!(
+        stream,
+        "HTTP/1.1 200 \r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .expect("the answer");
 }
 
 pub(crate) fn overlay(data: &Path, session: &str, mib: u64) -> PathBuf {
