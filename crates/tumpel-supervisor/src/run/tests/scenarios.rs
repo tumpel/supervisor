@@ -91,13 +91,23 @@ async fn a_turn_offered_after_idle_suspended_its_sessions_box_wakes_the_box_and_
         let crew_event = offer(&image, "turn-2", "session-1", "two", &download);
         let store = lifecycle.store.clone();
         let (listener, url) = listening().await;
-        let (suspended, read) = served(&mut host, &mut lifecycle, &url, async {
+        served(&mut host, &mut lifecycle, &url, async {
             let mut peer = Peer::welcome(&listener, store, None).await;
             peer.send(&first).await;
             peer.until("TurnComplete").await;
             peer.send(&request).await;
             let done = peer.until("SnapshotDone").await;
             peer.ack(&done.last().expect("SnapshotDone")["seq"]).await;
+            peer.hang_up().await;
+        })
+        .await;
+
+        tokio::time::sleep(Duration::from_mins(6)).await;
+
+        let store = lifecycle.store.clone();
+        let (listener, url) = listening().await;
+        let (suspended, read) = served(&mut host, &mut lifecycle, &url, async {
+            let mut peer = Peer::welcome(&listener, store, None).await;
             let suspended = peer.until("BoxSuspended").await;
             peer.send(&crew_event).await;
             let read = peer.until("TurnComplete").await;
