@@ -163,7 +163,7 @@ async fn a_shell_box_runs_a_turn_pauses_resumes_warm_and_its_drive_reads_back() 
         data.join("boxes.json"),
     );
     let (commands, from_test) = unbounded_channel();
-    let running = tokio::spawn(lifecycle.run(from_test, unbounded_channel().1));
+    let running = tokio::spawn(lifecycle.run(from_test));
 
     let started = Instant::now();
     commands
@@ -311,7 +311,7 @@ async fn crashing_supervisor() {
     );
     lifecycle.start(None).expect("the crashing supervisor starts");
     let (commands, from_test) = unbounded_channel();
-    let _running = tokio::spawn(lifecycle.run(from_test, unbounded_channel().1));
+    let _running = tokio::spawn(lifecycle.run(from_test));
     commands
         .send(turn(&image, "turn-1", "sleep 60\necho too late", 0))
         .expect("send");
@@ -387,7 +387,7 @@ async fn a_supervisor_started_after_a_crash_takes_over_a_box_mid_turn_and_runs_i
         "{failed:?}"
     );
     let (commands, from_test) = unbounded_channel();
-    let running = tokio::spawn(taker.run(from_test, unbounded_channel().1));
+    let running = tokio::spawn(taker.run(from_test));
     let started = Instant::now();
     commands.send(turn(&image, "turn-2", "echo two", 0)).expect("send");
     let seen = until_complete(&mut received).await;
@@ -766,7 +766,7 @@ async fn an_ext4_base_box_outlives_the_switch_to_a_squashfs_base_and_a_handover_
         standing.clone(),
     );
     let (commands, from_test) = unbounded_channel();
-    let running = tokio::spawn(first.run(from_test, unbounded_channel().1));
+    let running = tokio::spawn(first.run(from_test));
 
     commands
         .send(layered_turn(
@@ -818,8 +818,11 @@ async fn an_ext4_base_box_outlives_the_switch_to_a_squashfs_base_and_a_handover_
         "{after_first_fetch:?}"
     );
 
-    let (reply, handed) = tokio::sync::oneshot::channel();
+    let (reply, ready) = tokio::sync::oneshot::channel();
     commands.send(Input::HandOver(reply)).expect("send");
+    ready.await.expect("the boxes are ready");
+    let (reply, handed) = tokio::sync::oneshot::channel();
+    commands.send(Input::Settled(reply)).expect("send");
     let record = handed.await.expect("the boxes are handed over");
     running.abort();
     let pids: std::collections::BTreeMap<String, u32> = record
@@ -842,7 +845,7 @@ async fn an_ext4_base_box_outlives_the_switch_to_a_squashfs_base_and_a_handover_
         .start(Some((record, Taken::Handed)))
         .expect("the next supervisor takes both boxes over");
     let (commands, from_test) = unbounded_channel();
-    let running = tokio::spawn(second.run(from_test, unbounded_channel().1));
+    let running = tokio::spawn(second.run(from_test));
     commands
         .send(layered_turn(
             "ext4-turn-2",
@@ -1020,7 +1023,7 @@ async fn a_layered_box_reads_its_retained_file_on_wake_and_starts_without_it_aft
     );
     let mut warm = lifecycle.warm();
     let (commands, from_test) = unbounded_channel();
-    let running = tokio::spawn(lifecycle.run(from_test, unbounded_channel().1));
+    let running = tokio::spawn(lifecycle.run(from_test));
     let mut descriptors = std::collections::BTreeMap::new();
     let session = "suspended-session";
     let drive = data.join("sessions").join(session).join("overlay.ext4");

@@ -419,7 +419,7 @@ async fn a_live_pre_slice_box_adopted_at_start_keeps_the_memory_budget() {
         .expect("the start adopts the pre-slice box");
     api.join().expect("the box answered its machine config");
     let (commands, from_test) = tokio::sync::mpsc::unbounded_channel();
-    let running = tokio::spawn(lifecycle.run(from_test, tokio::sync::mpsc::unbounded_channel().1));
+    let running = tokio::spawn(lifecycle.run(from_test));
     let expires_at = (chrono::Utc::now() + chrono::Duration::minutes(5)).to_rfc3339();
     commands
         .send(Input::Command(Command::Turn(Box::new(BoxTurn {
@@ -609,7 +609,7 @@ async fn an_oom_kill_in_one_box_scope_notes_the_slice_count_in_that_turn_and_the
     victim_api.join().expect("the victim answered its machine config");
     calm_api.join().expect("the calm box answered its machine config");
     let (_commands, from_test) = tokio::sync::mpsc::unbounded_channel();
-    let running = tokio::spawn(lifecycle.run(from_test, tokio::sync::mpsc::unbounded_channel().1));
+    let running = tokio::spawn(lifecycle.run(from_test));
 
     victim
         .0
