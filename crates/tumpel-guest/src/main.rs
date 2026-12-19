@@ -144,7 +144,19 @@ fn connection(mut stream: File, guest: &Mutex<GuestState>) -> Result<(), String>
                     };
                     setup::run(&start, &config, &confinement, &mut stream, &mut decoder)?;
                 }
-                GuestInput::ClaudeSetupCode(_) | GuestInput::TurnCancel(_) | GuestInput::SnapshotCapture(_) => {}
+                GuestInput::SnapshotCapture(capture) => {
+                    let answer = guest
+                        .lock()
+                        .map_err(|_| "the box state was poisoned by a panic")?
+                        .snapshot(&capture)?;
+                    if let Some(answer) = answer {
+                        let frame = encode(&answer).map_err(|error| error.to_string())?;
+                        stream
+                            .write_all(&frame)
+                            .map_err(|error| format!("sending the answer to SnapshotCapture: {error}"))?;
+                    }
+                }
+                GuestInput::ClaudeSetupCode(_) | GuestInput::TurnCancel(_) => {}
             }
         }
         let read = stream

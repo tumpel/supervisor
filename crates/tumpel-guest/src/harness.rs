@@ -19,14 +19,15 @@ use chrono::{DateTime, Utc};
 use rustix::time::{clock_gettime, ClockId};
 use serde_json::{json, Value};
 use tumpel_api::types::{
-    EntityId, GuestHarness, GuestHarnessProtocol, GuestInput, GuestMessage, GuestMetric, GuestTurnEnd,
-    GuestTurnEndReason, GuestTurnEndType, GuestTurnLine, GuestTurnLineType, GuestTurnRepositoryCloneFailed,
-    GuestTurnRepositoryCloneFailedType, GuestTurnRepositoryReady, GuestTurnRepositoryReadyType, GuestTurnStart,
-    LongText, Sequence,
+    ChannelSnapshotCapture, EntityId, GuestHarness, GuestHarnessProtocol, GuestInput, GuestMessage, GuestMetric,
+    GuestSnapshotCapture, GuestSnapshotFailed, GuestSnapshotFailedType, GuestSnapshotWritten, GuestSnapshotWrittenType,
+    GuestTurnEnd, GuestTurnEndReason, GuestTurnEndType, GuestTurnLine, GuestTurnLineType,
+    GuestTurnRepositoryCloneFailed, GuestTurnRepositoryCloneFailedType, GuestTurnRepositoryReady,
+    GuestTurnRepositoryReadyType, GuestTurnStart, LongText, Sequence,
 };
 use tumpel_guest::credential_file::{CredentialRedaction, OWNER_TOKENS};
 use tumpel_guest::disk::{self, Space};
-use tumpel_guest::{credential_file, encode, Decoder};
+use tumpel_guest::{credential_file, encode, snapshot, Decoder};
 
 use crate::change::Counting;
 use crate::connectors;
@@ -36,6 +37,8 @@ use crate::repository;
 use crate::usage::{self, Spend, Tokens, Usage};
 
 const STATE_DIR: &str = "/var/lib/tumpel";
+const WORK_DIR: &str = "/var/lib/tumpel/work";
+const SNAPSHOT_DIR: &str = "/rom/overlay/snapshot";
 const HOST_POLL_MILLISECONDS: i32 = 200;
 const LINE_SEQ_FILE: &str = "/var/lib/tumpel/line-seq";
 const STARTED_FILE: &str = "/var/lib/tumpel/harness-started";
@@ -905,6 +908,51 @@ impl GuestState {
         self.last_line_seq
     }
 
+    pub fn snapshot(&self, capture: &GuestSnapshotCapture) -> Result<Option<GuestMessage>, String> {
+        let file = Path::new(SNAPSHOT_DIR).join(capture.snapshot_id.as_str());
+        let environment = image_environment(&self.config);
+        let written = match capture.capture {
+            ChannelSnapshotCapture::Work => snapshot::work(
+                &snapshot::Work {
+                    workspace: Path::new(&*self.config.working_directory),
+                    state: Path::new(STATE_DIR),
+                    home: &self.home,
+                    state_paths: &self.config.state_paths,
+                    environment: &environment,
+                },
+                &file,
+            ),
+            ChannelSnapshotCapture::Layer => snapshot::layer(Path::new(OVERLAY_UPPER), &file, &environment),
+            ChannelSnapshotCapture::Unrecognised(_) => {
+                tumpel_guest::update_required();
+                return Ok(None);
+            }
+        };
+        let message = match written {
+            Ok(written) => GuestSnapshotWritten {
+                digest: written
+                    .digest
+                    .try_into()
+                    .map_err(|error| format!("the snapshot digest: {error}"))?,
+                size_bytes: std::num::NonZeroU64::new(written.size_bytes)
+                    .ok_or_else(|| format!("the snapshot file {} is empty", file.display()))?,
+                snapshot_id: capture.snapshot_id.clone(),
+                type_: GuestSnapshotWrittenType::SnapshotWritten,
+            }
+            .into(),
+            Err(failure) => GuestSnapshotFailed {
+                detail: tumpel_guest::tail(&failure.detail, 16384)
+                    .try_into()
+                    .map_err(|error| format!("the snapshot failure detail: {error}"))?,
+                reason: failure.reason,
+                snapshot_id: capture.snapshot_id.clone(),
+                type_: GuestSnapshotFailedType::SnapshotFailed,
+            }
+            .into(),
+        };
+        Ok(Some(message))
+    }
+
     fn write_credential(&mut self, start: &GuestTurnStart) -> Result<(), String> {
         let Some(file) = &start.credential.credential_file else {
             return Ok(());
@@ -1157,21 +1205,28 @@ impl GuestState {
         send(host, &end)
     }
 
-    fn prepare(
-        &self,
-        start: &GuestTurnStart,
-        host: &mut impl Write,
-    ) -> Result<Result<(), repository::CloneFailure>, String> {
+    fn prepare(&self, start: &GuestTurnStart, host: &mut impl Write) -> Result<Result<(), Ending>, String> {
+        let dir = Path::new(&*self.config.working_directory);
+        let environment = environment(&self.config, start, &self.forwarder);
+        let limit = Duration::from_secs(u64::from(self.config.clone_seconds.get()));
         if let Err(failure) = repository::prepare(
-            Path::new(&*self.config.working_directory),
+            dir,
             &start.repository,
-            &environment(&self.config, start, &self.forwarder),
+            &environment,
             &self.memory.confinement,
-            Duration::from_secs(u64::from(self.config.clone_seconds.get())),
+            limit,
             start.prebuild_commit_sha.as_deref().map(String::as_str),
             Path::new(SETUP_PROGRAM),
         ) {
-            return Ok(Err(failure));
+            return Ok(Err(Ending::Clone(failure)));
+        }
+        if let Err(detail) =
+            repository::restore(dir, Path::new(WORK_DIR), &environment, &self.memory.confinement, limit)
+        {
+            return Ok(Err(ended(
+                GuestTurnEndReason::SnapshotUnreadable,
+                format!("the work of the last snapshot did not apply to the workspace: {detail}"),
+            )));
         }
         let ready: GuestMessage = GuestTurnRepositoryReady {
             turn_id: start.turn_id.clone(),
@@ -1214,8 +1269,8 @@ impl GuestState {
         };
         let priced = protocol != GuestHarnessProtocol::ClaudeStreamJson || priced_by_anthropic(start);
         let mut last_line_seq = self.last_line_seq;
-        if let Err(failure) = self.prepare(start, host)? {
-            return Ok(Ending::Clone(failure));
+        if let Err(ending) = self.prepare(start, host)? {
+            return Ok(ending);
         }
         let counting = self.counting(start, began);
         self.memory.kernel.drain()?;

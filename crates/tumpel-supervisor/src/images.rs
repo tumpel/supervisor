@@ -1,19 +1,19 @@
 use std::collections::{BTreeSet, HashSet};
-use std::io::{ErrorKind, Read};
+use std::io::ErrorKind;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use ring::digest::{Context, SHA256};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio::time::{timeout_at, Instant};
 use tumpel_api::types::{
     BaseImageManifest, ChannelBaseImageDownload, ChannelGuestImageDownload, GuestImageManifest, TurnFailureReason,
 };
 
+pub use tumpel_guest::sha256_file;
+
 use crate::boot::Holds;
-use crate::snapshot::hex;
 use crate::store::Store;
 
 const SQUASHFS_MAGIC: &[u8; 4] = b"hsqs";
@@ -131,26 +131,6 @@ fn stage_parts(cache: &Path, image_digest: &str, kernel_digest: &str) -> Result<
 
 pub fn stage(cache: &Path, order: &ImageOrder) -> Result<Staged, Refusal> {
     stage_parts(cache, order.digest(), &order.download.kernel_digest).map_err(|detail| order.failed(detail))
-}
-
-/// # Errors
-/// Fails when the file cannot be opened or read.
-pub fn sha256_file(path: &Path) -> Result<String, String> {
-    let mut file = std::fs::File::open(path).map_err(|error| format!("opening {}: {error}", path.display()))?;
-    let mut context = Context::new(&SHA256);
-    let mut buffer = vec![0_u8; 1 << 20];
-    loop {
-        let read = file
-            .read(&mut buffer)
-            .map_err(|error| format!("reading {}: {error}", path.display()))?;
-        let Some(bytes) = buffer.get(..read) else {
-            return Err(format!("reading {} returned more than its buffer", path.display()));
-        };
-        if bytes.is_empty() {
-            return Ok(hex(context.finish().as_ref()));
-        }
-        context.update(bytes);
-    }
 }
 
 pub(crate) fn verify(path: &Path, named: &str, expected: &str) -> Result<(), String> {
@@ -596,7 +576,6 @@ pub fn adopt_base(
 pub fn stage_base(cache: &Path, order: &BaseOrder) -> Result<Staged, Refusal> {
     stage_parts(cache, order.digest(), &order.download.kernel_digest).map_err(|detail| order.failed(detail))
 }
-
 async fn fetch_base(
     store: &impl Store,
     cache: &Path,

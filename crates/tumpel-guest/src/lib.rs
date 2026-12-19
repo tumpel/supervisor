@@ -2,9 +2,13 @@ pub mod codex_login;
 pub mod credential_file;
 pub mod disk;
 pub mod setup_output;
+pub mod snapshot;
 
 use std::fmt;
+use std::io::Read;
+use std::path::Path;
 
+use ring::digest::{Context, SHA256};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 
@@ -38,6 +42,37 @@ pub fn tail(text: &str, limit: usize) -> &str {
         .find(|index| text.is_char_boundary(*index))
         .unwrap_or(text.len());
     &text[start..]
+}
+
+#[must_use]
+pub fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    bytes
+        .iter()
+        .fold(String::with_capacity(bytes.len() * 2), |mut text, byte| {
+            let _ = write!(text, "{byte:02x}");
+            text
+        })
+}
+
+/// # Errors
+/// Fails when the file cannot be opened or read.
+pub fn sha256_file(path: &Path) -> Result<String, String> {
+    let mut file = std::fs::File::open(path).map_err(|error| format!("opening {}: {error}", path.display()))?;
+    let mut context = Context::new(&SHA256);
+    let mut buffer = vec![0_u8; 1 << 20];
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .map_err(|error| format!("reading {}: {error}", path.display()))?;
+        let Some(bytes) = buffer.get(..read) else {
+            return Err(format!("reading {} returned more than its buffer", path.display()));
+        };
+        if bytes.is_empty() {
+            return Ok(hex(context.finish().as_ref()));
+        }
+        context.update(bytes);
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]

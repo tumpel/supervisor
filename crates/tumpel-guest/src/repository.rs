@@ -141,6 +141,74 @@ pub fn prepare(
     guard_pushes(dir)
 }
 
+pub fn restore(
+    dir: &Path,
+    work: &Path,
+    environment: &[(String, String)],
+    confinement: &Confinement,
+    limit: Duration,
+) -> Result<(), String> {
+    use tumpel_guest::snapshot::{BUNDLE, HEAD, STAGED, UNSTAGED, UNTRACKED};
+    let head = match std::fs::read_to_string(work.join(HEAD)) {
+        Ok(head) => head,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(format!("reading {}: {error}", work.join(HEAD).display())),
+    };
+    let mut lines = head.lines();
+    let (Some(commit), branch) = (lines.next(), lines.next().unwrap_or_default()) else {
+        return Err(format!("{} names no commit", work.join(HEAD).display()));
+    };
+    let git = |args: &[&str]| git(dir, args, environment, confinement, limit).map_err(|failure| failure.detail);
+    let bundle = work.join(BUNDLE);
+    if bundle.exists() {
+        git(&["fetch", "--quiet", &bundle.display().to_string(), "HEAD"])?;
+    }
+    if branch.is_empty() {
+        git(&["checkout", "--quiet", "--detach", commit])?;
+    } else {
+        git(&["checkout", "--quiet", "-B", branch, commit])?;
+    }
+    for (patch, index) in [(STAGED, true), (UNSTAGED, false)] {
+        let patch = work.join(patch);
+        let size = std::fs::metadata(&patch).map_err(|error| format!("reading {}: {error}", patch.display()))?;
+        if size.len() == 0 {
+            continue;
+        }
+        let patch = patch.display().to_string();
+        if index {
+            git(&["apply", "--index", &patch])?;
+        } else {
+            git(&["apply", &patch])?;
+        }
+    }
+    move_tree(&work.join(UNTRACKED), dir)?;
+    std::fs::remove_dir_all(work).map_err(|error| format!("removing {}: {error}", work.display()))
+}
+
+fn move_tree(from: &Path, to: &Path) -> Result<(), String> {
+    let entries = match std::fs::read_dir(from) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(format!("reading {}: {error}", from.display())),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|error| format!("reading {}: {error}", from.display()))?;
+        let source = entry.path();
+        let target = to.join(entry.file_name());
+        let kind = entry
+            .file_type()
+            .map_err(|error| format!("reading {}: {error}", source.display()))?;
+        if kind.is_dir() {
+            std::fs::create_dir_all(&target).map_err(|error| format!("creating {}: {error}", target.display()))?;
+            move_tree(&source, &target)?;
+            continue;
+        }
+        std::fs::rename(&source, &target)
+            .map_err(|error| format!("moving {} to {}: {error}", source.display(), target.display()))?;
+    }
+    Ok(())
+}
+
 struct Task<'a> {
     fix: &'a str,
     capture: bool,

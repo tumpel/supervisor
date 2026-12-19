@@ -43,7 +43,7 @@ use crate::lifecycle::{
 use crate::pool::{memory_budget_mib, mib, Held, Size, Tally, TapPool};
 use crate::pressure::{swapped_in_pages, Reading, SAMPLE};
 use crate::store::{jitter, HttpStore};
-use crate::telemetry::Telemetry;
+use crate::telemetry::{BoxGuest, Telemetry};
 use crate::update::{self, HttpSource, Layout, Limits, Outcome, Updater};
 use crate::usage::{self, PROC};
 
@@ -235,6 +235,7 @@ struct Usage {
     turns: watch::Receiver<Vec<EntityId>>,
     deteriorated: watch::Receiver<bool>,
     holdings: watch::Receiver<Held>,
+    guests: watch::Receiver<Vec<BoxGuest>>,
     staging: Tally,
     data_dir: PathBuf,
     telemetry: Telemetry,
@@ -246,6 +247,7 @@ impl Usage {
         let stats = usage::sample(*self.warm.borrow(), &self.data_dir, self.staging.mib(), &held)
             .map_err(|error| fail(SupervisorFailure::UsageUnreadable, format!("{error:#}")))?;
         self.telemetry.host(&stats, *self.running.borrow());
+        self.telemetry.guests(&self.guests.borrow());
         Ok(tumpel_channel::Usage {
             host: stats.usage,
             disk: stats.disk_room,
@@ -557,6 +559,7 @@ fn start_boxes(
         turns: lifecycle.turns(),
         deteriorated: lifecycle.deteriorated(),
         holdings: lifecycle.holdings(),
+        guests: lifecycle.guests(),
         staging: lifecycle.staging(),
         data_dir: PathBuf::from(&*runtime.data_dir),
         telemetry,
@@ -1571,6 +1574,7 @@ mod tests {
             turns: watch::channel(Vec::new()).1,
             deteriorated: watch::channel(false).1,
             holdings: watch::channel(Held::default()).1,
+            guests: watch::channel(Vec::new()).1,
             staging: Tally::default(),
             data_dir: dir.clone(),
             telemetry: Telemetry::new(16),

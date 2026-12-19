@@ -59,7 +59,7 @@ use crate::snapshot::{
     Span,
 };
 use crate::store::{counted, transfer, GaveUp, Store, TransferError, Unrenewable};
-use crate::telemetry::{self, Phase};
+use crate::telemetry::{self, BoxGuest, Phase};
 use crate::update::Idle;
 
 pub(crate) mod setup;
@@ -1004,6 +1004,7 @@ struct Slot<M: Machine> {
     not_stored: bool,
     exit: Option<(u64, AbortHandle)>,
     evicted: Option<String>,
+    guest_protocol: Option<NonZeroU32>,
 }
 
 enum Awaited {
@@ -1012,6 +1013,11 @@ enum Awaited {
 }
 
 impl<M: Machine> Slot<M> {
+    fn hold(&mut self, live: LiveBox<M>) {
+        self.guest_protocol = live.machine.guest_protocol_version();
+        self.live = Some(live);
+    }
+
     fn take_live(&mut self) -> Option<LiveBox<M>> {
         if let Some((_, wait)) = self.exit.take() {
             wait.abort();
@@ -1074,6 +1080,7 @@ impl<M: Machine> Default for Slot<M> {
             not_stored: false,
             exit: None,
             evicted: None,
+            guest_protocol: None,
         }
     }
 }
@@ -3331,6 +3338,7 @@ pub struct Lifecycle<V: Vmm, S: Store> {
     claude_setups: watch::Sender<Vec<EntityId>>,
     turns: watch::Sender<Vec<EntityId>>,
     holdings: watch::Sender<Held>,
+    guests: watch::Sender<Vec<BoxGuest>>,
     setups: HashMap<String, UnboundedSender<SetupInput>>,
     setup_tasks: HashMap<String, JoinHandle<()>>,
     mode: Mode,
@@ -3398,6 +3406,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             claude_setups: watch::Sender::new(Vec::new()),
             turns: watch::Sender::new(Vec::new()),
             holdings,
+            guests: watch::Sender::new(Vec::new()),
             setups: HashMap::new(),
             setup_tasks: HashMap::new(),
             mode: Mode::TakingTurns,
@@ -3450,6 +3459,11 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
     #[must_use]
     pub fn holdings(&self) -> watch::Receiver<Held> {
         self.holdings.subscribe()
+    }
+
+    #[must_use]
+    pub fn guests(&self) -> watch::Receiver<Vec<BoxGuest>> {
+        self.guests.subscribe()
     }
 
     #[must_use]
@@ -3649,6 +3663,18 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         self.turns
             .send_replace(self.slots.values().flat_map(Slot::turns).collect());
         self.holdings.send_replace(self.current_holdings());
+        self.guests.send_replace(
+            self.slots
+                .iter()
+                .filter_map(|(session, slot)| {
+                    Some(BoxGuest {
+                        session_id: held_session(session),
+                        box_id: slot.box_id()?.clone(),
+                        protocol: slot.guest_protocol?,
+                    })
+                })
+                .collect(),
+        );
     }
 
     /// # Errors
@@ -4508,7 +4534,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             idles_out(&handed.box_retention, handed.max_idle_seconds).then(|| duration(handed.idle_milliseconds));
         let slot = self.slots.entry(session.clone()).or_default();
         slot.queue = queue;
-        slot.live = Some(LiveBox {
+        slot.hold(LiveBox {
             session_id: handed.session_id,
             box_id: handed.box_id,
             machine,
@@ -5640,7 +5666,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         }
         match outcome {
             Outcome::Parked(live, parked) => {
-                slot.live = Some(live);
+                slot.hold(live);
                 slot.parked = Some(parked);
                 self.watch_exit(&session);
                 self.forget_suspended(&session)?;
@@ -5654,13 +5680,14 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                     slot.last_used_at = used_at;
                     self.runner.standing.idle_until(&session, slot.idle_end);
                 }
-                slot.live = Some(live);
+                slot.hold(live);
                 drop_base(slot, &self.runner.standing)?;
                 booted = true;
             }
             Outcome::Gone(tap, stopped, retained, box_id, gone) => {
                 slot.paused = false;
                 slot.snapshots.clear();
+                slot.guest_protocol = None;
                 freed = Some((tap, stopped, retained, box_id, gone));
             }
         }
