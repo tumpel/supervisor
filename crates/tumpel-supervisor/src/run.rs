@@ -2310,7 +2310,7 @@ mod tests {
             let saved = std::fs::read_to_string(&channel_file).expect("the last successful channel save");
             let saved: SupervisorChannelState = serde_json::from_str(&saved).expect("saved channel state");
             assert_eq!(saved.received.0, 3);
-            assert!(saved.unacked.is_empty());
+            assert!(saved.unacked.is_empty(), "unexpected saved frames: {:?}", saved.unacked);
             assert!(!host.layout.handover().exists());
             std::fs::remove_dir(&blocked).expect("restore the channel store");
             assert!(route.send(queued).is_ok());
