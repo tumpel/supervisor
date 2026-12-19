@@ -2009,7 +2009,9 @@ mod tests {
             })
         ));
         assert!(ready);
-        let handover = settle_boxes(&commands).await.expect("the boxes are handed over");
+        let handover = settle_boxes(&commands)
+            .await
+            .unwrap_or_else(|failure| panic!("{}", failure.detail));
         assert!(handover.boxes[0].dirty, "no accepted snapshot holds the turn");
     }
 
@@ -2064,7 +2066,9 @@ mod tests {
             })
         ));
         assert!(ready);
-        let handover = settle_boxes(&commands).await.expect("the boxes are handed over");
+        let handover = settle_boxes(&commands)
+            .await
+            .unwrap_or_else(|failure| panic!("{}", failure.detail));
         assert_eq!(handover.boxes.len(), 1);
     }
 
@@ -2220,7 +2224,21 @@ mod tests {
         std::fs::remove_dir_all(&dir).expect("removing the state directory");
     }
 
+    fn setup_offer(id: &str) -> serde_json::Value {
+        json!({
+            "type": "ClaudeSetupBoxOffer", "claudeSetupId": id, "tenantId": "tenant-1",
+            "boxId": format!("box-{id}"), "harnessVersion": "1", "image": quota_offer(&"a".repeat(64))["image"],
+            "tokenUrl": "https://api.example.test/v1/claude-setups/setup-1/token",
+            "tokenCredential": "t".repeat(43), "urlSeconds": 300, "codeSeconds": 600,
+            "expiresAt": (chrono::Utc::now() + chrono::Duration::minutes(15)).to_rfc3339()
+        })
+    }
+
     #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the live serve and lifecycle share one handover across a disk failure"
+    )]
     async fn live_settle_saves_a_refusal_after_a_write_failure_and_hands_over_a_late_teardown() {
         use crate::lifecycle::tests::{Boot, Harness};
         let mut lifecycle = crate::lifecycle::tests::host("run-publish-handover", 1, Harness::Echo, Boot::Works);
@@ -2253,14 +2271,14 @@ mod tests {
             capture.await.expect("the lifecycle captured the handover");
             let teardown = json!({"type": "BoxTeardown", "sessionId": "session-1", "boxId": "box-session-1"});
             socket.send(frame(1, &teardown)).await.expect("late teardown");
-            let setup = json!({
-                "type": "ClaudeSetupBoxOffer", "claudeSetupId": "setup-1", "tenantId": "tenant-1",
-                "boxId": "setup-box-1", "harnessVersion": "1", "image": quota_offer(&"a".repeat(64))["image"],
-                "tokenUrl": "https://api.example.test/v1/claude-setups/setup-1/token",
-                "tokenCredential": "t".repeat(43), "urlSeconds": 300, "codeSeconds": 600,
-                "expiresAt": (chrono::Utc::now() + chrono::Duration::minutes(15)).to_rfc3339()
-            });
-            socket.send(frame(2, &setup)).await.expect("late setup offer");
+            socket
+                .send(frame(2, &setup_offer("setup-1")))
+                .await
+                .expect("late setup offer");
+            socket
+                .send(frame(3, &setup_offer("setup-2")))
+                .await
+                .expect("second late setup offer");
             while socket.next().await.is_some() {}
         };
         let relay = async {
@@ -2279,16 +2297,19 @@ mod tests {
             assert!(matches!(teardown, BoxCommand::Teardown(_)));
             let setup = accepted.recv().await.expect("serve accepts the setup offer");
             assert!(matches!(setup, BoxCommand::Setup(_)));
+            let queued = accepted.recv().await.expect("serve accepts the second setup offer");
+            assert!(matches!(queued, BoxCommand::Setup(_)));
             std::fs::create_dir(&blocked).expect("block the refusal write in serve");
             assert!(route.send(teardown).is_ok());
             assert!(route.send(setup).is_ok());
             assert!(matches!(accepted.recv().await, Some(BoxCommand::AnswersLost)));
             let saved = std::fs::read_to_string(&channel_file).expect("the last successful channel save");
             let saved: SupervisorChannelState = serde_json::from_str(&saved).expect("saved channel state");
-            assert_eq!(saved.received.0, 2);
+            assert_eq!(saved.received.0, 3);
             assert!(saved.unacked.is_empty());
             assert!(!host.layout.handover().exists());
             std::fs::remove_dir(&blocked).expect("restore the channel store");
+            assert!(route.send(queued).is_ok());
             reply.send(()).expect("the handover is ready");
         };
         let mut serving = Box::pin(
@@ -2336,16 +2357,18 @@ mod tests {
             &out,
         )
         .await
-        .expect("the recovered store saves the refusal before publishing");
+        .unwrap_or_else(|failure| panic!("{}", failure.detail));
         let saved: SupervisorChannelState = dir::read_json(&channel_file, "SupervisorChannelState")
             .expect("read channel state")
             .expect("channel state exists");
-        assert_eq!(saved.received.0, 2);
-        let [refusal] = saved.unacked.as_slice() else {
-            panic!("expected only the setup refusal, saw {:?}", saved.unacked);
+        assert_eq!(saved.received.0, 3);
+        let [failed, queued] = saved.unacked.as_slice() else {
+            panic!("expected two setup refusals, saw {:?}", saved.unacked);
         };
-        assert_eq!(refusal.message["type"], "ClaudeSetupBoxFailed");
-        assert_eq!(refusal.message["claudeSetupId"], "setup-1");
+        assert_eq!(failed.message["type"], "ClaudeSetupBoxFailed");
+        assert_eq!(failed.message["claudeSetupId"], "setup-1");
+        assert_eq!(queued.message["type"], "ClaudeSetupBoxFailed");
+        assert_eq!(queued.message["claudeSetupId"], "setup-2");
         let written: SupervisorHandover = dir::read_json(&host.layout.handover(), "SupervisorHandover")
             .expect("read handover")
             .expect("handover exists");
