@@ -5085,21 +5085,17 @@ async fn the_first_line_budget_starts_when_the_repository_is_ready() {
 }
 
 #[tokio::test]
-async fn a_vibe_echo_of_the_user_message_leaves_the_first_line_budget_running() {
-    let mut host = host("vibe-echo", 1, Harness::StallsAfterFirstLine, Boot::Works);
-    let prompt = concat!(
-        r#"{"type":"message","role":"user","content":[{"type":"text","text":"fix the build"}]}"#,
-        "\n",
-        r#"{"type":"message","role":"assistant","content":[{"type":"text","text":"on it"}]}"#,
-    );
-    host.turn_speaking(&GuestHarnessProtocol::VibeStreaming, "turn-1", "session-1", prompt);
+async fn a_user_echo_leaves_the_first_line_budget_running() {
+    let mut host = host("user-echo", 1, Harness::StallsAfterFirstLine, Boot::Works);
+    let echo = r#"{"type":"message","role":"user","content":"fix the build"}"#;
+    host.turn_speaking(&GuestHarnessProtocol::GeminiStreamJson, "turn-1", "session-1", echo);
     let seen = host.settle_until_starts("failed ").await;
+    assert!(seen.contains(&format!("line 1 {echo}")), "{seen:?}");
     let last = seen.last().expect("a failure");
     assert!(
         last.starts_with(&format!("failed {}", TurnFailureReason::NoFirstOutput)),
         "{seen:?}"
     );
-    assert!(last.contains("firstLineSeconds"), "{last}");
 }
 
 #[tokio::test]
@@ -6670,7 +6666,7 @@ fn protocol_digit(protocol: &GuestHarnessProtocol) -> usize {
         GuestHarnessProtocol::PromptOnStdin,
         GuestHarnessProtocol::CodexExecJson,
         GuestHarnessProtocol::ShellLines,
-        GuestHarnessProtocol::VibeStreaming,
+        GuestHarnessProtocol::GeminiStreamJson,
     ]
     .iter()
     .position(|known| known == protocol)

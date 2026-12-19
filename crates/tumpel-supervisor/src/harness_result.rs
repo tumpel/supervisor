@@ -100,10 +100,27 @@ pub fn exit_result(protocol: &GuestHarnessProtocol, end: &GuestTurnEnd) -> Optio
     Some(classify(refusal.trim(), true))
 }
 
-pub fn echoes_prompt(protocol: &GuestHarnessProtocol, line: &str) -> bool {
-    *protocol == GuestHarnessProtocol::VibeStreaming
-        && serde_json::from_str::<Value>(line)
-            .is_ok_and(|value| value.get("role").and_then(Value::as_str) == Some("user"))
+pub fn responds(protocol: &GuestHarnessProtocol, line: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<Value>(line) else {
+        return true;
+    };
+    let field = |key: &str| value.get(key).and_then(Value::as_str);
+    let user = |pointer: &str| value.pointer(pointer).and_then(Value::as_str) == Some("user");
+    match protocol {
+        GuestHarnessProtocol::ClaudeStreamJson => {
+            !(field("type") == Some("system") && field("subtype") == Some("init"))
+        }
+        GuestHarnessProtocol::CodexExecJson => !matches!(field("type"), Some("thread.started" | "turn.started")),
+        GuestHarnessProtocol::GeminiStreamJson | GuestHarnessProtocol::VibeStreaming => {
+            field("type") != Some("init") && !user("/role")
+        }
+        GuestHarnessProtocol::PiRpc => {
+            !matches!(field("type"), Some("response" | "agent_start" | "turn_start")) && !user("/message/role")
+        }
+        GuestHarnessProtocol::PromptOnStdin => field("type") != Some("step_start"),
+        GuestHarnessProtocol::AntigravityStreamJson => !matches!(field("event"), Some("init" | "user")),
+        GuestHarnessProtocol::ShellLines | GuestHarnessProtocol::Unrecognised(_) => true,
+    }
 }
 
 pub fn error_result(protocol: &GuestHarnessProtocol, line: &str) -> Option<(TurnFailureReason, String)> {
@@ -602,6 +619,77 @@ mod tests {
                 .expect_err("a refused turn");
             assert_eq!(reason, TurnFailureReason::CredentialRefused);
             assert!(message.ends_with("renew the persona's credential"), "{message}");
+        }
+    }
+
+    #[test]
+    fn only_a_response_counts_as_first_output() {
+        let cases = [
+            (
+                GuestHarnessProtocol::ClaudeStreamJson,
+                r#"{"type":"system","subtype":"init"}"#,
+                false,
+            ),
+            (
+                GuestHarnessProtocol::ClaudeStreamJson,
+                r#"{"type":"system","subtype":"thinking_tokens"}"#,
+                true,
+            ),
+            (GuestHarnessProtocol::ClaudeStreamJson, r#"{"type":"assistant"}"#, true),
+            (CODEX, r#"{"type":"thread.started","thread_id":"t"}"#, false),
+            (CODEX, r#"{"type":"turn.started"}"#, false),
+            (CODEX, r#"{"type":"item.completed"}"#, true),
+            (GEMINI, r#"{"type":"init","session_id":"s"}"#, false),
+            (GEMINI, r#"{"type":"message","role":"user","content":"hi"}"#, false),
+            (GEMINI, r#"{"type":"message","role":"assistant","content":"hi"}"#, true),
+            (
+                GuestHarnessProtocol::VibeStreaming,
+                r#"{"type":"message","role":"user"}"#,
+                false,
+            ),
+            (
+                GuestHarnessProtocol::VibeStreaming,
+                r#"{"type":"message","role":"assistant"}"#,
+                true,
+            ),
+            (
+                GuestHarnessProtocol::PiRpc,
+                r#"{"type":"response","command":"prompt","success":true}"#,
+                false,
+            ),
+            (GuestHarnessProtocol::PiRpc, r#"{"type":"agent_start"}"#, false),
+            (
+                GuestHarnessProtocol::PiRpc,
+                r#"{"type":"message_start","message":{"role":"user"}}"#,
+                false,
+            ),
+            (
+                GuestHarnessProtocol::PiRpc,
+                r#"{"type":"message_start","message":{"role":"assistant"}}"#,
+                true,
+            ),
+            (GuestHarnessProtocol::PromptOnStdin, r#"{"type":"step_start"}"#, false),
+            (GuestHarnessProtocol::PromptOnStdin, r#"{"type":"text"}"#, true),
+            (
+                GuestHarnessProtocol::AntigravityStreamJson,
+                r#"{"event":"init","conversation_id":"c"}"#,
+                false,
+            ),
+            (
+                GuestHarnessProtocol::AntigravityStreamJson,
+                r#"{"event":"user"}"#,
+                false,
+            ),
+            (
+                GuestHarnessProtocol::AntigravityStreamJson,
+                r#"{"event":"result"}"#,
+                true,
+            ),
+            (GuestHarnessProtocol::ShellLines, r#"{"role":"user"}"#, true),
+            (GEMINI, "plain text", true),
+        ];
+        for (protocol, line, expected) in cases {
+            assert_eq!(responds(&protocol, line), expected, "{protocol:?} {line}");
         }
     }
 
