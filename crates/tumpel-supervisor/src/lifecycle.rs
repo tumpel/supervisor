@@ -237,17 +237,22 @@ pub trait Vmm: Send + Sync + 'static {
         tap: &Tap,
         handed: &SupervisorHandoverMachine,
     ) -> Result<(Self::Machine, <Self::Machine as Machine>::Guest), String>;
-    fn booted_memory(&self, handed: &SupervisorHandoverMachine) -> Result<NonZeroU32, String>;
+    fn retained_memory(&self, handed: &SupervisorHandoverBox) -> Result<NonZeroU32, String>;
     fn booted_disk(&self, session_id: &EntityId) -> Result<NonZeroU32, String>;
     fn disk(&self, drives: &[String]) -> Result<Disk, String>;
     fn discard(&self, handed: &SupervisorHandoverMachine);
-    fn end_unclaimed(&self, claimed: &[u8]) -> Result<(), String>;
+    fn end_unclaimed(&self, claimed: &[u8]) -> Result<Vec<Unstopped>, String>;
     /// Lists the running box scopes, each with its process, session, image and size, or the step that failed for it.
     fn scan(&self) -> Result<ScannedBoxes, String>;
     fn remove_leftovers(&self, boxes: &[u8], sessions: &[EntityId]) -> Result<(), String>;
     fn open_upper(&self, drive: &Path) -> Result<Self::Upper, String>;
     fn staging(&self, session_id: &EntityId) -> Result<PathBuf, String>;
     fn image_cache(&self) -> PathBuf;
+}
+
+pub struct Unstopped {
+    pub index: u8,
+    pub detail: String,
 }
 
 pub struct Scanned {
@@ -3175,6 +3180,12 @@ pub enum Taken {
     Crashed,
 }
 
+pub struct Startup {
+    pub handover: SupervisorHandover,
+    pub standing: Option<SupervisorHandover>,
+    pub taken: Taken,
+}
+
 pub struct Abandoned {
     pub reason: TurnFailureReason,
     pub cause: String,
@@ -4013,7 +4024,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
 
     /// # Errors
     /// Fails when the record of running boxes cannot be written, a box this supervisor did not take over cannot be stopped or the files of an ended box cannot be deleted.
-    pub fn start(&mut self, taken: Option<(SupervisorHandover, Taken)>) -> Result<(), String> {
+    pub fn start(&mut self, taken: Option<Startup>) -> Result<(), String> {
         let recorded = taken.is_some();
         let (suspended_record, suspended_changed) = self.read_suspended()?;
         let suspended_boxes: BTreeSet<(String, String)> = suspended_record
@@ -4021,12 +4032,21 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             .iter()
             .map(|disk| (disk.session_id.to_string(), disk.box_id.to_string()))
             .collect();
+        let mut previous = BTreeMap::new();
         let mut standing = BTreeMap::new();
         let mut claimed = Vec::new();
         let mut sessions = Vec::new();
-        let mut failed = Vec::new();
+        let mut failed = BTreeMap::new();
         let mut handed_sessions = BTreeSet::new();
-        if let Some((handover, taken)) = taken {
+        if let Some(Startup {
+            handover,
+            standing: prior,
+            taken,
+        }) = taken
+        {
+            if let Some(prior) = prior {
+                previous.extend(prior.boxes.into_iter().map(|record| (record.tap_index, record)));
+            }
             let age = milliseconds((now() - handover.handed_at).to_std().unwrap_or(Duration::ZERO));
             for mut handed in handover.boxes {
                 let session = handed.session_id.to_string();
@@ -4041,6 +4061,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                     });
                     continue;
                 }
+                previous.insert(handed.tap_index, handed.clone());
                 let was_suspended = matches!(handed.state, SupervisorHandoverBoxState::Warm(_))
                     && suspended_boxes.contains(&(session.clone(), handed.box_id.to_string()));
                 if matches!(handed.state, SupervisorHandoverBoxState::Warm(_)) {
@@ -4057,19 +4078,29 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                         standing.insert(record.tap_index, record);
                     }
                     Adoption::Failed(record, tap) => {
-                        failed.push((record.clone(), tap));
+                        failed.insert(record.tap_index, (record.clone(), tap));
                         standing.insert(record.tap_index, record);
                     }
                     Adoption::Dropped => {}
                 }
             }
         }
-        self.load_suspended(suspended_record, suspended_changed, &handed_sessions)?;
         claimed.sort_unstable();
+        if recorded {
+            for unstopped in self.runner.vmm.end_unclaimed(&claimed)? {
+                let index = i32::from(unstopped.index);
+                let tap = failed.remove(&index).and_then(|(_, tap)| tap);
+                claimed.push(unstopped.index);
+                let record = self.keep_unstopped(previous.remove(&index), tap, unstopped)?;
+                handed_sessions.insert(record.session_id.to_string());
+                sessions.push(record.session_id.clone());
+                standing.insert(index, record);
+            }
+        }
+        self.load_suspended(suspended_record, suspended_changed, &handed_sessions)?;
         self.runner.standing.write(|boxes| *boxes = standing)?;
         if recorded {
-            self.runner.vmm.end_unclaimed(&claimed)?;
-            for (record, tap) in failed {
+            for (record, tap) in failed.into_values() {
                 self.settle_lost(&record, tap)?;
                 if self.stuck.contains_key(record.session_id.as_str()) {
                     claimed.extend(u8::try_from(record.tap_index).ok());
@@ -4082,6 +4113,35 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         self.ensure_evict_reserve();
         self.publish();
         Ok(())
+    }
+
+    fn keep_unstopped(
+        &mut self,
+        record: Option<SupervisorHandoverBox>,
+        tap: Option<Tap>,
+        unstopped: Unstopped,
+    ) -> Result<SupervisorHandoverBox, String> {
+        let record = record.ok_or_else(|| {
+            format!(
+                "box {} has no running-box record after its startup stop failed: {}; stop it with systemctl --user stop {}, then restart the supervisor",
+                unstopped.index,
+                unstopped.detail,
+                scope_of(unstopped.index)
+            )
+        })?;
+        let tap = match tap {
+            Some(tap) => tap,
+            None => self.claim_recorded_device(&record)?,
+        };
+        self.ended(
+            record.session_id.as_str(),
+            Some(&record.box_id),
+            tap,
+            None,
+            Err(unstopped.detail),
+            false,
+        )?;
+        Ok(record)
     }
 
     fn settle_lost(&mut self, record: &SupervisorHandoverBox, tap: Option<Tap>) -> Result<(), String> {
@@ -4366,12 +4426,14 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         Ok(())
     }
 
+    fn claim_recorded_device(&mut self, record: &SupervisorHandoverBox) -> Result<Tap, String> {
+        let memory_mib = self.runner.vmm.retained_memory(record)?;
+        let disk_mib = self.runner.vmm.booted_disk(&record.session_id)?;
+        self.pool.claim_device(record.tap_index, Size { memory_mib, disk_mib })
+    }
+
     fn attach(&mut self, handed: &SupervisorHandoverBox) -> Result<Adopted<V::Machine>, (Option<Tap>, String)> {
-        let claimed = self.runner.vmm.booted_memory(&handed.machine).and_then(|memory_mib| {
-            let disk_mib = self.runner.vmm.booted_disk(&handed.session_id)?;
-            self.pool.claim_device(handed.tap_index, Size { memory_mib, disk_mib })
-        });
-        let tap = match claimed {
+        let tap = match self.claim_recorded_device(handed) {
             Ok(tap) => tap,
             Err(error) => {
                 self.runner.vmm.discard(&handed.machine);

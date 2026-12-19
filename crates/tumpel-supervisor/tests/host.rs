@@ -12,7 +12,7 @@ use tumpel_api::types::{
 };
 use tumpel_supervisor::{
     restored_descriptors, sha256_file, take_notify_socket, BootOrder, BoxTurn, Budgets, Command, Ext4Upper,
-    Firecracker, HttpStore, ImageOrder, Input, Lifecycle, Outgoing, Settings, Size, Store, Taken, TapPool,
+    Firecracker, HttpStore, ImageOrder, Input, Lifecycle, Outgoing, Settings, Size, Startup, Store, Taken, TapPool,
     TeardownOrder, TransferError, Upper,
 };
 
@@ -379,7 +379,11 @@ async fn a_supervisor_started_after_a_crash_takes_over_a_box_mid_turn_and_runs_i
         standing.clone(),
     );
     taker
-        .start(Some((record, Taken::Crashed)))
+        .start(Some(Startup {
+            handover: record,
+            standing: None,
+            taken: Taken::Crashed,
+        }))
         .expect("the next supervisor takes the box over");
     let failed = received.recv().await.expect("the cut turn is reported").message;
     assert!(
@@ -842,7 +846,11 @@ async fn an_ext4_base_box_outlives_the_switch_to_a_squashfs_base_and_a_handover_
         standing,
     );
     second
-        .start(Some((record, Taken::Handed)))
+        .start(Some(Startup {
+            handover: record,
+            standing: None,
+            taken: Taken::Handed,
+        }))
         .expect("the next supervisor takes both boxes over");
     let (commands, from_test) = unbounded_channel();
     let running = tokio::spawn(second.run(from_test));

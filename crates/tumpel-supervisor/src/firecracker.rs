@@ -19,7 +19,9 @@ use tokio::net::unix::pipe;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::process::{Child, Command};
 use tokio::time::Instant;
-use tumpel_api::types::{EntityId, GuestHello, GuestInput, GuestMessage, SupervisorHandoverMachine, SupervisorRuntime};
+use tumpel_api::types::{
+    EntityId, GuestHello, GuestInput, GuestMessage, SupervisorHandoverBox, SupervisorHandoverMachine, SupervisorRuntime,
+};
 use tumpel_guest::setup_output::{redacted, strip_ansi};
 use tumpel_guest::{encode, Decoder, GUEST_CID, GUEST_PORT, READY_PORT};
 
@@ -29,7 +31,9 @@ use crate::fd_store;
 use crate::guest_drive;
 use crate::images;
 use crate::layers::{self, LayerCache};
-use crate::lifecycle::{remove_dir, Guest, Machine, RestoreRecord, Scanned, ScannedBoxes, Vmm, RESTORE_RECORD_BYTES};
+use crate::lifecycle::{
+    remove_dir, Guest, Machine, RestoreRecord, Scanned, ScannedBoxes, Unstopped, Vmm, RESTORE_RECORD_BYTES,
+};
 use crate::pool::{Disk, Size, Tap};
 use crate::snapshot::Ext4Upper;
 
@@ -39,6 +43,7 @@ pub const OVERLAY_DRIVE: &str = "overlay.ext4";
 pub(crate) const BOX_SLICE: &str = "tumpel-boxes.slice";
 const API_WAIT_STEP: Duration = Duration::from_millis(5);
 const API_ANSWER: Duration = Duration::from_secs(5);
+const MEMORY_RECORD: &str = "memory";
 
 struct Layout {
     rootfs: PathBuf,
@@ -310,6 +315,131 @@ struct MachineConfig {
     mem_size_mib: NonZeroU32,
 }
 
+struct ApiStream {
+    stream: std::os::unix::net::UnixStream,
+    deadline: std::time::Instant,
+}
+
+impl ApiStream {
+    fn connect(socket: &Path, budget: Duration) -> std::io::Result<Self> {
+        use std::os::unix::ffi::OsStrExt;
+
+        let deadline = std::time::Instant::now() + budget;
+        let bytes = socket.as_os_str().as_bytes();
+        let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        if bytes.is_empty() || bytes.contains(&0) || bytes.len() >= address.sun_path.len() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "the Firecracker API socket path is empty, holds a null byte or is too long",
+            ));
+        }
+        address.sun_family = libc::sa_family_t::try_from(libc::AF_UNIX)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), address.sun_path.as_mut_ptr().cast::<u8>(), bytes.len());
+        }
+        let raw = unsafe {
+            libc::socket(
+                libc::AF_UNIX,
+                libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+                0,
+            )
+        };
+        if raw < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let descriptor = unsafe { OwnedFd::from_raw_fd(raw) };
+        let length = libc::socklen_t::try_from(std::mem::size_of::<libc::sockaddr_un>())
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
+        let connected = unsafe {
+            libc::connect(
+                descriptor.as_raw_fd(),
+                (&raw const address).cast::<libc::sockaddr>(),
+                length,
+            )
+        };
+        if connected != 0 {
+            let error = std::io::Error::last_os_error();
+            let pending = error
+                .raw_os_error()
+                .is_some_and(|code| matches!(code, libc::EINPROGRESS | libc::EAGAIN | libc::EINTR));
+            if !pending {
+                return Err(error);
+            }
+            wait_api(descriptor.as_raw_fd(), libc::POLLOUT, deadline)?;
+            let mut code = 0;
+            let mut code_length = libc::socklen_t::try_from(std::mem::size_of::<libc::c_int>())
+                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
+            let answered = unsafe {
+                libc::getsockopt(
+                    descriptor.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_ERROR,
+                    (&raw mut code).cast::<libc::c_void>(),
+                    &raw mut code_length,
+                )
+            };
+            if answered != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if code != 0 {
+                return Err(std::io::Error::from_raw_os_error(code));
+            }
+        }
+        Ok(Self {
+            stream: std::os::unix::net::UnixStream::from(descriptor),
+            deadline,
+        })
+    }
+}
+
+fn wait_api(fd: std::os::fd::RawFd, events: libc::c_short, deadline: std::time::Instant) -> std::io::Result<()> {
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    let timeout = i32::try_from(remaining.as_millis()).unwrap_or(i32::MAX);
+    let mut poll = libc::pollfd { fd, events, revents: 0 };
+    let ready = unsafe { libc::poll(&raw mut poll, 1, timeout) };
+    if ready > 0 {
+        return Ok(());
+    }
+    if ready == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "the Firecracker API deadline elapsed",
+        ));
+    }
+    Err(std::io::Error::last_os_error())
+}
+
+impl std::io::Read for ApiStream {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            match std::io::Read::read(&mut self.stream, buffer) {
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    wait_api(self.stream.as_raw_fd(), libc::POLLIN, self.deadline)?;
+                }
+                result => return result,
+            }
+        }
+    }
+}
+
+impl std::io::Write for ApiStream {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        loop {
+            match std::io::Write::write(&mut self.stream, buffer) {
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    wait_api(self.stream.as_raw_fd(), libc::POLLOUT, self.deadline)?;
+                }
+                result => return result,
+            }
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 fn booted_memory(socket: &Path) -> Result<NonZeroU32, String> {
     use std::io::{BufRead, Read, Write};
     let failed = |error: std::io::Error| {
@@ -319,8 +449,7 @@ fn booted_memory(socket: &Path) -> Result<NonZeroU32, String> {
             API_ANSWER.as_secs()
         )
     };
-    let mut stream = std::os::unix::net::UnixStream::connect(socket).map_err(failed)?;
-    stream.set_read_timeout(Some(API_ANSWER)).map_err(failed)?;
+    let mut stream = ApiStream::connect(socket, API_ANSWER).map_err(failed)?;
     stream
         .write_all(b"GET /machine-config HTTP/1.1\r\nHost: localhost\r\nAccept: application/json\r\n\r\n")
         .map_err(failed)?;
@@ -344,6 +473,33 @@ fn booted_memory(socket: &Path) -> Result<NonZeroU32, String> {
     serde_json::from_slice::<MachineConfig>(&answer)
         .map(|config| config.mem_size_mib)
         .map_err(|error| format!("Firecracker answered GET /machine-config without a positive mem_size_mib: {error}"))
+}
+
+fn recorded_memory(dir: &Path) -> Result<Option<NonZeroU32>, String> {
+    let path = dir.join(MEMORY_RECORD);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("reading the recorded box memory {}: {error}", path.display())),
+    };
+    let memory = text
+        .trim()
+        .parse::<u32>()
+        .ok()
+        .and_then(NonZeroU32::new)
+        .ok_or_else(|| {
+            format!(
+                "the recorded box memory {} holds {text:?}, not a positive number of MiB",
+                path.display()
+            )
+        })?;
+    Ok(Some(memory))
+}
+
+fn record_memory(dir: &Path, memory: NonZeroU32) -> Result<(), String> {
+    let path = dir.join(MEMORY_RECORD);
+    std::fs::write(&path, memory.to_string())
+        .map_err(|error| format!("writing the recorded box memory {}: {error}", path.display()))
 }
 
 fn create_private_dir(dir: &Path) -> Result<(), String> {
@@ -378,6 +534,14 @@ fn session_dir(data: &Path, session_id: &EntityId) -> Result<PathBuf, String> {
 
 pub(crate) fn scope_of(index: u8) -> String {
     format!("tumpel-box{index}.scope")
+}
+
+fn scope_index(scope: &str) -> Option<u8> {
+    scope
+        .strip_prefix("tumpel-box")
+        .and_then(|rest| rest.strip_suffix(".scope"))
+        .and_then(|number| number.parse::<u8>().ok())
+        .filter(|index| scope_of(*index) == scope)
 }
 
 fn scope_args(scope: &str) -> [&str; 8] {
@@ -415,6 +579,11 @@ pub fn own_uid() -> u32 {
 }
 
 fn stop_scopes(scopes: &[String]) -> Result<(), String> {
+    stop_scopes_raw(scopes)
+        .map_err(|error| format!("{error}; stop them with systemctl --user stop {}", scopes.join(" ")))
+}
+
+fn stop_scopes_raw(scopes: &[String]) -> Result<(), String> {
     let stopped = std::process::Command::new("systemctl")
         .args(["--user", "stop"])
         .args(scopes)
@@ -425,11 +594,10 @@ fn stop_scopes(scopes: &[String]) -> Result<(), String> {
         return Ok(());
     }
     Err(format!(
-        "stopping {} failed with {}: {}; stop them with systemctl --user stop {}",
+        "stopping {} failed with {}: {}",
         scopes.join(" "),
         stopped.status,
-        String::from_utf8_lossy(&stopped.stderr).trim(),
-        scopes.join(" ")
+        String::from_utf8_lossy(&stopped.stderr).trim()
     ))
 }
 
@@ -796,11 +964,7 @@ fn scopes(listing: &str) -> Vec<(u8, String)> {
             let mut group = String::new();
             for line in unit.lines() {
                 if let Some(scope) = line.strip_prefix("Id=") {
-                    index = scope
-                        .strip_prefix("tumpel-box")
-                        .and_then(|rest| rest.strip_suffix(".scope"))
-                        .and_then(|number| number.parse::<u8>().ok())
-                        .filter(|index| scope_of(*index) == scope);
+                    index = scope_index(scope);
                 }
                 if let Some(path) = line.strip_prefix("ControlGroup=") {
                     group = path.to_string();
@@ -997,8 +1161,12 @@ impl Vmm for Firecracker {
         attached
     }
 
-    fn booted_memory(&self, handed: &SupervisorHandoverMachine) -> Result<NonZeroU32, String> {
-        booted_memory(Path::new(&handed.api_socket))
+    fn retained_memory(&self, handed: &SupervisorHandoverBox) -> Result<NonZeroU32, String> {
+        let dir = self.data.join(format!("box{}", handed.tap_index));
+        match recorded_memory(&dir)? {
+            Some(memory_mib) => Ok(memory_mib),
+            None => booted_memory(Path::new(&handed.machine.api_socket)),
+        }
     }
 
     fn booted_disk(&self, session_id: &EntityId) -> Result<NonZeroU32, String> {
@@ -1034,7 +1202,7 @@ impl Vmm for Firecracker {
         self.scanned(&listed, Path::new("/sys/fs/cgroup"))
     }
 
-    fn end_unclaimed(&self, claimed: &[u8]) -> Result<(), String> {
+    fn end_unclaimed(&self, claimed: &[u8]) -> Result<Vec<Unstopped>, String> {
         let listed = box_scopes(&["list-units", "--all", "--plain", "--no-legend"])?;
         let kept: Vec<String> = claimed.iter().copied().map(scope_of).collect();
         let unclaimed: Vec<String> = listed
@@ -1044,13 +1212,22 @@ impl Vmm for Firecracker {
             .map(str::to_string)
             .collect();
         if unclaimed.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         eprintln!(
             "tumpel-supervisor: stopping {}, boxes this supervisor could not take over",
             unclaimed.join(" ")
         );
-        stop_scopes(&unclaimed)
+        let mut unstopped = Vec::new();
+        for scope in unclaimed {
+            if let Err(detail) = stop_scopes_raw(std::slice::from_ref(&scope)) {
+                let index = scope_index(&scope).ok_or_else(|| {
+                    format!("{detail}; stop it with systemctl --user stop {scope}, then restart the supervisor")
+                })?;
+                unstopped.push(Unstopped { index, detail });
+            }
+        }
+        Ok(unstopped)
     }
 
     fn remove_leftovers(&self, boxes: &[u8], sessions: &[EntityId]) -> Result<(), String> {
@@ -1348,6 +1525,7 @@ impl Machine for FirecrackerBox {
             &json!({ "vcpu_count": self.vcpus, "mem_size_mib": self.memory_mib }),
         )
         .await?;
+        record_memory(&self.dir, self.memory_mib)?;
         self.call(
             "PUT",
             "/boot-source",

@@ -10,12 +10,12 @@ use futures_util::FutureExt;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use serde_json::json;
-use tumpel_api::types::{EntityId, GuestMessage, SupervisorHandoverMachine};
+use tumpel_api::types::{EntityId, GuestMessage, SupervisorHandoverBox, SupervisorHandoverMachine};
 use tumpel_guest::encode;
 
 use super::{
-    adopt, alive, booted_memory, end_child, keep_tail, memory_controller, own_uid, pin, take, Firecracker, Owner,
-    Process, Records, Taken,
+    adopt, alive, booted_memory, end_child, keep_tail, memory_controller, own_uid, pin, record_memory, take,
+    Firecracker, Owner, Process, Records, Taken, API_ANSWER,
 };
 use crate::lifecycle::{Guest, Machine, Vmm};
 use crate::pool::{Disk, Size, TapPool};
@@ -396,6 +396,82 @@ fn booted_memory_reads_mem_size_mib_from_the_firecracker_api_of_a_running_box() 
         .join()
         .expect("the server")
         .starts_with("GET /machine-config HTTP/1.1\r\n"));
+}
+
+#[test]
+fn recorded_memory_skips_a_missing_api_during_startup_recovery() {
+    let vmm = firecracker("recorded-memory-offline");
+    let dir = vmm.data.join("box0");
+    std::fs::create_dir_all(&dir).expect("the box directory");
+    let socket = dir.join("api.sock");
+    let handed: SupervisorHandoverBox = serde_json::from_value(json!({
+        "boxId": "box-session-1",
+        "boxRetention": "Auto",
+        "dirty": false,
+        "idleMilliseconds": 600_000,
+        "image": { "kind": "Full", "manifest": {
+            "imageDigest": "a".repeat(64), "kernelUrl": "https://example.com/vmlinux", "kernelDigest": "a".repeat(64),
+            "baseRootfsUrl": "https://example.com/rootfs.squashfs", "baseRootfsDigest": "a".repeat(64),
+            "harness": { "harness": "Shell", "harnessVersion": "1", "protocol": "ShellLines",
+                "command": ["/bin/sh", "-s"], "workingDirectory": "/root",
+                "environment": { "PATH": "/usr/bin:/bin", "HOME": "/root", "LANG": "C.UTF-8" }, "fixedVariables": [], "cloneSeconds": 120 },
+            "components": []
+        } },
+        "machine": {
+            "processId": 99, "apiSocket": socket.display().to_string(), "vsock": dir.join("v.sock").display().to_string(),
+            "guestFd": -1, "guestBuffer": "", "stdoutFd": -1, "stderrFd": -1, "consoleTail": ""
+        },
+        "queued": [],
+        "sessionId": "session-1",
+        "state": { "kind": "Warm" },
+        "tapIndex": 0
+    }))
+    .expect("a running-box record");
+    let memory = NonZeroU32::new(2048).expect("2048");
+    record_memory(&dir, memory).expect("the configured memory is recorded");
+    assert!(!socket.exists(), "the legacy API is unavailable");
+    assert_eq!(vmm.retained_memory(&handed), Ok(memory));
+}
+
+#[test]
+fn legacy_booted_memory_is_bounded_when_the_api_listen_queue_is_full() {
+    let socket = std::env::temp_dir().join(format!("tumpel-full-machine-config-{}.sock", std::process::id()));
+    if socket.exists() {
+        std::fs::remove_file(&socket).expect("clearing the last run");
+    }
+    let listener = std::os::unix::net::UnixListener::bind(&socket).expect("the API socket");
+    assert_eq!(
+        unsafe { libc::listen(listener.as_raw_fd(), 0) },
+        0,
+        "the listen queue holds one connection"
+    );
+    let (filled, filled_answer) = std::sync::mpsc::channel();
+    let filler_socket = socket.clone();
+    let queue_thread = std::thread::spawn(move || {
+        let connected = std::os::unix::net::UnixStream::connect(filler_socket);
+        filled.send(connected).expect("the filler result");
+    });
+    let queued = match filled_answer.recv_timeout(Duration::from_millis(100)) {
+        Ok(Ok(stream)) => Some(stream),
+        Ok(Err(error)) => panic!("filling the API listen queue failed: {error}"),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => panic!("the queue filler ended"),
+    };
+    let (answered, answer) = std::sync::mpsc::channel();
+    let lookup_socket = socket.clone();
+    let lookup = std::thread::spawn(move || {
+        let memory = booted_memory(&lookup_socket);
+        answered.send(memory).expect("the lookup result");
+    });
+    let memory = answer
+        .recv_timeout(API_ANSWER + Duration::from_secs(1))
+        .expect("a full Firecracker API listen queue does not block the legacy lookup past its deadline");
+    assert!(memory.is_err(), "a full queue answers no machine config: {memory:?}");
+    lookup.join().expect("the bounded lookup ends");
+    drop(queued);
+    drop(listener);
+    queue_thread.join().expect("the queue filler ends");
+    std::fs::remove_file(&socket).expect("clearing the API socket");
 }
 
 #[test]

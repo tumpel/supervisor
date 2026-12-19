@@ -38,7 +38,7 @@ use crate::firecracker::{Firecracker, BOX_SLICE};
 use crate::guest_drive;
 use crate::lifecycle::{
     turn_failed, Abandoned, BoxTurn, Budgets, Command, IdleGate, Input, Lifecycle, Out, Outgoing, Settings,
-    SetupCommand, SetupOrder, SnapshotOrder, Taken, TeardownOrder, Vmm,
+    SetupCommand, SetupOrder, SnapshotOrder, Startup, Taken, TeardownOrder, Vmm,
 };
 use crate::pool::{memory_budget_mib, mib, Held, Size, Tally, TapPool};
 use crate::pressure::{swapped_in_pages, Reading, SAMPLE};
@@ -534,7 +534,7 @@ fn start_boxes(
     received: UnboundedReceiver<BoxCommand>,
     out: Out,
     telemetry: Telemetry,
-    taken: Option<(SupervisorHandover, Taken)>,
+    taken: Option<Startup>,
     standing: PathBuf,
 ) -> Result<(Usage, IdleGate, BoxRunner, UnboundedSender<Input>), Failure> {
     let unreadable = |error: anyhow::Error| fail(SupervisorFailure::UsageUnreadable, format!("{error:#}"));
@@ -716,8 +716,15 @@ fn restarts(kind: &SupervisorFailure) -> bool {
 }
 
 pub(crate) fn stop_refused<V: Vmm>(vmm: &V) -> Result<(), String> {
-    vmm.end_unclaimed(&[])?;
-    vmm.remove_leftovers(&[], &[])
+    let unstopped = vmm.end_unclaimed(&[])?;
+    if unstopped.is_empty() {
+        return vmm.remove_leftovers(&[], &[]);
+    }
+    Err(unstopped
+        .into_iter()
+        .map(|failed| failed.detail)
+        .collect::<Vec<_>>()
+        .join("; "))
 }
 
 fn stop_if_refused(failure: RunFailure) -> RunFailure {
@@ -1002,8 +1009,8 @@ pub(crate) fn start() -> Result<Started, RunFailure> {
     })
 }
 
-fn read_standing(layout: &Layout) -> Option<SupervisorHandover> {
-    dir::read_json(&layout.boxes(), "SupervisorHandover").unwrap_or_else(|error| {
+pub(crate) fn read_standing(path: &Path) -> Option<SupervisorHandover> {
+    dir::read_json(path, "SupervisorHandover").unwrap_or_else(|error| {
         eprintln!("tumpel-supervisor: {error:#}; the boxes it names are stopped");
         Some(SupervisorHandover {
             boxes: Vec::new(),
@@ -1017,11 +1024,24 @@ fn taken(
     out: &Out,
     handed: bool,
     mut received: BTreeMap<String, OwnedFd>,
-) -> Result<Option<(SupervisorHandover, Taken)>, Failure> {
+) -> Result<Option<Startup>, Failure> {
+    let standing = read_standing(&layout.boxes());
     let taken = match read_handover(layout, out, handed || !received.is_empty()) {
-        Some(handover) if received.is_empty() => Some((handover, Taken::Handed)),
-        Some(handover) => Some((fd_store::restored(handover, &mut received), Taken::Handed)),
-        None => read_standing(layout).map(|standing| (fd_store::restored(standing, &mut received), Taken::Crashed)),
+        Some(handover) if received.is_empty() => Some(Startup {
+            handover,
+            standing,
+            taken: Taken::Handed,
+        }),
+        Some(handover) => Some(Startup {
+            handover: fd_store::restored(handover, &mut received),
+            standing,
+            taken: Taken::Handed,
+        }),
+        None => standing.map(|standing| Startup {
+            handover: fd_store::restored(standing, &mut received),
+            standing: None,
+            taken: Taken::Crashed,
+        }),
     };
     if taken.is_some() {
         update::forget_handover(layout).map_err(|error| fail(SupervisorFailure::NotEnrolled, error))?;
@@ -2620,6 +2640,7 @@ mod tests {
         old.runner.abort();
         let mut standing = old.standing();
         old.keep_guest(&mut standing.boxes[0], 40);
+        old.lose_recorded_size("session-2");
         let mut duplicate = standing.boxes[0].clone();
         duplicate.session_id = "session-3".try_into().expect("session id");
         duplicate.box_id = "box-session-3".try_into().expect("box id");
