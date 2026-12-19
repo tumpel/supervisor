@@ -850,6 +850,10 @@ async fn an_ext4_base_box_outlives_the_switch_to_a_squashfs_base_and_a_handover_
         "{after_first_fetch:?}"
     );
     assert!(
+        after_first_fetch.contains(&format!("{ext4_digest}.ext4")),
+        "{after_first_fetch:?}"
+    );
+    assert!(
         !after_first_fetch.contains(&format!("{full_digest}.ext4")),
         "{after_first_fetch:?}"
     );
@@ -865,6 +869,7 @@ async fn an_ext4_base_box_outlives_the_switch_to_a_squashfs_base_and_a_handover_
     commands.send(Input::Settled(reply)).expect("send");
     let record = handed.await.expect("the boxes are handed over");
     running.abort();
+    assert!(running.await.expect_err("the first supervisor stops").is_cancelled());
     let pids: std::collections::BTreeMap<String, u32> = record
         .boxes
         .iter()
@@ -895,9 +900,9 @@ async fn an_ext4_base_box_outlives_the_switch_to_a_squashfs_base_and_a_handover_
         .send(layered_turn(
             "ext4-turn-2",
             "ext4-session",
-            &ext4_manifest,
+            &squashfs_manifest,
             &layer,
-            "echo resumed",
+            r#"awk '$2 == "/rom" && $3 == "ext4" {print "resumed"}' /proc/mounts"#,
             1,
         ))
         .expect("send");
