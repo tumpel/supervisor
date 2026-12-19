@@ -537,7 +537,11 @@ pub fn cached_base(cache: &Path, image_digest: &str) -> Result<Option<BaseImageM
             *manifest.image_digest
         )));
     }
-    Ok(Some(manifest))
+    let image = base_path(cache, image_digest).map_err(broken)?;
+    let cached = image
+        .try_exists()
+        .map_err(|error| broken(format!("looking up {}: {error}", image.display())))?;
+    Ok(cached.then_some(manifest))
 }
 
 fn read_base_manifest(order: &BaseOrder, staged: &Staged) -> Result<BaseImageManifest, String> {
