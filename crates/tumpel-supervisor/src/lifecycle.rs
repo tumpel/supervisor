@@ -4696,10 +4696,6 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         Ok(true)
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one sequence: the turn span, the credential check, the stuck-box refusal, then the warm or cold start"
-    )]
     async fn start_turn(&mut self, session: String, turn: BoxTurn) -> Result<(), String> {
         let (harness, harness_version) = turn.image.harness();
         let root = telemetry::turn(

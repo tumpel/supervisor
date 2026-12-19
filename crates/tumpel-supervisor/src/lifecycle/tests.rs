@@ -6442,8 +6442,7 @@ fn a_crash_before_a_suspend_is_saved_keeps_the_disk_and_reports_the_suspension_o
             );
 
             let (commands, inputs) = unbounded_channel();
-            let (_setups, setup_commands) = unbounded_channel();
-            let runner = tokio::spawn(lifecycle.run(inputs, setup_commands));
+            let runner = tokio::spawn(lifecycle.run(inputs));
             let holds = serde_json::from_value(json!([
                 {"sessionId": "session-1", "boxId": "box-session-1", "boxRetention": "Auto", "idleSeconds": 900, "snapshotCurrent": true}
             ]))
