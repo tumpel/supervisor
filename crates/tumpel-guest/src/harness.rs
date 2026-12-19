@@ -1075,22 +1075,23 @@ impl GuestState {
             Ok(())
         };
         let refreshed = match &credential_file {
-            Ok(Some(file)) => {
-                Some(CredentialRedaction::new(&start.credential, Some(file)).map_err(|error| redaction.apply(&error))?)
-            }
-            _ => None,
+            Ok(Some(file)) => CredentialRedaction::new(&start.credential, Some(file)).map(Some),
+            _ => Ok(None),
         };
-        let disk_redaction = refreshed.as_ref().unwrap_or(&redaction);
-        disk_redaction
-            .mask_changed(
-                Path::new(OVERLAY_UPPER),
-                &self.home,
-                Path::new(&*self.config.working_directory),
-                began,
-            )
-            .map_err(|error| disk_redaction.apply(&error))?;
+        let disk_redaction = match &refreshed {
+            Ok(Some(refreshed)) => refreshed,
+            _ => &redaction,
+        };
+        let masked = disk_redaction.mask_changed(
+            Path::new(OVERLAY_UPPER),
+            Path::new("/"),
+            Path::new(&*self.config.working_directory),
+            began,
+        );
         unsafe { libc::sync() };
         let redact_error = |error: String| disk_redaction.apply(&error);
+        masked.map_err(redact_error)?;
+        refreshed.as_ref().map_err(|error| disk_redaction.apply(error))?;
         forwarded.map_err(redact_error)?;
         let credential_file = credential_file.map_err(redact_error)?;
         let ending = ending.map_err(redact_error)?;

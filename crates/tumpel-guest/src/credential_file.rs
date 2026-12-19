@@ -2,12 +2,12 @@ use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
 
 use rustix::fs::{openat2, statat, AtFlags, Dir, FileType, Mode, OFlags, ResolveFlags, CWD};
-use rustix::io::Errno;
 use rustix::time::Timespec;
 use serde_json::Value;
 use tumpel_api::types::ChannelDispatchGrant;
@@ -73,6 +73,9 @@ impl CredentialRedaction {
                 Ok(())
             };
             for variable in &grant.variables {
+                if variable.secret == Some(false) {
+                    continue;
+                }
                 let name = variable.name.as_str();
                 if name == OWNER_TOKENS {
                     for (_, token) in variable
@@ -107,29 +110,31 @@ impl CredentialRedaction {
         self.matcher.replace_all(text, &self.labels)
     }
 
-    pub fn mask_changed(&self, upper: &Path, home: &Path, work: &Path, began: Timespec) -> Result<(), String> {
-        if self.labels.is_empty() || home.starts_with(work) {
+    pub fn mask_changed(&self, upper: &Path, merged: &Path, work: &Path, began: Timespec) -> Result<(), String> {
+        if self.labels.is_empty() {
             return Ok(());
         }
-        let mut pending = vec![home.to_path_buf()];
+        let mut pending = vec![Path::new("").to_path_buf()];
         let mut masked = HashSet::new();
         let mut buffer = vec![0; MASK_CHUNK + self.matcher.max_pattern_len() - 1];
         let stars = vec![b'*'; self.matcher.max_pattern_len()];
         while let Some(directory) = pending.pop() {
-            let relative = directory.strip_prefix("/").map_err(|error| error.to_string())?;
-            let upper_directory = upper.join(relative);
-            let scan_error = |error| format!("listing changed credential files in {}: {error}", directory.display());
-            let fd = match openat2(
+            let upper_directory = upper.join(&directory);
+            let merged_directory = merged.join(&directory);
+            let scan_error = |error| {
+                format!(
+                    "listing changed credential files in {}: {error}",
+                    merged_directory.display()
+                )
+            };
+            let fd = openat2(
                 CWD,
                 &upper_directory,
                 OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
                 Mode::empty(),
                 ResolveFlags::NO_SYMLINKS,
-            ) {
-                Ok(fd) => fd,
-                Err(Errno::NOENT) if directory == home => return Ok(()),
-                Err(error) => return Err(scan_error(error)),
-            };
+            )
+            .map_err(scan_error)?;
             let mut entries = Dir::read_from(&fd).map_err(scan_error)?;
             for entry in &mut entries {
                 let entry = entry.map_err(scan_error)?;
@@ -137,14 +142,15 @@ impl CredentialRedaction {
                 if matches!(name.to_bytes(), b"." | b"..") {
                     continue;
                 }
-                let path = directory.join(OsStr::from_bytes(name.to_bytes()));
+                let relative = directory.join(OsStr::from_bytes(name.to_bytes()));
+                let path = merged.join(&relative);
                 if path.starts_with(work) {
                     continue;
                 }
                 let metadata = statat(&fd, name, AtFlags::SYMLINK_NOFOLLOW)
                     .map_err(|error| format!("checking changed credential file {}: {error}", path.display()))?;
                 match FileType::from_raw_mode(metadata.st_mode) {
-                    FileType::Directory => pending.push(path),
+                    FileType::Directory => pending.push(relative),
                     FileType::RegularFile
                         if (i128::from(metadata.st_ctime), i128::from(metadata.st_ctime_nsec))
                             >= (i128::from(began.tv_sec), i128::from(began.tv_nsec))
@@ -153,7 +159,7 @@ impl CredentialRedaction {
                         let file = openat2(
                             CWD,
                             &path,
-                            OFlags::RDWR | OFlags::CLOEXEC | OFlags::NONBLOCK,
+                            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
                             Mode::empty(),
                             ResolveFlags::NO_SYMLINKS,
                         )
@@ -169,6 +175,7 @@ impl CredentialRedaction {
     }
 
     fn mask_file(&self, file: &File, buffer: &mut [u8], stars: &[u8]) -> io::Result<()> {
+        let mut writable = None;
         let mut offset = 0;
         let mut filled = 0;
         loop {
@@ -186,7 +193,17 @@ impl CredentialRedaction {
                 if found.start() >= cutoff {
                     break;
                 }
-                file.write_all_at(&stars[..found.len()], offset + found.start() as u64)?;
+                let writable = match &writable {
+                    Some(writable) => writable,
+                    None => writable.insert(
+                        OpenOptions::new()
+                            .read(true)
+                            .write(true)
+                            .custom_flags(libc::O_NONBLOCK)
+                            .open(format!("/proc/self/fd/{}", file.as_raw_fd()))?,
+                    ),
+                };
+                writable.write_all_at(&stars[..found.len()], offset + found.start() as u64)?;
                 consumed = consumed.max(found.end());
             }
             if eof {
@@ -279,8 +296,10 @@ mod tests {
 
     #[test]
     fn masks_changed_files_in_place_across_a_read_boundary() {
-        let home = tempfile::tempdir().expect("harness home");
-        let home = home.path();
+        let overlay = tempfile::tempdir().expect("overlay");
+        let root = overlay.path();
+        let home = root.join("home");
+        std::fs::create_dir(&home).expect("harness home");
         let work = home.join("workspace");
         let unchanged = home.join("unchanged");
         std::fs::write(&unchanged, b"example-value").expect("old file");
@@ -299,7 +318,10 @@ mod tests {
             "credentialHandoverId": "grant-1",
             "expiresAt": "2026-11-14T12:00:00+01:00",
             "connectors": [],
-            "variables": [{"name": "DATABASE_URL", "value": "example-value"}],
+            "variables": [
+                {"name": "DATABASE_URL", "value": "example-value"},
+                {"name": "TUMPEL_SESSION_ID", "value": "visible-session", "secret": false}
+            ],
             "credentialFile": {"path": "auth", "value": "original-value"}
         }))
         .expect("grant");
@@ -307,10 +329,10 @@ mod tests {
         let history = home.join("history.jsonl");
         std::fs::write(
             &history,
-            b"{\"text\":\"example-value original-value refreshed-value\"}\n",
+            b"{\"text\":\"example-value original-value refreshed-value visible-session\"}\n",
         )
         .expect("turn history");
-        let binary = home.join("binary");
+        let binary = root.join("binary");
         let mut bytes = vec![0xff; MASK_CHUNK - 2];
         bytes.extend_from_slice(b"example-value\0");
         std::fs::write(&binary, &bytes).expect("binary data");
@@ -318,13 +340,11 @@ mod tests {
         std::fs::write(work.join("file"), b"example-value").expect("working file");
         std::os::unix::fs::symlink(work.join("file"), home.join("link")).expect("link to the working file");
 
-        redaction
-            .mask_changed(Path::new("/"), home, &work, began)
-            .expect("mask files");
+        redaction.mask_changed(root, root, &work, began).expect("mask files");
 
         assert_eq!(
             std::fs::read(&history).expect("masked history"),
-            b"{\"text\":\"************* ************** ***************\"}\n"
+            b"{\"text\":\"************* ************** *************** visible-session\"}\n"
         );
         bytes[MASK_CHUNK - 2..MASK_CHUNK + 11].fill(b'*');
         assert_eq!(std::fs::read(&binary).expect("masked binary"), bytes);
