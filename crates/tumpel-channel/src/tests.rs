@@ -34,10 +34,17 @@ impl Wire {
 }
 
 #[derive(Clone, Default)]
-struct Disk(Rc<RefCell<Option<SupervisorChannelState>>>, Rc<Cell<usize>>);
+struct Disk(
+    Rc<RefCell<Option<SupervisorChannelState>>>,
+    Rc<Cell<usize>>,
+    Rc<Cell<bool>>,
+);
 
 impl Store for Disk {
     fn save(&mut self, state: &SupervisorChannelState) -> Result<(), ChannelError> {
+        if self.2.get() {
+            return Err(ChannelError::Store("the disk is not writable".to_string()));
+        }
         *self.0.borrow_mut() = Some(state.clone());
         self.1.set(self.1.get() + 1);
         Ok(())
@@ -195,6 +202,34 @@ fn open_at(channel: &mut HostChannel<Disk, Recorder>, wire: &mut Wire, version: 
         panic!("the welcome opens the channel");
     };
     channel.release(usize::MAX, wire).expect("release");
+}
+
+#[test]
+fn a_failed_receive_save_preserves_the_command_for_replay_after_a_final_save() {
+    let disk = Disk::default();
+    let signer = Recorder::default();
+    let mut host = channel(&disk, &signer);
+    let mut wire = Wire::default();
+    open(&mut host, &mut wire);
+    let command = offer(1, "handover-1");
+    disk.2.set(true);
+    assert!(matches!(host.receive(&command), Err(ChannelError::Store(_))));
+    disk.2.set(false);
+    host.save().expect("the final save succeeds");
+    let saved = disk.0.borrow().clone().expect("saved channel state");
+    assert_eq!(saved.received.0, 0);
+    let mut resumed = HostChannel::new(
+        saved,
+        disk,
+        signer,
+        "host-1".try_into().expect("host id"),
+        "0.1.0".to_string(),
+    );
+    open(&mut resumed, &mut wire);
+    let Event::Message(replayed) = resumed.receive(&command).expect("receive replay") else {
+        panic!("the replay must deliver the command");
+    };
+    assert!(matches!(*replayed, ChannelControlMessage::TurnOffer(_)));
 }
 
 struct ControlPlane {

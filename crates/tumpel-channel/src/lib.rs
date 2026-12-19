@@ -535,6 +535,12 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
     }
 
     /// # Errors
+    /// Fails when the state cannot be saved.
+    pub fn save(&mut self) -> Result<(), ChannelError> {
+        self.store.save(&self.state)
+    }
+
+    /// # Errors
     /// Fails when the state cannot be saved or the port refuses the frame.
     pub fn send(&mut self, message: ChannelHostMessage, port: &mut impl Port) -> Result<(), ChannelError> {
         match message {
@@ -981,8 +987,10 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
         }
         self.drop_acked(frame.ack.0)?;
         self.state.received = Sequence(frame.seq.0);
+        self.store.save(&self.state).inspect_err(|_| {
+            self.state.received = Sequence(received);
+        })?;
         self.progressed = true;
-        self.store.save(&self.state)?;
         if !understood(&frame.message) {
             update_required();
             return Ok(Event::None);
