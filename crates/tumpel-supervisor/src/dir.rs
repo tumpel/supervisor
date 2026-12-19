@@ -1,11 +1,15 @@
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use std::io::Write;
+use std::num::NonZeroU32;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use tumpel_api::types::{BoxDiskLimit, BoxMemoryLimit, SupervisorChannelState, SupervisorRuntime};
 use tumpel_channel::{ChannelError, Store};
+
+use crate::pool::{default_box_capacity, mib};
+use crate::usage;
 
 pub const CONFIG_FILE: &str = "supervisor.json";
 pub const KEY_FILE: &str = "host-key.json";
@@ -35,12 +39,25 @@ fn xdg(variable: &str, fallback: &[&str]) -> PathBuf {
     )
 }
 
-pub fn default_runtime() -> Result<SupervisorRuntime> {
+fn host_memory_mib() -> Result<u64> {
+    Ok(usage::memory_bytes()?.get() / (1024 * 1024))
+}
+
+fn default_box_memory_mib() -> Result<NonZeroU32> {
+    mib(BoxMemoryLimit::DEFAULT_MIB).ok_or_else(|| {
+        anyhow!(
+            "the protocol's default box memory of {} MiB is not a positive size",
+            BoxMemoryLimit::DEFAULT_MIB
+        )
+    })
+}
+
+fn default_runtime_for(total_mib: u64, box_memory_mib: NonZeroU32) -> Result<SupervisorRuntime> {
     serde_json::from_value(serde_json::json!({
         "firecrackerPath": home().join(".local").join("bin").join("firecracker"),
         "imageCacheDir": xdg("XDG_CACHE_HOME", &[".cache"]).join("tumpel").join("images"),
         "dataDir": xdg("XDG_DATA_HOME", &[".local", "share"]).join("tumpel-supervisor"),
-        "boxCapacity": 8,
+        "boxCapacity": default_box_capacity(total_mib, box_memory_mib).get(),
         "vcpuCount": 2,
         "memoryMib": BoxMemoryLimit::DEFAULT_MIB,
         "overlayMib": BoxDiskLimit::DEFAULT_MIB,
@@ -51,6 +68,10 @@ pub fn default_runtime() -> Result<SupervisorRuntime> {
         "telemetryIntervalSeconds": 30,
     }))
     .context("the default runtime does not match SupervisorRuntime")
+}
+
+pub fn default_runtime() -> Result<SupervisorRuntime> {
+    default_runtime_for(host_memory_mib()?, default_box_memory_mib()?)
 }
 
 fn merge_fields(
@@ -72,11 +93,17 @@ fn merge_fields(
         .collect()
 }
 
-pub fn runtime_with_defaults(path: &Path, current: &serde_json::Value) -> Result<SupervisorRuntime> {
+fn runtime_with_defaults_for(path: &Path, current: &serde_json::Value, total_mib: u64) -> Result<SupervisorRuntime> {
     let serde_json::Value::Object(mut current_fields) = current.clone() else {
         anyhow::bail!("{} is not a JSON object; fix it per SupervisorRuntime in typespec/lib/supervisor.tsp or delete it to get the defaults", path.display());
     };
-    let serde_json::Value::Object(defaults) = serde_json::to_value(default_runtime()?)? else {
+    let box_memory_mib = current_fields
+        .get("memoryMib")
+        .and_then(serde_json::Value::as_i64)
+        .and_then(mib)
+        .map_or_else(default_box_memory_mib, Ok)?;
+    let serde_json::Value::Object(defaults) = serde_json::to_value(default_runtime_for(total_mib, box_memory_mib)?)?
+    else {
         anyhow::bail!("the default runtime does not encode as a JSON object");
     };
     serde_json::from_value(serde_json::Value::Object(merge_fields(defaults, &mut current_fields))).with_context(|| {
@@ -85,6 +112,10 @@ pub fn runtime_with_defaults(path: &Path, current: &serde_json::Value) -> Result
             path.display()
         )
     })
+}
+
+pub fn runtime_with_defaults(path: &Path, current: &serde_json::Value) -> Result<SupervisorRuntime> {
+    runtime_with_defaults_for(path, current, host_memory_mib()?)
 }
 
 #[must_use]
@@ -142,12 +173,14 @@ impl Store for ChannelFile {
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroU32;
     use std::path::Path;
 
     use serde_json::json;
     use tumpel_api::types::BoxDiskLimit;
 
-    use super::{default_runtime, runtime_with_defaults};
+    use super::{default_runtime, default_runtime_for, runtime_with_defaults, runtime_with_defaults_for};
+    use crate::pool::TAP_POOL;
 
     #[test]
     fn runtime_defaults_set_overlay_mib_to_131072_and_keep_max_at_262144() {
@@ -163,5 +196,31 @@ mod tests {
 
         let kept = runtime_with_defaults(path, &json!({ "overlayMib": 262_144 })).expect("runtime keeping overlayMib");
         assert_eq!(kept.overlay_mib, 262_144);
+    }
+
+    #[test]
+    fn default_box_capacity_follows_host_memory_and_keeps_explicit_config() {
+        let path = Path::new("runtime.json");
+        let runtime = default_runtime_for(44_032, NonZeroU32::new(2048).expect("2048")).expect("43 GiB runtime");
+        assert_eq!(runtime.box_capacity.get(), 32);
+
+        let filled = runtime_with_defaults_for(path, &json!({}), 44_032).expect("filled 43 GiB runtime");
+        assert_eq!(filled.box_capacity.get(), 32);
+
+        let sized = runtime_with_defaults_for(path, &json!({ "memoryMib": 4096 }), 44_032).expect("4 GiB boxes");
+        assert_eq!(sized.box_capacity.get(), 16);
+
+        let six = runtime_with_defaults_for(path, &json!({ "boxCapacity": 6 }), 44_032).expect("explicit boxCapacity");
+        assert_eq!(six.box_capacity.get(), 6);
+
+        let eight =
+            runtime_with_defaults_for(path, &json!({ "boxCapacity": 8 }), 44_032).expect("explicit boxCapacity 8");
+        assert_eq!(eight.box_capacity.get(), 8);
+
+        let capped = runtime_with_defaults_for(path, &json!({}), 131_072).expect("128 GiB runtime");
+        assert_eq!(capped.box_capacity.get(), u32::from(TAP_POOL));
+
+        let tiny = runtime_with_defaults_for(path, &json!({}), 4096).expect("4 GiB runtime");
+        assert_eq!(tiny.box_capacity.get(), 1);
     }
 }

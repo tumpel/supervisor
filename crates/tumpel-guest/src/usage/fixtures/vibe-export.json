@@ -1,0 +1,19 @@
+{
+  "outcome": "finished",
+  "stop_reason": null,
+  "error": null,
+  "session_id": "7c32c05a-b8d3-7ac5-52a1-0df706e559b2",
+  "usage": {
+    "input_tokens": 5120,
+    "output_tokens": 812,
+    "cached_input_tokens": 3072,
+    "total_tokens": 5932
+  },
+  "cost_usd": 0.0,
+  "steps": 1,
+  "warnings": [],
+  "schema_version": 1,
+  "vibe_version": "3.2.3",
+  "journal_dir": "session",
+  "exit_code": 0
+}

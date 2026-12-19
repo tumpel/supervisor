@@ -75,6 +75,8 @@ fn turn(image: &GuestImageManifest, turn_id: &str, prompt: &str, last_line_seq: 
         idle_seconds: std::num::NonZeroU32::new(900).expect("fifteen minutes"),
         max_idle_seconds: None,
         box_retention: BoxRetention::Auto,
+        persona_id: "persona-1".try_into().expect("persona id"),
+        persona_name: "Builder".try_into().expect("persona name"),
     })))
 }
 
@@ -546,6 +548,8 @@ fn layered_turn(
         idle_seconds: std::num::NonZeroU32::new(900).expect("fifteen minutes"),
         max_idle_seconds: None,
         box_retention: BoxRetention::Auto,
+        persona_id: "persona-1".try_into().expect("persona id"),
+        persona_name: "Builder".try_into().expect("persona name"),
     })))
 }
 

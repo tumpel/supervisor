@@ -415,6 +415,8 @@ fn command(files_dir: &Path, offer: ChannelTurnOffer, image: BootOrder) -> Comma
         idle_seconds: offer.idle_seconds,
         max_idle_seconds: offer.max_idle_seconds,
         box_retention: offer.box_retention,
+        persona_id: offer.persona_id,
+        persona_name: offer.persona_name,
     }))
 }
 
@@ -1606,7 +1608,8 @@ mod tests {
             },
             "gitAuthorName": "Tumpel Agent", "gitAuthorEmail": "agent@tumpel.invalid",
             "boxRetention": "Auto", "lastLineSeq": 0, "turnSeconds": 30, "idleSeconds": 900,
-            "snapshots": [], "personaFiles": [], "tools": []
+            "snapshots": [], "personaFiles": [], "tools": [],
+            "personaId": "persona-1", "personaName": "Builder"
         })
     }
 
@@ -1698,20 +1701,23 @@ mod tests {
         boxes.await.expect("the lifecycle stops").expect("the lifecycle runs");
 
         let batch = telemetry.heartbeat_batch();
+        assert_guest_metrics_carry_the_offered_model(&batch);
+    }
+
+    fn assert_guest_metrics_carry_the_offered_model(batch: &tumpel_api::types::MetricBatch) {
+        for point in &batch.turns {
+            assert_eq!(point.dimensions["model"].as_str(), "claude-test");
+        }
         for metric in ["claude.quota.used", "turn.tokens", "turn.cost"] {
-            let point = batch
-                .turns
-                .iter()
-                .find(|point| point.metric.as_str() == metric)
-                .expect(metric);
+            let point = batch.turns.iter().find(|p| p.metric.as_str() == metric).expect(metric);
             assert_eq!(point.turn_id.as_str(), "turn-1");
             assert_eq!(point.dimensions["secretSetId"].as_str(), "set-a");
         }
         let end = batch
             .turns
             .iter()
-            .find(|point| point.metric.as_str() == "turn.end")
-            .expect("supervisor turn metric");
+            .find(|p| p.metric.as_str() == "turn.end")
+            .expect("turn.end");
         assert!(!end.dimensions.contains_key("secretSetId"));
     }
 
@@ -2819,7 +2825,7 @@ mod tests {
         );
         let mut backoff = Backoff::default();
         let url = "wss://control.example.test/v1/channel";
-        assert_eq!(hello_version(&mut channel), serde_json::json!(54));
+        assert_eq!(hello_version(&mut channel), serde_json::json!(55));
 
         let refusal = CloseFrame {
             code: CloseCode::from(4426),
@@ -2854,7 +2860,7 @@ mod tests {
             panic!("a dropped connection reconnects");
         };
         assert_eq!(wait, Duration::from_secs(1));
-        assert_eq!(hello_version(&mut channel), serde_json::json!(54));
+        assert_eq!(hello_version(&mut channel), serde_json::json!(55));
     }
 
     #[test]

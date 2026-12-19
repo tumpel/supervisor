@@ -7,7 +7,7 @@
     "node": ">=22"
   },
   "dependencies": {
-    "@tumpel/schemas": "https://github.com/tumpel/protocol/releases/download/v2.0.0-rc.12/tumpel-schemas-2.0.0-rc.12.tgz"
+    "@tumpel/schemas": "https://github.com/tumpel/protocol/releases/download/v2.0.0-rc.17/tumpel-schemas-2.0.0-rc.17.tgz"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.8"

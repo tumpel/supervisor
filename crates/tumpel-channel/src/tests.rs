@@ -150,6 +150,7 @@ fn offer(seq: i64, credential: &str) -> String {
             "lastLineSeq": 0,
             "snapshots": [],
             "personaFiles": [], "tools": [],
+            "personaId": "persona-1", "personaName": "Builder",
             "image": {
                 "kind": "Full",
                 "imageDigest": "b".repeat(64),
@@ -1978,7 +1979,7 @@ async fn unfamiliar_turn_values_are_acked_without_starting_them_and_known_offers
         "type":"TurnOffer","turnId":"turn-1","sessionId":"session-1","boxId":"box-1",
         "repository":"https://example.test/repo.git","harness":"ClaudeCode","harnessVersion":"1","model":"model","prompt":"hello",
         "credential":{"credentialHandoverId":"grant-1","expiresAt":"2026-11-23T12:00:00Z","variables":[],"connectors":[]},
-        "lastLineSeq":0,"snapshots":[],"personaFiles":[],"tools":[],
+        "lastLineSeq":0,"snapshots":[],"personaFiles":[],"tools":[],"personaId":"persona-1","personaName":"Builder",
         "image":{"kind":"Full","imageDigest":"b".repeat(64),"kernelDigest":"c".repeat(64),"manifestDigest":"d".repeat(64),"imageUrl":"https://example.test/image","kernelUrl":"https://example.test/kernel","manifestUrl":"https://example.test/manifest","downloadExpiresAt":"2026-11-23T12:00:00Z","fetchSeconds":60},
         "gitAuthorName":"Agent","gitAuthorEmail":"agent@example.test","boxRetention":"Auto","turnSeconds":60,"idleSeconds":60
     });
@@ -2073,6 +2074,9 @@ fn an_offer_after_negotiating_down_to_48_keeps_the_old_wire_and_advances_the_cur
         .as_object_mut()
         .expect("message object")
         .remove("tools");
+    for field in ["personaId", "personaName"] {
+        older["message"].as_object_mut().expect("message object").remove(field);
+    }
     let frozen: tumpel_api::frozen::v48::types::ChannelControlEnvelope =
         serde_json::from_value(older.clone()).expect("the version 48 offer");
     assert_eq!(serde_json::to_value(frozen).expect("old envelope writes"), older);
@@ -2083,6 +2087,10 @@ fn an_offer_after_negotiating_down_to_48_keeps_the_old_wire_and_advances_the_cur
         panic!("the delivered message is a turn offer");
     };
     assert_eq!(accepted.tools, Vec::<tumpel_api::types::ChannelToolDownload>::new());
+    assert_eq!(
+        (accepted.persona_id.as_str(), accepted.persona_name.as_str()),
+        ("unknown", "Unknown")
+    );
     assert_eq!(disk.0.borrow().as_ref().expect("state").received.0, 1);
     assert!(matches!(channel.receive(&older.to_string()), Ok(Event::None)));
     assert!(matches!(channel.receive(&frame(2, 0, "snap-2")), Ok(Event::Message(_))));

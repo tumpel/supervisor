@@ -275,3 +275,22 @@ fn claude_rejects_an_unreadable_event_and_keeps_only_the_first_fixed_diagnostic(
         );
     }
 }
+
+#[test]
+fn a_vibe_export_reports_all_four_token_kinds_with_cached_input_split_out_of_input() {
+    let mut spend = Spend::new(&GuestHarnessProtocol::VibeStreaming);
+    spend.read_vibe_export(std::path::Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/usage/fixtures/vibe-export.json"
+    )));
+    let usage = spend.usage().expect("the export carries usage");
+    assert_eq!(
+        summary(usage, true),
+        [
+            ("turn.tokens".to_string(), Some("Input".to_string()), 2_048.0),
+            ("turn.tokens".to_string(), Some("Output".to_string()), 812.0),
+            ("turn.tokens".to_string(), Some("CacheRead".to_string()), 3_072.0),
+            ("turn.tokens".to_string(), Some("CacheWrite".to_string()), 0.0),
+        ]
+    );
+}

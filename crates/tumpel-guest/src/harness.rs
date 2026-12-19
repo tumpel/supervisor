@@ -11,7 +11,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
@@ -27,6 +27,7 @@ use tumpel_guest::credential_file::{CredentialRedaction, OWNER_TOKENS};
 use tumpel_guest::disk::{self, Space};
 use tumpel_guest::{credential_file, encode, Decoder};
 
+use crate::change::Counting;
 use crate::connectors;
 use crate::forwarder::{self, Forwarder};
 use crate::memory::Memory;
@@ -602,6 +603,9 @@ fn turn_arguments(
             if !continues || *protocol != GuestHarnessProtocol::VibeStreaming {
                 arguments.extend(["--model".to_string(), model]);
             }
+            if *protocol == GuestHarnessProtocol::VibeStreaming {
+                arguments.extend(["--output-dir".to_string(), usage::VIBE_EXPORT_DIR.to_string()]);
+            }
             if continues {
                 arguments.push("--continue".to_string());
             }
@@ -813,15 +817,40 @@ fn with_spend(
     }
     metrics.extend(spend.quota_metrics()?);
     if let Some(quota_warning) = spend.warning() {
-        match warning {
-            Some(disk_warning) => {
-                disk_warning.push_str("; ");
-                disk_warning.push_str(quota_warning);
-            }
-            None => *warning = Some(quota_warning.to_string()),
-        }
+        add_warning(warning, quota_warning);
     }
     Ok(ending)
+}
+
+fn add_warning(warning: &mut Option<String>, text: &str) {
+    match warning {
+        Some(earlier) => {
+            earlier.push_str("; ");
+            earlier.push_str(text);
+        }
+        None => *warning = Some(text.to_string()),
+    }
+}
+
+fn with_change(mut ending: Ending, counting: &Counting) -> Ending {
+    let Ending::Turn { metrics, warning, .. } = &mut ending else {
+        return ending;
+    };
+    match counting.metrics() {
+        Ok(points) => metrics.extend(points),
+        Err(error) => add_warning(
+            warning,
+            &format!("counting the lines the turn pushed failed, so change.lines is missing for this turn: {error}"),
+        ),
+    }
+    ending
+}
+
+fn spent(ending: Ending, spend: &mut Spend, protocol: &GuestHarnessProtocol, priced: bool) -> Result<Ending, String> {
+    if *protocol == GuestHarnessProtocol::VibeStreaming {
+        spend.read_vibe_export(Path::new(usage::VIBE_EXPORT_FILE));
+    }
+    with_spend(ending, spend, protocol, priced, Path::new(usage::CODEX_LIMITS_FILE))
 }
 
 impl GuestState {
@@ -912,6 +941,13 @@ impl GuestState {
                 Err(error) => return Err(format!("removing {}: {error}", usage::CODEX_LIMITS_FILE)),
             }
             usage::install_codex_hook()?;
+        }
+        if self.config.protocol == GuestHarnessProtocol::VibeStreaming {
+            match std::fs::remove_dir_all(usage::VIBE_EXPORT_DIR) {
+                Ok(()) => {}
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => return Err(format!("removing {}: {error}", usage::VIBE_EXPORT_DIR)),
+            }
         }
         let mut variables = environment(&self.config, start, &self.forwarder);
         if let Some((_, path)) = variables.iter_mut().rev().find(|(name, _)| name == "PATH") {
@@ -1132,6 +1168,7 @@ impl GuestState {
         host: &mut (impl Write + AsFd),
         redaction: &CredentialRedaction,
     ) -> Result<Ending, String> {
+        let began = Instant::now();
         self.markers += 1;
         let turn = self.markers;
         let marker = format!("tumpel-turn-end-{}-{}", std::process::id(), self.markers);
@@ -1146,6 +1183,7 @@ impl GuestState {
         if let Err(failure) = self.prepare(start, host)? {
             return Ok(Ending::Clone(failure));
         }
+        let counting = self.counting(start, began);
         self.memory.kernel.drain()?;
         let harness = match self.launched(start, setup) {
             Ok(harness) => harness,
@@ -1225,12 +1263,22 @@ impl GuestState {
         };
         self.last_line_seq = last_line_seq;
         let ending = self.box_ending(ending, killed)?;
-        with_spend(
-            ending,
-            &mut spend,
-            &protocol,
-            priced,
-            Path::new(usage::CODEX_LIMITS_FILE),
+        let ending = spent(ending, &mut spend, &protocol, priced)?;
+        Ok(with_change(ending, &counting))
+    }
+
+    fn counting(&self, start: &GuestTurnStart, began: Instant) -> Counting {
+        Counting::begin(
+            PathBuf::from(&*self.config.working_directory),
+            environment(&self.config, start, &self.forwarder),
+            self.memory.confinement.clone(),
+            (
+                start
+                    .turn_seconds
+                    .map(|seconds| Duration::from_secs(u64::from(seconds.get()))),
+                Duration::from_secs(u64::from(self.config.clone_seconds.get())),
+            ),
+            began,
         )
     }
 
