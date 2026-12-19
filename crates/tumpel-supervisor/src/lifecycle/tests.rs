@@ -36,6 +36,7 @@ use crate::pool::{Disk, Held, Size, Tally, Tap, TapPool};
 use crate::pressure::Reading;
 use crate::snapshot::{decode_layout, decode_root, Base, Entry, Ext4Upper, Kind, Layout, Place, Scan, Stored, Upper};
 use crate::store::{HttpStore, Store, TransferError};
+use crate::telemetry::BoxGuest;
 use crate::test_http::{backed_off, Fault, ObjectServer, Seen, BUCKET};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -979,6 +980,7 @@ pub(crate) struct Host {
     pub(crate) sessions: tokio::sync::watch::Receiver<Vec<EntityId>>,
     pub(crate) turns: tokio::sync::watch::Receiver<Vec<EntityId>>,
     pub(crate) holdings: tokio::sync::watch::Receiver<Held>,
+    guests: tokio::sync::watch::Receiver<Vec<BoxGuest>>,
     deteriorated: tokio::sync::watch::Receiver<bool>,
     pub(crate) runner: tokio::task::JoinHandle<Result<(), String>>,
     staging: Tally,
@@ -1376,6 +1378,7 @@ fn start_host(
     let sessions = lifecycle.sessions();
     let turns = lifecycle.turns();
     let holdings = lifecycle.holdings();
+    let guests = lifecycle.guests();
     let deteriorated = lifecycle.deteriorated();
     let cancels = lifecycle.cancels();
     let staging = lifecycle.staging();
@@ -1402,6 +1405,7 @@ fn start_host(
         sessions,
         turns,
         holdings,
+        guests,
         deteriorated,
         runner,
         staging,
@@ -3705,6 +3709,23 @@ async fn admission_keeps_the_tap_of_an_idle_box_whose_stop_is_not_confirmed() {
         host.standing().boxes.len(),
         1,
         "the record keeps the box whose exit is unconfirmed"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_lifecycle_reports_the_guest_protocol_of_each_box() {
+    let mut host = host("guest-protocol", 1, Harness::Echo, Boot::Works);
+    host.welcome(53);
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    host.settle_until("complete 1").await;
+
+    assert_eq!(
+        *host.guests.borrow(),
+        [BoxGuest {
+            session_id: "session-1".try_into().expect("a session id"),
+            box_id: "box-session-1".try_into().expect("a box id"),
+            protocol: NonZeroU32::new(20).expect("a protocol"),
+        }]
     );
 }
 

@@ -4,17 +4,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use ring::digest::{digest, SHA256};
 
-static STAGED: AtomicU64 = AtomicU64::new(0);
+pub use tumpel_guest::hex;
 
-pub fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write;
-    bytes
-        .iter()
-        .fold(String::with_capacity(bytes.len() * 2), |mut text, byte| {
-            let _ = write!(text, "{byte:02x}");
-            text
-        })
-}
+static STAGED: AtomicU64 = AtomicU64::new(0);
 
 pub fn sha256(bytes: &[u8]) -> String {
     hex(digest(&SHA256, bytes).as_ref())

@@ -43,7 +43,7 @@ use crate::lifecycle::{
 use crate::pool::{memory_budget_mib, mib, Held, Size, Tally, TapPool};
 use crate::pressure::{swapped_in_pages, Reading, SAMPLE};
 use crate::store::{jitter, HttpStore};
-use crate::telemetry::Telemetry;
+use crate::telemetry::{BoxGuest, Telemetry};
 use crate::update::{self, HttpSource, Layout, Limits, Outcome, Updater};
 use crate::usage::{self, PROC};
 
@@ -51,6 +51,7 @@ const TICK: Duration = Duration::from_millis(500);
 const UNIT_RELOAD: Duration = Duration::from_secs(30);
 const CONNECT_DEADLINE: Duration = Duration::from_secs(10);
 
+#[derive(Debug)]
 pub struct Failure {
     pub kind: SupervisorFailure,
     pub detail: String,
@@ -235,6 +236,7 @@ struct Usage {
     turns: watch::Receiver<Vec<EntityId>>,
     deteriorated: watch::Receiver<bool>,
     holdings: watch::Receiver<Held>,
+    guests: watch::Receiver<Vec<BoxGuest>>,
     staging: Tally,
     data_dir: PathBuf,
     telemetry: Telemetry,
@@ -246,6 +248,7 @@ impl Usage {
         let stats = usage::sample(*self.warm.borrow(), &self.data_dir, self.staging.mib(), &held)
             .map_err(|error| fail(SupervisorFailure::UsageUnreadable, format!("{error:#}")))?;
         self.telemetry.host(&stats, *self.running.borrow());
+        self.telemetry.guests(&self.guests.borrow());
         Ok(tumpel_channel::Usage {
             host: stats.usage,
             disk: stats.disk_room,
@@ -557,6 +560,7 @@ fn start_boxes(
         turns: lifecycle.turns(),
         deteriorated: lifecycle.deteriorated(),
         holdings: lifecycle.holdings(),
+        guests: lifecycle.guests(),
         staging: lifecycle.staging(),
         data_dir: PathBuf::from(&*runtime.data_dir),
         telemetry,
@@ -1571,6 +1575,7 @@ mod tests {
             turns: watch::channel(Vec::new()).1,
             deteriorated: watch::channel(false).1,
             holdings: watch::channel(Held::default()).1,
+            guests: watch::channel(Vec::new()).1,
             staging: Tally::default(),
             data_dir: dir.clone(),
             telemetry: Telemetry::new(16),
@@ -1744,6 +1749,56 @@ mod tests {
             .find(|p| p.metric.as_str() == "turn.end")
             .expect("turn.end");
         assert!(!end.dimensions.contains_key("secretSetId"));
+    }
+
+    #[test]
+    fn a_heartbeat_reports_the_guest_protocol_of_an_older_guest_beside_a_protocol_20_guest() {
+        let mut host = host("guest-protocol");
+        let guest = |session: &str, protocol: u32| BoxGuest {
+            session_id: session.try_into().expect("a session id"),
+            box_id: format!("box-{session}").as_str().try_into().expect("a box id"),
+            protocol: NonZeroU32::new(protocol).expect("a protocol"),
+        };
+        host.usage.guests = watch::channel(vec![guest("session-1", 19), guest("session-2", 20)]).1;
+        let (commands, _boxes) = unbounded_channel();
+        let mut outbox = Outbox(Vec::new());
+
+        beat(
+            &mut host.channel,
+            &host.usage,
+            &mut unbounded_channel().1,
+            HostReportedHealth::Healthy,
+            &mut outbox,
+            &commands,
+        )
+        .expect("the heartbeat is sent");
+
+        let [sent] = outbox.0.as_slice() else {
+            panic!("one heartbeat: {:?}", outbox.0);
+        };
+        let heartbeat: serde_json::Value = serde_json::from_str(sent).expect("a JSON heartbeat");
+        assert_eq!(heartbeat["type"], "Heartbeat");
+        let mut protocols: Vec<_> = heartbeat["telemetry"]["samples"]
+            .as_array()
+            .expect("samples")
+            .iter()
+            .filter(|point| point["metric"] == "box.guest.protocol")
+            .map(|point| {
+                (
+                    point["dimensions"]["sessionId"].clone(),
+                    point["dimensions"]["boxId"].clone(),
+                    point["value"].clone(),
+                )
+            })
+            .collect();
+        protocols.sort_by_key(|(session, _, _)| session.to_string());
+        assert_eq!(
+            protocols,
+            [
+                (json!("session-1"), json!("box-session-1"), json!(19.0)),
+                (json!("session-2"), json!("box-session-2"), json!(20.0)),
+            ]
+        );
     }
 
     #[tokio::test]

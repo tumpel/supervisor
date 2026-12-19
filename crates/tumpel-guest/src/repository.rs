@@ -1,8 +1,9 @@
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use tumpel_api::types::RepositoryCloneFailureCause;
@@ -21,6 +22,7 @@ const ASKED: &str = "TUMPEL_CLONE_CREDENTIAL_LOG";
 const RECORDER: &str = "credential.helper=!f() { printf '%s\\n' \"$1\" >> \"$TUMPEL_CLONE_CREDENTIAL_LOG\"; }; f";
 const BLOB_FILTER: &str = "--filter=blob:none";
 const PREBUILT: &str = ".git/tumpel-prebuilt";
+const SET_ASIDE: &str = ".git/tumpel-setup";
 const START_BUDGET: &str = "TUMPEL_PREBUILD_SECONDS";
 
 #[derive(Debug)]
@@ -141,6 +143,178 @@ pub fn prepare(
     guard_pushes(dir)
 }
 
+pub fn restore(
+    dir: &Path,
+    work: &Path,
+    environment: &[(String, String)],
+    confinement: &Confinement,
+    limit: Duration,
+) -> Result<(), String> {
+    use tumpel_guest::snapshot::{BUNDLE, HEAD, STAGED};
+    let head = match std::fs::read_to_string(work.join(HEAD)) {
+        Ok(head) => head,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(format!("reading {}: {error}", work.join(HEAD).display())),
+    };
+    let mut lines = head.lines();
+    let (Some(commit), branch) = (lines.next(), lines.next().unwrap_or_default()) else {
+        return Err(format!("{} names no commit", work.join(HEAD).display()));
+    };
+    let git = |args: &[&str]| git(dir, args, environment, confinement, limit).map_err(|failure| failure.detail);
+    let bundle = work.join(BUNDLE);
+    if bundle.exists() {
+        let bundle = bundle.display().to_string();
+        git(&["fetch", "--quiet", bundle.as_str(), "HEAD"])?;
+    }
+    let at: &[&str] = if branch.is_empty() {
+        &["checkout", "--quiet", "--force", "--detach", commit]
+    } else {
+        &["checkout", "--quiet", "--force", "-B", branch, commit]
+    };
+    git(at)?;
+    git(&["reset", "--quiet", "--hard"])?;
+    let output = |args: &[&OsStr]| {
+        let task = Task {
+            fix: GIT_FIX,
+            capture: true,
+        };
+        run(dir, "git", args, &task, environment, confinement, limit).map_err(|failure| failure.detail)
+    };
+    let staged = work.join(STAGED);
+    let size = std::fs::metadata(&staged).map_err(|error| format!("reading {}: {error}", staged.display()))?;
+    let numstat = if size.len() == 0 {
+        Vec::new()
+    } else {
+        output(&[
+            OsStr::new("apply"),
+            OsStr::new("--numstat"),
+            OsStr::new("-z"),
+            staged.as_os_str(),
+        ])?
+    };
+    let paths = numstat_paths(&numstat)?;
+    let collisions = if paths.is_empty() {
+        Vec::new()
+    } else {
+        let listed = ["--literal-pathspecs", "ls-files", "-z", "--others", "--"].map(OsStr::new);
+        output(&[&listed[..], &paths].concat())?
+    };
+    let collisions: Vec<&OsStr> = collisions
+        .split(|byte| *byte == 0)
+        .filter(|path| !path.is_empty())
+        .map(OsStr::from_bytes)
+        .collect();
+    let aside = dir.join(SET_ASIDE);
+    move_paths(dir, &aside, &collisions)?;
+    if let Err(error) = apply_work(dir, work, &git) {
+        git(&["reset", "--quiet"])
+            .and_then(|()| move_paths(&aside, dir, &collisions))
+            .map_err(|undo| format!("{error}; putting the setup files back: {undo}"))?;
+        return Err(error);
+    }
+    match std::fs::remove_dir_all(&aside) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            return Err(format!("removing {}: {error}", aside.display()))
+        }
+        _ => {}
+    }
+    let done = work.with_extension("restored");
+    match std::fs::remove_dir_all(&done) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            return Err(format!("removing {}: {error}", done.display()))
+        }
+        _ => {}
+    }
+    std::fs::rename(work, &done)
+        .map_err(|error| format!("moving {} to {}: {error}", work.display(), done.display()))?;
+    std::fs::remove_dir_all(&done).map_err(|error| format!("removing {}: {error}", done.display()))
+}
+
+fn apply_work(dir: &Path, work: &Path, git: &dyn Fn(&[&str]) -> Result<(), String>) -> Result<(), String> {
+    use tumpel_guest::snapshot::{STAGED, UNSTAGED, UNTRACKED};
+    for (patch, index) in [(STAGED, true), (UNSTAGED, false)] {
+        let patch = work.join(patch);
+        let size = std::fs::metadata(&patch).map_err(|error| format!("reading {}: {error}", patch.display()))?;
+        if size.len() == 0 {
+            continue;
+        }
+        let patch = patch.display().to_string();
+        if index {
+            git(&["apply", "--index", patch.as_str()])?;
+        } else {
+            git(&["apply", patch.as_str()])?;
+        }
+    }
+    copy_tree(&work.join(UNTRACKED), dir)
+}
+
+fn numstat_paths(numstat: &[u8]) -> Result<Vec<&OsStr>, String> {
+    let mut fields = numstat.split(|byte| *byte == 0);
+    let mut paths = Vec::new();
+    while let Some(field) = fields.next() {
+        if field.is_empty() {
+            continue;
+        }
+        let mut parts = field.splitn(3, |byte| *byte == b'\t');
+        let (Some(_), Some(_), Some(path)) = (parts.next(), parts.next(), parts.next()) else {
+            return Err(format!(
+                "git apply --numstat printed {:?}, which is not added, deleted and path separated by tabs",
+                String::from_utf8_lossy(field)
+            ));
+        };
+        if !path.is_empty() {
+            paths.push(OsStr::from_bytes(path));
+            continue;
+        }
+        let (Some(source), Some(target)) = (fields.next(), fields.next()) else {
+            return Err("git apply --numstat printed a rename without its source and destination".to_string());
+        };
+        paths.extend([source, target].map(OsStr::from_bytes));
+    }
+    Ok(paths)
+}
+
+fn move_paths(from: &Path, to: &Path, paths: &[&OsStr]) -> Result<(), String> {
+    for path in paths {
+        let (source, target) = (from.join(path), to.join(path));
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| format!("creating {}: {error}", parent.display()))?;
+        }
+        std::fs::rename(&source, &target)
+            .map_err(|error| format!("moving {} to {}: {error}", source.display(), target.display()))?;
+    }
+    Ok(())
+}
+
+fn copy_tree(from: &Path, to: &Path) -> Result<(), String> {
+    let entries = match std::fs::read_dir(from) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(format!("reading {}: {error}", from.display())),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|error| format!("reading {}: {error}", from.display()))?;
+        let source = entry.path();
+        let target = to.join(entry.file_name());
+        let kind = entry
+            .file_type()
+            .map_err(|error| format!("reading {}: {error}", source.display()))?;
+        if kind.is_dir() {
+            std::fs::create_dir_all(&target).map_err(|error| format!("creating {}: {error}", target.display()))?;
+            copy_tree(&source, &target)?;
+            continue;
+        }
+        let copied = if kind.is_symlink() {
+            remove_file(&target)?;
+            std::fs::read_link(&source).and_then(|link| std::os::unix::fs::symlink(link, &target))
+        } else {
+            std::fs::copy(&source, &target).map(drop)
+        };
+        copied.map_err(|error| format!("copying {} to {}: {error}", source.display(), target.display()))?;
+    }
+    Ok(())
+}
+
 struct Task<'a> {
     fix: &'a str,
     capture: bool,
@@ -205,10 +379,10 @@ fn run_start(
         })
 }
 
-fn run(
+fn run<S: AsRef<OsStr>>(
     dir: &Path,
     program: &str,
-    args: &[&str],
+    args: &[S],
     task: &Task,
     environment: &[(String, String)],
     confinement: &Confinement,
@@ -216,7 +390,11 @@ fn run(
 ) -> Result<Vec<u8>, CloneFailure> {
     use RepositoryCloneFailureCause::{Other, TimedOut};
     let fix = task.fix;
-    let shown = args.join(" ");
+    let shown = args
+        .iter()
+        .map(|arg| arg.as_ref().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join(" ");
     let mut command = Command::new(program);
     confinement.apply(&mut command);
     let child = command
@@ -230,15 +408,9 @@ fn run(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|error| failure(Other, format!("starting {program} {shown}: {error}; {fix}")))?;
-    let group =
-        i32::try_from(child.id()).map_err(|error| failure(Other, format!("{program}'s process id: {error}")))?;
-    let (sender, receiver) = mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = sender.send(child.wait_with_output());
-    });
-    let Ok(output) = receiver.recv_timeout(limit) else {
-        unsafe { libc::kill(-group, libc::SIGKILL) };
-        let _ = receiver.recv();
+    let waited = tumpel_guest::wait_within(child, limit)
+        .map_err(|error| failure(Other, format!("waiting for {program} {shown}: {error}")))?;
+    let Some(output) = waited else {
         return Err(failure(
             TimedOut,
             format!(
@@ -248,7 +420,6 @@ fn run(
             ),
         ));
     };
-    let output = output.map_err(|error| failure(Other, format!("waiting for {program} {shown}: {error}")))?;
     if output.status.success() {
         return Ok(output.stdout);
     }
@@ -311,23 +482,15 @@ fn clone(
                 "starting git to clone {repository}: {error}; the guest image needs git on its PATH"
             ))
         })?;
-    let group = i32::try_from(child.id()).map_err(|error| other(format!("git's process id: {error}")))?;
-    let (sender, receiver) = mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = sender.send(child.wait_with_output());
-    });
-    let waited = receiver.recv_timeout(limit);
-    if waited.is_err() {
-        unsafe { libc::kill(-group, libc::SIGKILL) };
-        let _ = receiver.recv();
-    }
+    let waited = tumpel_guest::wait_within(child, limit);
     let asked = match std::fs::read_to_string(&log) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(error) => return Err(other(format!("reading {}: {error}", log.display()))),
     };
     remove_file(&log).map_err(other)?;
-    let Ok(output) = waited else {
+    let waited = waited.map_err(|error| other(format!("waiting for git to clone {repository}: {error}")))?;
+    let Some(output) = waited else {
         match std::fs::remove_dir_all(dir) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
                 return Err(other(format!(
@@ -345,7 +508,6 @@ fn clone(
             ),
         ));
     };
-    let output = output.map_err(|error| other(format!("waiting for git to clone {repository}: {error}")))?;
     if output.status.success() {
         return Ok(());
     }

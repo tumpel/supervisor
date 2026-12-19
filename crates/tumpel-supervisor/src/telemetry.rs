@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt::Debug;
 use std::future::Future;
+use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -28,7 +29,7 @@ const OUTCOME: &str = "outcome";
 const REACHED: &str = "reached";
 const STARTED_AT: &str = "started_at";
 
-const INSTRUMENTS: [(&str, &str, MetricKind, &str); 13] = [
+const INSTRUMENTS: [(&str, &str, MetricKind, &str); 14] = [
     (
         "turn.phase",
         "s",
@@ -97,12 +98,25 @@ const INSTRUMENTS: [(&str, &str, MetricKind, &str); 13] = [
         "Paused boxes the host keeps warm",
     ),
     (
+        "box.guest.protocol",
+        "1",
+        MetricKind::Sample,
+        "The guest protocol a box's guest speaks",
+    ),
+    (
         "telemetry.dropped",
         "{point}",
         MetricKind::Sample,
         "Points the host dropped because its buffer was full",
     ),
 ];
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct BoxGuest {
+    pub session_id: EntityId,
+    pub box_id: EntityId,
+    pub protocol: NonZeroU32,
+}
 
 #[derive(Clone, Copy, Debug)]
 pub enum Phase {
@@ -253,6 +267,14 @@ fn instrument(metric: &MetricName) -> Option<MetricInstrument> {
     })
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "an EntityId holds at most 64 characters and a ShortText up to 256"
+)]
+fn id_text(id: &EntityId) -> ShortText {
+    ShortText::try_from(id.as_str()).expect("an EntityId fits a ShortText")
+}
+
 fn now() -> chrono::DateTime<chrono::FixedOffset> {
     chrono::Utc::now().fixed_offset()
 }
@@ -289,6 +311,23 @@ impl Telemetry {
                 dimensions: HashMap::new(),
                 metric,
                 value,
+            }));
+        }
+    }
+
+    pub fn guests(&self, boxes: &[BoxGuest]) {
+        let Some(metric) = metric("box.guest.protocol") else {
+            return;
+        };
+        for guest in boxes {
+            self.push(Point::Sample(SamplePoint {
+                at: now(),
+                dimensions: HashMap::from([
+                    ("sessionId".to_string(), id_text(&guest.session_id)),
+                    ("boxId".to_string(), id_text(&guest.box_id)),
+                ]),
+                metric: metric.clone(),
+                value: f64::from(guest.protocol.get()),
             }));
         }
     }

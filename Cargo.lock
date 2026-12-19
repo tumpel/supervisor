@@ -1888,9 +1888,9 @@ checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 
 [[package]]
 name = "tumpel-api"
-version = "2.0.0-rc.32"
+version = "2.0.0-rc.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "82ac04613173bd97297e4c9bc223ef4599f2b94287ffc9b7f0731ceb64f68f7a"
+checksum = "f0cfab65f4c5959ce0d7b3b1acedda090cf68fbee8458d76aa62b6b0c3a64246"
 dependencies = [
  "chrono",
  "progenitor-client",
@@ -1923,9 +1923,11 @@ dependencies = [
  "httparse",
  "libc",
  "reqwest",
+ "ring",
  "rustix",
  "serde",
  "serde_json",
+ "tar",
  "tempfile",
  "tokio",
  "tumpel-api",

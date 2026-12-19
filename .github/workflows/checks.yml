@@ -69,3 +69,12 @@ jobs:
       - if: steps.changes.outputs.code == 'true'
         name: Run the unit and lifecycle tests
         run: cargo test --workspace --profile ci
+
+      - if: steps.changes.outputs.code == 'true'
+        name: Run the Layer snapshot test as root with squashfs-tools
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
+        run: |
+          sudo apt-get update --quiet
+          sudo apt-get install --yes --no-install-recommends squashfs-tools
+          cargo test --package tumpel-supervisor --features host-tests --profile ci --test layer
