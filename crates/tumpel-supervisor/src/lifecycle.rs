@@ -4031,9 +4031,9 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             for mut handed in handover.boxes {
                 let session = handed.session_id.to_string();
                 if standing.contains_key(&handed.tap_index) {
-                    eprintln!(
-                        "tumpel-supervisor: box {} of session {session} names tap {}, which another box on record holds, so it is dropped",
-                        *handed.box_id, handed.tap_index
+                    self.adoption_failed(
+                        &handed,
+                        &format!("tap {} is held by another box on record", handed.tap_index),
                     );
                     self.box_gone(TeardownOrder {
                         session_id: handed.session_id,
@@ -4086,17 +4086,38 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
 
     fn settle_lost(&mut self, record: &SupervisorHandoverBox, tap: Option<Tap>) -> Result<(), String> {
         let session = record.session_id.as_str();
-        let gone = BoxEnding::Gone(TeardownOrder {
+        let order = TeardownOrder {
             session_id: record.session_id.clone(),
             box_id: record.box_id.clone(),
-        });
+        };
         if let Some(tap) = tap {
-            self.ended(session, Some(&record.box_id), tap, Some(gone), Ok(()), false)?;
+            self.ended(
+                session,
+                Some(&record.box_id),
+                tap,
+                Some(BoxEnding::Gone(order)),
+                Ok(()),
+                false,
+            )?;
             return Ok(());
         }
-        let tap_index = self.pool.hold_device(record.tap_index)?;
-        self.free_disk(session)?;
-        self.end_saved(tap_index, None, gone);
+        let tap_index = match self.pool.hold_device(record.tap_index) {
+            Ok(index) => index,
+            Err(error) => {
+                eprintln!(
+                    "tumpel-supervisor: dropping the record of box {}: {error}",
+                    *record.box_id
+                );
+                self.box_gone(order);
+                return self.forget_record(record.tap_index, &record.box_id);
+            }
+        };
+        match self.free_disk(session) {
+            Ok(()) => self.end_saved(tap_index, None, BoxEnding::Gone(order)),
+            Err(failed) => {
+                self.keep_stuck(session, Some(&record.box_id), tap_index, &failed);
+            }
+        }
         Ok(())
     }
 
@@ -5292,27 +5313,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
     ) -> Result<Option<String>, String> {
         let freed = stopped.and_then(|()| if retained { Ok(()) } else { self.free_disk(key) });
         if let Err(failed) = freed {
-            let detail = format!(
-                "{failed}; stop it with systemctl --user stop {}, then restart the supervisor",
-                scope_of(tap.index())
-            );
-            eprintln!(
-                "tumpel-supervisor: box {} of {key} did not end cleanly, so this host keeps its device, disk and record until a person stops it or the supervisor starts again: {detail}",
-                tap.index()
-            );
-            let setup = self.setups.contains_key(key);
-            if let Some(box_id) = box_id.filter(|_| !setup) {
-                self.box_not_stopped(held_session(key), box_id.clone(), &detail);
-            }
-            self.stuck.insert(
-                key.to_string(),
-                Stuck {
-                    detail: detail.clone(),
-                    setup,
-                    box_id: box_id.cloned(),
-                },
-            );
-            return Ok(Some(detail));
+            return Ok(Some(self.keep_stuck(key, box_id, tap.index(), &failed)));
         }
         let end = match end {
             Some(end) => Some(end),
@@ -5324,6 +5325,29 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         };
         self.end_saved(tap.index(), Some(tap), end);
         Ok(None)
+    }
+
+    fn keep_stuck(&mut self, key: &str, box_id: Option<&EntityId>, tap_index: u8, failed: &str) -> String {
+        let detail = format!(
+            "{failed}; stop it with systemctl --user stop {}, then restart the supervisor",
+            scope_of(tap_index)
+        );
+        eprintln!(
+            "tumpel-supervisor: box {tap_index} of {key} did not end cleanly, so this host keeps its device, disk and record until a person stops it or the supervisor starts again: {detail}"
+        );
+        let setup = self.setups.contains_key(key);
+        if let Some(box_id) = box_id.filter(|_| !setup) {
+            self.box_not_stopped(held_session(key), box_id.clone(), &detail);
+        }
+        self.stuck.insert(
+            key.to_string(),
+            Stuck {
+                detail: detail.clone(),
+                setup,
+                box_id: box_id.cloned(),
+            },
+        );
+        detail
     }
 
     fn end_saved(&mut self, tap_index: u8, tap: Option<Tap>, end: BoxEnding) {
@@ -5374,7 +5398,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         let Some(Ending { tap, .. }) = self.ending.remove(&tap_index) else {
             return Ok(());
         };
-        self.forget_record(tap_index, box_id)?;
+        self.forget_record(i32::from(tap_index), box_id)?;
         if let Some(tap) = tap {
             self.pool.release(tap);
         } else {
@@ -5383,21 +5407,20 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         Ok(())
     }
 
-    fn forget_record(&self, tap_index: u8, box_id: &EntityId) -> Result<(), String> {
-        let index = i32::from(tap_index);
+    fn forget_record(&self, tap_index: i32, box_id: &EntityId) -> Result<(), String> {
         let recorded = self
             .runner
             .standing
             .boxes
             .lock()
             .map_err(|_| "the record of running boxes was poisoned by a panic".to_string())?
-            .get(&index)
+            .get(&tap_index)
             .is_some_and(|record| record.box_id == *box_id);
         if !recorded {
             return Ok(());
         }
         self.runner.standing.write(|boxes| {
-            boxes.remove(&index);
+            boxes.remove(&tap_index);
         })
     }
 

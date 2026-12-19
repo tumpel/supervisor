@@ -2623,6 +2623,15 @@ mod tests {
         let mut duplicate = standing.boxes[0].clone();
         duplicate.session_id = "session-3".try_into().expect("session id");
         duplicate.box_id = "box-session-3".try_into().expect("box id");
+        duplicate.state = serde_json::from_value(json!({
+            "kind": "Turn",
+            "turnId": "turn-3",
+            "firstLineMilliseconds": 0,
+            "turnMilliseconds": 0,
+            "repositoryReady": false,
+            "seenLine": false
+        }))
+        .expect("a running turn");
         standing.boxes.push(duplicate);
 
         let mut new = old.crashed(standing, false);
@@ -2651,10 +2660,16 @@ mod tests {
         let mut host = host("lost-at-start");
         assert!(store_unsent(&mut host.channel, &mut new.received, &new.commands).is_ok());
         let saved = std::fs::read_to_string(host.dir.join(CHANNEL_FILE)).expect("channel.json");
-        assert!(
-            saved.contains("box-session-2") && saved.contains("box-session-3"),
-            "{saved}"
-        );
+        assert!(saved.contains("box-session-2"), "{saved}");
+        let state: SupervisorChannelState = serde_json::from_str(&saved).expect("channel.json reads back");
+        let duplicate_frames: Vec<_> = state
+            .unacked
+            .iter()
+            .map(|frame| &frame.message)
+            .filter(|frame| frame["turnId"] == "turn-3" || frame["boxId"] == "box-session-3")
+            .map(|frame| frame["type"].as_str())
+            .collect();
+        assert_eq!(duplicate_frames, [Some("TurnFailed"), Some("BoxGone")]);
         assert_eq!(
             new.standing().boxes.len(),
             3,

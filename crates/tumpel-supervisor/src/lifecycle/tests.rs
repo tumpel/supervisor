@@ -3821,6 +3821,60 @@ async fn a_failed_adoption_whose_disk_cleanup_fails_stays_stuck_without_aborting
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_box_missing_at_startup_stays_stuck_when_its_disk_cannot_be_freed() {
+    let mut old = host("stuck-startup-without-reattach", 2, Harness::Echo, Boot::Works);
+    old.turn("turn-1", "session-1", "one", Vec::new());
+    old.settle_until("complete 1").await;
+    old.runner.abort();
+    let standing = old.standing();
+    let disk = old.vmm.staging.join("session-1");
+    if disk.exists() {
+        std::fs::remove_dir_all(&disk).expect("the old disk fixture goes");
+    }
+    std::fs::write(&disk, b"a file where the disk directory goes").expect("an undeletable disk fixture");
+    let box_dir = old.vmm.staging.join("box0");
+    std::fs::write(&box_dir, b"a file where the box directory goes").expect("an undeletable box fixture");
+
+    let mut new = old.crashed(standing, false);
+    let startup = new.settle(SETTLE).await;
+    assert!(
+        startup
+            .iter()
+            .any(|frame| frame.starts_with("teardown failed BoxNotStopped") && frame.contains("DiskNotFreed")),
+        "{startup:?}"
+    );
+    assert_eq!(new.standing().boxes.len(), 1, "the stuck box stays recorded");
+    assert!(disk.exists() && box_dir.exists(), "startup keeps the stuck box's files");
+
+    new.turn("turn-2", "session-2", "two", Vec::new());
+    new.settle_until("complete 1").await;
+    let log = new.log();
+    assert!(log.contains(&"discard 99".to_string()), "{log:?}");
+    assert!(log.contains(&"keep boxes [] and stop the rest".to_string()), "{log:?}");
+    assert!(
+        log.contains(&"boot session-2 on tumpel1".to_string()),
+        "the stuck record keeps its TAP: {log:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn startup_drops_a_box_record_with_an_out_of_range_tap_index() {
+    let mut old = host("invalid-startup-tap", 1, Harness::Echo, Boot::Works);
+    old.turn("turn-1", "session-1", "one", Vec::new());
+    old.settle_until("complete 1").await;
+    old.runner.abort();
+    let mut standing = old.standing();
+    standing.boxes[0].tap_index = 256;
+
+    let mut new = old.crashed(standing, false);
+    assert_eq!(
+        new.settle_until("box gone session-1 box-session-1").await,
+        ["box gone session-1 box-session-1"]
+    );
+    assert!(new.standing().boxes.is_empty(), "the unusable record is dropped");
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_box_whose_disk_cannot_be_freed_keeps_its_tap_record_and_heartbeat() {
     let mut host = host("stuck-disk", 1, Harness::Echo, Boot::Works);
     host.welcome(51);
