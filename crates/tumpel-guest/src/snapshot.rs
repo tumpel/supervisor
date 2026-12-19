@@ -132,6 +132,10 @@ pub fn work(work: &Work, file: &Path) -> Result<Written, Failure> {
     synced(written, file, &dir)
 }
 
+fn words<'a>(text: &[&'a str]) -> Vec<&'a OsStr> {
+    text.iter().map(|word| OsStr::new(*word)).collect()
+}
+
 fn append_work(tar: &mut tar::Builder<File>, work: &Work, bundle: &Path) -> Result<(), Failure> {
     let git = |args: &[&OsStr]| {
         run("git", args, work.workspace, work.environment).map_err(|detail| Failure {
@@ -139,14 +143,14 @@ fn append_work(tar: &mut tar::Builder<File>, work: &Work, bundle: &Path) -> Resu
             detail,
         })
     };
-    let words = |text: &[&str]| text.iter().map(OsStr::new).collect::<Vec<_>>();
     let commit = git(&words(&["rev-parse", "HEAD"]))?;
     let branch = git(&words(&["branch", "--show-current"]))?;
     let ahead = git(&words(&["rev-list", "--count", "HEAD", "--not", DEFAULT_BRANCH]))?;
     let staged = git(&words(&["diff", "--cached", "--binary", "--no-color", "--no-ext-diff"]))?;
     let unstaged = git(&words(&["diff", "--binary", "--no-color", "--no-ext-diff"]))?;
     let untracked = git(&words(&["ls-files", "--others", "--exclude-standard", "-z"]))?;
-    let head = [commit.trim_ascii(), b"\n", branch.trim_ascii(), b"\n"].concat();
+    let mut head = [commit.trim_ascii(), branch.trim_ascii()].join(&b"\n"[..]);
+    head.push(b'\n');
     let root = Path::new(STATE).join(WORK);
     let tar_failed = |error: std::io::Error| unwritable(format!("writing the Work tar: {error}"));
     for (name, bytes) in [(HEAD, &head), (STAGED, &staged), (UNSTAGED, &unstaged)] {

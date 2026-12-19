@@ -161,7 +161,8 @@ pub fn restore(
     let git = |args: &[&str]| git(dir, args, environment, confinement, limit).map_err(|failure| failure.detail);
     let bundle = work.join(BUNDLE);
     if bundle.exists() {
-        git(&["fetch", "--quiet", &bundle.display().to_string(), "HEAD"])?;
+        let bundle = bundle.display().to_string();
+        git(&["fetch", "--quiet", bundle.as_str(), "HEAD"])?;
     }
     if branch.is_empty() {
         git(&["checkout", "--quiet", "--detach", commit])?;
@@ -176,9 +177,9 @@ pub fn restore(
         }
         let patch = patch.display().to_string();
         if index {
-            git(&["apply", "--index", &patch])?;
+            git(&["apply", "--index", patch.as_str()])?;
         } else {
-            git(&["apply", &patch])?;
+            git(&["apply", patch.as_str()])?;
         }
     }
     move_tree(&work.join(UNTRACKED), dir)?;
