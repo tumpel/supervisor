@@ -73,6 +73,9 @@ impl CredentialRedaction {
                 Ok(())
             };
             for variable in &grant.variables {
+                if !variable.secret {
+                    continue;
+                }
                 let name = variable.name.as_str();
                 if name == OWNER_TOKENS {
                     for (_, token) in variable
@@ -289,6 +292,26 @@ mod tests {
         std::fs::write(&target, "\n").expect("emptied");
         assert_eq!(take_changed(&target, "same"), Ok(None));
         assert!(!target.exists());
+    }
+
+    #[test]
+    fn a_variable_marked_not_secret_stays_readable() {
+        let grant = serde_json::from_value(json!({
+            "credentialHandoverId": "grant-1",
+            "expiresAt": "2026-11-14T12:00:00+01:00",
+            "connectors": [],
+            "variables": [
+                {"name": "DATABASE_URL", "value": "example-value"},
+                {"name": "TUMPEL_SESSION_ID", "value": "session-id-123", "secret": false}
+            ],
+            "credentialFile": {"path": "auth", "value": "original-value"}
+        }))
+        .expect("grant");
+        let redaction = CredentialRedaction::new(&grant, None).expect("redaction");
+        assert_eq!(
+            redaction.apply("url=example-value session=session-id-123"),
+            "url=[redacted DATABASE_URL] session=session-id-123"
+        );
     }
 
     #[test]
