@@ -2526,6 +2526,88 @@ mod tests {
         );
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_host_stopped_before_its_end_frames_are_saved_reports_the_box_once_after_a_crash_and_never_adopts_it() {
+        use crate::lifecycle::tests::{host_on_socket, Boot, Harness};
+        tokio::time::timeout(Duration::from_hours(24), async {
+            let mut old = host_on_socket("run-crash-window", 1, Harness::Echo, Boot::DiesAtResume);
+            let mut host = host("crash-window");
+            old.turn("turn-1", "session-1", "one", Vec::new());
+            let store = old.store.clone();
+            let (listener, url) = listening().await;
+            served(&mut host, &mut old, &url, async {
+                let mut peer = Peer::welcome(&listener, store, None).await;
+                let complete = peer.until("TurnComplete").await;
+                peer.ack(&complete.last().expect("TurnComplete")["seq"]).await;
+                peer.hang_up().await;
+            })
+            .await;
+
+            let channel_file = host.dir.join(CHANNEL_FILE);
+            let before = std::fs::read_to_string(&channel_file).expect("channel.json before the end");
+            old.turn("turn-2", "session-1", "two", Vec::new());
+            let claim = old.received.recv().await.expect("the queued claim");
+            assert!(
+                matches!(claim.message, ChannelHostMessage::TurnClaim(claim) if claim.turn_id.as_str() == "turn-2")
+            );
+            let failed = old.received.recv().await.expect("the queued turn failure");
+            assert!(
+                matches!(failed.message, ChannelHostMessage::TurnFailed(failed) if failed.turn_id.as_str() == "turn-2")
+            );
+            let gone = old.received.recv().await.expect("the queued box end");
+            assert!(
+                matches!(&gone.message, ChannelHostMessage::BoxGone(gone) if gone.box_id.as_str() == "box-session-1")
+            );
+            assert!(gone.saved.is_some(), "the box end waits for its save");
+            assert_eq!(std::fs::read_to_string(&channel_file).expect("channel.json"), before);
+
+            old.runner.abort();
+            assert!((&mut old.runner).await.expect_err("the old host stops").is_cancelled());
+            let standing = old.standing();
+            assert_eq!(standing.boxes.len(), 1, "the unsaved end keeps the record");
+            let mut new = old.crashed(standing, true);
+            drop(old);
+            drop(gone);
+            restarted(&mut host);
+
+            let store = new.store.clone();
+            let (listener, url) = listening().await;
+            let read = served(&mut host, &mut new, &url, async {
+                let mut peer = Peer::welcome(&listener, store, None).await;
+                let read = peer.until("BoxGone").await;
+                peer.hang_up().await;
+                read
+            })
+            .await;
+            assert_eq!(kinds(&read), ["TurnFailed", "BoxGone"]);
+
+            let saved = std::fs::read_to_string(&channel_file).expect("channel.json after recovery");
+            let state: SupervisorChannelState = serde_json::from_str(&saved).expect("channel.json reads back");
+            let frames: Vec<_> = state.unacked.iter().map(|frame| &frame.message).collect();
+            let [failed, gone] = frames.as_slice() else {
+                panic!("the recovered outbox holds two frames: {frames:?}");
+            };
+            assert_eq!(
+                (&failed["type"], &failed["turnId"]),
+                (&json!("TurnFailed"), &json!("turn-2"))
+            );
+            assert_eq!(
+                (&gone["type"], &gone["boxId"]),
+                (&json!("BoxGone"), &json!("box-session-1"))
+            );
+            assert!(
+                !new.log().iter().any(|line| line.starts_with("reattach session-1")),
+                "the new host never adopts the ended box"
+            );
+            assert!(
+                new.standing().boxes.is_empty(),
+                "boxes.json drops the box once its end is saved"
+            );
+        })
+        .await
+        .expect("the crash recovery finishes");
+    }
+
     fn restarted(host: &mut Wired) {
         let text = std::fs::read_to_string(host.dir.join(CHANNEL_FILE)).expect("channel.json");
         let saved: SupervisorChannelState = serde_json::from_str(&text).expect("channel.json reads back");
