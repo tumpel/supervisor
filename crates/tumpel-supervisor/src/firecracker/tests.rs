@@ -208,6 +208,7 @@ pub(crate) fn handed_at(vmm: &Firecracker, pid: libc::pid_t, guest_is_socket: bo
             console_tail: STANDARD.encode("booted\n").try_into().expect("a console tail"),
             guest_buffer: STANDARD.encode(first).try_into().expect("a guest buffer"),
             guest_fd,
+            guest_protocol_version: None,
             process_id: NonZeroU32::new(u32::try_from(pid).expect("a pid")).expect("a pid"),
             stderr_fd: OwnedFd::from(err).into_raw_fd(),
             stdout_fd: OwnedFd::from(out).into_raw_fd(),

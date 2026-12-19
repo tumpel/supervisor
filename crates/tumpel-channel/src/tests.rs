@@ -4,9 +4,10 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
+use tumpel_api::frozen::v56;
 use tumpel_api::types::{
-    ChannelControlMessage, ChannelHostMessage, ChannelProtocol, ChannelSnapshotDone, ChannelSnapshotDoneType, EntityId,
-    HostDiskRoom, HostReportedHealth, HostUsage, MetricBatch, SupervisorChannelState,
+    ChannelControlMessage, ChannelHostMessage, ChannelProtocol, EntityId, HostDiskRoom, HostReportedHealth, HostUsage,
+    MetricBatch, SupervisorChannelState,
 };
 
 use super::{
@@ -104,13 +105,13 @@ fn channel(disk: &Disk, signer: &Recorder) -> HostChannel<Disk, Recorder> {
 }
 
 fn done(snapshot: &str) -> ChannelHostMessage {
-    let message = ChannelSnapshotDone {
+    let message = v56::types::ChannelSnapshotDone {
         snapshot_id: snapshot.try_into().expect("snapshot id"),
         uploaded_bytes: 10,
         chunk_count: 3,
-        type_: ChannelSnapshotDoneType::SnapshotDone,
+        type_: v56::types::ChannelSnapshotDoneType::SnapshotDone,
     };
-    message.into()
+    ChannelHostMessage::Unrecognised(serde_json::to_value(message).expect("a SnapshotDone"))
 }
 
 fn frame(seq: i64, ack: i64, snapshot: &str) -> String {
@@ -1967,7 +1968,7 @@ async fn unfamiliar_commands_advance_the_cursor_and_every_known_command_keeps_it
         json!({"type":"TurnWithdrawn","turnId":"turn-1"}),
         json!({"type":"TurnClaimed","turnId":"turn-1"}),
         json!({"type":"TurnCancel","turnId":"turn-1"}),
-        json!({"type":"SnapshotRequest","snapshotId":"snap-1","sessionId":"session-1","boxId":"box-1","turnId":"turn-1","snapshotSeq":1,"storageKey":"snapshots/snap-1","uploadUrl":"https://example.test/upload","uploadExpiresAt":"2026-11-23T12:00:00Z"}),
+        json!({"type":"SnapshotRequest","capture":"Work","snapshotId":"snap-1","sessionId":"session-1","boxId":"box-1","turnId":"turn-1","snapshotSeq":1,"storageKey":"snapshots/snap-1","uploadUrl":"https://example.test/upload","uploadExpiresAt":"2026-11-23T12:00:00Z"}),
         json!({"type":"SnapshotChunksHeld","snapshotId":"snap-1","part":1,"held":[]}),
         json!({"type":"SnapshotPackUploads","snapshotId":"snap-1","part":1,"uploads":[],"uploadExpiresAt":"2026-11-23T12:00:00Z"}),
         json!({"type":"RestoreDownloads","turnId":"turn-1","part":1,"packs":[],"downloadExpiresAt":"2026-11-23T12:00:00Z"}),
@@ -1996,10 +1997,12 @@ async fn unfamiliar_commands_advance_the_cursor_and_every_known_command_keeps_it
         let mut extended = known.clone();
         extended["extra"] = json!(true);
         let frame = json!({"type":"Frame","seq":2,"ack":0,"extra":true,"message":extended});
-        let Event::Message(message) = channel.receive(&frame.to_string()).expect("known command") else {
-            panic!("known work is delivered");
+        let message = match channel.receive(&frame.to_string()).expect("known command") {
+            Event::Message(message) => serde_json::to_value(message).expect("message"),
+            Event::PackAnswer(answer) => serde_json::to_value(answer).expect("pack answer"),
+            _ => panic!("known work is delivered"),
         };
-        assert_eq!(serde_json::to_value(message).expect("message"), known);
+        assert_eq!(message, known);
         assert_eq!(channel.state().received.0, 2);
         assert_eq!(disk.0.borrow().as_ref().expect("persisted cursor").received.0, 2);
         assert_eq!(channel.phase(), Phase::Open);

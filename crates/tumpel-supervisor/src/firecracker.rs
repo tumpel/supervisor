@@ -798,6 +798,7 @@ impl Firecracker {
         taken: &mut Taken,
     ) -> Result<(FirecrackerBox, VsockGuest), String> {
         let mut machine = self.machine(session_id, tap)?;
+        machine.guest_protocol_version = handed.guest_protocol_version;
         if Path::new(&handed.api_socket) != machine.api_socket() || Path::new(&handed.vsock) != machine.vsock() {
             return Err(format!(
                 "it was handed over with API socket {} and vsock {}, and this supervisor runs box {} at {} and {}; set dataDir in runtime.json back to what the previous binary used",
@@ -1020,6 +1021,7 @@ impl Vmm for Firecracker {
             console: Arc::new(Mutex::new(VecDeque::with_capacity(CONSOLE_TAIL))),
             records: Records::new(),
             instance_started: None,
+            guest_protocol_version: None,
         })
     }
 
@@ -1153,6 +1155,7 @@ pub struct FirecrackerBox {
     console: Arc<Mutex<VecDeque<u8>>>,
     records: Arc<Records>,
     instance_started: Option<Instant>,
+    guest_protocol_version: Option<NonZeroU32>,
 }
 
 impl Drop for FirecrackerBox {
@@ -1375,6 +1378,10 @@ impl Machine for FirecrackerBox {
     type Guest = VsockGuest;
     type Exit = Exit;
 
+    fn guest_protocol_version(&self) -> Option<NonZeroU32> {
+        self.guest_protocol_version
+    }
+
     async fn start(&mut self, boot: &Boot, restore: Option<&Path>) -> Result<(VsockGuest, GuestHello), String> {
         self.instance_started = None;
         let layout = self.layout(boot)?;
@@ -1461,6 +1468,7 @@ impl Machine for FirecrackerBox {
         remove(&self.ready_socket())?;
         let (guest, hello) = self.connect().await?;
         fd_store::keep(self.index, fd_store::GUEST, guest.stream.as_fd())?;
+        self.guest_protocol_version = Some(hello.protocol_version);
         Ok((guest, hello))
     }
 
@@ -1559,6 +1567,7 @@ impl Machine for FirecrackerBox {
             console_tail: bounded("the empty console tail", String::new())?,
             guest_buffer: bounded("the empty guest buffer", String::new())?,
             guest_fd: -1,
+            guest_protocol_version: self.guest_protocol_version,
             process_id,
             stderr_fd: -1,
             stdout_fd: -1,
@@ -1574,8 +1583,9 @@ impl Machine for FirecrackerBox {
             ));
         }
         fd_store::forget(self.index, fd_store::GUEST)?;
-        let (fresh, _) = self.connect().await?;
+        let (fresh, hello) = self.connect().await?;
         fd_store::keep(self.index, fd_store::GUEST, fresh.stream.as_fd())?;
+        self.guest_protocol_version = Some(hello.protocol_version);
         *guest = fresh;
         Ok(())
     }

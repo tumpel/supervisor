@@ -32,7 +32,7 @@ use tumpel_channel::{
 
 use crate::boot::BootOrder;
 use crate::dir::{self, ChannelFile, CHANNEL_FILE, CONFIG_FILE, KEY_FILE, RUNTIME_FILE};
-use crate::exchange::{Answer, Answers, Cancels};
+use crate::exchange::{v56, Answer, Answers, Cancels};
 use crate::fd_store;
 use crate::firecracker::{Firecracker, BOX_SLICE};
 use crate::guest_drive;
@@ -1350,17 +1350,7 @@ fn box_command(message: ChannelControlMessage, channel: &Channel) -> Result<Opti
         ChannelControlMessage::BoxTeardown(teardown) => BoxCommand::Teardown(teardown),
         ChannelControlMessage::BoxDiscard(discard) => BoxCommand::Discard(discard),
         ChannelControlMessage::BoxSuspend(suspend) => BoxCommand::Suspend(suspend),
-        ChannelControlMessage::SnapshotChunksHeld(held) => {
-            eprintln!(
-                "tumpel-supervisor: the answer to SnapshotChunks part {} of snapshot {} arrived with nothing waiting for it; dropped it",
-                held.part, *held.snapshot_id
-            );
-            return Ok(None);
-        }
         ChannelControlMessage::SnapshotNotStored(not_stored) => BoxCommand::SnapshotNotStored(not_stored.snapshot_id),
-        ChannelControlMessage::SnapshotChunkCheckHeld(held) => BoxCommand::Answer(Answer::ChunkCheckHeld(held)),
-        ChannelControlMessage::SnapshotIndexUpload(upload) => BoxCommand::Answer(Answer::IndexUpload(upload)),
-        ChannelControlMessage::SnapshotPackUploads(uploads) => BoxCommand::Answer(Answer::PackUploads(uploads)),
         ChannelControlMessage::RestoreDownloads(downloads) => BoxCommand::Answer(Answer::Downloads(downloads)),
         ChannelControlMessage::TurnWithdrawn(withdrawn) => BoxCommand::Answer(Answer::Withdrawn(withdrawn)),
         ChannelControlMessage::TurnClaimed(claimed) => BoxCommand::Answer(Answer::Claimed(claimed)),
@@ -1374,6 +1364,25 @@ fn box_command(message: ChannelControlMessage, channel: &Channel) -> Result<Opti
         ChannelControlMessage::ClaudeSetupBoxDiscard(discard) => BoxCommand::Setup(SetupCommand::Discard {
             claude_setup_id: discard.claude_setup_id,
         }),
+    }))
+}
+
+fn pack_answer(answer: v56::ChannelControlMessage) -> Option<BoxCommand> {
+    Some(BoxCommand::Answer(match answer {
+        v56::ChannelControlMessage::SnapshotChunkCheckHeld(held) => Answer::ChunkCheckHeld(held),
+        v56::ChannelControlMessage::SnapshotIndexUpload(upload) => Answer::IndexUpload(upload),
+        v56::ChannelControlMessage::SnapshotPackUploads(uploads) => Answer::PackUploads(uploads),
+        v56::ChannelControlMessage::SnapshotChunksHeld(held) => {
+            eprintln!(
+                "tumpel-supervisor: the answer to SnapshotChunks part {} of snapshot {} arrived with nothing waiting for it; dropped it",
+                held.part, *held.snapshot_id
+            );
+            return None;
+        }
+        _ => {
+            tumpel_channel::update_required();
+            return None;
+        }
     }))
 }
 
@@ -1458,6 +1467,7 @@ async fn session(
                                 Ok(None) => None,
                                 Err(error) => Some(Err(fail(SupervisorFailure::ProtocolError, error))),
                             },
+                            Ok(Event::PackAnswer(answer)) => pack_answer(*answer).and_then(|command| commands.send(command).err().map(|_| Err(fail(SupervisorFailure::ProtocolError, "the box task stopped; restart the supervisor")))),
                             Ok(Event::FrameRefused { seq: _, reason, key }) => {
                                 match frame_dropped(commands, reason, key) {
                                     Err(failure) => Some(Err(failure)),
@@ -2774,14 +2784,15 @@ mod tests {
             self.socket.send(Message::text(ack.to_string())).await.expect("the ack");
         }
 
-        fn answer(&self, message: ChannelHostMessage) -> Option<serde_json::Value> {
+        fn answer(&self, message: v56::ChannelHostMessage) -> Option<serde_json::Value> {
+            use crate::exchange::current_id;
             use crate::lifecycle::tests::{check_answer, claim_answer, index_answer, packs_answer};
             let mut index = self.store.2.lock().expect("index");
             let answer = match message {
-                ChannelHostMessage::SnapshotChunkCheck(check) => check_answer(&index, &check),
-                ChannelHostMessage::SnapshotIndexAsk(ask) => index_answer(&self.store, &index, &ask),
-                ChannelHostMessage::SnapshotPacks(packs) => packs_answer(&self.store, &mut index, &packs),
-                ChannelHostMessage::TurnClaim(claim) => claim_answer(claim.turn_id),
+                v56::ChannelHostMessage::SnapshotChunkCheck(check) => check_answer(&index, &check),
+                v56::ChannelHostMessage::SnapshotIndexAsk(ask) => index_answer(&self.store, &index, &ask),
+                v56::ChannelHostMessage::SnapshotPacks(packs) => packs_answer(&self.store, &mut index, &packs),
+                v56::ChannelHostMessage::TurnClaim(claim) => claim_answer(current_id(&claim.turn_id)),
                 _ => return None,
             };
             Some(

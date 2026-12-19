@@ -19,6 +19,7 @@ pub fn turn_end(
         }
         (GuestTurnEndReason::HarnessOutOfMemory, _) => (TurnFailureReason::HarnessOutOfMemory, end.detail.into()),
         (GuestTurnEndReason::BoxDiskFull, _) => (TurnFailureReason::BoxDiskFull, end.detail.into()),
+        (GuestTurnEndReason::SnapshotUnreadable, _) => (TurnFailureReason::SnapshotUnreadable, end.detail.into()),
         (GuestTurnEndReason::Cancelled, _) => (TurnFailureReason::Cancelled, end.detail.into()),
         (GuestTurnEndReason::CredentialRefused, _) => (
             TurnFailureReason::CredentialRefused,

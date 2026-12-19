@@ -6,14 +6,13 @@ use chrono::{DateTime, FixedOffset, Utc};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tumpel_api::frozen::v43;
+use tumpel_api::frozen::{v43, v56};
 use tumpel_api::types::{
     ChannelBoxHold, ChannelControlEnvelope, ChannelControlFrame, ChannelControlMessage, ChannelFrameRateLimited,
     ChannelHello, ChannelHelloType, ChannelHostHeartbeat, ChannelHostHeartbeatType, ChannelHostMessage,
-    ChannelProtocol, ChannelSnapshotDone, ChannelSnapshotFailed, ChannelStoredHostFrame, ChannelStoredHostFrameType,
-    ChannelTurnFailed, ChannelTurnFailedType, ChannelTurnLines, ChannelWelcome, EntityId, GuestProtocol,
-    GuestProtocolRange, HostDiskRoom, HostReportedHealth, HostUsage, MetricBatch, Sequence, SupervisorChannelState,
-    TurnFailureReason,
+    ChannelProtocol, ChannelSnapshotFailed, ChannelStoredHostFrame, ChannelStoredHostFrameType, ChannelTurnFailed,
+    ChannelTurnFailedType, ChannelTurnLines, ChannelWelcome, EntityId, GuestProtocol, GuestProtocolRange, HostDiskRoom,
+    HostReportedHealth, HostUsage, MetricBatch, Sequence, SupervisorChannelState, TurnFailureReason,
 };
 
 pub const HEARTBEAT_DEADLINE: Duration = Duration::from_secs(30);
@@ -130,6 +129,22 @@ fn understood(message: &ChannelControlMessage) -> bool {
                 && !matches!(offer.image, ChannelBootImage::Unrecognised(_))
         }
         _ => true,
+    }
+}
+
+fn pack_answer(message: &ChannelControlMessage) -> Option<v56::types::ChannelControlMessage> {
+    use v56::types::ChannelControlMessage as Old;
+    let ChannelControlMessage::Unrecognised(message) = message else {
+        return None;
+    };
+    match Old::deserialize(message) {
+        Ok(
+            answer @ (Old::SnapshotChunkCheckHeld(_)
+            | Old::SnapshotChunksHeld(_)
+            | Old::SnapshotIndexUpload(_)
+            | Old::SnapshotPackUploads(_)),
+        ) => Some(answer),
+        _ => None,
     }
 }
 
@@ -294,6 +309,7 @@ const TOOL_OFFER_PROTOCOL: u16 = 49;
 const DETERIORATED_PROTOCOL: u16 = 50;
 const NOT_STOPPED_PROTOCOL: u16 = 54;
 const PERSONA_PROTOCOL: u16 = 55;
+const SNAPSHOT_CAPTURE_PROTOCOL: u16 = 57;
 const UNKNOWN_PERSONA_ID: &str = "unknown";
 const UNKNOWN_PERSONA_NAME: &str = "Unknown";
 
@@ -396,6 +412,7 @@ pub enum Event {
         retry_after: DateTime<Utc>,
     },
     Message(Box<ChannelControlMessage>),
+    PackAnswer(Box<v56::types::ChannelControlMessage>),
 }
 
 pub struct HostChannel<S: Store, K: Signer> {
@@ -419,7 +436,7 @@ pub struct HostChannel<S: Store, K: Signer> {
 }
 
 fn snapshot_done(message: &Value) -> Option<EntityId> {
-    ChannelSnapshotDone::deserialize(message)
+    v56::types::ChannelSnapshotDone::deserialize(message)
         .ok()
         .and_then(|done| EntityId::try_from(done.snapshot_id.to_string()).ok())
 }
@@ -685,12 +702,16 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
         self.state
             .unacked
             .iter()
-            .filter_map(|frame| ChannelHostMessage::deserialize(&frame.message).ok())
+            .filter_map(|frame| v56::types::ChannelHostMessage::deserialize(&frame.message).ok())
             .find_map(|message| match message {
-                ChannelHostMessage::SnapshotDone(done) if done.snapshot_id == *snapshot_id => {
+                v56::types::ChannelHostMessage::SnapshotDone(done)
+                    if done.snapshot_id.as_str() == snapshot_id.as_str() =>
+                {
                     Some(SnapshotAnswer::Done)
                 }
-                ChannelHostMessage::SnapshotFailed(failed) if failed.snapshot_id == *snapshot_id => {
+                v56::types::ChannelHostMessage::SnapshotFailed(failed)
+                    if failed.snapshot_id.as_str() == snapshot_id.as_str() =>
+                {
                     Some(SnapshotAnswer::Failed)
                 }
                 _ => None,
@@ -991,6 +1012,9 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
             self.state.received = Sequence(received);
         })?;
         self.progressed = true;
+        if let Some(answer) = pack_answer(&frame.message) {
+            return Ok(Event::PackAnswer(Box::new(answer)));
+        }
         if !understood(&frame.message) {
             update_required();
             return Ok(Event::None);
@@ -1010,29 +1034,53 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
 
 fn decode_envelope(text: &str, open_version: Option<u16>) -> Result<ChannelControlEnvelope, ChannelError> {
     let bad = |error| protocol(format!("the message matches no channel envelope: {error}"));
-    let Some(version) = open_version.filter(|version| *version < PERSONA_PROTOCOL) else {
+    let version = open_version.unwrap_or(CHANNEL_VERSION);
+    if version >= SNAPSHOT_CAPTURE_PROTOCOL {
         return serde_json::from_str(text).map_err(bad);
-    };
+    }
     let mut envelope: Value = serde_json::from_str(text).map_err(bad)?;
-    if let Some(offer) = envelope
+    let Some(message) = envelope
         .as_object_mut()
         .filter(|frame| frame.get("type").is_some_and(|kind| kind == "Frame"))
         .and_then(|frame| frame.get_mut("message"))
         .and_then(Value::as_object_mut)
-        .filter(|message| message.get("type").is_some_and(|kind| kind == "TurnOffer"))
-    {
-        if version < TOOL_OFFER_PROTOCOL {
-            if offer.contains_key("tools") {
-                return Err(protocol("a TurnOffer before channel 49 carried a tools field"));
+    else {
+        return serde_json::from_value(envelope).map_err(bad);
+    };
+    let kind = message.get("type").and_then(Value::as_str).map(str::to_owned);
+    match kind.as_deref() {
+        Some("TurnOffer") => {
+            if version < TOOL_OFFER_PROTOCOL {
+                if message.contains_key("tools") {
+                    return Err(protocol("a TurnOffer before channel 49 carried a tools field"));
+                }
+                message.insert("tools".to_string(), Value::Array(Vec::new()));
             }
-            offer.insert("tools".to_string(), Value::Array(Vec::new()));
+            if version < PERSONA_PROTOCOL {
+                message
+                    .entry("personaId")
+                    .or_insert_with(|| Value::from(UNKNOWN_PERSONA_ID));
+                message
+                    .entry("personaName")
+                    .or_insert_with(|| Value::from(UNKNOWN_PERSONA_NAME));
+            }
+            message
+                .entry("prebuildLayers")
+                .or_insert_with(|| Value::Array(Vec::new()));
+            for snapshot in message
+                .get_mut("snapshots")
+                .and_then(Value::as_array_mut)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_object_mut)
+            {
+                snapshot.entry("format").or_insert_with(|| Value::from("LegacyRoot"));
+            }
         }
-        offer
-            .entry("personaId")
-            .or_insert_with(|| Value::from(UNKNOWN_PERSONA_ID));
-        offer
-            .entry("personaName")
-            .or_insert_with(|| Value::from(UNKNOWN_PERSONA_NAME));
+        Some("SnapshotRequest") => {
+            message.entry("capture").or_insert_with(|| Value::from("Work"));
+        }
+        _ => {}
     }
     serde_json::from_value(envelope).map_err(bad)
 }

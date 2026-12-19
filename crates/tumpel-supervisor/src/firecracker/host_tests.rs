@@ -142,6 +142,7 @@ async fn exec_handed_supervisor() {
         console_tail: String::new().try_into().expect("an empty tail"),
         guest_buffer: String::new().try_into().expect("an empty buffer"),
         guest_fd: guest.into_raw_fd(),
+        guest_protocol_version: None,
         process_id: NonZeroU32::new(child.id()).expect("a pid"),
         stderr_fd: stderr.into_raw_fd(),
         stdout_fd: stdout.into_raw_fd(),

@@ -16,12 +16,13 @@ use std::time::{Duration, Instant};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use chrono::{DateTime, Utc};
+use rustix::time::{clock_gettime, ClockId};
 use serde_json::{json, Value};
 use tumpel_api::types::{
-    EntityId, GuestHarness, GuestHarnessProtocol, GuestInput, GuestMessage, GuestMetric, GuestPersonaFile,
-    GuestTurnEnd, GuestTurnEndReason, GuestTurnEndType, GuestTurnLine, GuestTurnLineType,
-    GuestTurnRepositoryCloneFailed, GuestTurnRepositoryCloneFailedType, GuestTurnRepositoryReady,
-    GuestTurnRepositoryReadyType, GuestTurnStart, LongText, Sequence,
+    EntityId, GuestHarness, GuestHarnessProtocol, GuestInput, GuestMessage, GuestMetric, GuestTurnEnd,
+    GuestTurnEndReason, GuestTurnEndType, GuestTurnLine, GuestTurnLineType, GuestTurnRepositoryCloneFailed,
+    GuestTurnRepositoryCloneFailedType, GuestTurnRepositoryReady, GuestTurnRepositoryReadyType, GuestTurnStart,
+    LongText, Sequence,
 };
 use tumpel_guest::credential_file::{CredentialRedaction, OWNER_TOKENS};
 use tumpel_guest::disk::{self, Space};
@@ -48,6 +49,7 @@ const SESSION_ID: &str = "TUMPEL_SESSION_ID";
 const GH_DIR: &str = "/var/lib/tumpel/bin";
 const GH_WRAPPER: &str = "/var/lib/tumpel/bin/gh";
 const BOX_DISK: &str = "/";
+const OVERLAY_UPPER: &str = "/rom/overlay/upper";
 const CONSTRAINTS_DIR: &str = "/etc/claude-code";
 const CONSTRAINTS_FILE: &str = "/etc/claude-code/CLAUDE.md";
 pub const STDERR_TAIL: usize = 4096;
@@ -157,6 +159,12 @@ fn launch(keys: &RandomState, start: &GuestTurnStart) -> Launch {
         .files
         .iter()
         .map(|file| (file.path.as_str(), file.digest.as_str()))
+        .chain(
+            start
+                .files_with_media_type
+                .iter()
+                .map(|file| (file.path.as_str(), file.digest.as_str())),
+        )
         .collect();
     files.sort_unstable();
     Launch {
@@ -264,18 +272,32 @@ fn home_path(home: &Path, path: &str) -> Result<PathBuf, String> {
     Ok(home.join(relative))
 }
 
-fn write_files(home: &Path, files: &[GuestPersonaFile], previous: &[String]) -> Result<Vec<String>, String> {
-    let mut written = Vec::with_capacity(files.len());
-    for file in files {
-        let target = home_path(home, &file.path)?;
-        let bytes = STANDARD
-            .decode(file.content.as_bytes())
-            .map_err(|error| format!("persona file {} is not base64: {error}", *file.path))?;
+fn write_files(home: &Path, start: &GuestTurnStart, previous: &[String]) -> Result<Vec<String>, String> {
+    let legacy = start.files.iter().map(|file| (&file.path, &file.content, false));
+    let typed = start.files_with_media_type.iter().map(|file| {
+        (
+            &file.path,
+            &file.content,
+            tumpel_guest::persona_file_is_text(&file.media_type),
+        )
+    });
+    let mut written = Vec::with_capacity(start.files.len() + start.files_with_media_type.len());
+    for (path, content, text) in legacy.chain(typed) {
+        let target = home_path(home, path)?;
+        let bytes = if text {
+            std::borrow::Cow::Borrowed(content.as_bytes())
+        } else {
+            std::borrow::Cow::Owned(
+                STANDARD
+                    .decode(content.as_bytes())
+                    .map_err(|error| format!("persona file {path} is not base64: {error}"))?,
+            )
+        };
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent).map_err(|error| format!("creating {}: {error}", parent.display()))?;
         }
         std::fs::write(&target, bytes).map_err(|error| format!("writing {}: {error}", target.display()))?;
-        written.push(file.path.to_string());
+        written.push(path.to_string());
     }
     for stale in previous.iter().filter(|path| !written.contains(path)) {
         let target = home_path(home, stale)?;
@@ -901,8 +923,8 @@ impl GuestState {
     }
 
     fn spawn(&mut self, start: &GuestTurnStart) -> Result<Harness, String> {
-        let written = write_files(&self.home, &start.files, &read_written()?)?;
-        let persona_files: Vec<&str> = start.files.iter().map(|file| file.path.as_str()).collect();
+        let written = write_files(&self.home, start, &read_written()?)?;
+        let persona_files: Vec<&str> = written.iter().map(String::as_str).collect();
         let connectors = &start.credential.connectors;
         connectors::refuse_reserved(&self.config.protocol, &self.home, &persona_files, connectors)?;
         if self.config.protocol == GuestHarnessProtocol::PiRpc && !connectors.is_empty() {
@@ -1036,53 +1058,65 @@ impl GuestState {
     }
 
     pub fn run(&mut self, start: &GuestTurnStart, host: &mut (impl Write + AsFd)) -> Result<(), String> {
+        let began = clock_gettime(ClockId::RealtimeCoarse);
         self.last_line_seq = start.last_line_seq.0;
         let first = self.last_line_seq;
-        let redaction = CredentialRedaction::new(&start.credential);
-        let prepared = redaction.as_ref().map_err(String::clone).and_then(|redaction| {
-            self.forwarder
-                .begin(&start.credential.connectors)
-                .and_then(|()| crate::tools::publish(Path::new(STATE_DIR), &start.tools))
-                .map(|()| redaction)
-        });
+        let redaction = CredentialRedaction::new(&start.credential, None)?;
+        let prepared = self
+            .forwarder
+            .begin(&start.credential.connectors)
+            .and_then(|()| crate::tools::publish(Path::new(STATE_DIR), &start.tools));
         let ending = match prepared {
-            Ok(redaction) => self.turn(start, host, redaction),
+            Ok(()) => self.turn(start, host, &redaction),
             Err(error) => Ok(ended(GuestTurnEndReason::HarnessStartFailed, error)),
         };
-        let redact = |text: &str| {
-            redaction
-                .as_ref()
-                .map_or_else(|_| text.to_string(), |redaction| redaction.apply(text))
-        };
-        self.forwarder.end()?;
-        let credential_file = self.take_credential()?;
-        let ending = match ending {
-            Ok(ending) => ending,
-            Err(error) => {
-                if let Some(harness) = self.harness.take() {
-                    harness.stop();
-                }
-                unsafe { libc::sync() };
-                return Err(redact(&error));
-            }
-        };
+        let forwarded = self.forwarder.end();
         if !matches!(
             ending,
-            Ending::Turn {
+            Ok(Ending::Turn {
                 reason: GuestTurnEndReason::Completed,
                 ..
-            }
+            })
         ) {
             if let Some(harness) = self.harness.take() {
                 harness.stop();
             }
         }
-        if self.last_line_seq != first {
-            std::fs::create_dir_all(STATE_DIR).map_err(|error| format!("creating {STATE_DIR}: {error}"))?;
-            std::fs::write(LINE_SEQ_FILE, self.last_line_seq.to_string())
-                .map_err(|error| format!("writing {LINE_SEQ_FILE}: {error}"))?;
-        }
+        let credential_file = self.take_credential();
+        let recorded = if forwarded.is_ok() && credential_file.is_ok() && ending.is_ok() && self.last_line_seq != first
+        {
+            std::fs::create_dir_all(STATE_DIR)
+                .map_err(|error| format!("creating {STATE_DIR}: {error}"))
+                .and_then(|()| {
+                    std::fs::write(LINE_SEQ_FILE, self.last_line_seq.to_string())
+                        .map_err(|error| format!("writing {LINE_SEQ_FILE}: {error}"))
+                })
+        } else {
+            Ok(())
+        };
+        let refreshed = match &credential_file {
+            Ok(Some(file)) => CredentialRedaction::new(&start.credential, Some(file)).map(Some),
+            _ => Ok(None),
+        };
+        let disk_redaction = match &refreshed {
+            Ok(Some(refreshed)) => refreshed,
+            _ => &redaction,
+        };
+        let masked = disk_redaction.mask_changed(
+            Path::new(OVERLAY_UPPER),
+            Path::new("/"),
+            Path::new(&*self.config.working_directory),
+            began,
+        );
         unsafe { libc::sync() };
+        let redact_error = |error: String| disk_redaction.apply(&error);
+        masked.map_err(redact_error)?;
+        refreshed.as_ref().map_err(|error| disk_redaction.apply(error))?;
+        forwarded.map_err(redact_error)?;
+        let credential_file = credential_file.map_err(redact_error)?;
+        let ending = ending.map_err(redact_error)?;
+        recorded.map_err(redact_error)?;
+        let redact = |text: &str| redaction.apply(text);
         let end: GuestMessage = match ending {
             Ending::Turn {
                 reason,

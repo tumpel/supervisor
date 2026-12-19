@@ -51,6 +51,36 @@ fn settings(digest: char) -> Value {
 }
 
 #[test]
+fn typed_persona_files_write_text_directly_and_decode_binary() {
+    let home = tempfile::tempdir().expect("a home directory");
+    let mut turn = start("claude-sonnet", &json!([]), &json!([]));
+    turn.files_with_media_type = serde_json::from_value(json!([
+        {
+            "path": "settings.json",
+            "digest": "a".repeat(64),
+            "mediaType": "Application/LD+JSON",
+            "content": "{\"ready\":true}\n"
+        },
+        {
+            "path": "archive.zip",
+            "digest": "b".repeat(64),
+            "mediaType": "application/zip",
+            "content": "AP8="
+        }
+    ]))
+    .expect("typed files");
+    super::write_files(home.path(), &turn, &[]).expect("write the persona files");
+    assert_eq!(
+        std::fs::read(home.path().join("settings.json")).expect("read text"),
+        b"{\"ready\":true}\n"
+    );
+    assert_eq!(
+        std::fs::read(home.path().join("archive.zip")).expect("read binary"),
+        [0, 255]
+    );
+}
+
+#[test]
 fn a_changed_credential_restarts_the_harness_and_an_unchanged_one_does_not() {
     let keys = RandomState::new();
     let running = launch(&keys, &start("claude-sonnet", &key("sk-first"), &json!([])));
@@ -1119,8 +1149,8 @@ fn stream_json_redacts_tokens_and_preserves_ordinary_values() {
         "claude-sonnet",
         &json!([
             {"name":"API_KEY","value":"key-\"quoted\""},
-            {"name":"CI","value":"true"},
-            {"name":"TOOL_SETTINGS","value":"process\nstart"},
+            {"name":"CI","value":"enabled"},
+            {"name":"DATABASE_URL","value":"process\nstart"},
             {"name":"TUMPEL_GITHUB_TOKENS","value":"owner=repo-token"},
         ]),
         &json!([]),
@@ -1129,17 +1159,17 @@ fn stream_json_redacts_tokens_and_preserves_ordinary_values() {
         serde_json::from_value(json!({
             "path": ".claude/credentials.json",
             "value": json!({
-                "claudeAiOauth": {"accessToken": "file-token", "subscriptionType": "pro"},
+                "providers": [{"ApiKey": "file-token", "subscriptionType": "standard"}],
                 "token_type": "Bearer",
             }).to_string()
         }))
         .expect("credential file"),
     );
-    let redaction = super::CredentialRedaction::new(&turn.credential).expect("redaction");
+    let redaction = super::CredentialRedaction::new(&turn.credential, None).expect("redaction");
     let text = json!({
         "type": "assistant",
         "ok": true,
-        "output": "process start: Bearer key-\"quoted\", file-token and repo-token",
+        "output": "enabled standard process\nstart: Bearer key-\"quoted\", file-token and repo-token",
     })
     .to_string();
     let mut bytes = Vec::new();
@@ -1154,7 +1184,7 @@ fn stream_json_redacts_tokens_and_preserves_ordinary_values() {
         json!({
             "type": "assistant",
             "ok": true,
-            "output": "process start: Bearer [redacted API_KEY], [redacted CREDENTIAL_FILE] and [redacted TUMPEL_GITHUB_TOKENS]",
+            "output": "enabled standard [redacted DATABASE_URL]: Bearer [redacted API_KEY], [redacted CREDENTIAL_FILE] and [redacted TUMPEL_GITHUB_TOKENS]",
         })
     );
 }
