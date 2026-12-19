@@ -73,9 +73,6 @@ impl CredentialRedaction {
                 Ok(())
             };
             for variable in &grant.variables {
-                if variable.secret == Some(false) {
-                    continue;
-                }
                 let name = variable.name.as_str();
                 if name == OWNER_TOKENS {
                     for (_, token) in variable
@@ -318,10 +315,7 @@ mod tests {
             "credentialHandoverId": "grant-1",
             "expiresAt": "2026-11-14T12:00:00+01:00",
             "connectors": [],
-            "variables": [
-                {"name": "DATABASE_URL", "value": "example-value"},
-                {"name": "TUMPEL_SESSION_ID", "value": "visible-session", "secret": false}
-            ],
+            "variables": [{"name": "DATABASE_URL", "value": "example-value"}],
             "credentialFile": {"path": "auth", "value": "original-value"}
         }))
         .expect("grant");
@@ -329,7 +323,7 @@ mod tests {
         let history = home.join("history.jsonl");
         std::fs::write(
             &history,
-            b"{\"text\":\"example-value original-value refreshed-value visible-session\"}\n",
+            b"{\"text\":\"example-value original-value refreshed-value\"}\n",
         )
         .expect("turn history");
         let binary = root.join("binary");
@@ -344,7 +338,7 @@ mod tests {
 
         assert_eq!(
             std::fs::read(&history).expect("masked history"),
-            b"{\"text\":\"************* ************** *************** visible-session\"}\n"
+            b"{\"text\":\"************* ************** ***************\"}\n"
         );
         bytes[MASK_CHUNK - 2..MASK_CHUNK + 11].fill(b'*');
         assert_eq!(std::fs::read(&binary).expect("masked binary"), bytes);

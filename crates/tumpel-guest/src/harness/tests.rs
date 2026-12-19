@@ -1122,7 +1122,6 @@ fn stream_json_redacts_tokens_and_preserves_ordinary_values() {
             {"name":"CI","value":"enabled"},
             {"name":"DATABASE_URL","value":"process\nstart"},
             {"name":"TUMPEL_GITHUB_TOKENS","value":"owner=repo-token"},
-            {"name":"TUMPEL_SESSION_ID","value":"visible-session","secret":false},
         ]),
         &json!([]),
     );
@@ -1140,7 +1139,7 @@ fn stream_json_redacts_tokens_and_preserves_ordinary_values() {
     let text = json!({
         "type": "assistant",
         "ok": true,
-        "output": "visible-session enabled standard process\nstart: Bearer key-\"quoted\", file-token and repo-token",
+        "output": "enabled standard process\nstart: Bearer key-\"quoted\", file-token and repo-token",
     })
     .to_string();
     let mut bytes = Vec::new();
@@ -1155,7 +1154,7 @@ fn stream_json_redacts_tokens_and_preserves_ordinary_values() {
         json!({
             "type": "assistant",
             "ok": true,
-            "output": "visible-session enabled standard [redacted DATABASE_URL]: Bearer [redacted API_KEY], [redacted CREDENTIAL_FILE] and [redacted TUMPEL_GITHUB_TOKENS]",
+            "output": "enabled standard [redacted DATABASE_URL]: Bearer [redacted API_KEY], [redacted CREDENTIAL_FILE] and [redacted TUMPEL_GITHUB_TOKENS]",
         })
     );
 }
