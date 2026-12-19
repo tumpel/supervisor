@@ -1034,9 +1034,10 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
 
 fn decode_envelope(text: &str, open_version: Option<u16>) -> Result<ChannelControlEnvelope, ChannelError> {
     let bad = |error| protocol(format!("the message matches no channel envelope: {error}"));
-    let Some(version) = open_version.filter(|version| *version < SNAPSHOT_CAPTURE_PROTOCOL) else {
+    let version = open_version.unwrap_or(CHANNEL_VERSION);
+    if version >= SNAPSHOT_CAPTURE_PROTOCOL {
         return serde_json::from_str(text).map_err(bad);
-    };
+    }
     let mut envelope: Value = serde_json::from_str(text).map_err(bad)?;
     let Some(message) = envelope
         .as_object_mut()
@@ -1063,6 +1064,9 @@ fn decode_envelope(text: &str, open_version: Option<u16>) -> Result<ChannelContr
                     .entry("personaName")
                     .or_insert_with(|| Value::from(UNKNOWN_PERSONA_NAME));
             }
+            message
+                .entry("prebuildLayers")
+                .or_insert_with(|| Value::Array(Vec::new()));
             for snapshot in message
                 .get_mut("snapshots")
                 .and_then(Value::as_array_mut)
