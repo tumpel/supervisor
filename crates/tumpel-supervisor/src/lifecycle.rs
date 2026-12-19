@@ -47,7 +47,7 @@ use crate::exchange::{
     DIGESTS_PER_PART,
 };
 use crate::firecracker::{scope_of, BOX_SLICE, OVERLAY_DRIVE};
-use crate::harness_result::{error_result, exit_result, turn_end};
+use crate::harness_result::{error_result, exit_result, responds, turn_end};
 use crate::images;
 use crate::layers::LayerCache;
 use crate::persona_files::Attachments;
@@ -2647,8 +2647,19 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         }
     }
 
-    fn line(&self, state: &mut Follow, protocol: &GuestHarnessProtocol, output: GuestTurnLine) -> Result<(), Failure> {
-        state.seen_line = true;
+    fn line(
+        &self,
+        state: &mut Follow,
+        protocol: &GuestHarnessProtocol,
+        first_output: &mut Option<tracing::Span>,
+        output: GuestTurnLine,
+    ) -> Result<(), Failure> {
+        if responds(protocol, &output.text) {
+            state.seen_line = true;
+            if let Some(phase) = first_output.take() {
+                telemetry::reached(&phase);
+            }
+        }
         state.error = state.error.take().or_else(|| error_result(protocol, &output.text));
         let Some(first_line_seq) = u64::try_from(output.line_seq.0).ok().and_then(NonZeroU64::new) else {
             return Err(Failure::turn(
@@ -2738,10 +2749,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
                     );
                 }
                 Ok(GuestMessage::TurnLine(output)) if output.turn_id == *turn_id => {
-                    if let Some(phase) = first_output.take() {
-                        telemetry::reached(&phase);
-                    }
-                    if let Err(failure) = self.line(&mut state, &protocol, output) {
+                    if let Err(failure) = self.line(&mut state, &protocol, &mut first_output, output) {
                         return Followed::Ended(Err(failure));
                     }
                 }

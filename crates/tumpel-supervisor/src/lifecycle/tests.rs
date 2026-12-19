@@ -5085,6 +5085,20 @@ async fn the_first_line_budget_starts_when_the_repository_is_ready() {
 }
 
 #[tokio::test]
+async fn a_user_echo_leaves_the_first_line_budget_running() {
+    let mut host = host("user-echo", 1, Harness::StallsAfterFirstLine, Boot::Works);
+    let echo = r#"{"type":"message","role":"user","content":"fix the build"}"#;
+    host.turn_speaking(&GuestHarnessProtocol::GeminiStreamJson, "turn-1", "session-1", echo);
+    let seen = host.settle_until_starts("failed ").await;
+    assert!(seen.contains(&format!("line 1 {echo}")), "{seen:?}");
+    let last = seen.last().expect("a failure");
+    assert!(
+        last.starts_with(&format!("failed {}", TurnFailureReason::NoFirstOutput)),
+        "{seen:?}"
+    );
+}
+
+#[tokio::test]
 async fn a_line_after_the_error_result_keeps_the_turn_failed() {
     let mut host = host("error-result", 1, Harness::Echo, Boot::Works);
     let prompt = "{\"type\":\"result\",\"is_error\":true,\"result\":\"API Error: 500\"}\n{\"type\":\"system\"}";
@@ -6652,6 +6666,7 @@ fn protocol_digit(protocol: &GuestHarnessProtocol) -> usize {
         GuestHarnessProtocol::PromptOnStdin,
         GuestHarnessProtocol::CodexExecJson,
         GuestHarnessProtocol::ShellLines,
+        GuestHarnessProtocol::GeminiStreamJson,
     ]
     .iter()
     .position(|known| known == protocol)
