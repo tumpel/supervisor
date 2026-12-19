@@ -3146,8 +3146,9 @@ pub struct Abandoned {
 
 pub enum Input {
     Command(Command),
-    HandOver(oneshot::Sender<SupervisorHandover>),
-    Settled(oneshot::Sender<()>),
+    Setup(SetupCommand),
+    HandOver(oneshot::Sender<()>),
+    Settled(oneshot::Sender<SupervisorHandover>),
     Abandon(oneshot::Sender<()>, Abandoned),
     SnapshotAccepted(EntityId),
     SnapshotFailed(EntityId),
@@ -3270,7 +3271,8 @@ pub struct Lifecycle<V: Vmm, S: Store> {
     setup_tasks: HashMap<String, JoinHandle<()>>,
     mode: Mode,
     parking: watch::Sender<bool>,
-    handing: Option<(oneshot::Sender<SupervisorHandover>, AbortHandle)>,
+    handing: Option<(oneshot::Sender<()>, AbortHandle)>,
+    handover: Option<SupervisorHandover>,
     session_protocol: watch::Sender<Option<u16>>,
     adopted: Vec<String>,
     exit_waits: u64,
@@ -3336,6 +3338,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             mode: Mode::TakingTurns,
             parking,
             handing: None,
+            handover: None,
             session_protocol,
             adopted: Vec::new(),
             exit_waits: 0,
@@ -3585,11 +3588,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
 
     /// # Errors
     /// Fails when a box ends and its files cannot be deleted.
-    pub async fn run(
-        mut self,
-        mut inputs: UnboundedReceiver<Input>,
-        mut setups: UnboundedReceiver<SetupCommand>,
-    ) -> Result<(), String> {
+    pub async fn run(mut self, mut inputs: UnboundedReceiver<Input>) -> Result<(), String> {
         let Some(mut finished) = self.finished.take() else {
             return Ok(());
         };
@@ -3614,6 +3613,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             tokio::select! {
                 input = inputs.recv() => match input {
                     Some(Input::Command(command)) => self.command(command).await?,
+                    Some(Input::Setup(setup)) => self.setup_command(setup),
                     Some(Input::HandOver(reply)) => self.start_handover(reply),
                     Some(Input::Abandon(reply, abandoned)) => self.abandon(reply, abandoned).await,
                     Some(Input::SnapshotAccepted(snapshot_id)) => self.snapshot_accepted(&snapshot_id).await?,
@@ -3621,7 +3621,9 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                     Some(Input::SnapshotNotStored(snapshot_id)) => self.snapshot_not_stored(&snapshot_id)?,
                     Some(Input::AnswersLost) => self.answers_lost()?,
                     Some(Input::Settled(reply)) => {
-                        let _ = reply.send(());
+                        if let Some(handover) = self.handover.take() {
+                            let _ = reply.send(handover);
+                        }
                     }
                     Some(Input::Welcomed(protocol, holds)) => self.welcomed(protocol, holds).await?,
                     Some(Input::RetiredStored(session_id, box_id)) => {
@@ -3630,7 +3632,6 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                     Some(Input::Reading(reading)) => self.observe(&reading)?,
                     None => break,
                 },
-                Some(setup) = setups.recv() => self.setup_command(setup),
                 Some(event) = finished.recv() => self.event(event).await?,
             }
             self.settle_handover().await?;
@@ -3694,7 +3695,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         );
     }
 
-    fn start_handover(&mut self, reply: oneshot::Sender<SupervisorHandover>) {
+    fn start_handover(&mut self, reply: oneshot::Sender<()>) {
         self.mode = Mode::HandingOver;
         self.parking.send_replace(true);
         eprintln!(
@@ -3936,10 +3937,11 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 }
             }
         }
-        let _ = reply.send(SupervisorHandover {
+        self.handover = Some(SupervisorHandover {
             boxes,
             handed_at: now(),
         });
+        let _ = reply.send(());
         Ok(())
     }
 
@@ -4359,6 +4361,28 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             }
         }
         let session = command.session();
+        let handed = self.handover.as_mut().and_then(|handover| {
+            handover
+                .boxes
+                .iter_mut()
+                .find(|handed| handed.session_id.as_str() == session)
+        });
+        if let (Some(handed), Command::Teardown(order) | Command::Discard(order) | Command::Suspend(order)) =
+            (handed, &command)
+        {
+            if handed.box_id == order.box_id {
+                handed.queued.extend(command.record()?);
+            } else {
+                box_gone(
+                    &self.runner.out,
+                    TeardownOrder {
+                        session_id: order.session_id.clone(),
+                        box_id: order.box_id.clone(),
+                    },
+                );
+            }
+            return Ok(());
+        }
         let slot = self.slots.entry(session.clone()).or_default();
         let command = match command {
             Command::Teardown(order) | Command::Discard(order) | Command::Suspend(order)

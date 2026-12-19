@@ -351,8 +351,8 @@ enum BoxCommand {
     Answer(Answer),
     Cancel(EntityId),
     Setup(SetupCommand),
-    HandOver(oneshot::Sender<SupervisorHandover>),
-    Settled(oneshot::Sender<()>),
+    HandOver(oneshot::Sender<()>),
+    Settled(oneshot::Sender<SupervisorHandover>),
     Abandon(oneshot::Sender<()>, Abandoned),
     SnapshotAccepted(EntityId),
     SnapshotFailed(EntityId),
@@ -426,7 +426,6 @@ async fn boxes(
     cancels: Cancels,
     mut commands: UnboundedReceiver<BoxCommand>,
     lifecycle: UnboundedSender<Input>,
-    setups: UnboundedSender<SetupCommand>,
 ) {
     while let Some(command) = commands.recv().await {
         let next = match command {
@@ -448,7 +447,7 @@ async fn boxes(
                 box_id: suspend.box_id,
             }),
             BoxCommand::Setup(setup) => {
-                if setups.send(setup).is_err() {
+                if lifecycle.send(Input::Setup(setup)).is_err() {
                     eprintln!("tumpel-supervisor: the box runner stopped; restart the supervisor");
                     return;
                 }
@@ -566,15 +565,13 @@ fn start_boxes(
     let cancels = lifecycle.cancels();
     let (to_lifecycle, from_boxes) = unbounded_channel();
     let idle = IdleGate::new(lifecycle.boxes(), lifecycle.busy());
-    let (to_setups, from_setups) = unbounded_channel();
-    let runner = tokio::spawn(lifecycle.run(from_boxes, from_setups));
+    let runner = tokio::spawn(lifecycle.run(from_boxes));
     tokio::spawn(boxes(
         Path::new(&*runtime.data_dir).join(crate::persona_files::DIR),
         answers,
         cancels,
         received,
         to_lifecycle.clone(),
-        to_setups,
     ));
     Ok((usage, idle, runner, to_lifecycle))
 }
@@ -619,7 +616,7 @@ async fn hand_over(
     updates: &Updates,
     serving: Pin<&mut Fuse<impl Future<Output = Result<Stopped, Failure>>>>,
     mut exit: Result<Stopped, Failure>,
-) -> (Result<Stopped, Failure>, Option<SupervisorHandover>) {
+) -> (Result<Stopped, Failure>, bool) {
     updates.updater.close();
     let (reply, mut answer) = oneshot::channel();
     let _ = commands.send(BoxCommand::HandOver(reply));
@@ -631,13 +628,13 @@ async fn hand_over(
             Some(serving.await)
         }
     };
-    let handover = tokio::select! {
+    let ready = tokio::select! {
         biased;
-        handover = &mut answer => handover,
+        ready = &mut answer => ready,
         served = served => {
             if let Some(served) = served {
                 if !keeps_boxes(&served) {
-                    return (served, None);
+                    return (served, false);
                 }
                 if let Err(failure) = served {
                     exit = Err(failure);
@@ -647,16 +644,28 @@ async fn hand_over(
             answer.await
         }
     };
-    match handover {
-        Ok(handover) => (exit, Some(handover)),
+    match ready {
+        Ok(()) => (exit, true),
         Err(_) => (
             Err(fail(
                 SupervisorFailure::ChannelStateLost,
                 "the box runner stopped before it handed its boxes over",
             )),
-            None,
+            false,
         ),
     }
+}
+
+async fn settle_boxes(commands: &UnboundedSender<BoxCommand>) -> Result<SupervisorHandover, Failure> {
+    let not_settled = || {
+        fail(
+            SupervisorFailure::ChannelStateLost,
+            "the box runner stopped before it confirmed the handover; restart the supervisor",
+        )
+    };
+    let (reply, settled) = oneshot::channel();
+    commands.send(BoxCommand::Settled(reply)).map_err(|_| not_settled())?;
+    settled.await.map_err(|_| not_settled())
 }
 
 async fn publish_handover(
@@ -666,16 +675,12 @@ async fn publish_handover(
     lifecycle: &UnboundedSender<Input>,
     layout: &Layout,
     out: &Out,
-    handover: &SupervisorHandover,
 ) -> Result<(), Failure> {
-    let (reply, settled) = oneshot::channel();
-    if commands.send(BoxCommand::Settled(reply)).is_ok() {
-        let _ = settled.await;
-    }
+    let handover = settle_boxes(commands).await?;
     store_unsent(channel, from_box, lifecycle)?;
     channel.save().map_err(|error| store_lost(&error))?;
-    if let Err(error) = dir::write_json(&layout.handover(), handover) {
-        for turn_id in handed_turns(handover) {
+    if let Err(error) = dir::write_json(&layout.handover(), &handover) {
+        for turn_id in handed_turns(&handover) {
             turn_failed(
                 out,
                 &turn_id,
@@ -1117,23 +1122,15 @@ pub async fn run(
         Some(()) = terminated.recv() => Ok(Stopped::Terminated),
         ended = &mut runner => Err(boxes_stopped(ended)),
     };
-    let (mut exit, handover) = if keeps_boxes(&exit) && !runner.is_finished() {
+    let (mut exit, ready) = if keeps_boxes(&exit) && !runner.is_finished() {
         hand_over(&commands, &updates, serving.as_mut(), exit).await
     } else {
-        (exit, None)
+        (exit, false)
     };
     drop(serving);
-    if let Some(handover) = &handover {
+    if ready {
         let layout = &started.layout;
-        let published = publish_handover(
-            &commands,
-            &mut channel,
-            &mut from_box,
-            &lifecycle,
-            layout,
-            &out,
-            handover,
-        );
+        let published = publish_handover(&commands, &mut channel, &mut from_box, &lifecycle, layout, &out);
         if let Err(failure) = published.await {
             exit = Err(failure);
         }
@@ -1625,16 +1622,14 @@ mod tests {
         let lifecycle = crate::lifecycle::tests::quota_lifecycle(&host.dir, &image_digest, out);
         let (commands, from_channel) = unbounded_channel();
         let (inputs, from_commands) = unbounded_channel();
-        let (setups, from_setups) = unbounded_channel();
         let router = tokio::spawn(boxes(
             host.dir.join("persona-files"),
             lifecycle.answers(),
             lifecycle.cancels(),
             from_channel,
             inputs,
-            setups,
         ));
-        let boxes = tokio::spawn(lifecycle.run(from_commands, from_setups));
+        let boxes = tokio::spawn(lifecycle.run(from_commands));
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("listener");
         let url = format!("ws://{}", listener.local_addr().expect("address"));
@@ -1849,11 +1844,7 @@ mod tests {
                 }
             }
             beaten.await.expect("a heartbeat goes out during the settle");
-            let handover = SupervisorHandover {
-                boxes: Vec::new(),
-                handed_at: chrono::Utc::now().fixed_offset(),
-            };
-            reply.send(handover).expect("the settle waits for the handover");
+            reply.send(()).expect("the settle waits for the handover");
             answered
         };
         let Wired {
@@ -1891,10 +1882,10 @@ mod tests {
         })
         .await
         .expect("the settle ends");
-        let (settled, handover) = settled;
+        let (settled, ready) = settled;
         assert!(matches!(settled, Ok(Stopped::Updated)));
         assert_eq!(answered, ["snapshot-1", "turn-1"]);
-        assert!(handover.is_some());
+        assert!(ready);
         assert!(
             !layout.handover().exists(),
             "the run writes the handover only after it saves the queue"
@@ -1921,7 +1912,6 @@ mod tests {
             new.cancels.clone(),
             from_run,
             new.commands.clone(),
-            unbounded_channel().0,
         ));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("listener");
         let url = format!("ws://{}", listener.local_addr().expect("address"));
@@ -2007,11 +1997,10 @@ mod tests {
             lifecycle.cancels.clone(),
             from_run,
             lifecycle.commands.clone(),
-            unbounded_channel().0,
         ));
         let mut serving = Box::pin(async { Err(fail(SupervisorFailure::ProtocolError, "the socket closed")) }.fuse());
         let exit = (&mut serving).await;
-        let (settled, handover) = hand_over(&commands, &host.updates, serving.as_mut(), exit).await;
+        let (settled, ready) = hand_over(&commands, &host.updates, serving.as_mut(), exit).await;
         assert!(matches!(
             settled,
             Err(Failure {
@@ -2019,7 +2008,8 @@ mod tests {
                 ..
             })
         ));
-        let handover = handover.expect("the boxes are handed over");
+        assert!(ready);
+        let handover = settle_boxes(&commands).await.expect("the boxes are handed over");
         assert!(handover.boxes[0].dirty, "no accepted snapshot holds the turn");
     }
 
@@ -2050,7 +2040,6 @@ mod tests {
             lifecycle.cancels.clone(),
             from_run,
             lifecycle.commands.clone(),
-            unbounded_channel().0,
         ));
         let removed = async {
             tokio::time::sleep(Duration::from_millis(2500)).await;
@@ -2066,7 +2055,7 @@ mod tests {
         let mut serving = Box::pin(std::future::pending::<Result<Stopped, Failure>>().fuse());
         let exit = Err(failure);
         assert!(keeps_boxes(&exit));
-        let (settled, handover) = hand_over(&commands, &host.updates, serving.as_mut(), exit).await;
+        let (settled, ready) = hand_over(&commands, &host.updates, serving.as_mut(), exit).await;
         assert!(matches!(
             settled,
             Err(Failure {
@@ -2074,7 +2063,8 @@ mod tests {
                 ..
             })
         ));
-        let handover = handover.expect("the boxes are handed over");
+        assert!(ready);
+        let handover = settle_boxes(&commands).await.expect("the boxes are handed over");
         assert_eq!(handover.boxes.len(), 1);
     }
 
@@ -2120,12 +2110,8 @@ mod tests {
             };
             settling.send(()).expect("the control plane waits for the settle");
             all_refused.await.expect("the control plane refuses every protocol");
-            let handover = SupervisorHandover {
-                boxes: Vec::new(),
-                handed_at: chrono::Utc::now().fixed_offset(),
-            };
             reply
-                .send(handover)
+                .send(())
                 .expect("the settle waits for the handover after the refusal");
         };
         let Wired {
@@ -2163,7 +2149,7 @@ mod tests {
         })
         .await
         .expect("the settle ends");
-        let (settled, handover) = settled;
+        let (settled, ready) = settled;
         assert!(matches!(
             settled,
             Err(Failure {
@@ -2171,7 +2157,7 @@ mod tests {
                 ..
             })
         ));
-        assert!(handover.is_some());
+        assert!(ready);
         assert!(!layout.handover().exists());
     }
 
@@ -2234,73 +2220,192 @@ mod tests {
         std::fs::remove_dir_all(&dir).expect("removing the state directory");
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn a_teardown_accepted_during_the_settle_is_saved_before_handover_json_and_an_unsaved_channel_publishes_none()
-    {
+    #[tokio::test]
+    async fn live_settle_saves_a_refusal_after_a_write_failure_and_hands_over_a_late_teardown() {
         use crate::lifecycle::tests::{Boot, Harness};
         let mut lifecycle = crate::lifecycle::tests::host("run-publish-handover", 1, Harness::Echo, Boot::Works);
         lifecycle.turn("turn-1", "session-1", "one", Vec::new());
         lifecycle.settle_until("complete 1").await;
+        let overlay = lifecycle.overlay("session-1");
+        std::fs::create_dir_all(overlay.parent().expect("session directory")).expect("session directory");
+        std::fs::write(&overlay, "live overlay").expect("the running box has an overlay");
+
         let mut host = host("publish-handover");
-        let (commands, from_run) = unbounded_channel();
-        tokio::spawn(boxes(
+        let (listener, url) = listening().await;
+        let (commands, mut accepted) = unbounded_channel();
+        let (route, from_run) = unbounded_channel();
+        let router = tokio::spawn(boxes(
             host.dir.clone(),
             lifecycle.answers.clone(),
             lifecycle.cancels.clone(),
             from_run,
             lifecycle.commands.clone(),
-            unbounded_channel().0,
         ));
+        let (captured, capture) = oneshot::channel();
+        let (welcomed, welcome) = oneshot::channel();
+        let channel_file = host.dir.join(CHANNEL_FILE);
+        let blocked = channel_file.with_extension("tmp");
+        let peer = async {
+            let mut socket = greeted(&listener).await;
+            let welcome =
+                json!({"type": "Welcome", "hostId": "host-1", "protocolVersion": tumpel_channel::CHANNEL_VERSION});
+            socket.send(Message::text(welcome.to_string())).await.expect("welcome");
+            capture.await.expect("the lifecycle captured the handover");
+            let teardown = json!({"type": "BoxTeardown", "sessionId": "session-1", "boxId": "box-session-1"});
+            socket.send(frame(1, &teardown)).await.expect("late teardown");
+            let setup = json!({
+                "type": "ClaudeSetupBoxOffer", "claudeSetupId": "setup-1", "tenantId": "tenant-1",
+                "boxId": "setup-box-1", "harnessVersion": "1", "image": quota_offer(&"a".repeat(64))["image"],
+                "tokenUrl": "https://api.example.test/v1/claude-setups/setup-1/token",
+                "tokenCredential": "t".repeat(43), "urlSeconds": 300, "codeSeconds": 600,
+                "expiresAt": (chrono::Utc::now() + chrono::Duration::minutes(15)).to_rfc3339()
+            });
+            socket.send(frame(2, &setup)).await.expect("late setup offer");
+            while socket.next().await.is_some() {}
+        };
+        let relay = async {
+            let welcome = accepted.recv().await.expect("serve sends a welcome");
+            assert!(matches!(welcome, BoxCommand::Welcomed(..)));
+            assert!(route.send(welcome).is_ok());
+            welcomed.send(()).expect("settle waits for welcome");
+            let Some(BoxCommand::HandOver(reply)) = accepted.recv().await else {
+                panic!("handover follows the welcome");
+            };
+            let (handover, ready) = oneshot::channel();
+            assert!(route.send(BoxCommand::HandOver(handover)).is_ok());
+            ready.await.expect("the lifecycle captures the box");
+            captured.send(()).expect("the peer waits for capture");
+            let teardown = accepted.recv().await.expect("serve accepts the teardown");
+            assert!(matches!(teardown, BoxCommand::Teardown(_)));
+            let setup = accepted.recv().await.expect("serve accepts the setup offer");
+            assert!(matches!(setup, BoxCommand::Setup(_)));
+            std::fs::create_dir(&blocked).expect("block the refusal write in serve");
+            assert!(route.send(teardown).is_ok());
+            assert!(route.send(setup).is_ok());
+            assert!(matches!(accepted.recv().await, Some(BoxCommand::AnswersLost)));
+            let saved = std::fs::read_to_string(&channel_file).expect("the last successful channel save");
+            let saved: SupervisorChannelState = serde_json::from_str(&saved).expect("saved channel state");
+            assert_eq!(saved.received.0, 2);
+            assert!(saved.unacked.is_empty());
+            assert!(!host.layout.handover().exists());
+            std::fs::remove_dir(&blocked).expect("restore the channel store");
+            reply.send(()).expect("the handover is ready");
+        };
+        let mut serving = Box::pin(
+            serve(
+                &mut host.channel,
+                &url,
+                Duration::from_secs(30),
+                &host.usage,
+                &commands,
+                &mut lifecycle.received,
+                &host.config,
+                &host.dir,
+                &host.updates,
+            )
+            .fuse(),
+        );
+        let settle = async {
+            tokio::select! {
+                _ = &mut serving => panic!("serve ended before welcome"),
+                ready = welcome => ready.expect("serve welcomes the lifecycle"),
+            }
+            hand_over(&commands, &host.updates, serving.as_mut(), Ok(Stopped::Updated)).await
+        };
+        let ((exit, ready), (), ()) =
+            tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(settle, relay, peer) })
+                .await
+                .expect("the live settle ends");
+        assert!(matches!(
+            exit,
+            Err(Failure {
+                kind: SupervisorFailure::ChannelStateLost,
+                ..
+            })
+        ));
+        assert!(ready);
+        drop(serving);
+
         let (out, _from_box) = unbounded_channel();
-        let mut serving = Box::pin(async { Err(fail(SupervisorFailure::ProtocolError, "the socket closed")) }.fuse());
-        let exit = (&mut serving).await;
-        let mut settle = Box::pin(hand_over(&commands, &host.updates, serving.as_mut(), exit));
-        tokio::select! {
-            biased;
-            _ = &mut settle => panic!("the settle waits for the box runner"),
-            () = std::future::ready(()) => {}
-        }
-        let teardown: ChannelBoxTeardown =
+        publish_handover(
+            &route,
+            &mut host.channel,
+            &mut lifecycle.received,
+            &lifecycle.commands,
+            &host.layout,
+            &out,
+        )
+        .await
+        .expect("the recovered store saves the refusal before publishing");
+        let saved: SupervisorChannelState = dir::read_json(&channel_file, "SupervisorChannelState")
+            .expect("read channel state")
+            .expect("channel state exists");
+        assert_eq!(saved.received.0, 2);
+        let [refusal] = saved.unacked.as_slice() else {
+            panic!("expected only the setup refusal, saw {:?}", saved.unacked);
+        };
+        assert_eq!(refusal.message["type"], "ClaudeSetupBoxFailed");
+        assert_eq!(refusal.message["claudeSetupId"], "setup-1");
+        let written: SupervisorHandover = dir::read_json(&host.layout.handover(), "SupervisorHandover")
+            .expect("read handover")
+            .expect("handover exists");
+        assert!(matches!(
+            written.boxes[0].queued.as_slice(),
+            [tumpel_api::types::SupervisorHandoverCommand::Teardown(_)]
+        ));
+        assert_eq!(
+            std::fs::read_to_string(overlay).expect("the live overlay survives"),
+            "live overlay"
+        );
+        drop(route);
+        router.await.expect("the router exits");
+    }
+
+    #[tokio::test]
+    async fn a_lifecycle_exit_before_settlement_prevents_publication() {
+        use crate::lifecycle::tests::{Boot, Harness};
+        let mut lifecycle = crate::lifecycle::tests::host("run-lost-settlement", 1, Harness::Echo, Boot::Works);
+        let mut host = host("lost-settlement");
+        let dir = lifecycle.overlay("session-9");
+        let dir = dir.parent().expect("session directory");
+        std::fs::create_dir_all(dir.parent().expect("lifecycle directory")).expect("lifecycle directory");
+        std::fs::write(dir, "a file where the session directory goes").expect("block directory removal");
+        let (commands, from_run) = unbounded_channel();
+        let router = tokio::spawn(boxes(
+            host.dir.clone(),
+            lifecycle.answers.clone(),
+            lifecycle.cancels.clone(),
+            from_run,
+            lifecycle.commands.clone(),
+        ));
+        let (reply, ready) = oneshot::channel();
+        assert!(commands.send(BoxCommand::HandOver(reply)).is_ok());
+        ready.await.expect("the boxes are ready");
+        let teardown =
             serde_json::from_value(json!({"type": "BoxTeardown", "sessionId": "session-9", "boxId": "box-9"}))
                 .expect("a teardown");
-        commands
-            .send(BoxCommand::Teardown(teardown))
-            .expect("the box runner takes the teardown");
-        let (_, handover) = settle.await;
-        let handover = handover.expect("the boxes are handed over");
-
-        let channel_file = host.dir.join(CHANNEL_FILE);
-        std::fs::create_dir_all(&channel_file).expect("a directory where channel.json goes");
-        let published = publish_handover(
+        assert!(commands.send(BoxCommand::Teardown(teardown)).is_ok());
+        let (out, _from_box) = unbounded_channel();
+        let failure = publish_handover(
             &commands,
             &mut host.channel,
             &mut lifecycle.received,
             &lifecycle.commands,
             &host.layout,
             &out,
-            &handover,
         )
-        .await;
-        assert!(published.is_err(), "an unsaved channel publishes no handover");
+        .await
+        .expect_err("the lifecycle did not acknowledge settlement");
+        assert!(matches!(failure.kind, SupervisorFailure::ChannelStateLost));
         assert!(!host.layout.handover().exists());
-
-        std::fs::remove_dir(&channel_file).expect("the channel file can be written again");
-        let published = publish_handover(
-            &commands,
-            &mut host.channel,
-            &mut lifecycle.received,
-            &lifecycle.commands,
-            &host.layout,
-            &out,
-            &handover,
-        )
-        .await;
-        assert!(published.is_ok(), "the retry saves the state it kept and publishes");
-        let saved = std::fs::read_to_string(&channel_file).expect("channel.json");
-        assert!(saved.contains("box-9"), "the teardown answer is saved: {saved}");
-        let text = std::fs::read_to_string(host.layout.handover()).expect("the handover is written");
-        let written: SupervisorHandover = serde_json::from_str(&text).expect("the handover reads back");
-        assert_eq!(written.boxes.len(), 1);
+        assert!(lifecycle
+            .runner
+            .await
+            .expect("the lifecycle exits")
+            .expect_err("teardown fails")
+            .contains("DiskNotFreed"));
+        drop(commands);
+        router.await.expect("the router exits");
     }
 
     fn restarted(host: &mut Wired) {
@@ -2445,7 +2550,6 @@ mod tests {
             lifecycle.cancels.clone(),
             from_run,
             lifecycle.commands.clone(),
-            unbounded_channel().0,
         ));
         let mut limit = RateLimit::default();
         let serving = Box::pin(session(

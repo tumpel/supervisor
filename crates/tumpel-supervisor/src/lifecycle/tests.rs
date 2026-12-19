@@ -931,7 +931,6 @@ fn describe(message: ChannelHostMessage) -> Option<String> {
 
 pub(crate) struct Host {
     pub(crate) commands: UnboundedSender<Input>,
-    setups: UnboundedSender<SetupCommand>,
     pub(crate) cancels: Cancels,
     pub(crate) received: UnboundedReceiver<Outgoing>,
     pub(crate) store: MemoryStore,
@@ -1322,11 +1321,9 @@ fn start_host(
             .send(Input::Welcomed(protocol, None))
             .expect("the lifecycle reads its inputs");
     }
-    let (setups, setup_commands) = unbounded_channel();
-    let runner = tokio::spawn(lifecycle.run(from_host, setup_commands));
+    let runner = tokio::spawn(lifecycle.run(from_host));
     Host {
         commands,
-        setups,
         cancels,
         received,
         store,
@@ -1396,9 +1393,16 @@ fn in_seconds(seconds: i64) -> chrono::DateTime<chrono::FixedOffset> {
 
 impl Host {
     pub(crate) fn ask_handover(&self) -> tokio::sync::oneshot::Receiver<SupervisorHandover> {
-        let (reply, answer) = tokio::sync::oneshot::channel();
+        let (reply, ready) = tokio::sync::oneshot::channel();
         self.answering.store(false, Ordering::SeqCst);
         self.commands.send(Input::HandOver(reply)).expect("send");
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        let commands = self.commands.clone();
+        tokio::spawn(async move {
+            if ready.await.is_ok() {
+                let _ = commands.send(Input::Settled(reply));
+            }
+        });
         answer
     }
 
@@ -1483,7 +1487,9 @@ impl Host {
     fn setup(&self, offer: serde_json::Value) {
         let offer = serde_json::from_value(offer).expect("a ClaudeSetupBoxOffer");
         let order = crate::run::setup_order(offer).expect("a setup offer starts a setup box");
-        self.setups.send(order).expect("the lifecycle reads its setups");
+        self.commands
+            .send(Input::Setup(order))
+            .expect("the lifecycle reads its setups");
     }
 
     fn setup_image(&self) -> serde_json::Value {
@@ -4123,10 +4129,10 @@ async fn a_setup_box_whose_stop_fails_keeps_its_tap_and_fails_with_the_stop_whil
     host.settle(SETTLE).await;
     assert_eq!(host.log(), ["boot setup-1 on tumpel0"]);
 
-    host.setups
-        .send(SetupCommand::Discard {
+    host.commands
+        .send(Input::Setup(SetupCommand::Discard {
             claude_setup_id: "setup-1".try_into().expect("id"),
-        })
+        }))
         .expect("the lifecycle reads its setups");
     let seen = host.settle(SETTLE).await;
     assert!(

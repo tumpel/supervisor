@@ -987,8 +987,10 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
         }
         self.drop_acked(frame.ack.0)?;
         self.state.received = Sequence(frame.seq.0);
+        self.store.save(&self.state).inspect_err(|_| {
+            self.state.received = Sequence(received);
+        })?;
         self.progressed = true;
-        self.store.save(&self.state)?;
         if !understood(&frame.message) {
             update_required();
             return Ok(Event::None);
