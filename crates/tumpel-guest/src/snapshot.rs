@@ -143,8 +143,8 @@ fn append_work(tar: &mut tar::Builder<File>, work: &Work, bundle: &Path) -> Resu
     let commit = git(&words(&["rev-parse", "HEAD"]))?;
     let branch = git(&words(&["branch", "--show-current"]))?;
     let ahead = git(&words(&["rev-list", "--count", "HEAD", "--not", DEFAULT_BRANCH]))?;
-    let staged = git(&words(&["diff", "--cached", "--binary"]))?;
-    let unstaged = git(&words(&["diff", "--binary"]))?;
+    let staged = git(&words(&["diff", "--cached", "--binary", "--no-color", "--no-ext-diff"]))?;
+    let unstaged = git(&words(&["diff", "--binary", "--no-color", "--no-ext-diff"]))?;
     let untracked = git(&words(&["ls-files", "--others", "--exclude-standard", "-z"]))?;
     let head = [commit.trim_ascii(), b"\n", branch.trim_ascii(), b"\n"].concat();
     let root = Path::new(STATE).join(WORK);
