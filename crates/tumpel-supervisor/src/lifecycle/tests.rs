@@ -5085,6 +5085,24 @@ async fn the_first_line_budget_starts_when_the_repository_is_ready() {
 }
 
 #[tokio::test]
+async fn a_vibe_echo_of_the_user_message_leaves_the_first_line_budget_running() {
+    let mut host = host("vibe-echo", 1, Harness::StallsAfterFirstLine, Boot::Works);
+    let prompt = concat!(
+        r#"{"type":"message","role":"user","content":[{"type":"text","text":"fix the build"}]}"#,
+        "\n",
+        r#"{"type":"message","role":"assistant","content":[{"type":"text","text":"on it"}]}"#,
+    );
+    host.turn_speaking(&GuestHarnessProtocol::VibeStreaming, "turn-1", "session-1", prompt);
+    let seen = host.settle_until_starts("failed ").await;
+    let last = seen.last().expect("a failure");
+    assert!(
+        last.starts_with(&format!("failed {}", TurnFailureReason::NoFirstOutput)),
+        "{seen:?}"
+    );
+    assert!(last.contains("firstLineSeconds"), "{last}");
+}
+
+#[tokio::test]
 async fn a_line_after_the_error_result_keeps_the_turn_failed() {
     let mut host = host("error-result", 1, Harness::Echo, Boot::Works);
     let prompt = "{\"type\":\"result\",\"is_error\":true,\"result\":\"API Error: 500\"}\n{\"type\":\"system\"}";
@@ -6652,6 +6670,7 @@ fn protocol_digit(protocol: &GuestHarnessProtocol) -> usize {
         GuestHarnessProtocol::PromptOnStdin,
         GuestHarnessProtocol::CodexExecJson,
         GuestHarnessProtocol::ShellLines,
+        GuestHarnessProtocol::VibeStreaming,
     ]
     .iter()
     .position(|known| known == protocol)

@@ -100,6 +100,12 @@ pub fn exit_result(protocol: &GuestHarnessProtocol, end: &GuestTurnEnd) -> Optio
     Some(classify(refusal.trim(), true))
 }
 
+pub fn echoes_prompt(protocol: &GuestHarnessProtocol, line: &str) -> bool {
+    *protocol == GuestHarnessProtocol::VibeStreaming
+        && serde_json::from_str::<Value>(line)
+            .is_ok_and(|value| value.get("role").and_then(Value::as_str) == Some("user"))
+}
+
 pub fn error_result(protocol: &GuestHarnessProtocol, line: &str) -> Option<(TurnFailureReason, String)> {
     let value: Value = serde_json::from_str(line).ok()?;
     match protocol {
