@@ -102,23 +102,40 @@ pub fn exit_result(protocol: &GuestHarnessProtocol, end: &GuestTurnEnd) -> Optio
 
 pub fn responds(protocol: &GuestHarnessProtocol, line: &str) -> bool {
     let Ok(value) = serde_json::from_str::<Value>(line) else {
-        return true;
+        return matches!(
+            protocol,
+            GuestHarnessProtocol::ShellLines | GuestHarnessProtocol::Unrecognised(_)
+        );
     };
-    let field = |key: &str| value.get(key).and_then(Value::as_str);
-    let user = |pointer: &str| value.pointer(pointer).and_then(Value::as_str) == Some("user");
+    let field = |pointer: &str| value.pointer(pointer).and_then(Value::as_str);
     match protocol {
-        GuestHarnessProtocol::ClaudeStreamJson => {
-            !(field("type") == Some("system") && field("subtype") == Some("init"))
+        GuestHarnessProtocol::ClaudeStreamJson => field("/type") == Some("assistant"),
+        GuestHarnessProtocol::CodexExecJson => {
+            matches!(field("/type"), Some("item.started" | "item.completed"))
+                && matches!(
+                    field("/item/type"),
+                    Some(
+                        "agent_message"
+                            | "reasoning"
+                            | "command_execution"
+                            | "file_change"
+                            | "mcp_tool_call"
+                            | "web_search"
+                            | "todo_list"
+                    )
+                )
         }
-        GuestHarnessProtocol::CodexExecJson => !matches!(field("type"), Some("thread.started" | "turn.started")),
-        GuestHarnessProtocol::GeminiStreamJson | GuestHarnessProtocol::VibeStreaming => {
-            field("type") != Some("init") && !user("/role")
-        }
+        GuestHarnessProtocol::GeminiStreamJson => match field("/type") {
+            Some("message") => field("/role") == Some("assistant"),
+            Some("tool_use") => true,
+            _ => false,
+        },
+        GuestHarnessProtocol::VibeStreaming => field("/role") == Some("assistant"),
         GuestHarnessProtocol::PiRpc => {
-            !matches!(field("type"), Some("response" | "agent_start" | "turn_start")) && !user("/message/role")
+            field("/type") == Some("message_start") && field("/message/role") == Some("assistant")
         }
-        GuestHarnessProtocol::PromptOnStdin => field("type") != Some("step_start"),
-        GuestHarnessProtocol::AntigravityStreamJson => !matches!(field("event"), Some("init" | "user")),
+        GuestHarnessProtocol::PromptOnStdin => matches!(field("/type"), Some("text" | "reasoning" | "tool_use")),
+        GuestHarnessProtocol::AntigravityStreamJson => field("/event") == Some("result"),
         GuestHarnessProtocol::ShellLines | GuestHarnessProtocol::Unrecognised(_) => true,
     }
 }
@@ -632,16 +649,26 @@ mod tests {
             ),
             (
                 GuestHarnessProtocol::ClaudeStreamJson,
-                r#"{"type":"system","subtype":"thinking_tokens"}"#,
-                true,
+                r#"{"type":"rate_limit_event"}"#,
+                false,
             ),
             (GuestHarnessProtocol::ClaudeStreamJson, r#"{"type":"assistant"}"#, true),
             (CODEX, r#"{"type":"thread.started","thread_id":"t"}"#, false),
             (CODEX, r#"{"type":"turn.started"}"#, false),
-            (CODEX, r#"{"type":"item.completed"}"#, true),
+            (
+                CODEX,
+                r#"{"type":"item.completed","item":{"type":"agent_message","text":"hi"}}"#,
+                true,
+            ),
+            (
+                CODEX,
+                r#"{"type":"item.completed","item":{"type":"error","severity":"warning"}}"#,
+                false,
+            ),
             (GEMINI, r#"{"type":"init","session_id":"s"}"#, false),
             (GEMINI, r#"{"type":"message","role":"user","content":"hi"}"#, false),
             (GEMINI, r#"{"type":"message","role":"assistant","content":"hi"}"#, true),
+            (GEMINI, r#"{"type":"tool_use","tool_name":"ls"}"#, true),
             (
                 GuestHarnessProtocol::VibeStreaming,
                 r#"{"type":"message","role":"user"}"#,
@@ -686,7 +713,7 @@ mod tests {
                 true,
             ),
             (GuestHarnessProtocol::ShellLines, r#"{"role":"user"}"#, true),
-            (GEMINI, "plain text", true),
+            (GEMINI, "plain text", false),
         ];
         for (protocol, line, expected) in cases {
             assert_eq!(responds(&protocol, line), expected, "{protocol:?} {line}");
