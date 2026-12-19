@@ -2228,7 +2228,7 @@ mod tests {
         json!({
             "type": "ClaudeSetupBoxOffer", "claudeSetupId": id, "tenantId": "tenant-1",
             "boxId": format!("box-{id}"), "harnessVersion": "1", "image": quota_offer(&"a".repeat(64))["image"],
-            "tokenUrl": "https://api.example.test/v1/claude-setups/setup-1/token",
+            "tokenUrl": format!("https://api.example.test/v1/claude-setups/{id}/token"),
             "tokenCredential": "t".repeat(43), "urlSeconds": 300, "codeSeconds": 600,
             "expiresAt": (chrono::Utc::now() + chrono::Duration::minutes(15)).to_rfc3339()
         })
@@ -2240,9 +2240,13 @@ mod tests {
         reason = "the live serve and lifecycle share one handover across a disk failure"
     )]
     async fn live_settle_saves_a_refusal_after_a_write_failure_and_hands_over_a_late_teardown() {
-        use crate::lifecycle::tests::{Boot, Harness};
-        let mut lifecycle = crate::lifecycle::tests::host("run-publish-handover", 1, Harness::Echo, Boot::Works);
+        use crate::lifecycle::tests::{claim_answer, host_on_socket, Boot, Harness};
+        let mut lifecycle = host_on_socket("run-publish-handover", 1, Harness::Echo, Boot::Works);
         lifecycle.turn("turn-1", "session-1", "one", Vec::new());
+        lifecycle.settle_until("claim turn-1").await;
+        lifecycle
+            .answers
+            .deliver(claim_answer("turn-1".try_into().expect("turn id")));
         lifecycle.settle_until("complete 1").await;
         let overlay = lifecycle.overlay("session-1");
         std::fs::create_dir_all(overlay.parent().expect("session directory")).expect("session directory");
