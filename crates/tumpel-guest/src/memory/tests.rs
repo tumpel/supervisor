@@ -95,20 +95,28 @@ fn a_confined_child_joins_the_harness_group_with_score_500_before_it_runs() {
 }
 
 #[test]
-fn the_oom_kill_of_the_harness_names_the_harness_even_after_an_earlier_kill_of_a_build() {
+fn the_latest_oom_kill_names_its_victim_whether_a_build_or_the_harness() {
+    let build = "3,1520,8312450,-;Out of memory: Killed process 1234 (rustc) total-vm:812344kB, anon-rss:546012kB, file-rss:0kB, shmem-rss:0kB, UID:0 pgtables:1400kB oom_score_adj:500\n SUBSYSTEM=memory\n".to_string();
     let records = [
         "6,1500,8312000,-;rustc invoked oom-killer: gfp_mask=0x140cca(GFP_HIGHUSER_MOVABLE|__GFP_COMP), order=0, oom_score_adj=500\n".to_string(),
-        "3,1520,8312450,-;Out of memory: Killed process 1234 (rustc) total-vm:812344kB, anon-rss:546012kB, file-rss:0kB, shmem-rss:0kB, UID:0 pgtables:1400kB oom_score_adj:500\n SUBSYSTEM=memory\n".to_string(),
+        build.clone(),
         "3,1521,8312455,-;Memory cgroup out of memory: Killed process 1100 (claude) total-vm:1200000kB, anon-rss:300000kB, file-rss:0kB, shmem-rss:0kB, UID:0 pgtables:900kB oom_score_adj:500\n".to_string(),
+        "6,1522,8312460,-;virtio_blk virtio1: [vda] 4194304 512-byte logical blocks\n".to_string(),
     ];
     assert_eq!(
-        victim(&records, 1100),
+        victim(&records),
         Some(Victim {
             process: "claude".to_string(),
             line: "Memory cgroup out of memory: Killed process 1100 (claude) total-vm:1200000kB, anon-rss:300000kB, file-rss:0kB, shmem-rss:0kB, UID:0 pgtables:900kB oom_score_adj:500".to_string(),
         })
     );
-    assert_eq!(victim(&records[..2], 1100), None);
+    assert_eq!(
+        victim(&[build]),
+        Some(Victim {
+            process: "rustc".to_string(),
+            line: "Out of memory: Killed process 1234 (rustc) total-vm:812344kB, anon-rss:546012kB, file-rss:0kB, shmem-rss:0kB, UID:0 pgtables:1400kB oom_score_adj:500".to_string(),
+        })
+    );
 }
 
 #[test]
@@ -118,5 +126,5 @@ fn a_kernel_log_without_an_oom_kill_names_no_victim() {
         "4,2,200,-;Out of memory: Killed process nope (rustc) total-vm:1kB\n".to_string(),
         "6,3,300,-;virtio_blk virtio1: [vda] 4194304 512-byte logical blocks\n".to_string(),
     ];
-    assert_eq!(victim(&records, 99), None);
+    assert_eq!(victim(&records), None);
 }

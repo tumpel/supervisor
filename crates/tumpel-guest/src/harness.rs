@@ -5,7 +5,7 @@ use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::num::NonZeroU32;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1296,7 +1296,6 @@ impl GuestState {
                 format!("writing the prompt failed: {error}; {}", harness.stderr_tail()),
             ));
         }
-        let mut killed = None;
         let mut spend = Spend::new(&protocol);
         let ending = loop {
             let text = match harness.receive(&protocol, turn) {
@@ -1319,8 +1318,6 @@ impl GuestState {
                     if reason == GuestTurnEndReason::Completed {
                         break ended(reason, "");
                     }
-                    killed = (waited.as_ref().ok().and_then(ExitStatusExt::signal) == Some(libc::SIGKILL))
-                        .then(|| (harness.child.id(), harness.stderr_tail()));
                     let status = waited.map_or_else(|error| error.to_string(), |status| status.to_string());
                     break ended(
                         reason,
@@ -1353,7 +1350,7 @@ impl GuestState {
             }
         };
         self.last_line_seq = last_line_seq;
-        let ending = self.box_ending(ending, killed)?;
+        let ending = self.box_ending(ending)?;
         let ending = spent(ending, &mut spend, &protocol, priced)?;
         Ok(with_change(ending, &counting))
     }
@@ -1373,21 +1370,25 @@ impl GuestState {
         )
     }
 
-    fn box_ending(&mut self, ending: Ending, killed: Option<(u32, String)>) -> Result<Ending, String> {
-        let ending = self.killed_by_oom(ending, killed)?;
+    fn box_ending(&mut self, ending: Ending) -> Result<Ending, String> {
+        let ending = self.killed_by_oom(ending)?;
         Ok(disk_full(ending, disk::space(Path::new(BOX_DISK))?))
     }
 
-    fn killed_by_oom(&mut self, ending: Ending, killed: Option<(u32, String)>) -> Result<Ending, String> {
-        let Some((pid, tail)) = killed else {
+    fn killed_by_oom(&mut self, ending: Ending) -> Result<Ending, String> {
+        let Ending::Turn {
+            reason: GuestTurnEndReason::HarnessExited,
+            ..
+        } = ending
+        else {
             return Ok(ending);
         };
-        let Some(victim) = crate::memory::victim(&self.memory.kernel.drain()?, pid) else {
+        let Some(victim) = crate::memory::victim(&self.memory.kernel.drain()?) else {
             return Ok(ending);
         };
         Ok(ended(
             GuestTurnEndReason::HarnessOutOfMemory,
-            self.memory.out_of_memory(&victim, &tail),
+            self.memory.out_of_memory(&victim),
         ))
     }
 }

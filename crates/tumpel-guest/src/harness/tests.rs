@@ -829,6 +829,71 @@ fn a_harness_that_fails_on_a_full_box_disk_fails_box_disk_full_and_a_completed_t
 }
 
 #[test]
+fn a_harness_that_exits_after_an_oom_kill_of_any_process_fails_harness_out_of_memory() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/guest-tests/oom-turn");
+    std::fs::create_dir_all(&dir).expect("the scratch directory is created");
+    let log = dir.join("kmsg");
+    std::fs::write(&log, "").expect("the fake kernel log is written");
+    let mut guest = shell_state(forwarder());
+    guest.memory.kernel = crate::memory::KernelLog::open(&log).expect("the fake kernel log opens");
+    let record = |line: &str| {
+        let mut kmsg = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&log)
+            .expect("the fake kernel log appends");
+        writeln!(kmsg, "3,1520,8312450,-;{line}").expect("the kernel records a line");
+    };
+    let mut exits = |reason: GuestTurnEndReason, detail: &str| -> (GuestTurnEndReason, String) {
+        match guest
+            .killed_by_oom(super::ended(reason, detail))
+            .expect("the kernel log drains")
+        {
+            super::Ending::Turn { reason, detail, .. } => (reason, detail),
+            super::Ending::Clone(_) => panic!("a turn ending"),
+        }
+    };
+    let exited = "the harness exited (exit status: 1) mid-turn; error: could not compile";
+    let killed = "the harness exited (signal: 9 (SIGKILL)) mid-turn; ";
+    assert_eq!(
+        exits(GuestTurnEndReason::HarnessExited, killed),
+        (GuestTurnEndReason::HarnessExited, killed.to_string()),
+        "a SIGKILL without an OOM kill stays HarnessExited"
+    );
+
+    let build = "Out of memory: Killed process 1234 (rustc) total-vm:812344kB, anon-rss:546012kB, file-rss:0kB, shmem-rss:0kB, UID:0 pgtables:1400kB oom_score_adj:500";
+    record(build);
+    assert_eq!(
+        exits(GuestTurnEndReason::HarnessExited, exited),
+        (
+            GuestTurnEndReason::HarnessOutOfMemory,
+            format!("the box ran out of its 1024 MiB of memory and the kernel killed rustc ({build}); give the persona more boxMemoryMib or have it run lighter builds")
+        )
+    );
+    assert_eq!(
+        exits(GuestTurnEndReason::HarnessExited, exited),
+        (GuestTurnEndReason::HarnessExited, exited.to_string()),
+        "the same exit without a kill record stays HarnessExited"
+    );
+
+    let harness = "Memory cgroup out of memory: Killed process 1100 (claude) total-vm:1200000kB, anon-rss:300000kB, file-rss:0kB, shmem-rss:0kB, UID:0 pgtables:900kB oom_score_adj:500";
+    record(harness);
+    assert_eq!(
+        exits(GuestTurnEndReason::HarnessExited, killed),
+        (
+            GuestTurnEndReason::HarnessOutOfMemory,
+            format!("the box ran out of its 1024 MiB of memory and the kernel killed claude ({harness}); give the persona more boxMemoryMib or have it run lighter builds")
+        )
+    );
+
+    record(build);
+    assert_eq!(
+        exits(GuestTurnEndReason::Completed, ""),
+        (GuestTurnEndReason::Completed, String::new()),
+        "a turn the harness finished stays as the harness left it"
+    );
+}
+
+#[test]
 fn a_turn_without_token_usage_keeps_quota_readings_and_both_warnings() {
     let protocol = GuestHarnessProtocol::ClaudeStreamJson;
     let mut spend = super::Spend::new(&protocol);
