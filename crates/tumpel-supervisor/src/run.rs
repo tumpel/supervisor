@@ -2526,6 +2526,72 @@ mod tests {
         );
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_box_lost_at_startup_keeps_its_record_until_channel_json_holds_its_box_gone_and_a_duplicate_tap_is_dropped_at_once(
+    ) {
+        use crate::lifecycle::tests::{Boot, Harness};
+        let mut old = crate::lifecycle::tests::host("run-lost-at-start", 2, Harness::Echo, Boot::Works);
+        old.turn("turn-1", "session-1", "one", Vec::new());
+        old.settle_until("complete 1").await;
+        old.turn("turn-2", "session-2", "two", Vec::new());
+        old.settle_until("complete 1").await;
+        old.runner.abort();
+        let mut standing = old.standing();
+        old.keep_guest(&mut standing.boxes[0], 40);
+        let mut duplicate = standing.boxes[0].clone();
+        duplicate.session_id = "session-3".try_into().expect("session id");
+        duplicate.box_id = "box-session-3".try_into().expect("box id");
+        standing.boxes.push(duplicate);
+
+        let mut new = old.crashed(standing, false);
+        new.hold_saves();
+        new.turn("turn-4", "session-4", "four", Vec::new());
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let kept: Vec<String> = new
+            .standing()
+            .boxes
+            .iter()
+            .map(|record| record.session_id.to_string())
+            .collect();
+        assert_eq!(
+            kept,
+            ["session-1", "session-2"],
+            "the lost box waits for its save and the duplicate is gone"
+        );
+        assert_eq!(
+            new.log().iter().filter(|line| line.starts_with("discard ")).count(),
+            1,
+            "only the lost box's own process is discarded, never the adopted one the duplicate names"
+        );
+
+        let mut host = host("lost-at-start");
+        assert!(store_unsent(&mut host.channel, &mut new.received, &new.commands).is_ok());
+        let saved = std::fs::read_to_string(host.dir.join(CHANNEL_FILE)).expect("channel.json");
+        assert!(
+            saved.contains("box-session-2") && saved.contains("box-session-3"),
+            "{saved}"
+        );
+        assert!(saved.contains("\"PoolExhausted\""), "{saved}");
+        assert_eq!(
+            new.standing().boxes.len(),
+            2,
+            "the end is on disk before the record goes"
+        );
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let kept: Vec<String> = new
+            .standing()
+            .boxes
+            .iter()
+            .map(|record| record.session_id.to_string())
+            .collect();
+        assert_eq!(kept, ["session-1"], "the saved end drops the lost box's record");
+        new.turn("turn-4", "session-4", "four", Vec::new());
+        assert_eq!(
+            new.settle_until("complete 1").await,
+            ["claim turn-4", "line 1 four", "complete 1"]
+        );
+    }
+
     fn restarted(host: &mut Wired) {
         let text = std::fs::read_to_string(host.dir.join(CHANNEL_FILE)).expect("channel.json");
         let saved: SupervisorChannelState = serde_json::from_str(&text).expect("channel.json reads back");

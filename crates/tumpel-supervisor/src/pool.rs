@@ -353,12 +353,16 @@ impl TapPool {
     }
 
     pub fn claim_device(&mut self, index: i32, size: Size) -> Result<Tap, String> {
-        let index = u8::try_from(index)
-            .ok()
-            .filter(|index| self.held.insert(*index))
-            .ok_or_else(|| format!("TAP device tumpel{index} is not a tumpel TAP device or is held by another box"))?;
+        let index = self.hold_device(index)?;
         self.hold(size);
         Ok(Tap { index, size })
+    }
+
+    pub fn hold_device(&mut self, index: i32) -> Result<u8, String> {
+        u8::try_from(index)
+            .ok()
+            .filter(|index| self.held.insert(*index))
+            .ok_or_else(|| format!("TAP device tumpel{index} is not a tumpel TAP device or is held by another box"))
     }
 
     fn hold(&mut self, size: Size) {
@@ -374,6 +378,10 @@ impl TapPool {
         self.reserved_disk
             .0
             .fetch_sub(reserve_mib(size.disk_mib), Ordering::SeqCst);
+        self.release_device(index);
+    }
+
+    pub fn release_device(&mut self, index: u8) {
         self.held.remove(&index);
         self.outside_slice.remove(&index);
     }

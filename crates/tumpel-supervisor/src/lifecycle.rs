@@ -1281,8 +1281,14 @@ enum BoxEnding {
     Suspended(TeardownOrder, i64),
 }
 
+enum Adoption {
+    Adopted(SupervisorHandoverBox),
+    Failed(SupervisorHandoverBox, Option<Tap>),
+    Dropped,
+}
+
 struct Ending {
-    tap: Tap,
+    tap: Option<Tap>,
     box_id: EntityId,
 }
 
@@ -4016,37 +4022,82 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             .map(|disk| (disk.session_id.to_string(), disk.box_id.to_string()))
             .collect();
         let mut standing = BTreeMap::new();
+        let mut claimed = Vec::new();
+        let mut sessions = Vec::new();
+        let mut failed = Vec::new();
         let mut handed_sessions = BTreeSet::new();
         if let Some((handover, taken)) = taken {
             let age = milliseconds((now() - handover.handed_at).to_std().unwrap_or(Duration::ZERO));
             for mut handed in handover.boxes {
                 let session = handed.session_id.to_string();
+                if standing.contains_key(&handed.tap_index) {
+                    eprintln!(
+                        "tumpel-supervisor: box {} of session {session} names tap {}, which another box on record holds, so it is dropped",
+                        *handed.box_id, handed.tap_index
+                    );
+                    self.box_gone(TeardownOrder {
+                        session_id: handed.session_id,
+                        box_id: handed.box_id,
+                    });
+                    continue;
+                }
                 let was_suspended = matches!(handed.state, SupervisorHandoverBoxState::Warm(_))
                     && suspended_boxes.contains(&(session.clone(), handed.box_id.to_string()));
                 if matches!(handed.state, SupervisorHandoverBoxState::Warm(_)) {
                     handed.idle_milliseconds = handed.idle_milliseconds.saturating_sub(age).max(0);
                 }
-                let adopted = self.adopt(handed, taken, was_suspended);
-                if adopted.is_some() || !was_suspended {
+                let adoption = self.adopt(handed, taken, was_suspended);
+                if !was_suspended || matches!(adoption, Adoption::Adopted(_)) {
                     handed_sessions.insert(session);
                 }
-                if let Some(record) = adopted {
-                    standing.insert(record.tap_index, record);
+                match adoption {
+                    Adoption::Adopted(record) => {
+                        claimed.extend(u8::try_from(record.tap_index).ok());
+                        sessions.push(record.session_id.clone());
+                        standing.insert(record.tap_index, record);
+                    }
+                    Adoption::Failed(record, tap) => {
+                        failed.push((record.clone(), tap));
+                        standing.insert(record.tap_index, record);
+                    }
+                    Adoption::Dropped => {}
                 }
             }
         }
         self.load_suspended(suspended_record, suspended_changed, &handed_sessions)?;
-        let claimed: Vec<u8> = standing.keys().filter_map(|index| u8::try_from(*index).ok()).collect();
-        let mut sessions: Vec<EntityId> = standing.values().map(|record| record.session_id.clone()).collect();
-        sessions.extend(self.suspended.values().map(|disk| disk.session_id.clone()));
+        claimed.sort_unstable();
         self.runner.standing.write(|boxes| *boxes = standing)?;
+        if recorded {
+            self.runner.vmm.end_unclaimed(&claimed)?;
+            for (record, tap) in failed {
+                self.settle_lost(&record, tap)?;
+                if self.stuck.contains_key(record.session_id.as_str()) {
+                    claimed.extend(u8::try_from(record.tap_index).ok());
+                    sessions.push(record.session_id);
+                }
+            }
+            sessions.extend(self.suspended.values().map(|disk| disk.session_id.clone()));
+            self.runner.vmm.remove_leftovers(&claimed, &sessions)?;
+        }
         self.ensure_evict_reserve();
         self.publish();
-        if !recorded {
+        Ok(())
+    }
+
+    fn settle_lost(&mut self, record: &SupervisorHandoverBox, tap: Option<Tap>) -> Result<(), String> {
+        let session = record.session_id.as_str();
+        let gone = BoxEnding::Gone(TeardownOrder {
+            session_id: record.session_id.clone(),
+            box_id: record.box_id.clone(),
+        });
+        if let Some(tap) = tap {
+            self.ended(session, Some(&record.box_id), tap, Some(gone), Ok(()), false)?;
             return Ok(());
         }
-        self.runner.vmm.end_unclaimed(&claimed)?;
-        self.runner.vmm.remove_leftovers(&claimed, &sessions)
+        let tap_index = self.pool.hold_device(record.tap_index)?;
+        self.free_disk(session)?;
+        self.end_saved(tap_index, None, gone);
+        Ok(())
     }
 
     fn save_suspended(&self) -> Result<(), String> {
@@ -4294,7 +4345,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         Ok(())
     }
 
-    fn attach(&mut self, handed: &SupervisorHandoverBox) -> Result<Adopted<V::Machine>, String> {
+    fn attach(&mut self, handed: &SupervisorHandoverBox) -> Result<Adopted<V::Machine>, (Option<Tap>, String)> {
         let claimed = self.runner.vmm.booted_memory(&handed.machine).and_then(|memory_mib| {
             let disk_mib = self.runner.vmm.booted_disk(&handed.session_id)?;
             self.pool.claim_device(handed.tap_index, Size { memory_mib, disk_mib })
@@ -4303,7 +4354,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             Ok(tap) => tap,
             Err(error) => {
                 self.runner.vmm.discard(&handed.machine);
-                return Err(error);
+                return Err((None, error));
             }
         };
         match self.runner.vmm.reattach(&handed.session_id, &tap, &handed.machine) {
@@ -4315,14 +4366,11 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 let oom_kills = inside.then(|| self.runner.oom_baseline()).flatten();
                 Ok(((machine, guest, tap), oom_kills))
             }
-            Err(error) => {
-                self.pool.release(tap);
-                Err(error)
-            }
+            Err(error) => Err((Some(tap), error)),
         }
     }
 
-    fn adoption_failed(&self, handed: SupervisorHandoverBox, error: &str, was_suspended: bool) {
+    fn adoption_failed(&self, handed: &SupervisorHandoverBox, error: &str) {
         let detail = format!(
             "box {} of session {} was lost in the handover to this supervisor binary: {error}",
             *handed.box_id, *handed.session_id
@@ -4336,28 +4384,24 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 format!("{detail}; send the turn again"),
             );
         }
-        if !was_suspended {
-            self.box_gone(TeardownOrder {
-                session_id: handed.session_id,
-                box_id: handed.box_id,
-            });
-        }
     }
 
-    fn adopt(
-        &mut self,
-        handed: SupervisorHandoverBox,
-        taken: Taken,
-        was_suspended: bool,
-    ) -> Option<SupervisorHandoverBox> {
+    fn adopt(&mut self, handed: SupervisorHandoverBox, taken: Taken, was_suspended: bool) -> Adoption {
         let session = handed.session_id.to_string();
-        let read = decode_box(&handed);
-        let attached = read.and_then(|read| self.attach(&handed).map(|attached| (attached, read)));
+        let attached = decode_box(&handed)
+            .map_err(|error| (None, error))
+            .and_then(|read| self.attach(&handed).map(|attached| (attached, read)));
         let (((machine, guest, tap), oom_kills), (record, image, queue)) = match attached {
             Ok(attached) => attached,
-            Err(error) => {
-                self.adoption_failed(handed, &error, was_suspended);
-                return None;
+            Err((tap, error)) => {
+                self.adoption_failed(&handed, &error);
+                if was_suspended {
+                    if let Some(tap) = tap {
+                        self.pool.release(tap);
+                    }
+                    return Adoption::Dropped;
+                }
+                return Adoption::Failed(handed, tap);
             }
         };
         let hold = self.runner.holds.hold_boot(&image);
@@ -4384,7 +4428,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         match (handed.state, taken) {
             (SupervisorHandoverBoxState::Unrecognised(_), _) => {
                 tumpel_channel::update_required();
-                return None;
+                return Adoption::Dropped;
             }
             (SupervisorHandoverBoxState::Warm(_), _) => {
                 slot.paused = true;
@@ -4402,7 +4446,9 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                         *turn.turn_id
                     ),
                 );
-                let live = slot.take_live()?;
+                let Some(live) = slot.take_live() else {
+                    return Adoption::Dropped;
+                };
                 slot.busy = true;
                 let runner = self.runner.clone();
                 self.spawn(
@@ -4424,7 +4470,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 self.resume(session);
             }
         }
-        Some(record)
+        Adoption::Adopted(record)
     }
 
     async fn command(&mut self, command: Command) -> Result<(), String> {
@@ -5276,6 +5322,11 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             self.pool.release(tap);
             return Ok(None);
         };
+        self.end_saved(tap.index(), Some(tap), end);
+        Ok(None)
+    }
+
+    fn end_saved(&mut self, tap_index: u8, tap: Option<Tap>, end: BoxEnding) {
         let (box_id, acked) = match end {
             BoxEnding::Gone(order) => (order.box_id.clone(), emit_saved(&self.runner.out, gone_frame(order))),
             BoxEnding::Suspended(order, disk_bytes) => (
@@ -5283,7 +5334,6 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 emit_saved(&self.runner.out, suspended_frame(order, disk_bytes)),
             ),
         };
-        let tap_index = tap.index();
         let events = self.events.clone();
         let saved_box = box_id.clone();
         self.ending.insert(tap_index, Ending { tap, box_id });
@@ -5295,7 +5345,6 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 });
             }
         });
-        Ok(None)
     }
 
     fn recorded_end(&self, tap_index: u8) -> Result<Option<BoxEnding>, String> {
@@ -5326,7 +5375,11 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             return Ok(());
         };
         self.forget_record(tap_index, box_id)?;
-        self.pool.release(tap);
+        if let Some(tap) = tap {
+            self.pool.release(tap);
+        } else {
+            self.pool.release_device(tap_index);
+        }
         Ok(())
     }
 
