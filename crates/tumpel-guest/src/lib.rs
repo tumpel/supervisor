@@ -20,6 +20,7 @@ pub const READY_PORT: u32 = 1025;
 pub const GUEST_CID: u32 = 3;
 pub const MAX_FRAME: usize = 4 * 1024 * 1024;
 pub const PERSONA_FILE_MEDIA_PROTOCOL: u32 = 18;
+const KILL_GRACE: Duration = Duration::from_secs(2);
 
 #[must_use]
 pub fn persona_file_is_text(media_type: &tumpel_api::types::PersonaFileMediaType) -> bool {
@@ -79,7 +80,8 @@ pub fn sha256_file(path: &Path) -> Result<String, String> {
 }
 
 /// Waits for `child`, spawned with `process_group(0)`, and kills its whole group once `limit` passes.
-/// Returns `None` when the group was killed.
+/// Returns `None` when the group was killed, at most `KILL_GRACE` later: a descendant outside the group
+/// can hold an output pipe open, and a background thread then finishes the wait.
 ///
 /// # Errors
 /// Fails when the child's process id is not a `pid_t` or waiting for it fails.
@@ -91,7 +93,7 @@ pub fn wait_within(child: Child, limit: Duration) -> Result<Option<Output>, Stri
     });
     let Ok(output) = receiver.recv_timeout(limit) else {
         unsafe { libc::kill(-group, libc::SIGKILL) };
-        let _ = receiver.recv();
+        let _ = receiver.recv_timeout(KILL_GRACE);
         return Ok(None);
     };
     output.map(Some).map_err(|error| error.to_string())

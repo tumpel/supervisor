@@ -802,7 +802,8 @@ fn a_restore_that_fails_keeps_its_work_and_the_next_restore_applies_it_once() {
     let work = root.join("workspace");
     prepare(&work, &url, &environment, LIMIT).expect("the repository clones");
     std::fs::write(work.join("README.md"), "staged\n").expect("a file is written");
-    git(&work, &environment, &["add", "README.md"]);
+    std::fs::write(work.join("ADDED.md"), "added\n").expect("a file is written");
+    git(&work, &environment, &["add", "README.md", "ADDED.md"]);
     std::fs::write(work.join("README.md"), "staged\nunstaged\n").expect("a file is written");
     std::fs::write(work.join("notes.txt"), "untracked\n").expect("a file is written");
     let state = root.join("state");
@@ -830,6 +831,7 @@ fn a_restore_that_fails_keeps_its_work_and_the_next_restore_applies_it_once() {
     std::fs::write(&unstaged, "not a patch\n").expect("the unstaged patch is broken");
     let fresh = root.join("fresh");
     prepare(&fresh, &url, &environment, LIMIT).expect("a fresh clone");
+    std::fs::write(fresh.join("setup.log"), "made by postStartCommand\n").expect("a setup file is written");
     let confinement = Confinement::Score {
         score: c"/proc/self/oom_score_adj".to_owned(),
     };
@@ -841,12 +843,16 @@ fn a_restore_that_fails_keeps_its_work_and_the_next_restore_applies_it_once() {
     std::fs::write(&unstaged, patch).expect("the unstaged patch is mended");
     super::restore(&fresh, &restored, &environment, &confinement, LIMIT).expect("the work restores");
 
-    for args in [&["status", "--porcelain"][..], &["diff", "--cached"][..], &["diff"][..]] {
+    for args in [&["diff", "--cached"][..], &["diff"][..]] {
         assert_eq!(
             text(&git(&fresh, &environment, args)),
             text(&git(&work, &environment, args)),
             "git {args:?}"
         );
     }
+    assert_eq!(
+        std::fs::read_to_string(fresh.join("setup.log")).expect("the setup file is kept"),
+        "made by postStartCommand\n"
+    );
     assert!(!restored.exists());
 }

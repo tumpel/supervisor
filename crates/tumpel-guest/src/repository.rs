@@ -169,7 +169,7 @@ pub fn restore(
         &["checkout", "--quiet", "--force", "-B", branch, commit]
     };
     git(at)?;
-    git(&["clean", "--quiet", "--force", "-d"])?;
+    git(&["reset", "--quiet", "--hard"])?;
     for (patch, index) in [(STAGED, true), (UNSTAGED, false)] {
         let patch = work.join(patch);
         let size = std::fs::metadata(&patch).map_err(|error| format!("reading {}: {error}", patch.display()))?;
@@ -185,6 +185,12 @@ pub fn restore(
     }
     copy_tree(&work.join(UNTRACKED), dir)?;
     let done = work.with_extension("restored");
+    match std::fs::remove_dir_all(&done) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            return Err(format!("removing {}: {error}", done.display()))
+        }
+        _ => {}
+    }
     std::fs::rename(work, &done)
         .map_err(|error| format!("moving {} to {}: {error}", work.display(), done.display()))?;
     std::fs::remove_dir_all(&done).map_err(|error| format!("removing {}: {error}", done.display()))
