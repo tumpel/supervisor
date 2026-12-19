@@ -324,6 +324,27 @@ mod tests {
     }
 
     #[test]
+    fn a_guest_out_of_memory_wins_over_an_error_the_harness_printed() {
+        let detail = "the box ran out of its 2048 MiB of memory and the kernel killed rustc (Out of memory: Killed process 1234 (rustc))";
+        let end: GuestTurnEnd = serde_json::from_value(serde_json::json!({
+            "type": "TurnEnd", "turnId": "turn-1", "reason": "HarnessOutOfMemory", "lastLineSeq": 4, "detail": detail,
+        }))
+        .expect("a TurnEnd");
+        assert_eq!(
+            turn_end(
+                end,
+                Some((
+                    TurnFailureReason::HarnessReportedError,
+                    "error: could not compile".to_string()
+                )),
+                None,
+            )
+            .map(|(seq, _)| seq.0),
+            Err((TurnFailureReason::HarnessOutOfMemory, detail.to_string()))
+        );
+    }
+
+    #[test]
     fn a_quota_warning_survives_a_harness_exit_and_a_completion_with_a_disk_warning() {
         let quota =
             "rate_limit_event field rate_limit_info.unifiedWindows must be an object to report Claude plan quota";

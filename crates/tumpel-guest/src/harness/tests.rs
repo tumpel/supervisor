@@ -829,6 +829,99 @@ fn a_harness_that_fails_on_a_full_box_disk_fails_box_disk_full_and_a_completed_t
 }
 
 #[test]
+fn a_harness_that_exits_after_an_oom_kill_of_any_process_fails_harness_out_of_memory() {
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    let log = dir.path().join("kmsg");
+    std::fs::write(&log, "").expect("the fake kernel log is written");
+    let mut guest = shell_state(forwarder());
+    guest.memory.kernel = crate::memory::KernelLog::open(&log).expect("the fake kernel log opens");
+    let (mut host, _peer) = std::os::unix::net::UnixStream::pair().expect("a host connection");
+    let mut turn = |script: &str, exits_first: bool| -> (GuestTurnEndReason, String) {
+        let start = start("m", &json!([]), &json!([]));
+        let mut shell = std::process::Command::new("sh");
+        shell.args(["-c", script]);
+        let mut harness = guest
+            .start_process(shell, Vec::new(), false, &start)
+            .expect("the shell starts");
+        if exits_first {
+            harness
+                .child
+                .wait()
+                .expect("the shell exits before it reads the prompt");
+        }
+        guest.harness = Some(harness);
+        let redaction = super::CredentialRedaction::new(&start.credential, None).expect("redaction");
+        let protocol = GuestHarnessProtocol::ShellLines;
+        let ending = guest
+            .exchange(
+                &start,
+                &mut host,
+                &redaction,
+                &protocol,
+                &mut super::Spend::new(&protocol),
+                true,
+            )
+            .expect("the turn ends");
+        guest.harness.take().expect("the shell ran").stop();
+        match ending {
+            super::Ending::Turn { reason, detail, .. } => (reason, detail),
+            super::Ending::Clone(_) => panic!("a turn ending"),
+        }
+    };
+    let log = log.display();
+    let record = |line: &str| format!("printf '3,1520,8312450,-;%s\\n' '{line}' >> {log}");
+    let advice = "give the persona more boxMemoryMib or have it run lighter builds";
+
+    let build = "Out of memory: Killed process 1234 (rustc) total-vm:812344kB, anon-rss:546012kB, file-rss:0kB, shmem-rss:0kB, UID:0 pgtables:1400kB oom_score_adj:500";
+    assert_eq!(
+        turn(&format!("read -r line; {}; exit 1", record(build)), false),
+        (
+            GuestTurnEndReason::HarnessOutOfMemory,
+            format!("the box ran out of its 1024 MiB of memory and the kernel killed rustc ({build}); {advice}")
+        ),
+        "a harness that exits 1 after the kernel killed its build"
+    );
+    assert_eq!(
+        turn("read -r line; exit 1", false),
+        (
+            GuestTurnEndReason::HarnessExited,
+            "the harness exited (exit status: 1) mid-turn; ".to_string()
+        ),
+        "the same exit without a kill record"
+    );
+    assert_eq!(
+        turn("read -r line; kill -9 $$", false),
+        (
+            GuestTurnEndReason::HarnessExited,
+            "the harness exited (signal: 9 (SIGKILL)) mid-turn; ".to_string()
+        ),
+        "a SIGKILL without a kill record"
+    );
+
+    let harness = "Memory cgroup out of memory: Killed process 1100 (test-harness) total-vm:1200000kB, anon-rss:300000kB, file-rss:0kB, shmem-rss:0kB, UID:0 pgtables:900kB oom_score_adj:500";
+    let killed = (
+        GuestTurnEndReason::HarnessOutOfMemory,
+        format!("the box ran out of its 1024 MiB of memory and the kernel killed test-harness ({harness}); {advice}"),
+    );
+    assert_eq!(
+        turn(&format!("read -r line; {}; kill -9 $$", record(harness)), false),
+        killed,
+        "a SIGKILL with a kill record of the harness"
+    );
+    assert_eq!(
+        turn(&format!("{}; kill -9 $$", record(harness)), true),
+        killed,
+        "a harness killed before the guest writes the prompt"
+    );
+
+    assert_eq!(
+        turn(&format!("read -r line; {}; exec sh", record(build)), false),
+        (GuestTurnEndReason::Completed, String::new()),
+        "a turn the harness finished stays as the harness left it"
+    );
+}
+
+#[test]
 fn a_turn_without_token_usage_keeps_quota_readings_and_both_warnings() {
     let protocol = GuestHarnessProtocol::ClaudeStreamJson;
     let mut spend = super::Spend::new(&protocol);
