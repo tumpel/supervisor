@@ -32,7 +32,7 @@ const ROOMY: Disk = Disk {
     suspended_mib: 0,
 };
 
-fn sleeper() -> libc::pid_t {
+pub(crate) fn sleeper() -> libc::pid_t {
     let id = std::process::Command::new("sleep")
         .arg("60")
         .spawn()
@@ -41,7 +41,7 @@ fn sleeper() -> libc::pid_t {
     libc::pid_t::try_from(id).expect("a pid")
 }
 
-fn zombie(pid: libc::pid_t) {
+pub(crate) fn zombie(pid: libc::pid_t) {
     unsafe { libc::kill(pid, libc::SIGKILL) };
     let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
     let id = libc::id_t::try_from(pid).expect("a pid");
@@ -51,7 +51,7 @@ fn zombie(pid: libc::pid_t) {
 
 const SCOPE: &str = "tumpel-box0.scope";
 
-fn in_notified_child(test: &str, body: impl std::future::Future<Output = ()>) {
+pub(crate) fn in_notified_child(test: &str, body: impl std::future::Future<Output = ()>) {
     const CHILD: &str = "TUMPEL_TEST_NOTIFIED_CHILD";
     if std::env::var_os(CHILD).is_none() {
         let output = std::process::Command::new(std::env::current_exe().expect("this test binary"))
@@ -80,7 +80,7 @@ fn in_notified_child(test: &str, body: impl std::future::Future<Output = ()>) {
     std::fs::remove_file(&socket).expect("removing the stand-in socket");
 }
 
-fn reaped(pid: libc::pid_t) -> bool {
+pub(crate) fn reaped(pid: libc::pid_t) -> bool {
     pin(pid).is_err()
 }
 
@@ -149,12 +149,21 @@ fn adopt_takes_only_the_descriptor_kind_it_was_handed() {
     );
 }
 
-pub(super) struct Handed {
-    pub(super) machine: SupervisorHandoverMachine,
+pub(crate) struct Handed {
+    pub(crate) machine: SupervisorHandoverMachine,
     pub(super) peer: UnixStream,
     stdout: std::io::PipeWriter,
     stderr: std::io::PipeWriter,
     rest: Vec<u8>,
+}
+
+pub(crate) fn firecracker_on(data: PathBuf) -> Firecracker {
+    Firecracker {
+        binary: PathBuf::from("firecracker"),
+        images: data.join("images"),
+        data,
+        vcpus: 1,
+    }
 }
 
 pub(super) fn firecracker(name: &str) -> Firecracker {
@@ -164,19 +173,14 @@ pub(super) fn firecracker(name: &str) -> Firecracker {
     if data.exists() {
         std::fs::remove_dir_all(&data).expect("clearing the last run");
     }
-    Firecracker {
-        binary: PathBuf::from("firecracker"),
-        images: data.join("images"),
-        data,
-        vcpus: 1,
-    }
+    firecracker_on(data)
 }
 
 pub(super) fn handed(vmm: &Firecracker, pid: libc::pid_t, guest_is_socket: bool) -> Handed {
     handed_at(vmm, pid, guest_is_socket, 0)
 }
 
-pub(super) fn handed_at(vmm: &Firecracker, pid: libc::pid_t, guest_is_socket: bool, index: u8) -> Handed {
+pub(crate) fn handed_at(vmm: &Firecracker, pid: libc::pid_t, guest_is_socket: bool, index: u8) -> Handed {
     let (guest, peer) = UnixStream::pair().expect("a socket pair");
     let (out, stdout) = std::io::pipe().expect("a pipe");
     let (err, stderr) = std::io::pipe().expect("a pipe");
@@ -228,7 +232,7 @@ fn released(pipe: &mut std::io::PipeWriter) -> bool {
         .is_err_and(|error| error.kind() == ErrorKind::BrokenPipe)
 }
 
-fn closed(handed: &mut Handed) -> bool {
+pub(crate) fn closed(handed: &mut Handed) -> bool {
     let pipes = released(&mut handed.stdout) && released(&mut handed.stderr);
     let mut byte = [0u8; 1];
     let socket = handed.peer.read(&mut byte).is_ok_and(|read| read == 0);
@@ -584,7 +588,7 @@ impl Drop for ScanDir {
     }
 }
 
-pub(super) fn answer_machine_config(socket: &Path, mem_size_mib: u32) -> std::thread::JoinHandle<()> {
+pub(crate) fn answer_machine_config(socket: &Path, mem_size_mib: u32) -> std::thread::JoinHandle<()> {
     std::fs::create_dir_all(socket.parent().expect("the box directory")).expect("the box directory");
     let listener = std::os::unix::net::UnixListener::bind(socket).expect("the API socket");
     std::thread::spawn(move || {
@@ -602,7 +606,7 @@ pub(super) fn answer_machine_config(socket: &Path, mem_size_mib: u32) -> std::th
     })
 }
 
-pub(super) fn overlay(data: &Path, session: &str, mib: u64) -> PathBuf {
+pub(crate) fn overlay(data: &Path, session: &str, mib: u64) -> PathBuf {
     let dir = data.join("sessions").join(session);
     std::fs::create_dir_all(&dir).expect("the session directory");
     let drive = dir.join("overlay.ext4");

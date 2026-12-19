@@ -952,6 +952,7 @@ pub(crate) struct Host {
     answering: Arc<AtomicBool>,
     pub(crate) accepting: Arc<AtomicBool>,
     pub(crate) answers: Answers,
+    saves: Arc<AtomicBool>,
 }
 
 fn staging(name: &str) -> PathBuf {
@@ -1208,18 +1209,26 @@ fn control_plane(
 fn acking(
     mut received: UnboundedReceiver<Outgoing>,
     accepting: Arc<AtomicBool>,
+    holding: Arc<AtomicBool>,
     commands: UnboundedSender<Input>,
 ) -> UnboundedReceiver<Outgoing> {
     let (forward, acked) = unbounded_channel();
     tokio::spawn(async move {
-        while let Some(outgoing) = received.recv().await {
-            let accepted = match &outgoing.message {
+        while let Some(Outgoing { message, saved }) = received.recv().await {
+            let accepted = match &message {
                 ChannelHostMessage::SnapshotDone(done) if accepting.load(Ordering::SeqCst) => {
                     Some(Input::SnapshotAccepted(done.snapshot_id.clone()))
                 }
                 _ => None,
             };
-            let _ = forward.send(outgoing);
+            let saved = match saved {
+                Some(saved) if !holding.load(Ordering::SeqCst) => {
+                    let _ = saved.send(());
+                    None
+                }
+                saved => saved,
+            };
+            let _ = forward.send(Outgoing { message, saved });
             if let Some(accepted) = accepted {
                 let _ = commands.send(accepted);
             }
@@ -1294,6 +1303,7 @@ fn start_host(
     );
     let answering = Arc::new(AtomicBool::new(true));
     let accepting = Arc::new(AtomicBool::new(true));
+    let saves = Arc::new(AtomicBool::new(false));
     let (commands, from_host) = unbounded_channel();
     let answers = lifecycle.answers();
     let received = if socket {
@@ -1306,7 +1316,7 @@ fn start_host(
             Arc::clone(&answering),
             from_lifecycle,
         );
-        acking(received, Arc::clone(&accepting), commands.clone())
+        acking(received, Arc::clone(&accepting), Arc::clone(&saves), commands.clone())
     };
     lifecycle.runner.slice = slice;
     lifecycle.start(taken).expect("the lifecycle starts");
@@ -1345,6 +1355,7 @@ fn start_host(
         answering,
         accepting,
         answers,
+        saves,
     }
 }
 
@@ -1701,7 +1712,7 @@ impl Host {
         self.send(Command::Discard(order));
     }
 
-    fn teardown(&self, session_id: &str) {
+    pub(crate) fn teardown(&self, session_id: &str) {
         let order = TeardownOrder {
             session_id: session_id.try_into().expect("session id"),
             box_id: format!("box-{session_id}").try_into().expect("box id"),
@@ -1807,6 +1818,10 @@ impl Host {
             seen.extend(describe(message.message));
         }
         seen
+    }
+
+    pub(crate) fn hold_saves(&self) {
+        self.saves.store(true, Ordering::SeqCst);
     }
 
     pub(crate) fn log(&self) -> Vec<String> {
@@ -3456,15 +3471,18 @@ async fn a_full_pool_below_channel_52_tears_down_the_idle_box_with_box_gone_and_
     assert_eq!(host.settle_until("snapshot done").await, ["snapshot done"]);
     host.log();
     host.turn("turn-2", "session-2", "two", Vec::new());
-    assert_eq!(
-        host.settle(SETTLE).await,
-        [
-            "box gone session-1 box-session-1",
-            "claim turn-2",
-            "line 1 two",
-            "complete 1"
-        ]
+    let refused = host.settle(SETTLE).await;
+    assert!(
+        matches!(
+            refused.as_slice(),
+            [gone, failed]
+                if gone == "box gone session-1 box-session-1"
+                    && failed.starts_with(&format!("failed {}", TurnFailureReason::PoolExhausted))
+        ),
+        "{refused:?}"
     );
+    host.turn("turn-2", "session-2", "two", Vec::new());
+    assert_eq!(host.settle(SETTLE).await, ["claim turn-2", "line 1 two", "complete 1"]);
     assert_eq!(
         host.log(),
         [
@@ -3494,13 +3512,16 @@ async fn a_full_pool_suspends_only_the_least_recently_used_idle_box_and_claims()
     assert!(
         matches!(
             seen.as_slice(),
-            [suspended, claim, line, complete]
+            [suspended, refused]
                 if suspended.starts_with("box suspended session-2 box-session-2 ")
-                    && claim == "claim turn-3"
-                    && line == "line 1 three"
-                    && complete == "complete 1"
+                    && refused.starts_with(&format!("failed {}", TurnFailureReason::PoolExhausted))
         ),
         "{seen:?}"
+    );
+    host.turn("turn-3", "session-3", "three", Vec::new());
+    assert_eq!(
+        host.settle(SETTLE).await,
+        ["claim turn-3", "line 1 three", "complete 1"]
     );
     assert!(host.overlay("session-2").exists(), "admission keeps the suspended disk");
     assert_eq!(host.holdings.borrow().suspended_drives, vec!["session-2".to_string()]);
@@ -3533,7 +3554,7 @@ async fn a_full_pool_suspends_its_idle_box_and_still_refuses_a_turn_that_needs_t
             [suspended, refused]
                 if suspended.starts_with("box suspended session-2 box-session-2 ")
                     && refused.starts_with(&format!("failed {}", TurnFailureReason::PoolExhausted))
-                    && refused.contains("this host's 1 boxes hold 4096 MiB of the 8192 MiB it gives boxes, so a box of 8192 MiB does not fit")
+                    && refused.contains("this host's 2 boxes hold 8192 MiB of the 8192 MiB it gives boxes, so a box of 8192 MiB does not fit")
         ),
         "{seen:?}"
     );
@@ -5866,7 +5887,22 @@ async fn a_turn_for_another_box_of_the_session_stops_the_warm_box_and_boots_fres
     host.settle(SETTLE).await;
     host.log();
     host.turn_in_box("turn-2", "session-1", "box-session-1-again", "two");
-    assert_eq!(host.settle(SETTLE).await, ["claim turn-2", "line 1 two", "complete 1"]);
+    let replaced = host.settle(SETTLE).await;
+    assert!(
+        matches!(
+            replaced.as_slice(),
+            [gone, failed]
+                if gone == "box gone session-1 box-session-1"
+                    && failed.starts_with(&format!("failed {}", TurnFailureReason::PoolExhausted))
+        ),
+        "the replaced box reports its end and the offer gets a capacity refusal: {replaced:?}"
+    );
+    host.turn_in_box("turn-2", "session-1", "box-session-1-again", "two");
+    assert_eq!(
+        host.settle(SETTLE).await,
+        ["claim turn-2", "line 1 two", "complete 1"],
+        "the offered turn boots once its TAP is free"
+    );
     assert_eq!(
         host.log(),
         [
@@ -6325,6 +6361,111 @@ fn protocol_digit(protocol: &GuestHarnessProtocol) -> usize {
     .iter()
     .position(|known| known == protocol)
     .expect("a known harness protocol")
+}
+
+#[test]
+fn a_crash_before_a_suspend_is_saved_keeps_the_disk_and_reports_the_suspension_on_reconnect() {
+    crate::firecracker::tests::in_notified_child(
+        "lifecycle::tests::a_crash_before_a_suspend_is_saved_keeps_the_disk_and_reports_the_suspension_on_reconnect",
+        async {
+            let mut old = host("crash-unsaved-suspend", 1, Harness::Echo, Boot::Works);
+            let old_overlay = old.overlay("session-1");
+            std::fs::create_dir_all(old_overlay.parent().expect("session dir")).expect("session dir");
+            std::fs::write(&old_overlay, vec![5u8; 4096]).expect("overlay");
+            old.welcome(52);
+            old.turn("turn-1", "session-1", "one", Vec::new());
+            old.settle_until("complete 1").await;
+            old.snapshot("session-1");
+            assert_eq!(old.settle_until("snapshot done").await, ["snapshot done"]);
+            old.hold_saves();
+            old.suspend("session-1");
+            let suspended = old.settle(SETTLE).await;
+            assert!(
+                matches!(suspended.as_slice(), [frame] if frame.starts_with("box suspended session-1 box-session-1 ")),
+                "{suspended:?}"
+            );
+            let mut standing = old.standing();
+            assert_eq!(standing.boxes.len(), 1, "the unsaved suspend keeps the running record");
+            old.runner.abort();
+
+            let data = std::env::temp_dir().join(format!("tumpel-suspend-{}", std::process::id()));
+            if data.exists() {
+                std::fs::remove_dir_all(&data).expect("clearing the last run");
+            }
+            std::fs::create_dir_all(&data).expect("the short Firecracker data directory");
+            for file in ["boxes.json", super::SUSPENDED_FILE] {
+                std::fs::copy(old.vmm.staging.join(file), data.join(file)).expect("the startup state copies");
+            }
+            let vmm = crate::firecracker::tests::firecracker_on(data.clone());
+            let overlay = crate::firecracker::tests::overlay(&data, "session-1", 32);
+            let pid = crate::firecracker::tests::sleeper();
+            crate::firecracker::tests::zombie(pid);
+            let mut handed = crate::firecracker::tests::handed_at(&vmm, pid, true, 0);
+            standing.boxes[0].machine = handed.machine.clone();
+            let api = crate::firecracker::tests::answer_machine_config(Path::new(&handed.machine.api_socket), 4096);
+            let bin = data.join("test-bin");
+            std::fs::create_dir_all(&bin).expect("the command fixture directory");
+            std::os::unix::fs::symlink("/bin/true", bin.join("systemctl")).expect("the systemctl fixture");
+            let path = std::env::var_os("PATH").expect("PATH");
+            let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path)))
+                .expect("the fixture PATH");
+            std::env::set_var("PATH", path);
+
+            let (out, mut received) = unbounded_channel();
+            let size = Size {
+                memory_mib: NonZeroU32::new(4096).expect("memory"),
+                disk_mib: NonZeroU32::new(32).expect("disk"),
+            };
+            let mut lifecycle = Lifecycle::new(
+                vmm,
+                old.store.clone(),
+                old.settings,
+                TapPool::new(4096, size),
+                out,
+                data.join("boxes.json"),
+            );
+            lifecycle
+                .start(Some((standing, Taken::Crashed)))
+                .expect("the real Firecracker startup recovers the suspended disk");
+            api.join().expect("the machine config answer");
+            assert!(crate::firecracker::tests::reaped(pid), "the ended child is reaped");
+            assert!(
+                crate::firecracker::tests::closed(&mut handed),
+                "reattach closes every inherited descriptor"
+            );
+            assert!(overlay.exists(), "the retained disk stays");
+            let holdings = lifecycle.holdings();
+            assert_eq!(
+                holdings.borrow().suspended_drives,
+                ["session-1"],
+                "the suspension is recovered"
+            );
+
+            let (commands, inputs) = unbounded_channel();
+            let runner = tokio::spawn(lifecycle.run(inputs));
+            let holds = serde_json::from_value(json!([
+                {"sessionId": "session-1", "boxId": "box-session-1", "boxRetention": "Auto", "idleSeconds": 900, "snapshotCurrent": true}
+            ]))
+            .expect("box holds");
+            commands
+                .send(Input::Welcomed(52, Some(holds)))
+                .expect("the reconnect carries the box holds");
+            let reported = tokio::time::timeout(SETTLE, received.recv())
+                .await
+                .expect("the recovered suspension is reported")
+                .expect("the channel stays open");
+            assert!(
+                matches!(&reported.message, ChannelHostMessage::BoxSuspended(suspended)
+                    if suspended.session_id.as_str() == "session-1"
+                        && suspended.box_id.as_str() == "box-session-1"
+                        && suspended.disk_bytes == 32 * 1024 * 1024),
+                "{:?}",
+                describe(reported.message.clone())
+            );
+            runner.abort();
+            std::fs::remove_dir_all(&data).expect("removing the Firecracker fixture");
+        },
+    );
 }
 
 #[tokio::test(start_paused = true)]
