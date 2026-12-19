@@ -2,7 +2,6 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use tumpel_api::types::RepositoryCloneFailureCause;
@@ -164,11 +163,13 @@ pub fn restore(
         let bundle = bundle.display().to_string();
         git(&["fetch", "--quiet", bundle.as_str(), "HEAD"])?;
     }
-    if branch.is_empty() {
-        git(&["checkout", "--quiet", "--detach", commit])?;
+    let at: &[&str] = if branch.is_empty() {
+        &["checkout", "--quiet", "--force", "--detach", commit]
     } else {
-        git(&["checkout", "--quiet", "-B", branch, commit])?;
-    }
+        &["checkout", "--quiet", "--force", "-B", branch, commit]
+    };
+    git(at)?;
+    git(&["clean", "--quiet", "--force", "-d"])?;
     for (patch, index) in [(STAGED, true), (UNSTAGED, false)] {
         let patch = work.join(patch);
         let size = std::fs::metadata(&patch).map_err(|error| format!("reading {}: {error}", patch.display()))?;
@@ -182,11 +183,14 @@ pub fn restore(
             git(&["apply", patch.as_str()])?;
         }
     }
-    move_tree(&work.join(UNTRACKED), dir)?;
-    std::fs::remove_dir_all(work).map_err(|error| format!("removing {}: {error}", work.display()))
+    copy_tree(&work.join(UNTRACKED), dir)?;
+    let done = work.with_extension("restored");
+    std::fs::rename(work, &done)
+        .map_err(|error| format!("moving {} to {}: {error}", work.display(), done.display()))?;
+    std::fs::remove_dir_all(&done).map_err(|error| format!("removing {}: {error}", done.display()))
 }
 
-fn move_tree(from: &Path, to: &Path) -> Result<(), String> {
+fn copy_tree(from: &Path, to: &Path) -> Result<(), String> {
     let entries = match std::fs::read_dir(from) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -201,11 +205,16 @@ fn move_tree(from: &Path, to: &Path) -> Result<(), String> {
             .map_err(|error| format!("reading {}: {error}", source.display()))?;
         if kind.is_dir() {
             std::fs::create_dir_all(&target).map_err(|error| format!("creating {}: {error}", target.display()))?;
-            move_tree(&source, &target)?;
+            copy_tree(&source, &target)?;
             continue;
         }
-        std::fs::rename(&source, &target)
-            .map_err(|error| format!("moving {} to {}: {error}", source.display(), target.display()))?;
+        let copied = if kind.is_symlink() {
+            remove_file(&target)?;
+            std::fs::read_link(&source).and_then(|link| std::os::unix::fs::symlink(link, &target))
+        } else {
+            std::fs::copy(&source, &target).map(drop)
+        };
+        copied.map_err(|error| format!("copying {} to {}: {error}", source.display(), target.display()))?;
     }
     Ok(())
 }
@@ -299,15 +308,9 @@ fn run(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|error| failure(Other, format!("starting {program} {shown}: {error}; {fix}")))?;
-    let group =
-        i32::try_from(child.id()).map_err(|error| failure(Other, format!("{program}'s process id: {error}")))?;
-    let (sender, receiver) = mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = sender.send(child.wait_with_output());
-    });
-    let Ok(output) = receiver.recv_timeout(limit) else {
-        unsafe { libc::kill(-group, libc::SIGKILL) };
-        let _ = receiver.recv();
+    let waited = tumpel_guest::wait_within(child, limit)
+        .map_err(|error| failure(Other, format!("waiting for {program} {shown}: {error}")))?;
+    let Some(output) = waited else {
         return Err(failure(
             TimedOut,
             format!(
@@ -317,7 +320,6 @@ fn run(
             ),
         ));
     };
-    let output = output.map_err(|error| failure(Other, format!("waiting for {program} {shown}: {error}")))?;
     if output.status.success() {
         return Ok(output.stdout);
     }
@@ -380,23 +382,15 @@ fn clone(
                 "starting git to clone {repository}: {error}; the guest image needs git on its PATH"
             ))
         })?;
-    let group = i32::try_from(child.id()).map_err(|error| other(format!("git's process id: {error}")))?;
-    let (sender, receiver) = mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = sender.send(child.wait_with_output());
-    });
-    let waited = receiver.recv_timeout(limit);
-    if waited.is_err() {
-        unsafe { libc::kill(-group, libc::SIGKILL) };
-        let _ = receiver.recv();
-    }
+    let waited = tumpel_guest::wait_within(child, limit);
     let asked = match std::fs::read_to_string(&log) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(error) => return Err(other(format!("reading {}: {error}", log.display()))),
     };
     remove_file(&log).map_err(other)?;
-    let Ok(output) = waited else {
+    let waited = waited.map_err(|error| other(format!("waiting for git to clone {repository}: {error}")))?;
+    let Some(output) = waited else {
         match std::fs::remove_dir_all(dir) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
                 return Err(other(format!(
@@ -414,7 +408,6 @@ fn clone(
             ),
         ));
     };
-    let output = output.map_err(|error| other(format!("waiting for git to clone {repository}: {error}")))?;
     if output.status.success() {
         return Ok(());
     }

@@ -15,9 +15,9 @@ use tumpel_api::types::{
     BoxRetention, ChannelBoxTeardownFailureReason, ChannelChunkPlacement, ChannelHostMessage, ChannelPackUrl,
     ChannelRestoreDownloads, ChannelRestoreDownloadsType, ChannelSnapshotDownload, ChannelSnapshotFailureReason,
     ChannelTurnClaimed, ChannelTurnClaimedType, ChannelTurnWithdrawn, ChannelTurnWithdrawnType, EntityId,
-    GuestHarnessProtocol, GuestHello, GuestInput, GuestMessage, Sequence, ShortText, SupervisorChannelState,
-    SupervisorHandover, SupervisorHandoverBox, SupervisorHandoverBoxState, SupervisorHandoverCommand,
-    SupervisorHandoverMachine, SupervisorHandoverSnapshot, SupervisorHandoverSnapshotKind, SupervisorHandoverTeardown,
+    GuestHarnessProtocol, GuestHello, GuestInput, GuestMessage, Sequence, SupervisorChannelState, SupervisorHandover,
+    SupervisorHandoverBox, SupervisorHandoverBoxState, SupervisorHandoverCommand, SupervisorHandoverMachine,
+    SupervisorHandoverSnapshot, SupervisorHandoverSnapshotKind, SupervisorHandoverTeardown,
     SupervisorHandoverTeardownKind, TurnFailureReason,
 };
 use tumpel_channel::{Ask, Key};
@@ -36,7 +36,7 @@ use crate::pool::{Disk, Held, Size, Tally, Tap, TapPool};
 use crate::pressure::Reading;
 use crate::snapshot::{decode_layout, decode_root, Base, Entry, Ext4Upper, Kind, Layout, Place, Scan, Stored, Upper};
 use crate::store::{HttpStore, Store, TransferError};
-use crate::telemetry::{BoxGuest, Telemetry};
+use crate::telemetry::BoxGuest;
 use crate::test_http::{backed_off, Fault, ObjectServer, Seen, BUCKET};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -3713,36 +3713,19 @@ async fn admission_keeps_the_tap_of_an_idle_box_whose_stop_is_not_confirmed() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_heartbeat_reports_the_guest_protocol_of_each_box() {
+async fn the_lifecycle_reports_the_guest_protocol_of_each_box() {
     let mut host = host("guest-protocol", 1, Harness::Echo, Boot::Works);
     host.welcome(53);
     host.turn("turn-1", "session-1", "one", Vec::new());
     host.settle_until("complete 1").await;
-    let telemetry = Telemetry::new(16);
 
-    telemetry.guests(&host.guests.borrow());
-
-    let batch = telemetry.heartbeat_batch();
-    let [point] = batch.samples.as_slice() else {
-        panic!("one point per box: {:?}", batch.samples);
-    };
-    assert_eq!(point.metric.as_str(), "box.guest.protocol");
-    assert_eq!(point.value, 20.0);
     assert_eq!(
-        point.dimensions.get("sessionId").map(ShortText::as_str),
-        Some("session-1")
-    );
-    assert_eq!(
-        point.dimensions.get("boxId").map(ShortText::as_str),
-        Some("box-session-1")
-    );
-    assert!(
-        batch
-            .instruments
-            .iter()
-            .any(|instrument| instrument.metric.as_str() == "box.guest.protocol"),
-        "{:?}",
-        batch.instruments
+        *host.guests.borrow(),
+        [BoxGuest {
+            session_id: "session-1".try_into().expect("a session id"),
+            box_id: "box-session-1".try_into().expect("a box id"),
+            protocol: NonZeroU32::new(20).expect("a protocol"),
+        }]
     );
 }
 

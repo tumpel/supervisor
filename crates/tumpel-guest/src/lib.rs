@@ -7,6 +7,9 @@ pub mod snapshot;
 use std::fmt;
 use std::io::Read;
 use std::path::Path;
+use std::process::{Child, Output};
+use std::sync::mpsc;
+use std::time::Duration;
 
 use ring::digest::{Context, SHA256};
 use serde::de::DeserializeOwned;
@@ -73,6 +76,25 @@ pub fn sha256_file(path: &Path) -> Result<String, String> {
         }
         context.update(bytes);
     }
+}
+
+/// Waits for `child`, spawned with `process_group(0)`, and kills its whole group once `limit` passes.
+/// Returns `None` when the group was killed.
+///
+/// # Errors
+/// Fails when the child's process id is not a `pid_t` or waiting for it fails.
+pub fn wait_within(child: Child, limit: Duration) -> Result<Option<Output>, String> {
+    let group = libc::pid_t::try_from(child.id()).map_err(|error| format!("the process id: {error}"))?;
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(child.wait_with_output());
+    });
+    let Ok(output) = receiver.recv_timeout(limit) else {
+        unsafe { libc::kill(-group, libc::SIGKILL) };
+        let _ = receiver.recv();
+        return Ok(None);
+    };
+    output.map(Some).map_err(|error| error.to_string())
 }
 
 #[derive(Debug, PartialEq, Eq)]

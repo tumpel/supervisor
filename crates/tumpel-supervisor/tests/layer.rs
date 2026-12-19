@@ -58,6 +58,7 @@ fn a_layer_snapshot_keeps_the_whiteout_and_the_opaque_directory_of_the_upper() {
         &upper,
         &file,
         &[("PATH".to_string(), "/usr/sbin:/usr/bin:/sbin:/bin".to_string())],
+        std::time::Duration::from_mins(1),
     )
     .expect("the layer is written");
 

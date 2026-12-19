@@ -1750,6 +1750,56 @@ mod tests {
         assert!(!end.dimensions.contains_key("secretSetId"));
     }
 
+    #[test]
+    fn a_heartbeat_reports_the_guest_protocol_of_an_older_guest_beside_a_protocol_20_guest() {
+        let mut host = host("guest-protocol");
+        let guest = |session: &str, protocol: u32| BoxGuest {
+            session_id: session.try_into().expect("a session id"),
+            box_id: format!("box-{session}").as_str().try_into().expect("a box id"),
+            protocol: NonZeroU32::new(protocol).expect("a protocol"),
+        };
+        host.usage.guests = watch::channel(vec![guest("session-1", 19), guest("session-2", 20)]).1;
+        let (commands, _boxes) = unbounded_channel();
+        let mut outbox = Outbox(Vec::new());
+
+        beat(
+            &mut host.channel,
+            &host.usage,
+            &mut unbounded_channel().1,
+            HostReportedHealth::Healthy,
+            &mut outbox,
+            &commands,
+        )
+        .expect("the heartbeat is sent");
+
+        let [sent] = outbox.0.as_slice() else {
+            panic!("one heartbeat: {:?}", outbox.0);
+        };
+        let heartbeat: serde_json::Value = serde_json::from_str(sent).expect("a JSON heartbeat");
+        assert_eq!(heartbeat["type"], "Heartbeat");
+        let mut protocols: Vec<_> = heartbeat["telemetry"]["samples"]
+            .as_array()
+            .expect("samples")
+            .iter()
+            .filter(|point| point["metric"] == "box.guest.protocol")
+            .map(|point| {
+                (
+                    point["dimensions"]["sessionId"].clone(),
+                    point["dimensions"]["boxId"].clone(),
+                    point["value"].clone(),
+                )
+            })
+            .collect();
+        protocols.sort_by_key(|(session, _, _)| session.to_string());
+        assert_eq!(
+            protocols,
+            [
+                (json!("session-1"), json!("box-session-1"), json!(19.0)),
+                (json!("session-2"), json!("box-session-2"), json!(20.0)),
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn a_refused_index_ask_returns_to_its_snapshot_and_fails_nothing() {
         let mut host = host("index-refused");

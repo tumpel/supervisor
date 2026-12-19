@@ -911,6 +911,7 @@ impl GuestState {
     pub fn snapshot(&self, capture: &GuestSnapshotCapture) -> Result<Option<GuestMessage>, String> {
         let file = Path::new(SNAPSHOT_DIR).join(capture.snapshot_id.as_str());
         let environment = image_environment(&self.config);
+        let limit = Duration::from_secs(u64::from(self.config.clone_seconds.get()));
         let written = match capture.capture {
             ChannelSnapshotCapture::Work => snapshot::work(
                 &snapshot::Work {
@@ -919,10 +920,11 @@ impl GuestState {
                     home: &self.home,
                     state_paths: &self.config.state_paths,
                     environment: &environment,
+                    limit,
                 },
                 &file,
             ),
-            ChannelSnapshotCapture::Layer => snapshot::layer(Path::new(OVERLAY_UPPER), &file, &environment),
+            ChannelSnapshotCapture::Layer => snapshot::layer(Path::new(OVERLAY_UPPER), &file, &environment, limit),
             ChannelSnapshotCapture::Unrecognised(_) => {
                 tumpel_guest::update_required();
                 return Ok(None);
