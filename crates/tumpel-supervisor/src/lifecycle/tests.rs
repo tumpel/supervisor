@@ -6718,12 +6718,7 @@ fn a_crash_before_a_suspend_is_saved_keeps_the_disk_and_reports_the_suspension_o
                 "reattach closes every inherited descriptor"
             );
             assert!(overlay.exists(), "the retained disk stays");
-            let holdings = lifecycle.holdings();
-            assert_eq!(
-                holdings.borrow().suspended_drives,
-                ["session-1"],
-                "the suspension is recovered"
-            );
+            assert_eq!(lifecycle.holdings().borrow().suspended_drives, ["session-1"]);
 
             let (commands, inputs) = unbounded_channel();
             let runner = tokio::spawn(lifecycle.run(inputs));
