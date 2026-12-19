@@ -2637,11 +2637,13 @@ mod tests {
             .collect();
         assert_eq!(
             kept,
-            ["session-1", "session-2"],
-            "the lost box waits for its save and the duplicate is gone"
+            ["session-1", "session-2", "session-4"],
+            "the new box does not replace the record waiting for its save"
         );
+        let log = new.log();
+        assert!(log.contains(&"boot session-4 on tumpel2".to_string()), "{log:?}");
         assert_eq!(
-            new.log().iter().filter(|line| line.starts_with("discard ")).count(),
+            log.iter().filter(|line| line.starts_with("discard ")).count(),
             1,
             "only the lost box's own process is discarded, never the adopted one the duplicate names"
         );
@@ -2653,10 +2655,9 @@ mod tests {
             saved.contains("box-session-2") && saved.contains("box-session-3"),
             "{saved}"
         );
-        assert!(saved.contains("\"PoolExhausted\""), "{saved}");
         assert_eq!(
             new.standing().boxes.len(),
-            2,
+            3,
             "the end is on disk before the record goes"
         );
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -2666,11 +2667,10 @@ mod tests {
             .iter()
             .map(|record| record.session_id.to_string())
             .collect();
-        assert_eq!(kept, ["session-1"], "the saved end drops the lost box's record");
-        new.turn("turn-4", "session-4", "four", Vec::new());
         assert_eq!(
-            new.settle_until("complete 1").await,
-            ["claim turn-4", "line 1 four", "complete 1"]
+            kept,
+            ["session-1", "session-4"],
+            "the saved end drops the lost box's record"
         );
     }
 
