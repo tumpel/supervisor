@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use chrono::{DateTime, Utc};
+use rustix::time::{clock_gettime, ClockId};
 use serde_json::{json, Value};
 use tumpel_api::types::{
     EntityId, GuestHarness, GuestHarnessProtocol, GuestInput, GuestMessage, GuestMetric, GuestPersonaFile,
@@ -48,6 +49,7 @@ const SESSION_ID: &str = "TUMPEL_SESSION_ID";
 const GH_DIR: &str = "/var/lib/tumpel/bin";
 const GH_WRAPPER: &str = "/var/lib/tumpel/bin/gh";
 const BOX_DISK: &str = "/";
+const OVERLAY_UPPER: &str = "/rom/overlay/upper";
 const CONSTRAINTS_DIR: &str = "/etc/claude-code";
 const CONSTRAINTS_FILE: &str = "/etc/claude-code/CLAUDE.md";
 pub const STDERR_TAIL: usize = 4096;
@@ -1036,53 +1038,64 @@ impl GuestState {
     }
 
     pub fn run(&mut self, start: &GuestTurnStart, host: &mut (impl Write + AsFd)) -> Result<(), String> {
+        let began = clock_gettime(ClockId::RealtimeCoarse);
         self.last_line_seq = start.last_line_seq.0;
         let first = self.last_line_seq;
-        let redaction = CredentialRedaction::new(&start.credential);
-        let prepared = redaction.as_ref().map_err(String::clone).and_then(|redaction| {
-            self.forwarder
-                .begin(&start.credential.connectors)
-                .and_then(|()| crate::tools::publish(Path::new(STATE_DIR), &start.tools))
-                .map(|()| redaction)
-        });
+        let redaction = CredentialRedaction::new(&start.credential, None)?;
+        let prepared = self
+            .forwarder
+            .begin(&start.credential.connectors)
+            .and_then(|()| crate::tools::publish(Path::new(STATE_DIR), &start.tools));
         let ending = match prepared {
-            Ok(redaction) => self.turn(start, host, redaction),
+            Ok(()) => self.turn(start, host, &redaction),
             Err(error) => Ok(ended(GuestTurnEndReason::HarnessStartFailed, error)),
         };
-        let redact = |text: &str| {
-            redaction
-                .as_ref()
-                .map_or_else(|_| text.to_string(), |redaction| redaction.apply(text))
-        };
-        self.forwarder.end()?;
-        let credential_file = self.take_credential()?;
-        let ending = match ending {
-            Ok(ending) => ending,
-            Err(error) => {
-                if let Some(harness) = self.harness.take() {
-                    harness.stop();
-                }
-                unsafe { libc::sync() };
-                return Err(redact(&error));
-            }
-        };
+        let forwarded = self.forwarder.end();
         if !matches!(
             ending,
-            Ending::Turn {
+            Ok(Ending::Turn {
                 reason: GuestTurnEndReason::Completed,
                 ..
-            }
+            })
         ) {
             if let Some(harness) = self.harness.take() {
                 harness.stop();
             }
         }
-        if self.last_line_seq != first {
-            std::fs::create_dir_all(STATE_DIR).map_err(|error| format!("creating {STATE_DIR}: {error}"))?;
-            std::fs::write(LINE_SEQ_FILE, self.last_line_seq.to_string())
-                .map_err(|error| format!("writing {LINE_SEQ_FILE}: {error}"))?;
-        }
+        let credential_file = self.take_credential();
+        let recorded = if forwarded.is_ok() && credential_file.is_ok() && ending.is_ok() && self.last_line_seq != first
+        {
+            std::fs::create_dir_all(STATE_DIR)
+                .map_err(|error| format!("creating {STATE_DIR}: {error}"))
+                .and_then(|()| {
+                    std::fs::write(LINE_SEQ_FILE, self.last_line_seq.to_string())
+                        .map_err(|error| format!("writing {LINE_SEQ_FILE}: {error}"))
+                })
+        } else {
+            Ok(())
+        };
+        let refreshed = match &credential_file {
+            Ok(Some(file)) => {
+                Some(CredentialRedaction::new(&start.credential, Some(file)).map_err(|error| redaction.apply(&error))?)
+            }
+            _ => None,
+        };
+        let disk_redaction = refreshed.as_ref().unwrap_or(&redaction);
+        disk_redaction
+            .mask_changed(
+                Path::new(OVERLAY_UPPER),
+                &self.home,
+                Path::new(&*self.config.working_directory),
+                began,
+            )
+            .map_err(|error| disk_redaction.apply(&error))?;
         unsafe { libc::sync() };
+        let redact_error = |error: String| disk_redaction.apply(&error);
+        forwarded.map_err(redact_error)?;
+        let credential_file = credential_file.map_err(redact_error)?;
+        let ending = ending.map_err(redact_error)?;
+        recorded.map_err(redact_error)?;
+        let redact = |text: &str| redaction.apply(text);
         let end: GuestMessage = match ending {
             Ending::Turn {
                 reason,

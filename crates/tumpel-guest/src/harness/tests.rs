@@ -1119,8 +1119,8 @@ fn stream_json_redacts_tokens_and_preserves_ordinary_values() {
         "claude-sonnet",
         &json!([
             {"name":"API_KEY","value":"key-\"quoted\""},
-            {"name":"CI","value":"true"},
-            {"name":"TOOL_SETTINGS","value":"process\nstart"},
+            {"name":"CI","value":"enabled"},
+            {"name":"DATABASE_URL","value":"process\nstart"},
             {"name":"TUMPEL_GITHUB_TOKENS","value":"owner=repo-token"},
         ]),
         &json!([]),
@@ -1129,17 +1129,17 @@ fn stream_json_redacts_tokens_and_preserves_ordinary_values() {
         serde_json::from_value(json!({
             "path": ".claude/credentials.json",
             "value": json!({
-                "claudeAiOauth": {"accessToken": "file-token", "subscriptionType": "pro"},
+                "providers": [{"ApiKey": "file-token", "subscriptionType": "standard"}],
                 "token_type": "Bearer",
             }).to_string()
         }))
         .expect("credential file"),
     );
-    let redaction = super::CredentialRedaction::new(&turn.credential).expect("redaction");
+    let redaction = super::CredentialRedaction::new(&turn.credential, None).expect("redaction");
     let text = json!({
         "type": "assistant",
         "ok": true,
-        "output": "process start: Bearer key-\"quoted\", file-token and repo-token",
+        "output": "enabled standard process\nstart: Bearer key-\"quoted\", file-token and repo-token",
     })
     .to_string();
     let mut bytes = Vec::new();
@@ -1154,7 +1154,7 @@ fn stream_json_redacts_tokens_and_preserves_ordinary_values() {
         json!({
             "type": "assistant",
             "ok": true,
-            "output": "process start: Bearer [redacted API_KEY], [redacted CREDENTIAL_FILE] and [redacted TUMPEL_GITHUB_TOKENS]",
+            "output": "enabled standard [redacted DATABASE_URL]: Bearer [redacted API_KEY], [redacted CREDENTIAL_FILE] and [redacted TUMPEL_GITHUB_TOKENS]",
         })
     );
 }
