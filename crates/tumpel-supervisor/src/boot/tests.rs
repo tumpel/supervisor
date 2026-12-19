@@ -288,4 +288,15 @@ async fn a_squashfs_base_is_cached_by_its_magic_and_a_base_fetch_drops_each_old_
     assert!(on_disk.contains(&format!("{}.squashfs", squashfs.base)), "{on_disk:?}");
     assert!(on_disk.contains(&format!("{}.squashfs", later.base)), "{on_disk:?}");
     drop((squashfs_box, last));
+
+    std::fs::write(
+        images.join(format!("{}.json", ext4.base)),
+        &bucket.0[&format!("https://r2.example.test/{}.json", ext4.base)],
+    )
+    .expect("an interrupted cleanup leaves the ext4 base manifest");
+    let (_, rollback) = resolve(&caches, &ext4.order, |digest| assert_eq!(*digest, ext4.base))
+        .await
+        .expect("the rollback fetches the old ext4 base");
+    assert!(images.join(format!("{}.ext4", ext4.base)).is_file());
+    drop(rollback);
 }

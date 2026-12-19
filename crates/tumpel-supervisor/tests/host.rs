@@ -7,13 +7,13 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 use tumpel_api::types::{
-    BoxRetention, ChannelBoxHold, ChannelHostMessage, GuestImageManifest, Sequence, SupervisorRuntime,
-    TurnFailureReason,
+    BoxRetention, ChannelBoxHold, ChannelHostMessage, ChannelTurnClaimed, ChannelTurnClaimedType, EntityId,
+    GuestImageManifest, Sequence, SupervisorHandover, SupervisorRuntime, TurnFailureReason,
 };
 use tumpel_supervisor::{
-    restored_descriptors, sha256_file, take_notify_socket, BootOrder, BoxTurn, Budgets, Command, Ext4Upper,
-    Firecracker, HttpStore, ImageOrder, Input, Lifecycle, Outgoing, Settings, Size, Startup, Store, Taken, TapPool,
-    TeardownOrder, TransferError, Upper,
+    restored_descriptors, sha256_file, take_notify_socket, Answer, Answers, BootOrder, BoxTurn, Budgets, Command,
+    Ext4Upper, Firecracker, HttpStore, ImageOrder, Input, Lifecycle, Outgoing, Settings, Size, Startup, Store, Taken,
+    TapPool, TeardownOrder, TransferError, Upper,
 };
 
 const BOX: Size = Size {
@@ -81,7 +81,15 @@ fn turn(image: &GuestImageManifest, turn_id: &str, prompt: &str, last_line_seq: 
 }
 
 #[cfg(test)]
-async fn until_complete(received: &mut UnboundedReceiver<Outgoing>) -> Vec<String> {
+fn accept(answers: &Answers, turn_id: &EntityId) {
+    answers.deliver(Answer::Claimed(ChannelTurnClaimed {
+        turn_id: turn_id.clone(),
+        type_: ChannelTurnClaimedType::TurnClaimed,
+    }));
+}
+
+#[cfg(test)]
+async fn until_complete(received: &mut UnboundedReceiver<Outgoing>, answers: &Answers) -> Vec<String> {
     let mut seen = Vec::new();
     loop {
         let message = tokio::time::timeout(Duration::from_mins(1), received.recv())
@@ -91,7 +99,10 @@ async fn until_complete(received: &mut UnboundedReceiver<Outgoing>) -> Vec<Strin
             .message;
         let done = matches!(message, ChannelHostMessage::TurnComplete(_));
         seen.push(match message {
-            ChannelHostMessage::TurnClaim(claim) => format!("claim {}", *claim.turn_id),
+            ChannelHostMessage::TurnClaim(claim) => {
+                accept(answers, &claim.turn_id);
+                format!("claim {}", *claim.turn_id)
+            }
             ChannelHostMessage::TurnRepositoryReady(ready) => format!("ready {}", *ready.turn_id),
             ChannelHostMessage::TurnLines(lines) => format!(
                 "line {} {}",
@@ -162,6 +173,7 @@ async fn a_shell_box_runs_a_turn_pauses_resumes_warm_and_its_drive_reads_back() 
         out,
         data.join("boxes.json"),
     );
+    let answers = lifecycle.answers();
     let (commands, from_test) = unbounded_channel();
     let running = tokio::spawn(lifecycle.run(from_test));
 
@@ -175,7 +187,7 @@ async fn a_shell_box_runs_a_turn_pauses_resumes_warm_and_its_drive_reads_back() 
         ))
         .expect("send");
     assert_eq!(
-        until_complete(&mut received).await,
+        until_complete(&mut received, &answers).await,
         [
             "claim turn-1",
             "ready turn-1",
@@ -194,7 +206,7 @@ async fn a_shell_box_runs_a_turn_pauses_resumes_warm_and_its_drive_reads_back() 
     let started = Instant::now();
     commands.send(turn(&image, "turn-2", "echo four", 2)).expect("send");
     assert_eq!(
-        until_complete(&mut received).await,
+        until_complete(&mut received, &answers).await,
         ["claim turn-2", "ready turn-2", "line 3 four", "complete 3"]
     );
     let warm = started.elapsed();
@@ -310,12 +322,16 @@ async fn crashing_supervisor() {
         data.join("boxes.json"),
     );
     lifecycle.start(None).expect("the crashing supervisor starts");
+    let answers = lifecycle.answers();
     let (commands, from_test) = unbounded_channel();
     let _running = tokio::spawn(lifecycle.run(from_test));
     commands
         .send(turn(&image, "turn-1", "sleep 60\necho too late", 0))
         .expect("send");
     while let Some(Outgoing { message, .. }) = received.recv().await {
+        if let ChannelHostMessage::TurnClaim(claim) = &message {
+            accept(&answers, &claim.turn_id);
+        }
         if matches!(message, ChannelHostMessage::TurnRepositoryReady(_)) {
             println!("TURN RUNNING");
             std::future::pending::<()>().await;
@@ -390,11 +406,12 @@ async fn a_supervisor_started_after_a_crash_takes_over_a_box_mid_turn_and_runs_i
         matches!(&failed, ChannelHostMessage::TurnFailed(failed) if *failed.turn_id == "turn-1"),
         "{failed:?}"
     );
+    let answers = taker.answers();
     let (commands, from_test) = unbounded_channel();
     let running = tokio::spawn(taker.run(from_test));
     let started = Instant::now();
     commands.send(turn(&image, "turn-2", "echo two", 0)).expect("send");
-    let seen = until_complete(&mut received).await;
+    let seen = until_complete(&mut received, &answers).await;
     assert_eq!(seen.first().map(String::as_str), Some("claim turn-2"));
     assert!(seen.iter().any(|line| line.ends_with(" two")), "{seen:?}");
     assert!(
@@ -616,15 +633,34 @@ async fn until_suspended(received: &mut UnboundedReceiver<Outgoing>, session: &s
 
 #[cfg(test)]
 async fn until_gone(received: &mut UnboundedReceiver<Outgoing>, session: &str) {
-    let message = tokio::time::timeout(Duration::from_mins(1), received.recv())
+    let Outgoing { message, saved } = tokio::time::timeout(Duration::from_mins(1), received.recv())
         .await
         .expect("a message within 60 s")
-        .expect("the channel stays open")
-        .message;
+        .expect("the channel stays open");
     assert!(
         matches!(&message, ChannelHostMessage::BoxGone(gone) if gone.session_id.as_str() == session),
         "discarding {session}: {message:?}"
     );
+    if let Some(saved) = saved {
+        saved.send(()).expect("the lifecycle waits for the outbox write");
+    }
+}
+
+#[cfg(test)]
+async fn until_unrecorded(standing: &std::path::Path, session: &str) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let record: SupervisorHandover =
+                serde_json::from_slice(&std::fs::read(standing).expect("the running-box record"))
+                    .expect("a handover record");
+            if record.boxes.iter().all(|box_| box_.session_id.as_str() != session) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("saving BoxGone releases the box's TAP device");
 }
 
 #[cfg(test)]
@@ -650,12 +686,11 @@ fn opened(pid: u32) -> std::collections::BTreeSet<String> {
     reason = "the host test walks a box from an ext4 base through the switch to a SquashFS base in order"
 )]
 async fn an_ext4_base_box_outlives_the_switch_to_a_squashfs_base_and_a_handover_and_its_base_goes_once_it_is_gone() {
-    if std::env::var("TUMPEL_KVM").as_deref() != Ok("1") {
-        eprintln!(
-            "skipped: set TUMPEL_KVM=1, TUMPEL_BASE_MANIFEST, TUMPEL_BASE_TREE, TUMPEL_LAYER, TUMPEL_IMAGE_MANIFEST and TUMPEL_GUEST_DRIVE on a host with /dev/kvm and the TAP devices tumpel0 and tumpel1, with a test build made with the same TUMPEL_GUEST_DRIVE"
-        );
-        return;
-    }
+    assert_eq!(
+        std::env::var("TUMPEL_KVM").as_deref(),
+        Ok("1"),
+        "run this required KVM test with TUMPEL_KVM=1, TUMPEL_BASE_MANIFEST, TUMPEL_BASE_TREE, TUMPEL_LAYER, TUMPEL_IMAGE_MANIFEST and TUMPEL_GUEST_DRIVE on a host with /dev/kvm and the TAP devices tumpel0 and tumpel1, with a test build made with the same TUMPEL_GUEST_DRIVE"
+    );
     let named = |name: &str| PathBuf::from(std::env::var(name).unwrap_or_else(|_| panic!("{name} is set")));
     let ext4_manifest = named("TUMPEL_BASE_MANIFEST");
     let tree = named("TUMPEL_BASE_TREE");
@@ -769,6 +804,7 @@ async fn an_ext4_base_box_outlives_the_switch_to_a_squashfs_base_and_a_handover_
         out,
         standing.clone(),
     );
+    let answers = first.answers();
     let (commands, from_test) = unbounded_channel();
     let running = tokio::spawn(first.run(from_test));
 
@@ -783,7 +819,7 @@ async fn an_ext4_base_box_outlives_the_switch_to_a_squashfs_base_and_a_handover_
         ))
         .expect("send");
     assert_eq!(
-        until_complete(&mut received).await,
+        until_complete(&mut received, &answers).await,
         ["claim ext4-turn-1", "ready ext4-turn-1", "line 1 on ext4", "complete 1"]
     );
     let mut descriptors = std::collections::BTreeMap::new();
@@ -799,7 +835,7 @@ async fn an_ext4_base_box_outlives_the_switch_to_a_squashfs_base_and_a_handover_
         ))
         .expect("send");
     assert_eq!(
-        until_complete(&mut received).await,
+        until_complete(&mut received, &answers).await,
         [
             "claim squashfs-turn-1".to_string(),
             format!("fetching {squashfs}"),
@@ -811,6 +847,10 @@ async fn an_ext4_base_box_outlives_the_switch_to_a_squashfs_base_and_a_handover_
     let after_first_fetch = cached(&images);
     assert!(
         after_first_fetch.contains(&format!("{squashfs}.squashfs")),
+        "{after_first_fetch:?}"
+    );
+    assert!(
+        after_first_fetch.contains(&format!("{ext4_digest}.ext4")),
         "{after_first_fetch:?}"
     );
     assert!(
@@ -829,6 +869,7 @@ async fn an_ext4_base_box_outlives_the_switch_to_a_squashfs_base_and_a_handover_
     commands.send(Input::Settled(reply)).expect("send");
     let record = handed.await.expect("the boxes are handed over");
     running.abort();
+    assert!(running.await.expect_err("the first supervisor stops").is_cancelled());
     let pids: std::collections::BTreeMap<String, u32> = record
         .boxes
         .iter()
@@ -843,7 +884,7 @@ async fn an_ext4_base_box_outlives_the_switch_to_a_squashfs_base_and_a_handover_
         settings(),
         TapPool::new(1024, size),
         out,
-        standing,
+        standing.clone(),
     );
     second
         .start(Some(Startup {
@@ -852,20 +893,21 @@ async fn an_ext4_base_box_outlives_the_switch_to_a_squashfs_base_and_a_handover_
             taken: Taken::Handed,
         }))
         .expect("the next supervisor takes both boxes over");
+    let answers = second.answers();
     let (commands, from_test) = unbounded_channel();
     let running = tokio::spawn(second.run(from_test));
     commands
         .send(layered_turn(
             "ext4-turn-2",
             "ext4-session",
-            &ext4_manifest,
+            &squashfs_manifest,
             &layer,
-            "echo resumed",
+            r#"awk '$2 == "/rom" && $3 == "ext4" {print "resumed"}' /proc/mounts"#,
             1,
         ))
         .expect("send");
     assert_eq!(
-        until_complete(&mut received).await,
+        until_complete(&mut received, &answers).await,
         ["claim ext4-turn-2", "ready ext4-turn-2", "line 2 resumed", "complete 2"]
     );
     assert!(opened(pids["ext4-session"]).contains(&format!("{ext4_digest}.ext4")));
@@ -873,6 +915,7 @@ async fn an_ext4_base_box_outlives_the_switch_to_a_squashfs_base_and_a_handover_
 
     commands.send(discard("squashfs-session")).expect("send");
     until_gone(&mut received, "squashfs-session").await;
+    until_unrecorded(&standing, "squashfs-session").await;
     commands
         .send(layered_turn(
             "later-turn-1",
@@ -884,7 +927,7 @@ async fn an_ext4_base_box_outlives_the_switch_to_a_squashfs_base_and_a_handover_
         ))
         .expect("send");
     assert_eq!(
-        until_complete(&mut received).await,
+        until_complete(&mut received, &answers).await,
         [
             "claim later-turn-1".to_string(),
             format!("fetching {next}"),
@@ -900,6 +943,7 @@ async fn an_ext4_base_box_outlives_the_switch_to_a_squashfs_base_and_a_handover_
     stored(&systemd, &mut descriptors);
     commands.send(discard("ext4-session")).expect("send");
     until_gone(&mut received, "ext4-session").await;
+    until_unrecorded(&standing, "ext4-session").await;
     commands
         .send(layered_turn(
             "third-turn-1",
@@ -911,7 +955,7 @@ async fn an_ext4_base_box_outlives_the_switch_to_a_squashfs_base_and_a_handover_
         ))
         .expect("send");
     assert_eq!(
-        until_complete(&mut received).await,
+        until_complete(&mut received, &answers).await,
         [
             "claim third-turn-1".to_string(),
             format!("fetching {third}"),
@@ -1030,6 +1074,7 @@ async fn a_layered_box_reads_its_retained_file_on_wake_and_starts_without_it_aft
         standing.clone(),
     );
     let mut warm = lifecycle.warm();
+    let answers = lifecycle.answers();
     let (commands, from_test) = unbounded_channel();
     let running = tokio::spawn(lifecycle.run(from_test));
     let mut descriptors = std::collections::BTreeMap::new();
@@ -1059,7 +1104,7 @@ async fn a_layered_box_reads_its_retained_file_on_wake_and_starts_without_it_aft
         ))
         .expect("send the initial layered turn");
     assert_eq!(
-        until_complete(&mut received).await,
+        until_complete(&mut received, &answers).await,
         ["claim wake-write", "ready wake-write", "line 1 wrote", "complete 1"]
     );
     tokio::time::timeout(Duration::from_secs(10), warm.wait_for(|count| *count == 1))
@@ -1099,7 +1144,7 @@ async fn a_layered_box_reads_its_retained_file_on_wake_and_starts_without_it_aft
         ))
         .expect("send the retained wake");
     assert_eq!(
-        until_complete(&mut received).await,
+        until_complete(&mut received, &answers).await,
         [
             "claim wake-retained",
             "ready wake-retained",
@@ -1194,7 +1239,7 @@ async fn a_layered_box_reads_its_retained_file_on_wake_and_starts_without_it_aft
         ))
         .expect("send the fresh wake");
     assert_eq!(
-        until_complete(&mut received).await,
+        until_complete(&mut received, &answers).await,
         ["claim wake-fresh", "ready wake-fresh", "line 3 absent", "complete 3"]
     );
     stored(&systemd, &mut descriptors);
