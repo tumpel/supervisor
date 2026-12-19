@@ -20,12 +20,9 @@ use tracing::Instrument;
 use tumpel_api::types::{
     BoxBudgets, BoxRetention, ChannelBoxGone, ChannelBoxGoneType, ChannelBoxHold, ChannelBoxSuspended,
     ChannelBoxSuspendedType, ChannelBoxTeardownFailed, ChannelBoxTeardownFailedType, ChannelBoxTeardownFailureReason,
-    ChannelChunkPlacement, ChannelDispatchGrant, ChannelHostMessage, ChannelPack, ChannelPersonaFileDownload,
-    ChannelRestoreChunks, ChannelRestoreChunksType, ChannelRestoreDownloads, ChannelSnapshotChunkCheck,
-    ChannelSnapshotChunkCheckType, ChannelSnapshotDone, ChannelSnapshotDoneType, ChannelSnapshotDownload,
-    ChannelSnapshotFailed, ChannelSnapshotFailedType, ChannelSnapshotFailureReason, ChannelSnapshotIndexAsk,
-    ChannelSnapshotIndexAskType, ChannelSnapshotPackUploads, ChannelSnapshotPacks, ChannelSnapshotPacksType,
-    ChannelSnapshotRequest, ChannelSnapshotUploadsRenew, ChannelSnapshotUploadsRenewType, ChannelSuspendedDiskEvicted,
+    ChannelChunkPlacement, ChannelDispatchGrant, ChannelHostMessage, ChannelPersonaFileDownload, ChannelRestoreChunks,
+    ChannelRestoreChunksType, ChannelRestoreDownloads, ChannelSnapshotDownload, ChannelSnapshotFailed,
+    ChannelSnapshotFailedType, ChannelSnapshotFailureReason, ChannelSnapshotRequest, ChannelSuspendedDiskEvicted,
     ChannelSuspendedDiskEvictedType, ChannelToolDownload, ChannelTurnClaim, ChannelTurnClaimType, ChannelTurnComplete,
     ChannelTurnCompleteType, ChannelTurnCompleteWarning, ChannelTurnFailed, ChannelTurnFailedType,
     ChannelTurnImageFetching, ChannelTurnImageFetchingType, ChannelTurnLines, ChannelTurnLinesType,
@@ -45,7 +42,10 @@ use tumpel_channel::{Ask, Key, SnapshotAnswer};
 use crate::boot::{self, Boot, BootOrder, Caches, Hold, Holds};
 use crate::bounded::{bounded, reported};
 use crate::dir;
-use crate::exchange::{part_number, Answer, Answers, Cancels, Stop, Waiting, DIGESTS_PER_CHECK, DIGESTS_PER_PART};
+use crate::exchange::{
+    legacy, legacy_id, part_number, rewire, v56, Answer, Answers, Cancels, Stop, Waiting, DIGESTS_PER_CHECK,
+    DIGESTS_PER_PART,
+};
 use crate::firecracker::{scope_of, BOX_SLICE, OVERLAY_DRIVE};
 use crate::harness_result::{error_result, exit_result, turn_end};
 use crate::images;
@@ -1901,17 +1901,17 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             id: snapshot_id.clone(),
             part: part_number(index)?,
         };
-        let message = ChannelSnapshotChunkCheck {
+        let message = v56::ChannelSnapshotChunkCheck {
             check: key.part,
             digests: digests
                 .iter()
-                .map(|digest| sha256_digest(digest))
+                .map(|digest| legacy_digest(digest))
                 .collect::<Result<_, _>>()?,
-            snapshot_id: snapshot_id.clone(),
-            type_: ChannelSnapshotChunkCheckType::SnapshotChunkCheck,
+            snapshot_id: legacy_id(snapshot_id),
+            type_: v56::ChannelSnapshotChunkCheckType::SnapshotChunkCheck,
         };
-        match self.ask(key.clone(), message, deadline).await? {
-            Answer::ChunkCheckHeld(answer) => Ok(Some(answer.held)),
+        match self.ask(key.clone(), legacy(message), deadline).await? {
+            Answer::ChunkCheckHeld(answer) => Ok(Some(rewire(&answer.held)?)),
             Answer::Refused(..) => Ok(None),
             _ => Err(unexpected(&key)),
         }
@@ -1936,8 +1936,11 @@ impl<V: Vmm, S: Store> Runner<V, S> {
                 part: part_number(index)?,
             };
             let listed: BTreeSet<&str> = part.iter().map(|place| place.pack.as_str()).collect();
-            let message = ChannelSnapshotPacks {
-                chunks: part.iter().map(|place| place.to_wire()).collect::<Result<_, _>>()?,
+            let message = v56::ChannelSnapshotPacks {
+                chunks: part
+                    .iter()
+                    .map(|place| place.to_wire().and_then(|placement| rewire(&placement)))
+                    .collect::<Result<_, _>>()?,
                 packs: listed
                     .into_iter()
                     .map(|digest| {
@@ -1946,8 +1949,8 @@ impl<V: Vmm, S: Store> Runner<V, S> {
                             .copied()
                             .and_then(NonZeroU64::new)
                             .ok_or_else(|| format!("pack {digest} is empty or was never written"))?;
-                        Ok(ChannelPack {
-                            pack_digest: sha256_digest(digest)?,
+                        Ok(v56::ChannelPack {
+                            pack_digest: legacy_digest(digest)?,
                             size_bytes: size,
                         })
                     })
@@ -1955,26 +1958,26 @@ impl<V: Vmm, S: Store> Runner<V, S> {
                 part: key.part,
                 reused_pack_digests: reused
                     .iter()
-                    .map(|digest| sha256_digest(digest))
+                    .map(|digest| legacy_digest(digest))
                     .collect::<Result<_, _>>()?,
-                snapshot_id: snapshot_id.clone(),
-                type_: ChannelSnapshotPacksType::SnapshotPacks,
+                snapshot_id: legacy_id(snapshot_id),
+                type_: v56::ChannelSnapshotPacksType::SnapshotPacks,
             };
-            let Answer::PackUploads(answer) = self.ask(key.clone(), message, deadline).await? else {
+            let Answer::PackUploads(answer) = self.ask(key.clone(), legacy(message), deadline).await? else {
                 return Err(unexpected(&key));
             };
-            let renew = ChannelSnapshotUploadsRenew {
+            let renew = v56::ChannelSnapshotUploadsRenew {
                 packs: answer
                     .uploads
                     .iter()
-                    .map(|upload| ChannelPack {
+                    .map(|upload| v56::ChannelPack {
                         pack_digest: upload.pack_digest.clone(),
                         size_bytes: upload.size_bytes,
                     })
                     .collect(),
                 part: key.part,
-                snapshot_id: snapshot_id.clone(),
-                type_: ChannelSnapshotUploadsRenewType::SnapshotUploadsRenew,
+                snapshot_id: legacy_id(snapshot_id),
+                type_: v56::ChannelSnapshotUploadsRenewType::SnapshotUploadsRenew,
             };
             urls.extend(answer.uploads.into_iter().map(|upload| {
                 (
@@ -1994,7 +1997,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
     async fn renewed_upload<'a>(&self, part: &'a UploadPart, deadline: Instant) -> Result<&'a Renewed, String> {
         part.fresh
             .get_or_init(|| async {
-                match self.ask(part.key.clone(), part.renew.clone(), deadline).await? {
+                match self.ask(part.key.clone(), legacy(part.renew.clone()), deadline).await? {
                     Answer::PackUploads(answer) => Ok(Renewed {
                         root: answer.root_upload_url.clone().map(String::from),
                         packs: upload_urls(answer),
@@ -2780,13 +2783,13 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             Ok(None) => return Outcome::Kept(live),
             Ok(Some((uploaded_bytes, chunk_count, base))) => {
                 live.base = Arc::new(base);
-                let done = ChannelSnapshotDone {
+                let done = v56::ChannelSnapshotDone {
                     chunk_count,
-                    snapshot_id: order.snapshot_id.clone(),
-                    type_: ChannelSnapshotDoneType::SnapshotDone,
+                    snapshot_id: legacy_id(&order.snapshot_id),
+                    type_: v56::ChannelSnapshotDoneType::SnapshotDone,
                     uploaded_bytes,
                 };
-                (done.into(), Outcome::Kept)
+                (legacy(done), Outcome::Kept)
             }
             Err((reason, detail)) => {
                 let failed = ChannelSnapshotFailed {
@@ -3017,18 +3020,18 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             return Ok(root_bytes);
         };
         let key = Key::index(&order.snapshot_id);
-        let message = ChannelSnapshotIndexAsk {
-            digest: sha256_digest(&index.digest).map_err(unreadable)?,
+        let message = v56::ChannelSnapshotIndexAsk {
+            digest: legacy_digest(&index.digest).map_err(unreadable)?,
             size_bytes: i64::try_from(index.size).map_err(|_| {
                 unreadable(format!(
                     "the index of snapshot {} is larger than an int64 counts",
                     *order.snapshot_id
                 ))
             })?,
-            snapshot_id: order.snapshot_id.clone(),
-            type_: ChannelSnapshotIndexAskType::SnapshotIndexAsk,
+            snapshot_id: legacy_id(&order.snapshot_id),
+            type_: v56::ChannelSnapshotIndexAskType::SnapshotIndexAsk,
         };
-        let url = match self.ask(key.clone(), message, deadline).await {
+        let url = match self.ask(key.clone(), legacy(message), deadline).await {
             Ok(Answer::IndexUpload(answer)) => String::from(answer.url),
             Ok(Answer::Refused(..)) => return Ok(root_bytes),
             Ok(_) => return Err(upload_expired(order, &unexpected(&key))),
@@ -3051,7 +3054,7 @@ struct PartUrls {
 
 struct UploadPart {
     key: Key,
-    renew: ChannelSnapshotUploadsRenew,
+    renew: v56::ChannelSnapshotUploadsRenew,
     fresh: OnceCell<Result<Renewed, String>>,
 }
 
@@ -3060,7 +3063,7 @@ struct Renewed {
     root: Option<String>,
 }
 
-fn upload_urls(answer: ChannelSnapshotPackUploads) -> BTreeMap<String, String> {
+fn upload_urls(answer: v56::ChannelSnapshotPackUploads) -> BTreeMap<String, String> {
     answer
         .uploads
         .into_iter()
@@ -3143,11 +3146,10 @@ fn not_stored(order: &SnapshotOrder, gave: &GaveUp) -> (ChannelSnapshotFailureRe
     }
 }
 
-fn sha256_digest(digest: &str) -> Result<Sha256Digest, String> {
+fn legacy_digest(digest: &str) -> Result<v56::Sha256Digest, String> {
     digest
-        .to_string()
         .try_into()
-        .map_err(|error| format!("{digest} is no Sha256Digest: {error}"))
+        .map_err(|error| format!("{digest} is no channel-56 Sha256Digest: {error}"))
 }
 
 fn unexpected(key: &Key) -> String {

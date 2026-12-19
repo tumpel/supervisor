@@ -144,7 +144,7 @@ fn connection(mut stream: File, guest: &Mutex<GuestState>) -> Result<(), String>
                     };
                     setup::run(&start, &config, &confinement, &mut stream, &mut decoder)?;
                 }
-                GuestInput::ClaudeSetupCode(_) | GuestInput::TurnCancel(_) => {}
+                GuestInput::ClaudeSetupCode(_) | GuestInput::TurnCancel(_) | GuestInput::SnapshotCapture(_) => {}
             }
         }
         let read = stream

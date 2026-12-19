@@ -3,18 +3,20 @@ use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use serde::de::DeserializeOwned;
+use serde::Serialize;
 use tokio::sync::{oneshot, watch};
+pub use tumpel_api::frozen::v56::types as v56;
 use tumpel_api::types::{
-    ChannelRestoreDownloads, ChannelSnapshotChunkCheckHeld, ChannelSnapshotIndexUpload, ChannelSnapshotPackUploads,
-    ChannelTurnClaimed, ChannelTurnWithdrawn, ChunkExchange, EntityId,
+    ChannelHostMessage, ChannelRestoreDownloads, ChannelTurnClaimed, ChannelTurnWithdrawn, ChunkExchange, EntityId,
 };
 
 use tumpel_channel::{Ask, Key};
 
 pub enum Answer {
-    ChunkCheckHeld(ChannelSnapshotChunkCheckHeld),
-    PackUploads(ChannelSnapshotPackUploads),
-    IndexUpload(ChannelSnapshotIndexUpload),
+    ChunkCheckHeld(v56::ChannelSnapshotChunkCheckHeld),
+    PackUploads(v56::ChannelSnapshotPackUploads),
+    IndexUpload(v56::ChannelSnapshotIndexUpload),
     Downloads(ChannelRestoreDownloads),
     Claimed(ChannelTurnClaimed),
     Withdrawn(ChannelTurnWithdrawn),
@@ -26,15 +28,15 @@ impl Answer {
         match self {
             Self::ChunkCheckHeld(answer) => Key {
                 ask: Ask::SnapshotChunkCheck,
-                id: answer.snapshot_id.clone(),
+                id: current_id(&answer.snapshot_id),
                 part: answer.check,
             },
             Self::PackUploads(answer) => Key {
                 ask: Ask::SnapshotPacks,
-                id: answer.snapshot_id.clone(),
+                id: current_id(&answer.snapshot_id),
                 part: answer.part,
             },
-            Self::IndexUpload(answer) => Key::index(&answer.snapshot_id),
+            Self::IndexUpload(answer) => Key::index(&current_id(&answer.snapshot_id)),
             Self::Downloads(answer) => Key {
                 ask: Ask::RestoreChunks,
                 id: answer.turn_id.clone(),
@@ -48,7 +50,41 @@ impl Answer {
 }
 
 pub const DIGESTS_PER_PART: usize = ChunkExchange::DIGESTS_PER_PART as usize;
-pub const DIGESTS_PER_CHECK: usize = ChunkExchange::DIGESTS_PER_CHECK as usize;
+pub const DIGESTS_PER_CHECK: usize = 100;
+
+#[expect(
+    clippy::expect_used,
+    reason = "a channel-56 message derives Serialize over string keys only, so encoding it cannot fail"
+)]
+pub fn legacy(message: impl Into<v56::ChannelHostMessage>) -> ChannelHostMessage {
+    ChannelHostMessage::Unrecognised(serde_json::to_value(message.into()).expect("a channel-56 message encodes"))
+}
+
+#[expect(
+    clippy::expect_used,
+    reason = "the channel-56 and rc.32 EntityId check the same 1 to 64 character bounds"
+)]
+pub fn legacy_id(id: &EntityId) -> v56::EntityId {
+    id.as_str()
+        .try_into()
+        .expect("an rc.32 EntityId is a channel-56 EntityId")
+}
+
+#[expect(
+    clippy::expect_used,
+    reason = "the channel-56 and rc.32 EntityId check the same 1 to 64 character bounds"
+)]
+pub fn current_id(id: &v56::EntityId) -> EntityId {
+    id.as_str()
+        .try_into()
+        .expect("a channel-56 EntityId is an rc.32 EntityId")
+}
+
+pub fn rewire<T: Serialize, U: DeserializeOwned>(value: &T) -> Result<U, String> {
+    serde_json::to_value(value)
+        .and_then(serde_json::from_value)
+        .map_err(|error| format!("a channel-56 value does not fit its rc.32 type: {error}"))
+}
 
 pub fn part_number(index: usize) -> Result<NonZeroU32, String> {
     u32::try_from(index + 1)

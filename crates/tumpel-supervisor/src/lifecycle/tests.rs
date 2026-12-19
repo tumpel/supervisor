@@ -13,13 +13,12 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::sync::{oneshot, Notify};
 use tumpel_api::types::{
     BoxRetention, ChannelBoxTeardownFailureReason, ChannelChunkPlacement, ChannelHostMessage, ChannelPackUrl,
-    ChannelRestoreDownloads, ChannelRestoreDownloadsType, ChannelSnapshotChunkCheck, ChannelSnapshotChunkCheckHeld,
-    ChannelSnapshotChunkCheckHeldType, ChannelSnapshotDownload, ChannelSnapshotFailureReason, ChannelSnapshotIndexAsk,
-    ChannelSnapshotPackUploads, ChannelSnapshotPackUploadsType, ChannelSnapshotPacks, ChannelTurnClaimed,
-    ChannelTurnClaimedType, ChannelTurnWithdrawn, ChannelTurnWithdrawnType, EntityId, GuestHarnessProtocol, GuestHello,
-    GuestInput, GuestMessage, Sequence, SupervisorChannelState, SupervisorHandover, SupervisorHandoverBox,
-    SupervisorHandoverBoxState, SupervisorHandoverCommand, SupervisorHandoverMachine, SupervisorHandoverSnapshot,
-    SupervisorHandoverSnapshotKind, SupervisorHandoverTeardown, SupervisorHandoverTeardownKind, TurnFailureReason,
+    ChannelRestoreDownloads, ChannelRestoreDownloadsType, ChannelSnapshotDownload, ChannelSnapshotFailureReason,
+    ChannelTurnClaimed, ChannelTurnClaimedType, ChannelTurnWithdrawn, ChannelTurnWithdrawnType, EntityId,
+    GuestHarnessProtocol, GuestHello, GuestInput, GuestMessage, Sequence, SupervisorChannelState, SupervisorHandover,
+    SupervisorHandoverBox, SupervisorHandoverBoxState, SupervisorHandoverCommand, SupervisorHandoverMachine,
+    SupervisorHandoverSnapshot, SupervisorHandoverSnapshotKind, SupervisorHandoverTeardown,
+    SupervisorHandoverTeardownKind, TurnFailureReason,
 };
 use tumpel_channel::{Ask, Key};
 
@@ -30,7 +29,7 @@ use super::{
 };
 use crate::boot::{BootOrder, Holds};
 use crate::dir;
-use crate::exchange::{Answer, Answers, Cancels};
+use crate::exchange::{current_id, rewire, v56, Answer, Answers, Cancels};
 use crate::firecracker::OVERLAY_DRIVE;
 use crate::images::ImageOrder;
 use crate::pool::{Disk, Held, Size, Tally, Tap, TapPool};
@@ -910,16 +909,14 @@ fn settings() -> Settings {
 fn describe(message: ChannelHostMessage) -> Option<String> {
     Some(match message {
         ChannelHostMessage::TurnClaim(claim) => format!("claim {}", *claim.turn_id),
+        ChannelHostMessage::Unrecognised(message) => match wire(&message) {
+            v56::ChannelHostMessage::SnapshotDone(_) => "snapshot done".to_string(),
+            _ => return None,
+        },
         ChannelHostMessage::TurnRepositoryReady(_)
-        | ChannelHostMessage::SnapshotChunks(_)
-        | ChannelHostMessage::SnapshotChunkCheck(_)
-        | ChannelHostMessage::SnapshotIndexAsk(_)
-        | ChannelHostMessage::SnapshotPacks(_)
-        | ChannelHostMessage::SnapshotUploadsRenew(_)
         | ChannelHostMessage::RestoreChunks(_)
         | ChannelHostMessage::SupervisorUpdateStep(_)
-        | ChannelHostMessage::SupervisorUpdateFailed(_)
-        | ChannelHostMessage::Unrecognised(_) => return None,
+        | ChannelHostMessage::SupervisorUpdateFailed(_) => return None,
         ChannelHostMessage::TurnImageFetching(fetching) => format!("fetching {}", *fetching.image_digest),
         ChannelHostMessage::TurnLines(lines) => format!(
             "line {} {}",
@@ -1048,36 +1045,54 @@ pub(crate) fn claim_answer(turn_id: EntityId) -> Answer {
     })
 }
 
+fn wire(message: &impl serde::Serialize) -> v56::ChannelHostMessage {
+    serde_json::from_value(serde_json::to_value(message).expect("a host message")).expect("a channel-56 host message")
+}
+
+trait Wired {
+    fn wired(&self) -> v56::ChannelHostMessage;
+}
+
+impl Wired for ChannelHostMessage {
+    fn wired(&self) -> v56::ChannelHostMessage {
+        wire(self)
+    }
+}
+
 fn forward(sender: &UnboundedSender<Outgoing>, message: ChannelHostMessage, saved: Option<oneshot::Sender<()>>) {
     sender
         .send(Outgoing { message, saved })
         .expect("the host reads what the control plane forwards");
 }
 
-pub(crate) fn check_answer(index: &Index, check: &ChannelSnapshotChunkCheck) -> Answer {
+pub(crate) fn check_answer(index: &Index, check: &v56::ChannelSnapshotChunkCheck) -> Answer {
     if index.refuse_checks {
         let key = Key {
             ask: Ask::SnapshotChunkCheck,
-            id: check.snapshot_id.clone(),
+            id: current_id(&check.snapshot_id),
             part: check.check,
         };
         return Answer::Refused(key, "message.type: Invalid option".to_string());
     }
-    Answer::ChunkCheckHeld(ChannelSnapshotChunkCheckHeld {
+    Answer::ChunkCheckHeld(v56::ChannelSnapshotChunkCheckHeld {
         check: check.check,
         held: check
             .digests
             .iter()
-            .filter_map(|digest| index.chunks.get(digest.as_str()).cloned())
+            .filter_map(|digest| index.chunks.get(digest.as_str()))
+            .map(|placement| rewire(placement).expect("a channel-56 placement"))
             .collect(),
         snapshot_id: check.snapshot_id.clone(),
-        type_: ChannelSnapshotChunkCheckHeldType::SnapshotChunkCheckHeld,
+        type_: v56::ChannelSnapshotChunkCheckHeldType::SnapshotChunkCheckHeld,
     })
 }
 
-pub(crate) fn index_answer(store: &MemoryStore, index: &Index, ask: &ChannelSnapshotIndexAsk) -> Answer {
+pub(crate) fn index_answer(store: &MemoryStore, index: &Index, ask: &v56::ChannelSnapshotIndexAsk) -> Answer {
     if index.refuse_index_asks {
-        return Answer::Refused(Key::index(&ask.snapshot_id), "message.type: Invalid option".to_string());
+        return Answer::Refused(
+            Key::index(&current_id(&ask.snapshot_id)),
+            "message.type: Invalid option".to_string(),
+        );
     }
     Answer::IndexUpload(
         serde_json::from_value(json!({
@@ -1090,23 +1105,23 @@ pub(crate) fn index_answer(store: &MemoryStore, index: &Index, ask: &ChannelSnap
     )
 }
 
-pub(crate) fn packs_answer(store: &MemoryStore, index: &mut Index, packs: &ChannelSnapshotPacks) -> Answer {
+pub(crate) fn packs_answer(store: &MemoryStore, index: &mut Index, packs: &v56::ChannelSnapshotPacks) -> Answer {
     for pack in &packs.packs {
         index
             .packs
             .insert(pack.pack_digest.as_str().to_string(), pack.size_bytes);
     }
-    Answer::PackUploads(ChannelSnapshotPackUploads {
+    Answer::PackUploads(v56::ChannelSnapshotPackUploads {
         part: packs.part,
         root_upload_url: None,
         snapshot_id: packs.snapshot_id.clone(),
-        type_: ChannelSnapshotPackUploadsType::SnapshotPackUploads,
+        type_: v56::ChannelSnapshotPackUploadsType::SnapshotPackUploads,
         upload_expires_at: in_seconds(60),
         uploads: packs
             .packs
             .iter()
             .filter(|pack| !store.holds(&pack_url(&pack.pack_digest)))
-            .map(|pack| ChannelPackUrl {
+            .map(|pack| v56::ChannelPackUrl {
                 pack_digest: pack.pack_digest.clone(),
                 size_bytes: pack.size_bytes,
                 url: store.signed(pack_url(&pack.pack_digest)).parse().expect("a pack URL"),
@@ -1115,34 +1130,30 @@ pub(crate) fn packs_answer(store: &MemoryStore, index: &mut Index, packs: &Chann
     })
 }
 
-fn renewal_answer(
-    store: &MemoryStore,
-    index: &mut Index,
-    renew: tumpel_api::types::ChannelSnapshotUploadsRenew,
-) -> Answer {
+fn renewal_answer(store: &MemoryStore, index: &mut Index, renew: v56::ChannelSnapshotUploadsRenew) -> Answer {
     index.renew_asks += 1;
     if index.refuse_renewals {
         let key = Key {
             ask: Ask::SnapshotPacks,
-            id: renew.snapshot_id,
+            id: current_id(&renew.snapshot_id),
             part: renew.part,
         };
         return Answer::Refused(key, "the upload window closed".to_string());
     }
     let renewed = |url: &str| store.signed(format!("{url}?renew={}", index.renew_asks));
-    Answer::PackUploads(ChannelSnapshotPackUploads {
+    Answer::PackUploads(v56::ChannelSnapshotPackUploads {
         part: renew.part,
         root_upload_url: index
             .root
             .as_deref()
             .map(|root| renewed(root).parse().expect("a root URL")),
         snapshot_id: renew.snapshot_id,
-        type_: ChannelSnapshotPackUploadsType::SnapshotPackUploads,
+        type_: v56::ChannelSnapshotPackUploadsType::SnapshotPackUploads,
         upload_expires_at: in_seconds(60),
         uploads: renew
             .packs
             .iter()
-            .map(|pack| ChannelPackUrl {
+            .map(|pack| v56::ChannelPackUrl {
                 pack_digest: pack.pack_digest.clone(),
                 size_bytes: pack.size_bytes,
                 url: renewed(&pack_url(&pack.pack_digest)).parse().expect("a pack URL"),
@@ -1163,26 +1174,31 @@ fn control_plane(
         while let Some(Outgoing { message, saved }) = from_lifecycle.recv().await {
             let mut index = store.2.lock().expect("index");
             match message {
-                ChannelHostMessage::SnapshotChunkCheck(check) => {
-                    answers.deliver(check_answer(&index, &check));
-                    forward(&sender, ChannelHostMessage::SnapshotChunkCheck(check), saved);
-                }
-                ChannelHostMessage::SnapshotIndexAsk(ask) => {
-                    answers.deliver(index_answer(&store, &index, &ask));
-                    forward(&sender, ChannelHostMessage::SnapshotIndexAsk(ask), saved);
-                }
-                ChannelHostMessage::SnapshotPacks(packs) => {
-                    answers.deliver(packs_answer(&store, &mut index, &packs));
-                    forward(&sender, ChannelHostMessage::SnapshotPacks(packs), saved);
-                }
-                ChannelHostMessage::SnapshotUploadsRenew(renew) => {
-                    let answer = renewal_answer(&store, &mut index, renew);
-                    let answers = answers.clone();
-                    tokio::spawn(async move {
-                        tokio::time::sleep(SLOW_RENEWAL).await;
-                        answers.deliver(answer);
-                    });
-                }
+                ChannelHostMessage::Unrecognised(ref legacy) => match wire(legacy) {
+                    v56::ChannelHostMessage::SnapshotUploadsRenew(renew) => {
+                        let answer = renewal_answer(&store, &mut index, renew);
+                        let answers = answers.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(SLOW_RENEWAL).await;
+                            answers.deliver(answer);
+                        });
+                    }
+                    asked => {
+                        match asked {
+                            v56::ChannelHostMessage::SnapshotChunkCheck(check) => {
+                                answers.deliver(check_answer(&index, &check));
+                            }
+                            v56::ChannelHostMessage::SnapshotIndexAsk(ask) => {
+                                answers.deliver(index_answer(&store, &index, &ask));
+                            }
+                            v56::ChannelHostMessage::SnapshotPacks(packs) => {
+                                answers.deliver(packs_answer(&store, &mut index, &packs));
+                            }
+                            _ => {}
+                        }
+                        forward(&sender, message, saved);
+                    }
+                },
                 ChannelHostMessage::RestoreChunks(chunks) if chunks.turn_id.as_str() != WITHHOLD_RESTORE_ANSWER => {
                     index.restore_asks += 1;
                     let mut packs: Vec<ChannelPackUrl> = Vec::new();
@@ -1251,9 +1267,9 @@ fn acking(
     let (forward, acked) = unbounded_channel();
     tokio::spawn(async move {
         while let Some(Outgoing { message, saved }) = received.recv().await {
-            let accepted = match &message {
-                ChannelHostMessage::SnapshotDone(done) if accepting.load(Ordering::SeqCst) => {
-                    Some(Input::SnapshotAccepted(done.snapshot_id.clone()))
+            let accepted = match wire(&message) {
+                v56::ChannelHostMessage::SnapshotDone(done) if accepting.load(Ordering::SeqCst) => {
+                    Some(Input::SnapshotAccepted(current_id(&done.snapshot_id)))
                 }
                 _ => None,
             };
@@ -2013,16 +2029,17 @@ async fn a_snapshot_over_a_base_names_each_reused_pack_once_and_counts_every_pla
                 .expect("the snapshot ends within its budget")
                 .expect("the lifecycle is running")
                 .message
+                .wired()
             {
-                ChannelHostMessage::SnapshotPacks(packs) => parts.push(packs),
-                ChannelHostMessage::SnapshotDone(done) => break done,
+                v56::ChannelHostMessage::SnapshotPacks(packs) => parts.push(packs),
+                v56::ChannelHostMessage::SnapshotDone(done) => break done,
                 _ => {}
             }
         };
         snapshots.push((order, parts, done));
     }
     let [(_, first_parts, first_done), (second, parts, done)] = <[_; 2]>::try_from(snapshots).expect("two snapshots");
-    let packs_of = |parts: &[ChannelSnapshotPacks]| -> BTreeSet<String> {
+    let packs_of = |parts: &[v56::ChannelSnapshotPacks]| -> BTreeSet<String> {
         parts
             .iter()
             .flat_map(|part| part.packs.iter().map(|pack| pack.pack_digest.as_str().to_string()))
@@ -2097,15 +2114,16 @@ async fn a_snapshot_checks_its_new_chunks_in_batches_of_100_and_packs_none_the_c
             .expect("the snapshot ends within its budget")
             .expect("the lifecycle is running")
             .message
+            .wired()
         {
-            ChannelHostMessage::SnapshotChunkCheck(check) => {
+            v56::ChannelHostMessage::SnapshotChunkCheck(check) => {
                 checks.insert(check.check.get(), check.digests.len());
             }
-            ChannelHostMessage::SnapshotPacks(packs) => {
+            v56::ChannelHostMessage::SnapshotPacks(packs) => {
                 packed.extend(packs.chunks.iter().map(|chunk| chunk.digest.as_str().to_string()));
             }
-            ChannelHostMessage::SnapshotFailed(failed) => panic!("the snapshot failed: {failed:?}"),
-            ChannelHostMessage::SnapshotDone(_) => break,
+            v56::ChannelHostMessage::SnapshotFailed(failed) => panic!("the snapshot failed: {failed:?}"),
+            v56::ChannelHostMessage::SnapshotDone(_) => break,
             _ => {}
         }
     }
@@ -2141,13 +2159,14 @@ async fn a_refused_chunk_check_still_stores_the_snapshot_with_every_chunk_packed
             .expect("the snapshot ends within its budget")
             .expect("the lifecycle is running")
             .message
+            .wired()
         {
-            ChannelHostMessage::SnapshotChunkCheck(_) => checked += 1,
-            ChannelHostMessage::SnapshotPacks(packs) => {
+            v56::ChannelHostMessage::SnapshotChunkCheck(_) => checked += 1,
+            v56::ChannelHostMessage::SnapshotPacks(packs) => {
                 packed.extend(packs.chunks.iter().map(|chunk| chunk.digest.as_str().to_string()));
             }
-            ChannelHostMessage::SnapshotFailed(failed) => panic!("the snapshot failed: {failed:?}"),
-            ChannelHostMessage::SnapshotDone(_) => break,
+            v56::ChannelHostMessage::SnapshotFailed(failed) => panic!("the snapshot failed: {failed:?}"),
+            v56::ChannelHostMessage::SnapshotDone(_) => break,
             _ => {}
         }
     }
@@ -2263,12 +2282,13 @@ async fn a_snapshot_of_10000_small_files_lists_about_one_chunk_a_mib_and_restore
             .expect("the snapshot ends within its budget")
             .expect("the lifecycle is running")
             .message
+            .wired()
         {
-            ChannelHostMessage::SnapshotChunkCheck(check) => {
+            v56::ChannelHostMessage::SnapshotChunkCheck(check) => {
                 checked.extend(check.digests.iter().map(|digest| digest.as_str().to_string()));
             }
-            ChannelHostMessage::SnapshotFailed(failed) => panic!("the snapshot failed: {failed:?}"),
-            ChannelHostMessage::SnapshotDone(_) => break,
+            v56::ChannelHostMessage::SnapshotFailed(failed) => panic!("the snapshot failed: {failed:?}"),
+            v56::ChannelHostMessage::SnapshotDone(_) => break,
             _ => {}
         }
     }
@@ -2594,12 +2614,15 @@ async fn a_snapshot_asks_for_no_held_chunks_and_uploads_every_chunk_its_base_doe
                 .expect("the snapshot ends within its budget")
                 .expect("the lifecycle is running")
                 .message
+                .wired()
             {
-                ChannelHostMessage::SnapshotChunks(asked) => panic!("the snapshot asked for held chunks: {asked:?}"),
-                ChannelHostMessage::SnapshotPacks(packs) => {
+                v56::ChannelHostMessage::SnapshotChunks(asked) => {
+                    panic!("the snapshot asked for held chunks: {asked:?}")
+                }
+                v56::ChannelHostMessage::SnapshotPacks(packs) => {
                     sent.extend(packs.chunks.iter().map(|chunk| chunk.digest.as_str().to_string()));
                 }
-                ChannelHostMessage::SnapshotDone(_) => break,
+                v56::ChannelHostMessage::SnapshotDone(_) => break,
                 _ => {}
             }
         }
@@ -2650,12 +2673,13 @@ async fn sent_by_snapshot(host: &mut Host, snapshot_id: EntityId) -> Sent {
             .expect("the snapshot ends within its budget")
             .expect("the lifecycle is running")
             .message
+            .wired()
         {
-            ChannelHostMessage::SnapshotChunkCheck(check) => {
+            v56::ChannelHostMessage::SnapshotChunkCheck(check) => {
                 sent.checked
                     .extend(check.digests.iter().map(|digest| digest.as_str().to_string()));
             }
-            ChannelHostMessage::SnapshotPacks(packs) => {
+            v56::ChannelHostMessage::SnapshotPacks(packs) => {
                 sent.written
                     .extend(packs.packs.iter().map(|pack| pack.pack_digest.as_str().to_string()));
                 sent.reused.extend(
@@ -2665,7 +2689,9 @@ async fn sent_by_snapshot(host: &mut Host, snapshot_id: EntityId) -> Sent {
                         .map(|digest| digest.as_str().to_string()),
                 );
             }
-            ChannelHostMessage::SnapshotDone(done) if done.snapshot_id == sent.snapshot_id => return sent,
+            v56::ChannelHostMessage::SnapshotDone(done) if done.snapshot_id.as_str() == sent.snapshot_id.as_str() => {
+                return sent
+            }
             _ => {}
         }
     }
@@ -7189,7 +7215,7 @@ async fn until_logged(host: &mut Host, line: &str) -> Vec<String> {
     panic!("{line} was not logged within 5 s; the host sent {seen:?}");
 }
 
-async fn snapshot_until_done(host: &mut Host) -> (Option<ChannelSnapshotIndexAsk>, Vec<String>) {
+async fn snapshot_until_done(host: &mut Host) -> (Option<v56::ChannelSnapshotIndexAsk>, Vec<String>) {
     host.turn("turn-1", "session-1", "one", Vec::new());
     host.settle(SETTLE).await;
     host.store.uploads();
@@ -7201,11 +7227,12 @@ async fn snapshot_until_done(host: &mut Host) -> (Option<ChannelSnapshotIndexAsk
             .expect("the snapshot ends within its budget")
             .expect("the lifecycle is running")
             .message
+            .wired()
         {
-            ChannelHostMessage::SnapshotIndexAsk(ask) => asked = Some(ask),
-            ChannelHostMessage::SnapshotFailed(failed) => panic!("the snapshot failed: {failed:?}"),
-            ChannelHostMessage::TurnFailed(failed) => panic!("the turn failed: {failed:?}"),
-            ChannelHostMessage::SnapshotDone(_) => return (asked, host.store.uploads()),
+            v56::ChannelHostMessage::SnapshotIndexAsk(ask) => asked = Some(ask),
+            v56::ChannelHostMessage::SnapshotFailed(failed) => panic!("the snapshot failed: {failed:?}"),
+            v56::ChannelHostMessage::TurnFailed(failed) => panic!("the turn failed: {failed:?}"),
+            v56::ChannelHostMessage::SnapshotDone(_) => return (asked, host.store.uploads()),
             _ => {}
         }
     }

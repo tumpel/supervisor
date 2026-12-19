@@ -1,12 +1,13 @@
 use std::cell::{Cell, RefCell};
-use std::num::{NonZeroU32, NonZeroU64};
+use std::num::NonZeroU32;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
+use tumpel_api::frozen::v56;
 use tumpel_api::types::{
-    ChannelControlMessage, ChannelHostMessage, ChannelProtocol, ChannelSnapshotDone, ChannelSnapshotDoneType, EntityId,
-    HostDiskRoom, HostReportedHealth, HostUsage, MetricBatch, SupervisorChannelState,
+    ChannelControlMessage, ChannelHostMessage, ChannelProtocol, EntityId, HostDiskRoom, HostReportedHealth, HostUsage,
+    MetricBatch, SupervisorChannelState,
 };
 
 use super::{
@@ -104,13 +105,13 @@ fn channel(disk: &Disk, signer: &Recorder) -> HostChannel<Disk, Recorder> {
 }
 
 fn done(snapshot: &str) -> ChannelHostMessage {
-    let message = ChannelSnapshotDone {
+    let message = v56::types::ChannelSnapshotDone {
         snapshot_id: snapshot.try_into().expect("snapshot id"),
-        digest: "a".repeat(64).try_into().expect("snapshot digest"),
-        size_bytes: NonZeroU64::new(10).expect("snapshot size"),
-        type_: ChannelSnapshotDoneType::SnapshotDone,
+        uploaded_bytes: 10,
+        chunk_count: 3,
+        type_: v56::types::ChannelSnapshotDoneType::SnapshotDone,
     };
-    message.into()
+    ChannelHostMessage::Unrecognised(serde_json::to_value(message).expect("a SnapshotDone"))
 }
 
 fn frame(seq: i64, ack: i64, snapshot: &str) -> String {
@@ -120,7 +121,6 @@ fn frame(seq: i64, ack: i64, snapshot: &str) -> String {
         "ack": ack,
         "message": {
             "type": "SnapshotRequest",
-            "capture": "Work",
             "snapshotId": snapshot,
             "sessionId": "session-1",
             "boxId": "box-1",
@@ -1997,10 +1997,12 @@ async fn unfamiliar_commands_advance_the_cursor_and_every_known_command_keeps_it
         let mut extended = known.clone();
         extended["extra"] = json!(true);
         let frame = json!({"type":"Frame","seq":2,"ack":0,"extra":true,"message":extended});
-        let Event::Message(message) = channel.receive(&frame.to_string()).expect("known command") else {
-            panic!("known work is delivered");
+        let message = match channel.receive(&frame.to_string()).expect("known command") {
+            Event::Message(message) => serde_json::to_value(message).expect("message"),
+            Event::PackAnswer(answer) => serde_json::to_value(answer).expect("pack answer"),
+            _ => panic!("known work is delivered"),
         };
-        assert_eq!(serde_json::to_value(message).expect("message"), known);
+        assert_eq!(message, known);
         assert_eq!(channel.state().received.0, 2);
         assert_eq!(disk.0.borrow().as_ref().expect("persisted cursor").received.0, 2);
         assert_eq!(channel.phase(), Phase::Open);
