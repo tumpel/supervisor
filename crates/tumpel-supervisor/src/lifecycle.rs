@@ -77,6 +77,8 @@ const CANCEL_END: Duration = Duration::from_secs(10);
 const RESTORE_BYTES_PER_SECOND: u64 = 32 * 1024 * 1024;
 const RESTORE_ENTRIES_PER_SECOND: u64 = 2_000;
 const OVERLAY_BYTES_PER_INODE: u64 = 16 * 1024;
+const TAR_ENTRY_OVERHEAD: u64 = 4 * 1024;
+const TAR_TRAILER: u64 = 10 * 1024;
 const STAGING_BLOCK: u64 = 4096;
 const SUSPEND_PROTOCOL: u16 = 52;
 const SNAPSHOT_OBJECT_PROTOCOL: u16 = 57;
@@ -124,6 +126,12 @@ fn restore_size(named: &str, layout: &Layout, overlay: u64) -> Result<Totals, St
         })
         .fold(0, u64::saturating_add);
     fits(named, (bytes, manifest.len() as u64), overlay)
+}
+
+/// The most bytes a tar of a box disk of `overlay` bytes can take: the contents plus
+/// a header, padding and long-name records for each entry the disk has inodes for.
+fn work_archive_bound(overlay: u64) -> u64 {
+    overlay + overlay / OVERLAY_BYTES_PER_INODE * TAR_ENTRY_OVERHEAD + TAR_TRAILER
 }
 
 fn fits(named: &str, (bytes, entries): Totals, overlay: u64) -> Result<Totals, String> {
@@ -1214,7 +1222,7 @@ impl Drop for CancelOnDrop {
     }
 }
 
-async fn measure_work(target: &Path, named: &str, overlay: u64) -> Result<(u64, u64), RestoreFailure> {
+async fn measure_work(target: &Path, named: &str, overlay: u64) -> Result<(u64, Totals), RestoreFailure> {
     let reading = target.to_path_buf();
     let (archived, totals) = tokio::task::spawn_blocking(move || work_totals(&reading))
         .await
@@ -1224,8 +1232,7 @@ async fn measure_work(target: &Path, named: &str, overlay: u64) -> Result<(u64, 
                 "{named} is unreadable: {error}; the stored snapshot is damaged, so start a new session"
             ))
         })?;
-    let (_, entries) = fits(named, totals, overlay).map_err(RestoreFailure::from)?;
-    Ok((archived, entries))
+    Ok((archived, fits(named, totals, overlay).map_err(RestoreFailure::from)?))
 }
 
 fn work_totals(path: &Path) -> Result<(u64, Totals), String> {
@@ -2290,17 +2297,25 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         tap: &Tap,
     ) -> Result<Restored, RestoreFailure> {
         let overlay = u64::from(tap.disk_mib().get()) * 1024 * 1024;
-        let charge_mib = u64::from(tap.disk_mib().get()).saturating_sub(reserve_mib(tap.disk_mib()));
-        let charge = self.charge_restore(named, overlay, charge_mib)?;
+        let bound = work_archive_bound(overlay);
+        let download_mib = bound.div_ceil(1024 * 1024).saturating_sub(reserve_mib(tap.disk_mib()));
+        let download = self.charge_restore(named, bound, download_mib)?;
         let target = dir.join("restore.tar");
-        let measured = match self.restore_root(snapshot, &target, named, Some(overlay)).await {
+        let measured = match self.restore_root(snapshot, &target, named, Some(bound)).await {
             Ok(()) => measure_work(&target, named, overlay).await,
-            Err(detail) => Err(RestoreFailure::from(detail)),
+            Err(detail) => Err(RestoreFailure::from(format!(
+                "{detail}; a work archive for a box disk of {overlay} bytes holds at most {bound} bytes"
+            ))),
         };
-        if measured.is_err() {
+        drop(download);
+        let charged = measured.and_then(|(archived, (bytes, entries))| {
+            let charge = self.charge_restore(named, bytes, restore_charge_mib(bytes, tap.disk_mib()))?;
+            Ok((archived, entries, charge))
+        });
+        if charged.is_err() {
             remove_file(&target).map_err(RestoreFailure::from)?;
         }
-        let (archived, entries) = measured?;
+        let (archived, entries, charge) = charged?;
         Ok((target, Base::default(), archived, entries, charge))
     }
 
