@@ -39,6 +39,8 @@ async fn a_host_back_after_eighteen_minutes_offline_reports_nothing_received_or_
     tokio::time::timeout(Duration::from_hours(24), async {
         let mut lifecycle = host_on_socket("run-scenario-offline", 1, Harness::Echo, Boot::Works);
         let mut host = host("scenario-offline");
+        host.usage.turns = lifecycle.turns.clone();
+        host.usage.sessions = lifecycle.sessions.clone();
         let image = lifecycle.cached_image(&GuestHarnessProtocol::ShellLines).download;
         let first = offer(&image, "turn-1", "session-1", "one", &json!([]));
         let second = offer(&image, "turn-2", "session-1", "two", &json!([]));
@@ -54,24 +56,24 @@ async fn a_host_back_after_eighteen_minutes_offline_reports_nothing_received_or_
 
         tokio::time::sleep(Duration::from_mins(18)).await;
 
+        // A heartbeat reads these same two lists; its timer runs on the wall clock, so none fires here.
+        assert!(host.usage.turns.borrow().is_empty(), "no turn is held after the outage");
+        assert!(host.usage.sessions.borrow().is_empty(), "no session is held after the outage");
         let store = lifecycle.store.clone();
         let (listener, url) = listening().await;
-        let (hello, heartbeat, read) = served(&mut host, &mut lifecycle, &url, async {
+        let (hello, read) = served(&mut host, &mut lifecycle, &url, async {
             let mut peer = Peer::welcome(&listener, store, None).await;
             let hello = peer.hello.clone();
-            let heartbeat = peer.heartbeat().await;
             peer.send(&first).await;
             peer.send(&second).await;
             let mut read = peer.until("TurnComplete").await;
             read.extend(peer.until("TurnComplete").await);
             peer.hang_up().await;
-            (hello, heartbeat, read)
+            (hello, read)
         })
         .await;
         assert_eq!(hello["received"], before);
         assert_eq!(hello["heldTurnIds"], json!([]));
-        assert_eq!(heartbeat["heldTurnIds"], json!([]));
-        assert_eq!(heartbeat["heldSessionIds"], json!([]));
         assert_eq!(completed(&read), ["turn-1", "turn-2"]);
         assert_eq!(
             lifecycle.log().iter().filter(|line| line.starts_with("boot ")).count(),

@@ -13,12 +13,12 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::sync::{oneshot, Notify};
 use tumpel_api::types::{
     BoxRetention, ChannelBoxTeardownFailureReason, ChannelChunkPlacement, ChannelHostMessage, ChannelPackUrl,
-    ChannelRestoreDownloads, ChannelRestoreDownloadsType, ChannelSnapshotDownload, ChannelSnapshotFailureReason,
-    ChannelTurnClaimed, ChannelTurnClaimedType, ChannelTurnWithdrawn, ChannelTurnWithdrawnType, EntityId,
-    GuestHarnessProtocol, GuestHello, GuestInput, GuestMessage, Sequence, SupervisorChannelState, SupervisorHandover,
-    SupervisorHandoverBox, SupervisorHandoverBoxState, SupervisorHandoverCommand, SupervisorHandoverMachine,
-    SupervisorHandoverSnapshot, SupervisorHandoverSnapshotKind, SupervisorHandoverTeardown,
-    SupervisorHandoverTeardownKind, TurnFailureReason,
+    ChannelRestoreChunks, ChannelRestoreDownloads, ChannelRestoreDownloadsType, ChannelSnapshotDownload,
+    ChannelSnapshotFailureReason, ChannelTurnClaimed, ChannelTurnClaimedType, ChannelTurnWithdrawn,
+    ChannelTurnWithdrawnType, EntityId, GuestHarnessProtocol, GuestHello, GuestInput, GuestMessage, Sequence,
+    SupervisorChannelState, SupervisorHandover, SupervisorHandoverBox, SupervisorHandoverBoxState,
+    SupervisorHandoverCommand, SupervisorHandoverMachine, SupervisorHandoverSnapshot, SupervisorHandoverSnapshotKind,
+    SupervisorHandoverTeardown, SupervisorHandoverTeardownKind, TurnFailureReason,
 };
 use tumpel_channel::{Ask, Key};
 
@@ -1109,6 +1109,33 @@ pub(crate) fn index_answer(store: &MemoryStore, index: &Index, ask: &v56::Channe
     )
 }
 
+pub(crate) fn restore_answer(store: &MemoryStore, index: &mut Index, chunks: ChannelRestoreChunks) -> Answer {
+    index.restore_asks += 1;
+    let mut packs: Vec<ChannelPackUrl> = Vec::new();
+    for chunk in &chunks.chunks {
+        let Some(size) = index.packs.get(chunk.pack_digest.as_str()).copied() else {
+            continue;
+        };
+        if packs.iter().all(|pack| pack.pack_digest != chunk.pack_digest) {
+            packs.push(ChannelPackUrl {
+                pack_digest: chunk.pack_digest.clone(),
+                size_bytes: size,
+                url: store
+                    .signed(format!("{}?ask={}", pack_url(&chunk.pack_digest), index.restore_asks))
+                    .parse()
+                    .expect("a pack URL"),
+            });
+        }
+    }
+    Answer::Downloads(ChannelRestoreDownloads {
+        download_expires_at: in_seconds(60),
+        packs,
+        part: chunks.part,
+        turn_id: chunks.turn_id,
+        type_: ChannelRestoreDownloadsType::RestoreDownloads,
+    })
+}
+
 pub(crate) fn packs_answer(store: &MemoryStore, index: &mut Index, packs: &v56::ChannelSnapshotPacks) -> Answer {
     for pack in &packs.packs {
         index
@@ -1204,30 +1231,7 @@ fn control_plane(
                     }
                 },
                 ChannelHostMessage::RestoreChunks(chunks) if chunks.turn_id.as_str() != WITHHOLD_RESTORE_ANSWER => {
-                    index.restore_asks += 1;
-                    let mut packs: Vec<ChannelPackUrl> = Vec::new();
-                    for chunk in &chunks.chunks {
-                        let Some(size) = index.packs.get(chunk.pack_digest.as_str()).copied() else {
-                            continue;
-                        };
-                        if packs.iter().all(|pack| pack.pack_digest != chunk.pack_digest) {
-                            packs.push(ChannelPackUrl {
-                                pack_digest: chunk.pack_digest.clone(),
-                                size_bytes: size,
-                                url: store
-                                    .signed(format!("{}?ask={}", pack_url(&chunk.pack_digest), index.restore_asks))
-                                    .parse()
-                                    .expect("a pack URL"),
-                            });
-                        }
-                    }
-                    answers.deliver(Answer::Downloads(ChannelRestoreDownloads {
-                        download_expires_at: in_seconds(60),
-                        packs,
-                        part: chunks.part,
-                        turn_id: chunks.turn_id,
-                        type_: ChannelRestoreDownloadsType::RestoreDownloads,
-                    }));
+                    answers.deliver(restore_answer(&store, &mut index, chunks));
                 }
                 ChannelHostMessage::TurnClaim(claim) => {
                     let turn_id = claim.turn_id.clone();
