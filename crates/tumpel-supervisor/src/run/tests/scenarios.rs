@@ -34,7 +34,8 @@ fn completed(read: &[serde_json::Value]) -> Vec<&str> {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_host_back_after_eighteen_minutes_offline_runs_the_turns_offered_on_its_return() {
+async fn a_host_back_after_eighteen_minutes_offline_reports_nothing_received_or_held_and_runs_the_turns_resent_from_its_hello(
+) {
     tokio::time::timeout(Duration::from_hours(24), async {
         let mut lifecycle = host_on_socket("run-scenario-offline", 1, Harness::Echo, Boot::Works);
         let mut host = host("scenario-offline");
@@ -43,8 +44,11 @@ async fn a_host_back_after_eighteen_minutes_offline_runs_the_turns_offered_on_it
         let second = offer(&image, "turn-2", "session-1", "two", &json!([]));
         let store = lifecycle.store.clone();
         let (listener, url) = listening().await;
-        served(&mut host, &mut lifecycle, &url, async {
-            Peer::welcome(&listener, store, None).await.hang_up().await;
+        let before = served(&mut host, &mut lifecycle, &url, async {
+            let peer = Peer::welcome(&listener, store, None).await;
+            let before = peer.hello["received"].clone();
+            peer.hang_up().await;
+            before
         })
         .await;
 
@@ -52,16 +56,22 @@ async fn a_host_back_after_eighteen_minutes_offline_runs_the_turns_offered_on_it
 
         let store = lifecycle.store.clone();
         let (listener, url) = listening().await;
-        let read = served(&mut host, &mut lifecycle, &url, async {
+        let (hello, heartbeat, read) = served(&mut host, &mut lifecycle, &url, async {
             let mut peer = Peer::welcome(&listener, store, None).await;
+            let hello = peer.hello.clone();
+            let heartbeat = peer.heartbeat().await;
             peer.send(&first).await;
             peer.send(&second).await;
             let mut read = peer.until("TurnComplete").await;
             read.extend(peer.until("TurnComplete").await);
             peer.hang_up().await;
-            read
+            (hello, heartbeat, read)
         })
         .await;
+        assert_eq!(hello["received"], before);
+        assert_eq!(hello["heldTurnIds"], json!([]));
+        assert_eq!(heartbeat["heldTurnIds"], json!([]));
+        assert_eq!(heartbeat["heldSessionIds"], json!([]));
         assert_eq!(completed(&read), ["turn-1", "turn-2"]);
         assert_eq!(
             lifecycle.log().iter().filter(|line| line.starts_with("boot ")).count(),
@@ -134,6 +144,67 @@ async fn a_turn_offered_after_idle_suspended_its_sessions_box_wakes_the_box_and_
             1,
             "{log:?}"
         );
+    })
+    .await
+    .expect("the scenario ends within its bound");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_turn_offered_on_a_fresh_box_after_idle_ended_its_sessions_box_restores_the_snapshot_and_completes() {
+    tokio::time::timeout(Duration::from_hours(24), async {
+        let mut lifecycle = host_on_socket("run-scenario-idle-gone", 1, Harness::Echo, Boot::Works);
+        let mut host = host("scenario-idle-gone");
+        let image = lifecycle.cached_image(&GuestHarnessProtocol::ShellLines).download;
+        let request = lifecycle.snapshot_request(1, "session-1", 60);
+        let download = json!([{
+            "snapshotId": "snapshot-1", "snapshotSeq": 1, "format": "LegacyRoot",
+            "storageKey": "tenant/session-1/1", "downloadUrl": "https://store.example/session-1/1",
+            "downloadExpiresAt": (chrono::Utc::now() + chrono::Duration::minutes(5)).to_rfc3339()
+        }]);
+        let first = offer(&image, "turn-1", "session-1", "one", &json!([]));
+        let mut second = offer(&image, "turn-2", "session-1", "two", &download);
+        second["boxId"] = json!("box-session-1-2");
+        let store = lifecycle.store.clone();
+        let (listener, url) = listening().await;
+        served(&mut host, &mut lifecycle, &url, async {
+            let mut peer = Peer::welcome(&listener, store, None).await;
+            peer.send(&first).await;
+            peer.until("TurnComplete").await;
+            peer.send(&request).await;
+            let done = peer.until("SnapshotDone").await;
+            peer.ack(&done.last().expect("SnapshotDone")["seq"]).await;
+            peer.hang_up().await;
+        })
+        .await;
+
+        tokio::time::sleep(Duration::from_mins(6)).await;
+
+        let store = lifecycle.store.clone();
+        let (listener, url) = listening().await;
+        let (gone, read) = served(&mut host, &mut lifecycle, &url, async {
+            let mut peer = Peer::welcome(&listener, store, None).await;
+            let gone = peer.until("BoxGone").await;
+            peer.send(&second).await;
+            let read = peer.until("TurnComplete").await;
+            peer.hang_up().await;
+            (gone, read)
+        })
+        .await;
+
+        assert_eq!(gone.last().expect("BoxGone")["message"]["boxId"], "box-session-1");
+        assert_eq!(completed(&read), ["turn-2"]);
+        let log = lifecycle.log();
+        let stop = log
+            .iter()
+            .position(|line| line == "stop session-1")
+            .expect("idle stops the box");
+        let started: Vec<&String> = log[stop + 1..]
+            .iter()
+            .filter(|line| line.starts_with("restore session-1") || line.starts_with("boot session-1"))
+            .collect();
+        assert_eq!(started.len(), 2, "{log:?}");
+        assert_eq!(started[0], "restore session-1 root/turn-1", "{log:?}");
+        assert!(started[1].starts_with("boot session-1"), "{log:?}");
     })
     .await
     .expect("the scenario ends within its bound");

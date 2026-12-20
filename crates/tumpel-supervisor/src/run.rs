@@ -2890,6 +2890,22 @@ mod tests {
             }
         }
 
+        async fn heartbeat(&mut self) -> serde_json::Value {
+            loop {
+                let message = self
+                    .socket
+                    .next()
+                    .await
+                    .expect("the host stays connected")
+                    .expect("a frame");
+                let wire: serde_json::Value =
+                    serde_json::from_str(message.to_text().expect("a text frame")).expect("a JSON frame");
+                if wire["type"] == "Heartbeat" {
+                    return wire;
+                }
+            }
+        }
+
         async fn hang_up(mut self) {
             self.socket.close(None).await.expect("close");
             while self.socket.next().await.is_some() {}
