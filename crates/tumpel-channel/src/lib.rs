@@ -10,9 +10,10 @@ use tumpel_api::frozen::{v43, v56};
 use tumpel_api::types::{
     ChannelBoxHold, ChannelControlEnvelope, ChannelControlFrame, ChannelControlMessage, ChannelFrameRateLimited,
     ChannelHello, ChannelHelloType, ChannelHostHeartbeat, ChannelHostHeartbeatType, ChannelHostMessage,
-    ChannelProtocol, ChannelSnapshotFailed, ChannelStoredHostFrame, ChannelStoredHostFrameType, ChannelTurnFailed,
-    ChannelTurnFailedType, ChannelTurnLines, ChannelWelcome, EntityId, GuestProtocol, GuestProtocolRange, HostDiskRoom,
-    HostReportedHealth, HostUsage, MetricBatch, Sequence, SupervisorChannelState, TurnFailureReason,
+    ChannelProtocol, ChannelSnapshotDone, ChannelSnapshotDoneType, ChannelSnapshotFailed, ChannelSnapshotFailedType,
+    ChannelStoredHostFrame, ChannelStoredHostFrameType, ChannelTurnFailed, ChannelTurnFailedType, ChannelTurnLines,
+    ChannelWelcome, EntityId, GuestProtocol, GuestProtocolRange, HostDiskRoom, HostReportedHealth, HostUsage,
+    MetricBatch, Sequence, SupervisorChannelState, TurnFailureReason,
 };
 
 pub const HEARTBEAT_DEADLINE: Duration = Duration::from_secs(30);
@@ -304,7 +305,7 @@ impl RateLimit {
     }
 }
 
-pub const CHANNEL_VERSION: u16 = 55;
+pub const CHANNEL_VERSION: u16 = 57;
 const TOOL_OFFER_PROTOCOL: u16 = 49;
 const DETERIORATED_PROTOCOL: u16 = 50;
 const NOT_STOPPED_PROTOCOL: u16 = 54;
@@ -438,6 +439,9 @@ pub struct HostChannel<S: Store, K: Signer> {
 }
 
 fn snapshot_done(message: &Value) -> Option<EntityId> {
+    if let Ok(done) = ChannelSnapshotDone::deserialize(message) {
+        return (done.type_ == ChannelSnapshotDoneType::SnapshotDone).then_some(done.snapshot_id);
+    }
     v56::types::ChannelSnapshotDone::deserialize(message)
         .ok()
         .and_then(|done| EntityId::try_from(done.snapshot_id.to_string()).ok())
@@ -701,23 +705,17 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
 
     #[must_use]
     pub fn answered(&self, snapshot_id: &EntityId) -> Option<SnapshotAnswer> {
-        self.state
-            .unacked
-            .iter()
-            .filter_map(|frame| v56::types::ChannelHostMessage::deserialize(&frame.message).ok())
-            .find_map(|message| match message {
-                v56::types::ChannelHostMessage::SnapshotDone(done)
-                    if done.snapshot_id.as_str() == snapshot_id.as_str() =>
-                {
-                    Some(SnapshotAnswer::Done)
-                }
-                v56::types::ChannelHostMessage::SnapshotFailed(failed)
-                    if failed.snapshot_id.as_str() == snapshot_id.as_str() =>
-                {
-                    Some(SnapshotAnswer::Failed)
-                }
-                _ => None,
-            })
+        self.state.unacked.iter().find_map(|frame| {
+            if snapshot_done(&frame.message).as_ref() == Some(snapshot_id) {
+                return Some(SnapshotAnswer::Done);
+            }
+            ChannelSnapshotFailed::deserialize(&frame.message)
+                .ok()
+                .filter(|failed| {
+                    failed.type_ == ChannelSnapshotFailedType::SnapshotFailed && failed.snapshot_id == *snapshot_id
+                })
+                .map(|_| SnapshotAnswer::Failed)
+        })
     }
 
     fn held_turns(&mut self, mut held: Vec<EntityId>) -> Vec<EntityId> {

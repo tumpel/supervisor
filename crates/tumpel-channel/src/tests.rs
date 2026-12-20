@@ -194,7 +194,7 @@ fn welcome(channel: &mut HostChannel<Disk, Recorder>, wire: &mut Wire, welcome: 
 }
 
 fn open(channel: &mut HostChannel<Disk, Recorder>, wire: &mut Wire) {
-    open_at(channel, wire, crate::CHANNEL_VERSION);
+    open_at(channel, wire, 55);
 }
 
 fn open_at(channel: &mut HostChannel<Disk, Recorder>, wire: &mut Wire, version: u16) {
@@ -249,7 +249,7 @@ impl ControlPlane {
     }
 
     fn welcome() -> Value {
-        json!({"type": "Welcome", "hostId": "host-1", "protocolVersion": crate::CHANNEL_VERSION})
+        json!({"type": "Welcome", "hostId": "host-1", "protocolVersion": 55})
     }
 
     fn ack(&self, channel: &mut HostChannel<Disk, Recorder>) -> Result<(), ChannelError> {
@@ -2017,7 +2017,7 @@ async fn unfamiliar_turn_values_are_acked_without_starting_them_and_known_offers
         "type":"TurnOffer","turnId":"turn-1","sessionId":"session-1","boxId":"box-1",
         "repository":"https://example.test/repo.git","harness":"ClaudeCode","harnessVersion":"1","model":"model","prompt":"hello",
         "credential":{"credentialHandoverId":"grant-1","expiresAt":"2026-11-23T12:00:00Z","variables":[],"connectors":[]},
-        "lastLineSeq":0,"snapshots":[],"personaFiles":[],"tools":[],"personaId":"persona-1","personaName":"Builder",
+        "lastLineSeq":0,"snapshots":[],"personaFiles":[],"tools":[],"personaId":"persona-1","personaName":"Builder","prebuildLayers":[],
         "image":{"kind":"Full","imageDigest":"b".repeat(64),"kernelDigest":"c".repeat(64),"manifestDigest":"d".repeat(64),"imageUrl":"https://example.test/image","kernelUrl":"https://example.test/kernel","manifestUrl":"https://example.test/manifest","downloadExpiresAt":"2026-11-23T12:00:00Z","fetchSeconds":60},
         "gitAuthorName":"Agent","gitAuthorEmail":"agent@example.test","boxRetention":"Auto","turnSeconds":60,"idleSeconds":60
     });

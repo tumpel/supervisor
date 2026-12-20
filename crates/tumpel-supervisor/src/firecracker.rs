@@ -1127,6 +1127,10 @@ impl Vmm for Firecracker {
         Ext4Upper::load(drive)
     }
 
+    fn copy_snapshot(&self, drive: &Path, snapshot_id: &EntityId, to: &Path) -> Result<u64, String> {
+        crate::snapshot::copy_snapshot(drive, snapshot_id, to)
+    }
+
     fn staging(&self, session_id: &EntityId) -> Result<PathBuf, String> {
         session_dir(&self.data, session_id)
     }

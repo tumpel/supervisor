@@ -21,18 +21,19 @@ use tumpel_api::types::{
     BoxBudgets, BoxRetention, ChannelBoxGone, ChannelBoxGoneType, ChannelBoxHold, ChannelBoxSuspended,
     ChannelBoxSuspendedType, ChannelBoxTeardownFailed, ChannelBoxTeardownFailedType, ChannelBoxTeardownFailureReason,
     ChannelChunkPlacement, ChannelDispatchGrant, ChannelHostMessage, ChannelPersonaFileDownload, ChannelRestoreChunks,
-    ChannelRestoreChunksType, ChannelRestoreDownloads, ChannelSnapshotDownload, ChannelSnapshotFailed,
-    ChannelSnapshotFailedType, ChannelSnapshotFailureReason, ChannelSnapshotRequest, ChannelSuspendedDiskEvicted,
-    ChannelSuspendedDiskEvictedType, ChannelToolDownload, ChannelTurnClaim, ChannelTurnClaimType, ChannelTurnComplete,
-    ChannelTurnCompleteType, ChannelTurnCompleteWarning, ChannelTurnFailed, ChannelTurnFailedType,
-    ChannelTurnImageFetching, ChannelTurnImageFetchingType, ChannelTurnLines, ChannelTurnLinesType,
-    ChannelTurnRepositoryCloneFailed, ChannelTurnRepositoryCloneFailedType, ChannelTurnRepositoryReady,
-    ChannelTurnRepositoryReadyType, CredentialText, DisplayName, EmailAddress, EntityId, GuestHarnessProtocol,
-    GuestHello, GuestInput, GuestMessage, GuestProtocol, GuestTurnCancel, GuestTurnCancelType, GuestTurnLine,
-    GuestTurnStart, GuestTurnStartPrebuildCommitSha, GuestTurnStartType, ModelName, Prompt,
-    RepositoryCloneFailureCause, RepositoryUrl, Sequence, Sha256Digest, SupervisorChannelState, SupervisorHandover,
-    SupervisorHandoverBox, SupervisorHandoverBoxState, SupervisorHandoverCommand, SupervisorHandoverDiscard,
-    SupervisorHandoverDiscardKind, SupervisorHandoverMachine, SupervisorHandoverSnapshot,
+    ChannelRestoreChunksType, ChannelRestoreDownloads, ChannelSnapshotCapture, ChannelSnapshotDone,
+    ChannelSnapshotDoneType, ChannelSnapshotDownload, ChannelSnapshotFailed, ChannelSnapshotFailedType,
+    ChannelSnapshotFailureReason, ChannelSnapshotRequest, ChannelSuspendedDiskEvicted, ChannelSuspendedDiskEvictedType,
+    ChannelToolDownload, ChannelTurnClaim, ChannelTurnClaimType, ChannelTurnComplete, ChannelTurnCompleteType,
+    ChannelTurnCompleteWarning, ChannelTurnFailed, ChannelTurnFailedType, ChannelTurnImageFetching,
+    ChannelTurnImageFetchingType, ChannelTurnLines, ChannelTurnLinesType, ChannelTurnRepositoryCloneFailed,
+    ChannelTurnRepositoryCloneFailedType, ChannelTurnRepositoryReady, ChannelTurnRepositoryReadyType, CredentialText,
+    DisplayName, EmailAddress, EntityId, GuestHarnessProtocol, GuestHello, GuestInput, GuestMessage, GuestProtocol,
+    GuestSnapshotCapture, GuestSnapshotCaptureType, GuestSnapshotFailureReason, GuestSnapshotWritten, GuestTurnCancel,
+    GuestTurnCancelType, GuestTurnLine, GuestTurnStart, GuestTurnStartPrebuildCommitSha, GuestTurnStartType, ModelName,
+    Prompt, RepositoryCloneFailureCause, RepositoryUrl, Sequence, Sha256Digest, SupervisorChannelState,
+    SupervisorHandover, SupervisorHandoverBox, SupervisorHandoverBoxState, SupervisorHandoverCommand,
+    SupervisorHandoverDiscard, SupervisorHandoverDiscardKind, SupervisorHandoverMachine, SupervisorHandoverSnapshot,
     SupervisorHandoverSnapshotKind, SupervisorHandoverTeardown, SupervisorHandoverTeardownKind, SupervisorHandoverTurn,
     SupervisorHandoverTurnError, SupervisorHandoverTurnKind, SupervisorHandoverTurnTelemetry, SupervisorHandoverWarm,
     SupervisorHandoverWarmKind, TurnFailureReason,
@@ -77,6 +78,9 @@ const RESTORE_ENTRIES_PER_SECOND: u64 = 2_000;
 const OVERLAY_BYTES_PER_INODE: u64 = 16 * 1024;
 const STAGING_BLOCK: u64 = 4096;
 const SUSPEND_PROTOCOL: u16 = 52;
+const SNAPSHOT_OBJECT_PROTOCOL: u16 = 57;
+const SNAPSHOT_CAPTURE_GUEST_PROTOCOL: u32 = 20;
+const SNAPSHOT_OBJECT: &str = "snapshot";
 const HANDOVER_SUSPEND_KIND: &str = "Suspend";
 const SUSPENDED_FILE: &str = "suspended.json";
 const EVICT_RESERVE_FILE: &str = "evict.reserve";
@@ -247,6 +251,7 @@ pub trait Vmm: Send + Sync + 'static {
     fn scan(&self) -> Result<ScannedBoxes, String>;
     fn remove_leftovers(&self, boxes: &[u8], sessions: &[EntityId]) -> Result<(), String>;
     fn open_upper(&self, drive: &Path) -> Result<Self::Upper, String>;
+    fn copy_snapshot(&self, drive: &Path, snapshot_id: &EntityId, to: &Path) -> Result<u64, String>;
     fn staging(&self, session_id: &EntityId) -> Result<PathBuf, String>;
     fn image_cache(&self) -> PathBuf;
 }
@@ -2791,6 +2796,13 @@ impl<V: Vmm, S: Store> Runner<V, S> {
     }
 
     async fn snapshot(&self, mut live: LiveBox<V::Machine>, order: &SnapshotOrder) -> Outcome<V::Machine> {
+        let object = self
+            .channel_protocol
+            .borrow()
+            .is_some_and(|version| version >= SNAPSHOT_OBJECT_PROTOCOL);
+        if object {
+            return self.capture_snapshot(live, order).await;
+        }
         let drive = live.machine.drive();
         let stored = self.store_snapshot(drive, &live.base, order).await;
         self.cancels.forget(&order.snapshot_id);
@@ -2820,6 +2832,251 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         telemetry::ended(&outgoing);
         send_out(&self.out, outgoing);
         outcome(live)
+    }
+
+    async fn capture_snapshot(&self, mut live: LiveBox<V::Machine>, order: &SnapshotOrder) -> Outcome<V::Machine> {
+        let capturing = live
+            .machine
+            .guest_protocol_version()
+            .is_some_and(|version| version.get() >= SNAPSHOT_CAPTURE_GUEST_PROTOCOL);
+        if !capturing {
+            let detail = format!(
+                "the box of session {} runs a guest image older than guest protocol {SNAPSHOT_CAPTURE_GUEST_PROTOCOL}, which cannot write a snapshot file; tear the box down so the next turn boots a current image",
+                *order.session_id
+            );
+            self.answer_snapshot(order, Err((ChannelSnapshotFailureReason::SnapshotUnwritable, detail)));
+            return Outcome::SnapshotFailed(live);
+        }
+        if let Some(failed) = self.resume_for_snapshot(&mut live, order).await {
+            let gone = gone_order(&live);
+            let (tap, tail, stopped) = stop_box(live, BoxEnd::ResumeFailed).await;
+            let detail = format!("{failed}. Console: {tail}");
+            self.answer_snapshot(order, Err((ChannelSnapshotFailureReason::SnapshotUnwritable, detail)));
+            return Outcome::Gone(tap, stopped, false, Some(gone.box_id.clone()), Some(gone));
+        }
+        let captured = self.write_snapshot(&mut live, order).await;
+        let kept = match captured {
+            Captured::Lost(..) => self.recover(live).await,
+            Captured::Written(_) | Captured::Refused(..) => self.pause(live, Outcome::Kept).await,
+        };
+        let Outcome::Kept(live) = kept else {
+            let failed = match captured {
+                Captured::Written(_) => (
+                    ChannelSnapshotFailureReason::SnapshotUnwritable,
+                    format!(
+                        "the box of session {} wrote snapshot {} but could not be paused afterwards and was stopped",
+                        *order.session_id, *order.snapshot_id
+                    ),
+                ),
+                Captured::Refused(reason, detail) | Captured::Lost(reason, detail) => (reason, detail),
+            };
+            self.answer_snapshot(order, Err(failed));
+            return kept;
+        };
+        let written = match captured {
+            Captured::Written(written) => written,
+            Captured::Refused(reason, detail) | Captured::Lost(reason, detail) => {
+                self.answer_snapshot(order, Err((reason, detail)));
+                return Outcome::SnapshotFailed(live);
+            }
+        };
+        let stored = tokio::select! {
+            biased;
+            _ = self.cancels.cancelled(&order.snapshot_id) => None,
+            stored = self.store_object(live.machine.drive(), order, &written) => Some(stored),
+        };
+        let Some(stored) = stored else {
+            self.cancels.forget(&order.snapshot_id);
+            return Outcome::Kept(live);
+        };
+        let failed = stored.is_err();
+        self.answer_snapshot(order, stored.map(|()| written));
+        if failed {
+            return Outcome::SnapshotFailed(live);
+        }
+        Outcome::Kept(live)
+    }
+
+    async fn resume_for_snapshot(&self, live: &mut LiveBox<V::Machine>, order: &SnapshotOrder) -> Option<String> {
+        let (session, snapshot) = (&*order.session_id, &*order.snapshot_id);
+        match self.resume(live).await {
+            Resume::Resumed => None,
+            Resume::Failed(error) => Some(format!(
+                "resuming the paused box of session {session} to write snapshot {snapshot} failed: {error}"
+            )),
+            Resume::TimedOut => Some(format!(
+                "the paused box of session {session} did not resume within {} s to write snapshot {snapshot}",
+                self.settings.budgets.boot.as_secs()
+            )),
+            Resume::Exited => Some(format!(
+                "the Firecracker process of the paused box of session {session} ended while it resumed to write snapshot {snapshot}"
+            )),
+        }
+    }
+
+    async fn write_snapshot(&self, live: &mut LiveBox<V::Machine>, order: &SnapshotOrder) -> Captured {
+        let capture = GuestInput::SnapshotCapture(GuestSnapshotCapture {
+            capture: order.capture.clone().unwrap_or(ChannelSnapshotCapture::Work),
+            snapshot_id: order.snapshot_id.clone(),
+            type_: GuestSnapshotCaptureType::SnapshotCapture,
+        });
+        if let Err(error) = live.guest.send(&capture).await {
+            return Captured::Lost(
+                ChannelSnapshotFailureReason::SnapshotUnwritable,
+                format!("asking the guest for snapshot {} failed: {error}", *order.snapshot_id),
+            );
+        }
+        let deadline = instant_at(order.upload_expires_at);
+        loop {
+            let Ok(received) = timeout_at(deadline, live.guest.receive()).await else {
+                return Captured::Lost(
+                    ChannelSnapshotFailureReason::SnapshotTimedOut,
+                    format!(
+                        "the guest did not write snapshot {} before its upload URL expired at {}; raise snapshotDeadlineSeconds on the control plane",
+                        *order.snapshot_id,
+                        order.upload_expires_at.to_rfc3339()
+                    ),
+                );
+            };
+            match received {
+                Ok(GuestMessage::Unrecognised(_)) => tumpel_channel::update_required(),
+                Ok(GuestMessage::SnapshotWritten(written)) if written.snapshot_id == order.snapshot_id => {
+                    return Captured::Written(written)
+                }
+                Ok(GuestMessage::SnapshotFailed(failed)) if failed.snapshot_id == order.snapshot_id => {
+                    let reason = match failed.reason {
+                        GuestSnapshotFailureReason::WorkUnreadable => ChannelSnapshotFailureReason::WorkUnreadable,
+                        GuestSnapshotFailureReason::UpperDirectoryUnreadable => {
+                            ChannelSnapshotFailureReason::UpperDirectoryUnreadable
+                        }
+                        GuestSnapshotFailureReason::SnapshotUnwritable
+                        | GuestSnapshotFailureReason::Unrecognised(_) => {
+                            ChannelSnapshotFailureReason::SnapshotUnwritable
+                        }
+                    };
+                    return Captured::Refused(reason, String::from(failed.detail));
+                }
+                Ok(other) => {
+                    return Captured::Lost(
+                        ChannelSnapshotFailureReason::SnapshotUnwritable,
+                        format!("the guest sent {other:?} while writing snapshot {}", *order.snapshot_id),
+                    )
+                }
+                Err(error) => {
+                    return Captured::Lost(
+                        ChannelSnapshotFailureReason::SnapshotUnwritable,
+                        format!(
+                            "the guest connection dropped while writing snapshot {}: {error}",
+                            *order.snapshot_id
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    async fn store_object(
+        &self,
+        drive: PathBuf,
+        order: &SnapshotOrder,
+        written: &GuestSnapshotWritten,
+    ) -> Result<(), (ChannelSnapshotFailureReason, String)> {
+        let deadline = instant_at(order.upload_expires_at);
+        if deadline <= Instant::now() {
+            return Err(upload_expired(order, "the guest wrote the snapshot too late"));
+        }
+        let dir = self
+            .vmm
+            .staging(&order.session_id)
+            .map_err(unreadable)?
+            .join(format!("snapshot-{:08}", order.snapshot_seq.0));
+        std::fs::create_dir_all(&dir).map_err(|error| unreadable(format!("creating {}: {error}", dir.display())))?;
+        let stored = self.upload_object(drive, order, written, &dir, deadline).await;
+        let removed = remove_dir(&dir).map_err(unreadable);
+        stored?;
+        removed
+    }
+
+    async fn upload_object(
+        &self,
+        drive: PathBuf,
+        order: &SnapshotOrder,
+        written: &GuestSnapshotWritten,
+        dir: &Path,
+        deadline: Instant,
+    ) -> Result<(), (ChannelSnapshotFailureReason, String)> {
+        let file = dir.join(SNAPSHOT_OBJECT);
+        let copying = {
+            let (vmm, file, snapshot_id) = (Arc::clone(&self.vmm), file.clone(), order.snapshot_id.clone());
+            tokio::task::spawn_blocking(move || vmm.copy_snapshot(&drive, &snapshot_id, &file))
+        };
+        let copied = match timeout_at(deadline, copying).await {
+            Ok(Ok(Ok(copied))) => copied,
+            Ok(Ok(Err(error))) => {
+                return Err((
+                    ChannelSnapshotFailureReason::SnapshotUnwritable,
+                    format!(
+                        "reading snapshot {} off the box's drive failed: {error}",
+                        *order.snapshot_id
+                    ),
+                ))
+            }
+            Ok(Err(error)) => return Err(unreadable(format!("copying the snapshot file stopped: {error}"))),
+            Err(_) => {
+                return Err(upload_expired(
+                    order,
+                    "its file was still being copied off the box's drive",
+                ))
+            }
+        };
+        if copied != written.size_bytes.get() {
+            return Err((
+                ChannelSnapshotFailureReason::SnapshotUnwritable,
+                format!(
+                    "the guest wrote snapshot {} as {} bytes but the box's drive holds {copied}; the next turn's snapshot tries again",
+                    *order.snapshot_id, written.size_bytes
+                ),
+            ));
+        }
+        let store = &*self.store;
+        let file = &file;
+        let upload = transfer::<GaveUp, _, _, Unrenewable>(
+            order.upload_url.clone(),
+            |url| async move { store.upload(&url, file).await },
+            None,
+        );
+        match timeout_at(deadline, upload).await {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(gave)) => Err(not_stored(order, &gave)),
+            Err(_) => Err(upload_expired(order, "its file was still uploading")),
+        }
+    }
+
+    fn answer_snapshot(
+        &self,
+        order: &SnapshotOrder,
+        answer: Result<GuestSnapshotWritten, (ChannelSnapshotFailureReason, String)>,
+    ) {
+        self.cancels.forget(&order.snapshot_id);
+        let outgoing: ChannelHostMessage = match answer {
+            Ok(written) => ChannelSnapshotDone {
+                digest: written.digest,
+                size_bytes: written.size_bytes,
+                snapshot_id: order.snapshot_id.clone(),
+                type_: ChannelSnapshotDoneType::SnapshotDone,
+            }
+            .into(),
+            Err((reason, detail)) => ChannelSnapshotFailed {
+                detail: reported("the snapshot failure detail", &detail),
+                failed_at: now(),
+                reason,
+                snapshot_id: order.snapshot_id.clone(),
+                type_: ChannelSnapshotFailedType::SnapshotFailed,
+            }
+            .into(),
+        };
+        telemetry::ended(&outgoing);
+        send_out(&self.out, outgoing);
     }
 
     async fn store_snapshot(
@@ -3103,6 +3360,12 @@ fn pack_urls(answer: ChannelRestoreDownloads) -> BTreeMap<String, String> {
 
 fn url_of(urls: &BTreeMap<String, String>, pack: &str) -> Result<String, String> {
     urls.get(pack).cloned().ok_or_else(|| format!("pack {pack} has no URL"))
+}
+
+enum Captured {
+    Written(GuestSnapshotWritten),
+    Refused(ChannelSnapshotFailureReason, String),
+    Lost(ChannelSnapshotFailureReason, String),
 }
 
 struct Scratch {
