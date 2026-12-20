@@ -1051,7 +1051,9 @@ pub fn copy_snapshot(drive: &Path, snapshot_id: &str, to: &Path, size: u64) -> R
         .read(&mut [0])
         .map_err(|error| format!("reading {on_drive} past {size} bytes: {error}"))?;
     if more != 0 {
-        return Err(format!("{on_drive} holds more than the {size} bytes the guest reported"));
+        return Err(format!(
+            "{on_drive} holds more than the {size} bytes the guest reported"
+        ));
     }
     file.sync_all()
         .map_err(|error| format!("syncing {}: {error}", to.display()))?;
