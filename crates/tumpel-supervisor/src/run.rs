@@ -2317,7 +2317,7 @@ mod tests {
             dir,
             ..
         } = &mut host;
-        let serving = serve(
+        let serving = Box::pin(serve(
             channel,
             &url,
             Duration::from_secs(1),
@@ -2327,7 +2327,7 @@ mod tests {
             config,
             dir,
             updates,
-        );
+        ));
         let (served, ()) =
             tokio::time::timeout(Duration::from_secs(30), async { tokio::join!(serving, control_plane) })
                 .await
