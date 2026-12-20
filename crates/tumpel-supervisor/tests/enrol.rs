@@ -83,9 +83,8 @@ async fn read_enrol_request(stream: &mut TcpStream) -> io::Result<(String, HostE
     Ok((request_line, request))
 }
 
-/// Answers one enrolment request on `stream` as the control plane does and returns the request.
-async fn answer_enrolment(stream: &mut TcpStream) -> HostEnrol {
-    let (request_line, request) = read_enrol_request(stream).await.expect("enrolment request");
+async fn answer_enrolment(stream: &mut TcpStream) -> io::Result<HostEnrol> {
+    let (request_line, request) = read_enrol_request(stream).await?;
     assert!(request_line.starts_with("POST /v1/hosts/enrol "), "{request_line}");
     let reply = json!({
         "architecture": request.architecture,
@@ -108,12 +107,9 @@ async fn answer_enrolment(stream: &mut TcpStream) -> HostEnrol {
         "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
         reply.len()
     );
-    stream
-        .write_all(response.as_bytes())
-        .await
-        .expect("writing enrolment response");
-    stream.shutdown().await.expect("closing enrolment connection");
-    request
+    stream.write_all(response.as_bytes()).await?;
+    stream.shutdown().await?;
+    Ok(request)
 }
 
 fn enrol_command(home: &Path, state: &Path, address: std::net::SocketAddr, token_file: &Path) -> Command {
@@ -122,43 +118,42 @@ fn enrol_command(home: &Path, state: &Path, address: std::net::SocketAddr, token
         .env_clear()
         .env("HOME", home)
         .env("TUMPEL_SUPERVISOR_DIR", state)
-        .args([
-            "enrol",
-            "--endpoint",
-            &format!("http://{address}"),
-            "--token-file",
-            token_file.to_str().expect("UTF-8 token file path"),
-            "--name",
-            "test-host",
-        ])
+        .args(["enrol", "--endpoint", &format!("http://{address}"), "--token-file"])
+        .arg(token_file)
+        .args(["--name", "test-host"])
         .kill_on_drop(true);
     enrol
 }
 
-/// Plays the control plane's side of the channel handshake and reports whether a Heartbeat followed the Welcome.
-async fn accept_channel_until_heartbeat(control_plane: &TcpListener) -> bool {
-    let (stream, _) = control_plane.accept().await.expect("the channel connection");
-    let mut socket = tokio_tungstenite::accept_async(stream).await.expect("a websocket");
+async fn accept_channel_until_heartbeat(control_plane: &TcpListener, host_id: &str) -> io::Result<bool> {
+    let (stream, _) = control_plane.accept().await?;
+    let mut socket = tokio_tungstenite::accept_async(stream)
+        .await
+        .map_err(io::Error::other)?;
     let challenge = json!({"type": "Challenge", "nonce": "n".repeat(43)});
     socket
         .send(Message::text(challenge.to_string()))
         .await
-        .expect("sending the challenge");
-    let hello = socket.next().await.expect("a hello").expect("a hello");
-    let hello: Value = serde_json::from_str(hello.to_text().expect("a text hello")).expect("a JSON hello");
-    assert_eq!(hello["hostId"], "host-1");
-    let welcome = json!({"type": "Welcome", "hostId": "host-1", "protocolVersion": tumpel_channel::CHANNEL_VERSION});
+        .map_err(io::Error::other)?;
+    let hello = socket
+        .next()
+        .await
+        .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "run closed the channel before its Hello"))?
+        .map_err(io::Error::other)?;
+    let hello: Value = serde_json::from_str(hello.to_text().map_err(io::Error::other)?).map_err(io::Error::other)?;
+    assert_eq!(hello["hostId"], host_id);
+    let welcome = json!({"type": "Welcome", "hostId": host_id, "protocolVersion": tumpel_channel::CHANNEL_VERSION});
     socket
         .send(Message::text(welcome.to_string()))
         .await
-        .expect("sending the welcome");
+        .map_err(io::Error::other)?;
     while let Some(Ok(Message::Text(text))) = socket.next().await {
-        let message: Value = serde_json::from_str(text.as_str()).expect("a JSON frame");
+        let message: Value = serde_json::from_str(text.as_str()).map_err(io::Error::other)?;
         if message["type"] == "Heartbeat" {
-            return true;
+            return Ok(true);
         }
     }
-    false
+    Ok(false)
 }
 
 #[tokio::test]
@@ -177,7 +172,7 @@ async fn enrol_writes_runtime_defaults_with_131072_mib_overlay() {
 
     let server = tokio::spawn(async move {
         let (mut stream, _) = control_plane.accept().await.expect("enrolment connection");
-        let request = answer_enrolment(&mut stream).await;
+        let request = answer_enrolment(&mut stream).await.expect("enrolment exchange");
         assert_eq!(request.enrolment_token.as_str(), "test-enrolment-token");
     });
 
@@ -230,15 +225,15 @@ async fn a_host_enrolled_on_a_clean_machine_runs_and_sends_a_heartbeat() {
         .stderr(Stdio::piped())
         .spawn()
         .expect("enrol starts");
-    let (mut stream, _) = tokio::time::timeout(Duration::from_secs(10), control_plane.accept())
-        .await
-        .expect("enrol connects within timeout")
-        .expect("enrolment connection");
-    answer_enrolment(&mut stream).await;
-    let enrolled = tokio::time::timeout(Duration::from_secs(10), enrol.wait_with_output())
-        .await
-        .expect("enrol completes within timeout")
-        .expect("enrol exits");
+    let enrolled = tokio::time::timeout(Duration::from_secs(10), async {
+        let (mut stream, _) = control_plane.accept().await?;
+        let request = answer_enrolment(&mut stream).await?;
+        assert_eq!(request.enrolment_token.as_str(), "test-enrolment-token");
+        enrol.wait_with_output().await
+    })
+    .await
+    .expect("enrol completes within timeout")
+    .expect("enrolment exchange and enrol exit");
     assert!(
         enrolled.status.success(),
         "{}",
@@ -255,12 +250,17 @@ async fn a_host_enrolled_on_a_clean_machine_runs_and_sends_a_heartbeat() {
         .kill_on_drop(true)
         .spawn()
         .expect("run starts");
-    let heartbeat = tokio::time::timeout(Duration::from_secs(30), accept_channel_until_heartbeat(&control_plane)).await;
+    let host_id = "host-1";
+    let heartbeat = tokio::time::timeout(
+        Duration::from_secs(30),
+        accept_channel_until_heartbeat(&control_plane, host_id),
+    )
+    .await;
     run.start_kill().expect("stopping run");
     let ran = run.wait_with_output().await.expect("run exits");
     assert!(
-        heartbeat.is_ok_and(|beat| beat),
-        "run sent no Heartbeat within 30 s: {}",
+        matches!(heartbeat, Ok(Ok(true))),
+        "run sent no Heartbeat within 30 s ({heartbeat:?}): {}",
         String::from_utf8_lossy(&ran.stderr)
     );
 }
