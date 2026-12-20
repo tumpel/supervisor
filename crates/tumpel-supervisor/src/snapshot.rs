@@ -1036,7 +1036,7 @@ pub struct Ext4Upper {
     opaque: BTreeSet<Vec<u8>>,
 }
 
-pub fn copy_snapshot(drive: &Path, snapshot_id: &str, to: &Path) -> Result<u64, String> {
+pub fn copy_snapshot(drive: &Path, snapshot_id: &str, to: &Path, size: u64) -> Result<u64, String> {
     let (replayed, _) = open_drive(drive, SNAPSHOT_ON_DRIVE.as_bytes())?;
     let fs = Ext4::load(Box::new(replayed))
         .map_err(|error| format!("reading the overlay drive {} as ext4: {error}", drive.display()))?;
@@ -1045,8 +1045,14 @@ pub fn copy_snapshot(drive: &Path, snapshot_id: &str, to: &Path) -> Result<u64, 
         .open(on_drive.as_bytes())
         .map_err(|error| format!("opening {on_drive} on the overlay drive {}: {error}", drive.display()))?;
     let mut file = File::create(to).map_err(|error| format!("creating {}: {error}", to.display()))?;
-    let copied = std::io::copy(&mut from, &mut file)
+    let copied = std::io::copy(&mut (&mut from).take(size), &mut file)
         .map_err(|error| format!("copying {on_drive} to {}: {error}", to.display()))?;
+    let more = from
+        .read(&mut [0])
+        .map_err(|error| format!("reading {on_drive} past {size} bytes: {error}"))?;
+    if more != 0 {
+        return Err(format!("{on_drive} holds more than the {size} bytes the guest reported"));
+    }
     file.sync_all()
         .map_err(|error| format!("syncing {}: {error}", to.display()))?;
     Ok(copied)

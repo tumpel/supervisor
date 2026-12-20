@@ -772,7 +772,7 @@ impl Vmm for MemoryVmm {
             .ok_or_else(|| format!("no drive at {}", drive.display()))
     }
 
-    fn copy_snapshot(&self, drive: &Path, snapshot_id: &EntityId, to: &Path) -> Result<u64, String> {
+    fn copy_snapshot(&self, drive: &Path, snapshot_id: &EntityId, to: &Path, size: u64) -> Result<u64, String> {
         let file = format!("snapshot/{}", **snapshot_id).into_bytes();
         let text = self
             .drives
@@ -782,6 +782,9 @@ impl Vmm for MemoryVmm {
             .and_then(|files| files.get(&file))
             .map(|(_, text)| text.clone())
             .ok_or_else(|| format!("no snapshot {} on {}", **snapshot_id, drive.display()))?;
+        if text.len() as u64 > size {
+            return Err(format!("snapshot {} holds more than {size} bytes", **snapshot_id));
+        }
         std::fs::write(to, &text).map_err(|error| format!("writing {}: {error}", to.display()))?;
         Ok(text.len() as u64)
     }

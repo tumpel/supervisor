@@ -128,8 +128,6 @@ fn restore_size(named: &str, layout: &Layout, overlay: u64) -> Result<Totals, St
     fits(named, (bytes, manifest.len() as u64), overlay)
 }
 
-/// The most bytes a tar of a box disk of `overlay` bytes can take: the contents plus
-/// a header, padding and long-name records for each entry the disk has inodes for.
 fn work_archive_bound(overlay: u64) -> u64 {
     overlay + overlay / OVERLAY_BYTES_PER_INODE * TAR_ENTRY_OVERHEAD + TAR_TRAILER
 }
@@ -260,7 +258,7 @@ pub trait Vmm: Send + Sync + 'static {
     fn scan(&self) -> Result<ScannedBoxes, String>;
     fn remove_leftovers(&self, boxes: &[u8], sessions: &[EntityId]) -> Result<(), String>;
     fn open_upper(&self, drive: &Path) -> Result<Self::Upper, String>;
-    fn copy_snapshot(&self, drive: &Path, snapshot_id: &EntityId, to: &Path) -> Result<u64, String>;
+    fn copy_snapshot(&self, drive: &Path, snapshot_id: &EntityId, to: &Path, size: u64) -> Result<u64, String>;
     fn staging(&self, session_id: &EntityId) -> Result<PathBuf, String>;
     fn image_cache(&self) -> PathBuf;
 }
@@ -3123,8 +3121,9 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         let file = staged.dir.join(SNAPSHOT_OBJECT);
         let copying = {
             let (vmm, owner, snapshot_id) = (Arc::clone(&self.vmm), Arc::clone(staged), order.snapshot_id.clone());
+            let size = written.size_bytes.get();
             tokio::task::spawn_blocking(move || {
-                vmm.copy_snapshot(&drive, &snapshot_id, &owner.dir.join(SNAPSHOT_OBJECT))
+                vmm.copy_snapshot(&drive, &snapshot_id, &owner.dir.join(SNAPSHOT_OBJECT), size)
             })
         };
         let copied = match timeout_at(deadline, copying).await {
