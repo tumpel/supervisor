@@ -857,6 +857,7 @@ fn a_harness_that_exits_after_an_oom_kill_of_any_process_fails_harness_out_of_me
                 &start,
                 &mut host,
                 &redaction,
+                None,
                 &protocol,
                 &mut super::Spend::new(&protocol),
                 true,
@@ -1177,7 +1178,7 @@ fn codex_turn_end_warns_about_bad_or_missing_plan_readings_and_keeps_good_window
 fn the_box_limits_note_names_the_memory_disk_cpus_and_turn_limit_the_box_got() {
     assert_eq!(
         super::constraints(4096, 32_096, 2, std::num::NonZeroU32::new(3600)),
-        "# Box limits\n\n- Memory: 4096 MiB\n- Disk: 32096 MiB\n- CPUs: 2\n- Turn time limit: 3600 seconds. This turn ends at the UTC time in /var/lib/tumpel/turn-ends-at; compare it with `date -u` to see the time left.\n\nA turn fails BoxDiskFull when the harness fails on a full disk and otherwise completes with a warning; it fails HarnessOutOfMemory when memory runs out and TurnTimedOut past its time limit.\n"
+        "# Box limits\n\n- Memory: 4096 MiB\n- Disk: 32096 MiB\n- CPUs: 2\n- Turn time limit: 3600 seconds\n\nA turn fails BoxDiskFull when the harness fails on a full disk and otherwise completes with a warning; it fails HarnessOutOfMemory when memory runs out and TurnTimedOut past its time limit.\n"
     );
     assert_eq!(
         super::constraints(4096, 32_096, 2, None),
@@ -1364,36 +1365,74 @@ fn a_line_count_that_fails_keeps_the_turn_result_and_its_metrics_and_warns() {
         .starts_with("the box disk is full; counting the lines the turn pushed failed"));
 }
 
+fn host_frames(
+    host: std::os::unix::net::UnixStream,
+    mut peer: std::os::unix::net::UnixStream,
+) -> Vec<tumpel_api::types::GuestMessage> {
+    drop(host);
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut peer, &mut bytes).expect("the host reads the frames");
+    let mut decoder = tumpel_guest::Decoder::default();
+    decoder.push(&bytes);
+    std::iter::from_fn(|| decoder.take().expect("a frame")).collect()
+}
+
 #[test]
-fn a_reused_harness_reads_the_deadline_of_each_turn_it_runs() {
-    let dir = tempfile::tempdir().expect("a scratch directory");
-    let file = dir.path().join("state/turn-ends-at");
-    let state = shell_state(forwarder());
+fn a_reused_harness_gets_each_turns_end_time_with_its_prompt() {
+    let mut guest = shell_state(forwarder());
+    let (mut host, peer) = std::os::unix::net::UnixStream::pair().expect("a host connection");
     let turn = start("m", &json!([]), &json!([]));
-    let mut harness = state
-        .start_process(std::process::Command::new("sh"), Vec::new(), false, &turn)
+    let mut echo = std::process::Command::new("sh");
+    echo.args([
+        "-c",
+        r#"while IFS= read -r line; do case "$line" in "printf "*) eval "$line" ;; "") ;; *) printf '%s\n' "$line" ;; esac; done"#,
+    ]);
+    let harness = guest
+        .start_process(echo, Vec::new(), false, &turn)
         .expect("the harness starts");
-    for (now, seconds, deadline) in [
-        ("2026-12-20T10:00:00Z", 3600, "2026-12-20T11:00:00Z"),
-        ("2026-12-20T11:30:00Z", 600, "2026-12-20T11:40:00Z"),
-    ] {
-        super::write_turn_end(
-            &file,
-            now.parse().expect("a UTC time"),
-            std::num::NonZeroU32::new(seconds),
-        )
-        .expect("the deadline is written");
-        harness
-            .stdin
-            .write_all(format!("cat '{}'\n", file.display()).as_bytes())
-            .and_then(|()| harness.stdin.flush())
-            .expect("the harness reads its prompt");
+    let pid = harness.child.id();
+    guest.harness = Some(harness);
+    let redaction = super::CredentialRedaction::new(&turn.credential, None).expect("redaction");
+    let protocol = GuestHarnessProtocol::ShellLines;
+    for ends_at in ["2026-12-20T11:00:00Z", "2026-12-20T11:40:00Z"] {
+        let ending = guest
+            .exchange(
+                &turn,
+                &mut host,
+                &redaction,
+                Some(ends_at.parse().expect("a UTC time")),
+                &protocol,
+                &mut super::Spend::new(&protocol),
+                true,
+            )
+            .expect("the turn ends");
         assert!(matches!(
-            harness.output.recv_timeout(Duration::from_secs(5)),
-            Ok(Output::Line(line)) if line == deadline
+            ending,
+            super::Ending::Turn {
+                reason: GuestTurnEndReason::Completed,
+                ..
+            }
         ));
     }
+    let harness = guest.harness.take().expect("the harness still runs");
+    assert_eq!(harness.child.id(), pid);
     harness.stop();
+    let seen: Vec<String> = host_frames(host, peer)
+        .into_iter()
+        .map(|frame| match frame {
+            tumpel_api::types::GuestMessage::TurnLine(line) => line.text.as_str().to_string(),
+            _ => panic!("only turn lines"),
+        })
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            "This turn ends at 2026-12-20T11:00:00Z. Run `date -u` to see how much time is left.",
+            "fix the build",
+            "This turn ends at 2026-12-20T11:40:00Z. Run `date -u` to see how much time is left.",
+            "fix the build",
+        ]
+    );
 }
 
 #[test]
@@ -1401,21 +1440,15 @@ fn a_failed_redaction_setup_still_ends_the_turn_harness_start_failed() {
     let mut guest = shell_state(forwarder());
     let mut turn = start("m", &json!([]), &json!([]));
     turn.last_line_seq = tumpel_api::types::Sequence(41);
-    let (mut host, mut peer) = std::os::unix::net::UnixStream::pair().expect("a host connection");
+    let (mut host, peer) = std::os::unix::net::UnixStream::pair().expect("a host connection");
     guest
-        .settle(
-            &turn,
-            &mut host,
-            Err("preparing credential redaction: too big".to_string()),
-        )
+        .run_with(&turn, &mut host, || {
+            Err("preparing credential redaction: too big".to_string())
+        })
         .expect("the turn end is sent");
-    drop(host);
-    let mut bytes = Vec::new();
-    std::io::Read::read_to_end(&mut peer, &mut bytes).expect("the host reads the turn end");
-    let mut decoder = tumpel_guest::Decoder::default();
-    decoder.push(&bytes);
-    let Some(tumpel_api::types::GuestMessage::TurnEnd(end)) = decoder.take().expect("a frame") else {
-        panic!("a turn end");
+    let frames = host_frames(host, peer);
+    let [tumpel_api::types::GuestMessage::TurnEnd(end)] = frames.as_slice() else {
+        panic!("one turn end");
     };
     assert_eq!(end.reason, GuestTurnEndReason::HarnessStartFailed);
     assert_eq!(end.last_line_seq.0, 41);

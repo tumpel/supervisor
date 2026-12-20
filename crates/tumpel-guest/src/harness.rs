@@ -55,7 +55,6 @@ const BOX_DISK: &str = "/";
 const OVERLAY_UPPER: &str = "/rom/overlay/upper";
 const CONSTRAINTS_DIR: &str = "/etc/claude-code";
 const CONSTRAINTS_FILE: &str = "/etc/claude-code/CLAUDE.md";
-const TURN_END_FILE: &str = "/var/lib/tumpel/turn-ends-at";
 pub const STDERR_TAIL: usize = 4096;
 
 enum Output {
@@ -764,7 +763,7 @@ fn ended(reason: GuestTurnEndReason, detail: impl Into<String>) -> Ending {
 }
 
 fn constraints(memory_mib: u64, disk_mib: u64, cpus: usize, turn_seconds: Option<NonZeroU32>) -> String {
-    let limit = turn_seconds.map_or_else(String::new, |seconds| format!("- Turn time limit: {seconds} seconds. This turn ends at the UTC time in {TURN_END_FILE}; compare it with `date -u` to see the time left.\n"));
+    let limit = turn_seconds.map_or_else(String::new, |seconds| format!("- Turn time limit: {seconds} seconds\n"));
     format!(
         "# Box limits\n\n- Memory: {memory_mib} MiB\n- Disk: {disk_mib} MiB\n- CPUs: {cpus}\n{limit}\nA turn fails BoxDiskFull when the harness fails on a full disk and otherwise completes with a warning; it fails HarnessOutOfMemory when memory runs out and TurnTimedOut past its time limit.\n"
     )
@@ -785,19 +784,16 @@ fn write_constraints(memory_mib: u64, turn_seconds: Option<NonZeroU32>) -> Resul
     std::fs::write(CONSTRAINTS_FILE, note).map_err(|error| format!("writing {CONSTRAINTS_FILE}: {error}"))
 }
 
-fn write_turn_end(file: &Path, now: DateTime<Utc>, turn_seconds: Option<NonZeroU32>) -> Result<(), String> {
-    let Some(seconds) = turn_seconds else {
-        return Ok(());
-    };
-    let ends_at = now + TimeDelta::seconds(i64::from(seconds.get()));
-    if let Some(dir) = file.parent() {
-        std::fs::create_dir_all(dir).map_err(|error| format!("creating {}: {error}", dir.display()))?;
-    }
-    std::fs::write(
-        file,
-        format!("{}\n", ends_at.to_rfc3339_opts(SecondsFormat::Secs, true)),
+fn turn_prompt(prompt: &str, ends_at: Option<DateTime<Utc>>) -> String {
+    ends_at.map_or_else(
+        || prompt.to_string(),
+        |ends_at| {
+            format!(
+                "This turn ends at {}. Run `date -u` to see how much time is left.\n\n{prompt}",
+                ends_at.to_rfc3339_opts(SecondsFormat::Secs, true)
+            )
+        },
     )
-    .map_err(|error| format!("writing {}: {error}", file.display()))
 }
 
 fn end_frame(
@@ -1170,20 +1166,22 @@ impl GuestState {
     }
 
     pub fn run(&mut self, start: &GuestTurnStart, host: &mut (impl Write + AsFd)) -> Result<(), String> {
-        let redaction = CredentialRedaction::new(&start.credential, None);
-        self.settle(start, host, redaction)
+        self.run_with(start, host, || CredentialRedaction::new(&start.credential, None))
     }
 
-    fn settle(
+    fn run_with(
         &mut self,
         start: &GuestTurnStart,
         host: &mut (impl Write + AsFd),
-        redaction: Result<CredentialRedaction, String>,
+        redaction: impl FnOnce() -> Result<CredentialRedaction, String>,
     ) -> Result<(), String> {
         let began = clock_gettime(ClockId::RealtimeCoarse);
+        let ends_at = start
+            .turn_seconds
+            .map(|seconds| Utc::now() + TimeDelta::seconds(i64::from(seconds.get())));
         self.last_line_seq = start.last_line_seq.0;
         let first = self.last_line_seq;
-        let redaction = match redaction {
+        let redaction = match redaction() {
             Ok(redaction) => redaction,
             Err(error) => {
                 let ending = ended(GuestTurnEndReason::HarnessStartFailed, error);
@@ -1193,11 +1191,12 @@ impl GuestState {
                 );
             }
         };
-        let prepared = write_turn_end(Path::new(TURN_END_FILE), Utc::now(), start.turn_seconds)
-            .and_then(|()| self.forwarder.begin(&start.credential.connectors))
+        let prepared = self
+            .forwarder
+            .begin(&start.credential.connectors)
             .and_then(|()| crate::tools::publish(Path::new(STATE_DIR), &start.tools));
         let ending = match prepared {
-            Ok(()) => self.turn(start, host, &redaction),
+            Ok(()) => self.turn(start, host, &redaction, ends_at),
             Err(error) => Ok(ended(GuestTurnEndReason::HarnessStartFailed, error)),
         };
         let forwarded = self.forwarder.end();
@@ -1303,6 +1302,7 @@ impl GuestState {
         start: &GuestTurnStart,
         host: &mut (impl Write + AsFd),
         redaction: &CredentialRedaction,
+        ends_at: Option<DateTime<Utc>>,
     ) -> Result<Ending, String> {
         let began = Instant::now();
         let setup = start.prebuild_commit_sha.is_some();
@@ -1321,16 +1321,18 @@ impl GuestState {
             return Ok(ended(GuestTurnEndReason::HarnessStartFailed, error));
         }
         let mut spend = Spend::new(&protocol);
-        let ending = self.exchange(start, host, redaction, &protocol, &mut spend, priced)?;
+        let ending = self.exchange(start, host, redaction, ends_at, &protocol, &mut spend, priced)?;
         let ending = spent(ending, &mut spend, &protocol, priced)?;
         Ok(with_change(ending, &counting))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn exchange(
         &mut self,
         start: &GuestTurnStart,
         host: &mut (impl Write + AsFd),
         redaction: &CredentialRedaction,
+        ends_at: Option<DateTime<Utc>>,
         protocol: &GuestHarnessProtocol,
         spend: &mut Spend,
         priced: bool,
@@ -1343,7 +1345,7 @@ impl GuestState {
         let harness = self.harness.as_mut().ok_or("the harness did not start")?;
         harness.discard_leftovers(&start.turn_id);
         let _host = HostWatch::watch(host.as_fd(), harness.sender.clone(), turn, start.turn_id.clone())?;
-        let input = prompt_input(protocol, setup, &start.prompt, &marker);
+        let input = prompt_input(protocol, setup, &turn_prompt(&start.prompt, ends_at), &marker);
         let written = harness
             .stdin
             .write_all(input.as_bytes())
