@@ -1217,7 +1217,7 @@ async fn serve(
     let mut limit = RateLimit::default();
     loop {
         let ended = session(channel, url, heartbeat, usage, commands, from_box, updates, &mut limit).await?;
-        match next(channel, &mut backoff, url, ended, jitter()) {
+        let wait = match next(channel, &mut backoff, url, ended, jitter()) {
             Next::Revoked(reason) => {
                 let key = dir.join(KEY_FILE);
                 std::fs::remove_file(&key).map_err(|error| {
@@ -1238,20 +1238,26 @@ async fn serve(
             }
             Next::Update(reason) => {
                 eprintln!("the control plane refused this supervisor's protocol ({reason}); updating now");
-                if updates.updater.now().await == Outcome::Restart {
+                let outcome = updates.updater.now().await;
+                if outcome == Outcome::Restart {
                     return Ok(Stopped::Updated);
                 }
-                return Err(fail(SupervisorFailure::ProtocolError, reason));
+                channel.step_up();
+                let wait = backoff.next(false, jitter());
+                eprintln!(
+                    "the supervisor update ended {outcome:?} and this supervisor's protocol is still refused; reconnecting in {:.1}s",
+                    wait.as_secs_f64()
+                );
+                wait
             }
-            Next::Reconnect(wait) => {
-                let wake = tokio::time::Instant::now() + wait;
-                loop {
-                    tokio::select! {
-                        () = tokio::time::sleep_until(wake) => break,
-                        Some(message) = from_box.recv() => {
-                            store_frame(channel, message, &mut Outbox::default(), commands)?;
-                        }
-                    }
+            Next::Reconnect(wait) => wait,
+        };
+        let wake = tokio::time::Instant::now() + wait;
+        loop {
+            tokio::select! {
+                () = tokio::time::sleep_until(wake) => break,
+                Some(message) = from_box.recv() => {
+                    store_frame(channel, message, &mut Outbox::default(), commands)?;
                 }
             }
         }
@@ -2241,15 +2247,76 @@ mod tests {
         .await
         .expect("the settle ends");
         let (settled, ready) = settled;
-        assert!(matches!(
-            settled,
-            Err(Failure {
-                kind: SupervisorFailure::ProtocolError,
-                ..
-            })
-        ));
+        assert!(matches!(settled, Ok(Stopped::Updated)));
         assert!(ready);
         assert!(!layout.handover().exists());
+    }
+
+    #[tokio::test]
+    async fn a_refused_protocol_without_an_update_reconnects_with_the_newest_protocol(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use tumpel_api::types::ChannelProtocol;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("ws://{}", listener.local_addr()?);
+        let mut host = host("refused-without-update");
+        host.updates.updater.close();
+        let (commands, _boxes) = unbounded_channel();
+        let (_out, mut from_box) = unbounded_channel();
+        let expected: Vec<serde_json::Value> = (ChannelProtocol::OLDEST..=tumpel_channel::CHANNEL_VERSION)
+            .rev()
+            .chain([tumpel_channel::CHANNEL_VERSION])
+            .map(|version| json!(version))
+            .collect();
+        let control_plane = async {
+            let mut offered = Vec::new();
+            for _ in 0..expected.len() {
+                let (stream, _) = listener.accept().await?;
+                let mut socket = tokio_tungstenite::accept_async(stream).await?;
+                let challenge = json!({"type": "Challenge", "nonce": "n".repeat(43)});
+                socket.send(Message::text(challenge.to_string())).await?;
+                let Some(Ok(hello)) = socket.next().await else {
+                    return Err("the supervisor sends a Hello".into());
+                };
+                let hello: serde_json::Value = serde_json::from_str(hello.to_text()?)?;
+                offered.push(hello["protocolVersion"].clone());
+                socket
+                    .send(Message::Close(Some(CloseFrame {
+                        code: CloseCode::from(ChannelCloseCode::UNSUPPORTED_VERSION),
+                        reason: "update the supervisor".into(),
+                    })))
+                    .await?;
+                while let Some(Ok(_)) = socket.next().await {}
+            }
+            Ok::<_, Box<dyn std::error::Error>>(offered)
+        };
+        let Wired {
+            channel,
+            usage,
+            config,
+            updates,
+            dir,
+            ..
+        } = &mut host;
+        let serving = serve(
+            channel,
+            &url,
+            Duration::from_secs(1),
+            usage,
+            &commands,
+            &mut from_box,
+            config,
+            dir,
+            updates,
+        );
+        let offered = tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::select! {
+                _ = serving => Err("serving ended after the refusal instead of reconnecting".into()),
+                offered = control_plane => offered,
+            }
+        })
+        .await??;
+        assert_eq!(offered, expected);
+        Ok(())
     }
 
     #[test]
