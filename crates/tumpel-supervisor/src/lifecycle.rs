@@ -2310,18 +2310,29 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         let dir = self.vmm.staging(&turn.session_id).map_err(unreadable)?;
         std::fs::create_dir_all(&dir).map_err(|error| unreadable(format!("creating {}: {error}", dir.display())))?;
         match &snapshot.format {
-            ChannelSnapshotFormat::LegacyRoot => {}
-            ChannelSnapshotFormat::Work => return self.restore_work(snapshot, &dir, &named, tap).await.map(Some),
+            ChannelSnapshotFormat::LegacyRoot => self.restore_legacy(turn, snapshot, &dir, &named, tap).await.map(Some),
+            ChannelSnapshotFormat::Work => self.restore_work(snapshot, &dir, &named, tap).await.map(Some),
             ChannelSnapshotFormat::Unrecognised(format) => {
                 tumpel_channel::update_required();
-                return Err(unreadable(format!(
+                Err(unreadable(format!(
                     "{named} is stored as {format}, which this supervisor cannot restore; update the supervisor"
-                )));
+                )))
             }
         }
+    }
+
+    async fn restore_legacy(
+        &self,
+        turn: &BoxTurn,
+        snapshot: &ChannelSnapshotDownload,
+        dir: &Path,
+        named: &str,
+        tap: &Tap,
+    ) -> Result<Restored, RestoreFailure> {
+        let unreadable = RestoreFailure::from;
         let expires = snapshot.download_expires_at;
         let file = dir.join("restore-root.json");
-        self.restore_root(snapshot, &file, &named).await.map_err(unreadable)?;
+        self.restore_root(snapshot, &file, named).await.map_err(unreadable)?;
         let damaged = |error: String| {
             unreadable(format!(
                 "{named} is unreadable: {error}; the stored snapshot is damaged, so start a new session"
@@ -2342,7 +2353,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         .map_err(|error| unreadable(format!("reading the root of {named} stopped: {error}")))?;
         remove_file(&file).map_err(unreadable)?;
         let (root, wanted) = read.map_err(damaged)?;
-        self.fetch_within(turn, wanted, &cache, &dir, &named, expires).await?;
+        self.fetch_within(turn, wanted, &cache, dir, named, expires).await?;
         let reading = Arc::clone(&cache);
         let manifest_places = root.clone();
         let read = tokio::task::spawn_blocking(move || -> Result<(Layout, Vec<Place>), String> {
@@ -2359,9 +2370,9 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         .map_err(|error| unreadable(format!("reading the manifest of {named} stopped: {error}")))?;
         let (layout, wanted) = read.map_err(damaged)?;
         let overlay = u64::from(tap.disk_mib().get()) * 1024 * 1024;
-        let (bytes, entries) = restore_size(&named, &layout, overlay).map_err(unreadable)?;
-        let charge = self.charge_restore(&named, bytes, tap)?;
-        self.fetch_within(turn, wanted, &cache, &dir, &named, expires).await?;
+        let (bytes, entries) = restore_size(named, &layout, overlay).map_err(unreadable)?;
+        let charge = self.charge_restore(named, bytes, tap)?;
+        self.fetch_within(turn, wanted, &cache, dir, named, expires).await?;
         let target = dir.join("restore.tar");
         let output = target.clone();
         let chunks = dir.join(CHUNKS);
@@ -2387,15 +2398,9 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             Ok(Ok((placed, archived, extracted))) => {
                 remove_dir(&chunks).map_err(unreadable)?;
                 let (_, entries) = extracted
-                    .map_or(Ok((bytes, entries)), |parsed| fits(&named, parsed, overlay))
+                    .map_or(Ok((bytes, entries)), |parsed| fits(named, parsed, overlay))
                     .map_err(unreadable)?;
-                Ok(Some((
-                    target,
-                    Base { chunks: placed, root },
-                    archived,
-                    entries,
-                    charge,
-                )))
+                Ok((target, Base { chunks: placed, root }, archived, entries, charge))
             }
             Ok(Err(error)) => Err(unreadable(format!(
                 "reassembling the files of {named} failed: {error}; the stored snapshot is damaged, so start a new session"
