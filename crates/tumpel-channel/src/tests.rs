@@ -329,7 +329,9 @@ fn a_frame_before_the_challenge_is_a_protocol_error() {
     let disk = Disk::default();
     let mut channel = channel(&disk, &Recorder::default());
     channel.connect();
-    let outcome = channel.receive(&frame(1, 0, "snap-1"));
+    let mut current: Value = serde_json::from_str(&frame(1, 0, "snap-1")).expect("frame");
+    current["message"]["capture"] = json!("Work");
+    let outcome = channel.receive(&current.to_string());
     assert!(matches!(outcome, Err(ChannelError::Protocol(reason)) if reason.contains("expected Challenge")));
     assert_eq!(channel.phase(), Phase::Closed);
 }
