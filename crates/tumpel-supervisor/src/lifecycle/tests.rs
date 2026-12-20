@@ -143,6 +143,9 @@ fn work_tar(session: &str) -> Vec<u8> {
     let mut header = tar::Header::new_gnu();
     header.set_size(text.len() as u64);
     header.set_mode(0o644);
+    header.set_uid(0);
+    header.set_gid(0);
+    header.set_mtime(1);
     let mut tar = tar::Builder::new(Vec::new());
     tar.append_data(&mut header, "var/lib/tumpel/work/head", text.as_slice())
         .expect("a tar entry");

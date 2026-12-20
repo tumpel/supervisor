@@ -53,7 +53,7 @@ use crate::harness_result::{error_result, exit_result, responds, turn_end};
 use crate::images;
 use crate::layers::LayerCache;
 use crate::persona_files::Attachments;
-use crate::pool::{mib, restore_charge_mib, Charge, Disk, Held, PoolExhausted, Size, Tally, Tap, TapPool};
+use crate::pool::{mib, reserve_mib, restore_charge_mib, Charge, Disk, Held, PoolExhausted, Size, Tally, Tap, TapPool};
 use crate::pressure::{disk_low, Health, Reading, Signal, CALM, HOLD};
 use crate::snapshot::{
     assemble, cut_stream, decode_layout, decode_root, fetches, fresh, lacking, pack_parts, restore_parts, stage_stream,
@@ -1214,6 +1214,20 @@ impl Drop for CancelOnDrop {
     }
 }
 
+async fn measure_work(target: &Path, named: &str, overlay: u64) -> Result<(u64, u64), RestoreFailure> {
+    let reading = target.to_path_buf();
+    let (archived, totals) = tokio::task::spawn_blocking(move || work_totals(&reading))
+        .await
+        .map_err(|error| RestoreFailure::from(format!("reading the work of {named} stopped: {error}")))?
+        .map_err(|error| {
+            RestoreFailure::from(format!(
+                "{named} is unreadable: {error}; the stored snapshot is damaged, so start a new session"
+            ))
+        })?;
+    let (_, entries) = fits(named, totals, overlay).map_err(RestoreFailure::from)?;
+    Ok((archived, entries))
+}
+
 fn work_totals(path: &Path) -> Result<(u64, Totals), String> {
     let file = std::fs::File::open(path).map_err(|error| format!("opening {}: {error}", path.display()))?;
     let archived = file
@@ -2207,11 +2221,17 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         .await
     }
 
-    async fn restore_root(&self, snapshot: &ChannelSnapshotDownload, file: &Path, named: &str) -> Result<(), String> {
+    async fn restore_root(
+        &self,
+        snapshot: &ChannelSnapshotDownload,
+        file: &Path,
+        named: &str,
+        max_bytes: Option<u64>,
+    ) -> Result<(), String> {
         let expires = snapshot.download_expires_at;
         let download = transfer::<GaveUp, _, _, Unrenewable>(
             snapshot.download_url.to_string(),
-            |url| async move { self.store.download(&url, file).await },
+            |url| async move { self.store.download_bounded(&url, file, max_bytes).await },
             None,
         );
         match timeout_at(instant_at(expires), download).await {
@@ -2230,8 +2250,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         }
     }
 
-    fn charge_restore(&self, named: &str, bytes: u64, tap: &Tap) -> Result<Charge, RestoreFailure> {
-        let charge_mib = restore_charge_mib(bytes, tap.disk_mib());
+    fn charge_restore(&self, named: &str, bytes: u64, charge_mib: u64) -> Result<Charge, RestoreFailure> {
         let disk = self.vmm.disk(&[]).map_err(|error| RestoreFailure {
             report: Some(TurnFailureReason::BoxBootFailed),
             detail: format!("restoring {named} of {bytes} bytes: reading the host's free disk failed: {error}; check the disk under the supervisor's data directory"),
@@ -2270,32 +2289,19 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         named: &str,
         tap: &Tap,
     ) -> Result<Restored, RestoreFailure> {
+        let overlay = u64::from(tap.disk_mib().get()) * 1024 * 1024;
+        let charge_mib = u64::from(tap.disk_mib().get()).saturating_sub(reserve_mib(tap.disk_mib()));
+        let charge = self.charge_restore(named, overlay, charge_mib)?;
         let target = dir.join("restore.tar");
-        self.restore_root(snapshot, &target, named)
-            .await
-            .map_err(RestoreFailure::from)?;
-        let measured = self.measure_work(&target, named, tap).await;
+        let measured = match self.restore_root(snapshot, &target, named, Some(overlay)).await {
+            Ok(()) => measure_work(&target, named, overlay).await,
+            Err(detail) => Err(RestoreFailure::from(detail)),
+        };
         if measured.is_err() {
             remove_file(&target).map_err(RestoreFailure::from)?;
         }
-        let (archived, entries, charge) = measured?;
+        let (archived, entries) = measured?;
         Ok((target, Base::default(), archived, entries, charge))
-    }
-
-    async fn measure_work(&self, target: &Path, named: &str, tap: &Tap) -> Result<(u64, u64, Charge), RestoreFailure> {
-        let reading = target.to_path_buf();
-        let (archived, totals) = tokio::task::spawn_blocking(move || work_totals(&reading))
-            .await
-            .map_err(|error| RestoreFailure::from(format!("reading the work of {named} stopped: {error}")))?
-            .map_err(|error| {
-                RestoreFailure::from(format!(
-                    "{named} is unreadable: {error}; the stored snapshot is damaged, so start a new session"
-                ))
-            })?;
-        let overlay = u64::from(tap.disk_mib().get()) * 1024 * 1024;
-        let (bytes, entries) = fits(named, totals, overlay).map_err(RestoreFailure::from)?;
-        let charge = self.charge_restore(named, bytes, tap)?;
-        Ok((archived, entries, charge))
     }
 
     async fn restore_snapshot(&self, turn: &BoxTurn, tap: &Tap) -> Result<Option<Restored>, RestoreFailure> {
@@ -2332,7 +2338,9 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         let unreadable = RestoreFailure::from;
         let expires = snapshot.download_expires_at;
         let file = dir.join("restore-root.json");
-        self.restore_root(snapshot, &file, named).await.map_err(unreadable)?;
+        self.restore_root(snapshot, &file, named, None)
+            .await
+            .map_err(unreadable)?;
         let damaged = |error: String| {
             unreadable(format!(
                 "{named} is unreadable: {error}; the stored snapshot is damaged, so start a new session"
@@ -2371,7 +2379,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         let (layout, wanted) = read.map_err(damaged)?;
         let overlay = u64::from(tap.disk_mib().get()) * 1024 * 1024;
         let (bytes, entries) = restore_size(named, &layout, overlay).map_err(unreadable)?;
-        let charge = self.charge_restore(named, bytes, tap)?;
+        let charge = self.charge_restore(named, bytes, restore_charge_mib(bytes, tap.disk_mib()))?;
         self.fetch_within(turn, wanted, &cache, dir, named, expires).await?;
         let target = dir.join("restore.tar");
         let output = target.clone();
@@ -3059,16 +3067,34 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         if deadline <= Instant::now() {
             return Err(upload_expired(order, "the guest wrote the snapshot too late"));
         }
+        let charge = self.charge_object(written.size_bytes.get()).map_err(unreadable)?;
         let dir = self
             .vmm
             .staging(&order.session_id)
             .map_err(unreadable)?
             .join(format!("snapshot-{:08}", order.snapshot_seq.0));
         std::fs::create_dir_all(&dir).map_err(|error| unreadable(format!("creating {}: {error}", dir.display())))?;
-        let stored = self.upload_object(drive, order, written, &dir, deadline).await;
-        let removed = remove_dir(&dir).map_err(unreadable);
+        let staged = Arc::new(Staged { dir, _charge: charge });
+        let stored = self.upload_object(drive, order, written, &staged, deadline).await;
+        let removed = Arc::into_inner(staged)
+            .map_or(Ok(()), Staged::remove)
+            .map_err(unreadable);
         stored?;
         removed
+    }
+
+    fn charge_object(&self, bytes: u64) -> Result<Charge, String> {
+        let charge_mib = bytes.div_ceil(1024 * 1024);
+        let disk = self.vmm.disk(&[]).map_err(|error| {
+            format!(
+                "reading the host's free disk failed: {error}; check the disk under the supervisor's data directory"
+            )
+        })?;
+        disk.stages(self.reserves.mib(), self.staging.mib(), charge_mib)
+            .map_err(|detail| {
+                format!("staging the snapshot's {bytes} bytes: {detail}; the next turn's snapshot tries again")
+            })?;
+        Ok(self.staging.charge(charge_mib))
     }
 
     async fn upload_object(
@@ -3076,13 +3102,15 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         drive: PathBuf,
         order: &SnapshotOrder,
         written: &GuestSnapshotWritten,
-        dir: &Path,
+        staged: &Arc<Staged>,
         deadline: Instant,
     ) -> Result<(), (ChannelSnapshotFailureReason, String)> {
-        let file = dir.join(SNAPSHOT_OBJECT);
+        let file = staged.dir.join(SNAPSHOT_OBJECT);
         let copying = {
-            let (vmm, file, snapshot_id) = (Arc::clone(&self.vmm), file.clone(), order.snapshot_id.clone());
-            tokio::task::spawn_blocking(move || vmm.copy_snapshot(&drive, &snapshot_id, &file))
+            let (vmm, owner, snapshot_id) = (Arc::clone(&self.vmm), Arc::clone(staged), order.snapshot_id.clone());
+            tokio::task::spawn_blocking(move || {
+                vmm.copy_snapshot(&drive, &snapshot_id, &owner.dir.join(SNAPSHOT_OBJECT))
+            })
         };
         let copied = match timeout_at(deadline, copying).await {
             Ok(Ok(Ok(copied))) => copied,
@@ -3455,6 +3483,25 @@ impl Scratch {
 }
 
 impl Drop for Scratch {
+    fn drop(&mut self) {
+        if !self.dir.as_os_str().is_empty() {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+}
+
+struct Staged {
+    dir: PathBuf,
+    _charge: Charge,
+}
+
+impl Staged {
+    fn remove(mut self) -> Result<(), String> {
+        remove_dir(&std::mem::take(&mut self.dir))
+    }
+}
+
+impl Drop for Staged {
     fn drop(&mut self) {
         if !self.dir.as_os_str().is_empty() {
             let _ = std::fs::remove_dir_all(&self.dir);
