@@ -2297,7 +2297,7 @@ mod tests {
             dir,
             ..
         } = &mut host;
-        let serving = serve(
+        let serving = Box::pin(serve(
             channel,
             &url,
             Duration::from_secs(1),
@@ -2307,7 +2307,7 @@ mod tests {
             config,
             dir,
             updates,
-        );
+        ));
         let offered = tokio::time::timeout(Duration::from_secs(30), async {
             tokio::select! {
                 _ = serving => Err("serving ended after the refusal instead of reconnecting".into()),
