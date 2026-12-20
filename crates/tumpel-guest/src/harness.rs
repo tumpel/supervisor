@@ -19,10 +19,10 @@ use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
 use rustix::time::{clock_gettime, ClockId};
 use serde_json::{json, Value};
 use tumpel_api::types::{
-    ChannelSnapshotCapture, EntityId, GuestHarness, GuestHarnessProtocol, GuestInput, GuestMessage, GuestMetric,
-    GuestSnapshotCapture, GuestSnapshotFailed, GuestSnapshotFailedType, GuestSnapshotWritten, GuestSnapshotWrittenType,
-    GuestTurnEnd, GuestTurnEndReason, GuestTurnEndType, GuestTurnLine, GuestTurnLineType,
-    GuestTurnRepositoryCloneFailed, GuestTurnRepositoryCloneFailedType, GuestTurnRepositoryReady,
+    ChannelDispatchGrant, ChannelSnapshotCapture, EntityId, GuestHarness, GuestHarnessProtocol, GuestInput,
+    GuestMessage, GuestMetric, GuestSnapshotCapture, GuestSnapshotFailed, GuestSnapshotFailedType,
+    GuestSnapshotWritten, GuestSnapshotWrittenType, GuestTurnEnd, GuestTurnEndReason, GuestTurnEndType, GuestTurnLine,
+    GuestTurnLineType, GuestTurnRepositoryCloneFailed, GuestTurnRepositoryCloneFailedType, GuestTurnRepositoryReady,
     GuestTurnRepositoryReadyType, GuestTurnStart, LongText, Sequence,
 };
 use tumpel_guest::credential_file::{CredentialRedaction, OWNER_TOKENS};
@@ -383,6 +383,7 @@ pub struct GuestState {
     forwarder: Forwarder,
     caches_masked: bool,
     pi_config_mounted: bool,
+    redaction: fn(&ChannelDispatchGrant, Option<&str>) -> Result<CredentialRedaction, String>,
 }
 
 fn read_line_seq() -> Result<i64, String> {
@@ -951,6 +952,7 @@ impl GuestState {
             forwarder,
             caches_masked: false,
             pi_config_mounted: false,
+            redaction: CredentialRedaction::new,
         })
     }
 
@@ -1166,22 +1168,11 @@ impl GuestState {
     }
 
     pub fn run(&mut self, start: &GuestTurnStart, host: &mut (impl Write + AsFd)) -> Result<(), String> {
-        self.run_with(start, host, || CredentialRedaction::new(&start.credential, None))
-    }
-
-    fn run_with(
-        &mut self,
-        start: &GuestTurnStart,
-        host: &mut (impl Write + AsFd),
-        redaction: impl FnOnce() -> Result<CredentialRedaction, String>,
-    ) -> Result<(), String> {
         let began = clock_gettime(ClockId::RealtimeCoarse);
-        let ends_at = start
-            .turn_seconds
-            .map(|seconds| Utc::now() + TimeDelta::seconds(i64::from(seconds.get())));
+        let began_at = Utc::now();
         self.last_line_seq = start.last_line_seq.0;
         let first = self.last_line_seq;
-        let redaction = match redaction() {
+        let redaction = match (self.redaction)(&start.credential, None) {
             Ok(redaction) => redaction,
             Err(error) => {
                 let ending = ended(GuestTurnEndReason::HarnessStartFailed, error);
@@ -1196,7 +1187,7 @@ impl GuestState {
             .begin(&start.credential.connectors)
             .and_then(|()| crate::tools::publish(Path::new(STATE_DIR), &start.tools));
         let ending = match prepared {
-            Ok(()) => self.turn(start, host, &redaction, ends_at),
+            Ok(()) => self.turn(start, host, &redaction, began_at),
             Err(error) => Ok(ended(GuestTurnEndReason::HarnessStartFailed, error)),
         };
         let forwarded = self.forwarder.end();
@@ -1224,7 +1215,7 @@ impl GuestState {
             Ok(())
         };
         let refreshed = match &credential_file {
-            Ok(Some(file)) => CredentialRedaction::new(&start.credential, Some(file)).map(Some),
+            Ok(Some(file)) => (self.redaction)(&start.credential, Some(file)).map(Some),
             _ => Ok(None),
         };
         let disk_redaction = match &refreshed {
@@ -1302,7 +1293,7 @@ impl GuestState {
         start: &GuestTurnStart,
         host: &mut (impl Write + AsFd),
         redaction: &CredentialRedaction,
-        ends_at: Option<DateTime<Utc>>,
+        began_at: DateTime<Utc>,
     ) -> Result<Ending, String> {
         let began = Instant::now();
         let setup = start.prebuild_commit_sha.is_some();
@@ -1321,7 +1312,7 @@ impl GuestState {
             return Ok(ended(GuestTurnEndReason::HarnessStartFailed, error));
         }
         let mut spend = Spend::new(&protocol);
-        let ending = self.exchange(start, host, redaction, ends_at, &protocol, &mut spend, priced)?;
+        let ending = self.exchange(start, host, redaction, began_at, &protocol, &mut spend, priced)?;
         let ending = spent(ending, &mut spend, &protocol, priced)?;
         Ok(with_change(ending, &counting))
     }
@@ -1332,7 +1323,7 @@ impl GuestState {
         start: &GuestTurnStart,
         host: &mut (impl Write + AsFd),
         redaction: &CredentialRedaction,
-        ends_at: Option<DateTime<Utc>>,
+        began_at: DateTime<Utc>,
         protocol: &GuestHarnessProtocol,
         spend: &mut Spend,
         priced: bool,
@@ -1345,6 +1336,9 @@ impl GuestState {
         let harness = self.harness.as_mut().ok_or("the harness did not start")?;
         harness.discard_leftovers(&start.turn_id);
         let _host = HostWatch::watch(host.as_fd(), harness.sender.clone(), turn, start.turn_id.clone())?;
+        let ends_at = start
+            .turn_seconds
+            .map(|seconds| began_at + TimeDelta::seconds(i64::from(seconds.get())));
         let input = prompt_input(protocol, setup, &turn_prompt(&start.prompt, ends_at), &marker);
         let written = harness
             .stdin

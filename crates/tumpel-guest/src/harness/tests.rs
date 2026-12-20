@@ -857,7 +857,7 @@ fn a_harness_that_exits_after_an_oom_kill_of_any_process_fails_harness_out_of_me
                 &start,
                 &mut host,
                 &redaction,
-                None,
+                chrono::Utc::now(),
                 &protocol,
                 &mut super::Spend::new(&protocol),
                 true,
@@ -1394,13 +1394,15 @@ fn a_reused_harness_gets_each_turns_end_time_with_its_prompt() {
     guest.harness = Some(harness);
     let redaction = super::CredentialRedaction::new(&turn.credential, None).expect("redaction");
     let protocol = GuestHarnessProtocol::ShellLines;
-    for ends_at in ["2026-12-20T11:00:00Z", "2026-12-20T11:40:00Z"] {
+    for seconds in [600, 3000] {
+        let mut turn = turn.clone();
+        turn.turn_seconds = std::num::NonZeroU32::new(seconds);
         let ending = guest
             .exchange(
                 &turn,
                 &mut host,
                 &redaction,
-                Some(ends_at.parse().expect("a UTC time")),
+                "2026-12-20T10:50:00Z".parse().expect("a UTC time"),
                 &protocol,
                 &mut super::Spend::new(&protocol),
                 true,
@@ -1441,11 +1443,8 @@ fn a_failed_redaction_setup_still_ends_the_turn_harness_start_failed() {
     let mut turn = start("m", &json!([]), &json!([]));
     turn.last_line_seq = tumpel_api::types::Sequence(41);
     let (mut host, peer) = std::os::unix::net::UnixStream::pair().expect("a host connection");
-    guest
-        .run_with(&turn, &mut host, || {
-            Err("preparing credential redaction: too big".to_string())
-        })
-        .expect("the turn end is sent");
+    guest.redaction = |_, _| Err("preparing credential redaction: too big".to_string());
+    guest.run(&turn, &mut host).expect("the turn end is sent");
     let frames = host_frames(host, peer);
     let [tumpel_api::types::GuestMessage::TurnEnd(end)] = frames.as_slice() else {
         panic!("one turn end");
