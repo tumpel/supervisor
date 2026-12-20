@@ -7,6 +7,7 @@ use std::fs::File;
 use std::future::Future;
 use std::io::{ErrorKind, Write};
 use std::num::NonZeroU32;
+use std::ops::RangeInclusive;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -17,10 +18,10 @@ use tokio::process::Command;
 use tokio::sync::Mutex;
 use tokio::time::timeout;
 use tumpel_api::types::{
-    ChannelHostMessage, ChannelProtocol, ChannelSupervisorUpdateFailed, ChannelSupervisorUpdateFailedType,
-    ChannelSupervisorUpdateStep, ChannelSupervisorUpdateStepReleaseVersion, ChannelSupervisorUpdateStepType,
-    HostArchitecture, ReleaseManifestReleaseVersion, ReleaseSupervisorSupervisorVersion, Sha256Digest,
-    SupervisorUpdateFailureReason, SupervisorUpdatePhase, SupervisorUpdateRefusal,
+    ChannelHostMessage, ChannelSupervisorUpdateFailed, ChannelSupervisorUpdateFailedType, ChannelSupervisorUpdateStep,
+    ChannelSupervisorUpdateStepReleaseVersion, ChannelSupervisorUpdateStepType, HostArchitecture,
+    ReleaseManifestReleaseVersion, ReleaseSupervisorSupervisorVersion, Sha256Digest, SupervisorUpdateFailureReason,
+    SupervisorUpdatePhase, SupervisorUpdateRefusal,
 };
 use tumpel_guest::setup_output::{redacted, strip_ansi};
 
@@ -261,31 +262,6 @@ fn version_refusal(running: &str, announced: &str, rollback: bool) -> Option<Str
     }
 }
 
-fn successor_refusal(running: &str, release: &Release) -> Option<String> {
-    let protocol = release.channel_protocol_version;
-    let oldest = u32::from(ChannelProtocol::OLDEST);
-    let newest = u32::from(tumpel_channel::CHANNEL_VERSION);
-    if (oldest..=newest).contains(&protocol) {
-        return Some(format!(
-            "the current release names supervisor {}, which speaks protocol {protocol}, one the control plane refused",
-            *release.supervisor_version
-        ));
-    }
-    if protocol < oldest {
-        return None;
-    }
-    version_refusal(running, &release.supervisor_version, release.rollback)
-}
-
-fn unmet(outcome: &Outcome) -> String {
-    match outcome {
-        Outcome::Current => "the current release names this supervisor".to_string(),
-        Outcome::Refused => "this host refused the supervisor of the current release before".to_string(),
-        Outcome::Failed(reason) => format!("reading the current release failed with {reason}"),
-        Outcome::Busy | Outcome::Restart => "the supervisor is already handing over".to_string(),
-    }
-}
-
 #[must_use]
 pub fn sha256_hex(bytes: &[u8]) -> String {
     hex(digest(&SHA256, bytes).as_ref())
@@ -431,35 +407,40 @@ impl<S: Source, I: Idle> Updater<S, I> {
         self.closed.store(true, Ordering::SeqCst);
     }
 
-    pub async fn outgrown(&self) -> Outcome {
+    pub async fn outgrown(&self, accepted: RangeInclusive<u32>) -> Outcome {
         if self.closed.load(Ordering::SeqCst) {
             return Outcome::Busy;
         }
         let _running = self.running_update.lock().await;
-        let (oldest, newest) = (ChannelProtocol::OLDEST, tumpel_channel::CHANNEL_VERSION);
-        let (outcome, refusal) = match self.due().await {
-            Ok(release) => match successor_refusal(&self.version, &release) {
-                None => {
-                    eprintln!(
-                        "tumpel-supervisor: the control plane refuses channel protocols {oldest} to {newest}; installing supervisor {} from the current release, which speaks protocol {}",
-                        named(&release),
-                        release.channel_protocol_version
-                    );
-                    return self.apply(&release).await;
-                }
-                Some(refusal) => (Outcome::Refused, refusal),
-            },
-            Err(outcome) => {
-                let refusal = unmet(&outcome);
-                (outcome, refusal)
-            }
+        let release = match self.due().await {
+            Ok(release) => release,
+            Err(outcome) => return outcome,
         };
+        let protocol = release.channel_protocol_version;
+        let refusal = if accepted.contains(&protocol) {
+            version_refusal(&self.version, &release.supervisor_version, release.rollback)
+        } else {
+            Some(format!(
+                "it speaks channel protocol {protocol}, and the control plane accepts {} to {}; publish a release whose supervisor speaks a protocol the control plane accepts",
+                accepted.start(),
+                accepted.end()
+            ))
+        };
+        if let Some(refusal) = refusal {
+            eprintln!(
+                "tumpel-supervisor: refusing supervisor {} of the current release: {refusal}; supervisor {} stops",
+                named(&release),
+                *self.version
+            );
+            return Outcome::Refused;
+        }
         eprintln!(
-            "tumpel-supervisor: the control plane refuses channel protocols {oldest} to {newest}, and {}; supervisor {} stops, publish a release whose supervisor speaks a protocol the control plane accepts",
-            refusal,
-            *self.version
+            "tumpel-supervisor: the control plane accepts channel protocols {} to {}; installing supervisor {}, which speaks {protocol}",
+            accepted.start(),
+            accepted.end(),
+            named(&release)
         );
-        outcome
+        self.apply(&release).await
     }
 
     pub async fn announced(&self, grace: Duration) -> Outcome {

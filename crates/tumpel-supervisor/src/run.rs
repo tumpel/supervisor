@@ -6,6 +6,7 @@ use ring::signature::Ed25519KeyPair;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::num::NonZeroU32;
+use std::ops::RangeInclusive;
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -1237,7 +1238,10 @@ async fn serve(
                 return Ok(Stopped::Revoked);
             }
             Next::Update(reason) => {
-                if updates.updater.outgrown().await == Outcome::Restart {
+                let Some(accepted) = accepted_protocols(&reason) else {
+                    return Err(fail(SupervisorFailure::ProtocolError, reason));
+                };
+                if updates.updater.outgrown(accepted).await == Outcome::Restart {
                     return Ok(Stopped::Updated);
                 }
                 return Err(fail(SupervisorFailure::ProtocolError, reason));
@@ -1324,6 +1328,13 @@ fn closed(
         }
     }
     closed_by_peer(frame, channel.progressed())
+}
+
+fn accepted_protocols(reason: &str) -> Option<RangeInclusive<u32>> {
+    let (_, spoken) = reason.rsplit_once("speaks ")?;
+    let (oldest, rest) = spoken.split_once(" to ")?;
+    let newest: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    Some(oldest.parse::<u32>().ok()?..=newest.parse::<u32>().ok()?)
 }
 
 fn closed_by_peer(frame: Option<&CloseFrame>, progressed: bool) -> Result<Ended, Failure> {
@@ -1538,7 +1549,7 @@ mod tests {
     mod scenarios;
 
     struct Wired {
-        _release_lookup: std::net::TcpListener,
+        _release_lookup: Option<std::net::TcpListener>,
         channel: Channel,
         usage: Usage,
         config: SupervisorConfig,
@@ -1550,12 +1561,19 @@ mod tests {
     fn host(name: &str) -> Wired {
         let release_lookup = std::net::TcpListener::bind("127.0.0.1:0").expect("a release lookup that never answers");
         let port = release_lookup.local_addr().expect("address").port();
+        Wired {
+            _release_lookup: Some(release_lookup),
+            ..host_at(name, &format!("http://127.0.0.1:{port}"))
+        }
+    }
+
+    fn host_at(name: &str, endpoint: &str) -> Wired {
         let dir = std::env::temp_dir().join(format!("tumpel-run-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("the state directory is created");
         let pkcs8 = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).expect("a host key");
         let key = HostKey(Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).expect("the host key parses"));
         let config: SupervisorConfig = serde_json::from_value(serde_json::json!({
-            "endpoint": format!("http://127.0.0.1:{port}"),
+            "endpoint": endpoint,
             "hostId": "host-1",
             "tenantId": "tenant-1"
         }))
@@ -1593,7 +1611,7 @@ mod tests {
         );
         assert!(updater.first_online());
         Wired {
-            _release_lookup: release_lookup,
+            _release_lookup: None,
             channel,
             usage,
             config,
@@ -2252,57 +2270,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_control_plane_that_refuses_every_protocol_gets_the_newer_supervisor_of_the_current_release() {
+    async fn a_refused_protocol_keeps_the_binary_when_the_current_release_speaks_none_the_control_plane_accepts() {
         use crate::test_http::{ObjectServer, BUCKET};
-        let newer = u32::from(tumpel_channel::CHANNEL_VERSION) + 1;
-        let script = format!("#!/bin/sh\necho 'PASS channel protocol {newer}'\n");
-        let sha256 = update::sha256_hex(script.as_bytes());
+        let required = u32::from(tumpel_channel::CHANNEL_VERSION) + 2;
         let manifest = json!({
             "releaseVersion": "v999.0.0",
-            "channelProtocolVersion": newer,
+            "channelProtocolVersion": required - 1,
             "supervisors": [
-                {"architecture": "Amd64", "sha256": sha256, "supervisorVersion": "999.0.0"},
-                {"architecture": "Arm64", "sha256": sha256, "supervisorVersion": "999.0.0"}
+                {"architecture": "Amd64", "sha256": "b".repeat(64), "supervisorVersion": "999.0.0"},
+                {"architecture": "Arm64", "sha256": "b".repeat(64), "supervisorVersion": "999.0.0"}
             ]
         });
         let releases = ObjectServer::start(Arc::new(std::sync::Mutex::new(
-            [
-                (
-                    format!("{BUCKET}/v1/releases/current"),
-                    manifest.to_string().into_bytes(),
-                ),
-                (
-                    format!("{BUCKET}/v1/releases/supervisor/Amd64"),
-                    script.clone().into_bytes(),
-                ),
-                (
-                    format!("{BUCKET}/v1/releases/supervisor/Arm64"),
-                    script.clone().into_bytes(),
-                ),
-            ]
+            [(
+                format!("{BUCKET}/v1/releases/current"),
+                manifest.to_string().into_bytes(),
+            )]
             .into(),
         )))
         .await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("listener");
         let url = format!("ws://{}", listener.local_addr().expect("address"));
-        let mut host = host("refused-upgrade");
+        let mut host = host_at("refused-no-upgrade", &releases.base);
         let (commands, _boxes) = unbounded_channel();
         let (_out, mut from_box) = unbounded_channel();
-        host.updates.updater = Arc::new(Updater::new(
-            HttpSource::new(&releases.base).expect("the update source"),
-            host.layout.clone(),
-            Limits::HOST,
-            "a".repeat(64).try_into().expect("a digest"),
-            env!("TUMPEL_RELEASE_VERSION").parse().expect("the version"),
-            IdleGate::new(watch::channel(0).1, watch::channel(0).1),
-            unbounded_channel().0,
-        ));
         let control_plane = async {
             for _ in ChannelProtocol::OLDEST..=tumpel_channel::CHANNEL_VERSION {
                 let mut socket = greeted(&listener).await;
                 let refusal = CloseFrame {
                     code: CloseCode::from(ChannelCloseCode::UNSUPPORTED_VERSION),
-                    reason: format!("this control plane speaks {newer} to {newer}, update the supervisor").into(),
+                    reason: format!("protocol version 1 is not supported; this control plane speaks {required} to {required}, update the supervisor").into(),
                 };
                 socket.send(Message::Close(Some(refusal))).await.expect("refusal");
                 while let Some(Ok(_)) = socket.next().await {}
@@ -2333,15 +2330,17 @@ mod tests {
                 .await
                 .expect("serving ends");
 
-        assert!(matches!(served, Ok(Stopped::Updated)));
-        assert_eq!(
-            releases.seen().first().map(|seen| seen.target.clone()),
-            Some("/v1/releases/current".to_string())
-        );
-        assert_eq!(
-            std::fs::read_to_string(&layout.binary).expect("the swapped binary"),
-            script
-        );
+        assert!(matches!(
+            served,
+            Err(Failure {
+                kind: SupervisorFailure::ProtocolError,
+                ..
+            })
+        ));
+        let targets: Vec<String> = releases.seen().into_iter().map(|seen| seen.target).collect();
+        assert_eq!(targets, ["/v1/releases/current"]);
+        assert!(!layout.binary.exists());
+        assert!(!layout.candidate.exists());
     }
 
     #[test]
