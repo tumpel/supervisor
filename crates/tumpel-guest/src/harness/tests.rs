@@ -857,6 +857,7 @@ fn a_harness_that_exits_after_an_oom_kill_of_any_process_fails_harness_out_of_me
                 &start,
                 &mut host,
                 &redaction,
+                chrono::Utc::now(),
                 &protocol,
                 &mut super::Spend::new(&protocol),
                 true,
@@ -1362,4 +1363,94 @@ fn a_line_count_that_fails_keeps_the_turn_result_and_its_metrics_and_warns() {
     assert!(warning
         .expect("a warning")
         .starts_with("the box disk is full; counting the lines the turn pushed failed"));
+}
+
+fn host_frames(
+    host: std::os::unix::net::UnixStream,
+    mut peer: std::os::unix::net::UnixStream,
+) -> Vec<tumpel_api::types::GuestMessage> {
+    drop(host);
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut peer, &mut bytes).expect("the host reads the frames");
+    let mut decoder = tumpel_guest::Decoder::default();
+    decoder.push(&bytes);
+    std::iter::from_fn(|| decoder.take().expect("a frame")).collect()
+}
+
+#[test]
+fn a_reused_harness_gets_each_turns_end_time_with_its_prompt() {
+    let mut guest = shell_state(forwarder());
+    let (mut host, peer) = std::os::unix::net::UnixStream::pair().expect("a host connection");
+    let turn = start("m", &json!([]), &json!([]));
+    let mut echo = std::process::Command::new("sh");
+    echo.args([
+        "-c",
+        r#"while IFS= read -r line; do case "$line" in "printf "*) eval "$line" ;; "") ;; *) printf '%s\n' "$line" ;; esac; done"#,
+    ]);
+    let harness = guest
+        .start_process(echo, Vec::new(), false, &turn)
+        .expect("the harness starts");
+    let pid = harness.child.id();
+    guest.harness = Some(harness);
+    let redaction = super::CredentialRedaction::new(&turn.credential, None).expect("redaction");
+    let protocol = GuestHarnessProtocol::ShellLines;
+    for seconds in [600, 3000] {
+        let mut turn = turn.clone();
+        turn.turn_seconds = std::num::NonZeroU32::new(seconds);
+        let ending = guest
+            .exchange(
+                &turn,
+                &mut host,
+                &redaction,
+                "2026-12-20T10:50:00Z".parse().expect("a UTC time"),
+                &protocol,
+                &mut super::Spend::new(&protocol),
+                true,
+            )
+            .expect("the turn ends");
+        assert!(matches!(
+            ending,
+            super::Ending::Turn {
+                reason: GuestTurnEndReason::Completed,
+                ..
+            }
+        ));
+    }
+    let harness = guest.harness.take().expect("the harness still runs");
+    assert_eq!(harness.child.id(), pid);
+    harness.stop();
+    let seen: Vec<String> = host_frames(host, peer)
+        .into_iter()
+        .map(|frame| match frame {
+            tumpel_api::types::GuestMessage::TurnLine(line) => line.text.as_str().to_string(),
+            _ => panic!("only turn lines"),
+        })
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            "This turn ends at 2026-12-20T11:00:00Z. Run `date -u` to see how much time is left.",
+            "fix the build",
+            "This turn ends at 2026-12-20T11:40:00Z. Run `date -u` to see how much time is left.",
+            "fix the build",
+        ]
+    );
+}
+
+#[test]
+fn a_failed_redaction_setup_still_ends_the_turn_harness_start_failed() {
+    let mut guest = shell_state(forwarder());
+    let mut turn = start("m", &json!([]), &json!([]));
+    turn.last_line_seq = tumpel_api::types::Sequence(41);
+    let (mut host, peer) = std::os::unix::net::UnixStream::pair().expect("a host connection");
+    guest.redaction = |_, _| Err("preparing credential redaction: too big".to_string());
+    guest.run(&turn, &mut host).expect("the turn end is sent");
+    let frames = host_frames(host, peer);
+    let [tumpel_api::types::GuestMessage::TurnEnd(end)] = frames.as_slice() else {
+        panic!("one turn end");
+    };
+    assert_eq!(end.reason, GuestTurnEndReason::HarnessStartFailed);
+    assert_eq!(end.last_line_seq.0, 41);
+    assert_eq!(end.turn_id.as_str(), "turn-1");
+    assert_eq!(end.detail.as_str(), "preparing credential redaction: too big");
 }
