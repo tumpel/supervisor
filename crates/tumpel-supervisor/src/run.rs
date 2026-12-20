@@ -1239,8 +1239,10 @@ async fn serve(
             Next::Update(reason) => {
                 eprintln!("the control plane refused this supervisor's protocol ({reason}); updating now");
                 let outcome = updates.updater.now().await;
-                if outcome == Outcome::Restart {
-                    return Ok(Stopped::Updated);
+                match outcome {
+                    Outcome::Restart => return Ok(Stopped::Updated),
+                    Outcome::Busy => return Err(fail(SupervisorFailure::ProtocolError, reason)),
+                    _ => {}
                 }
                 channel.step_up();
                 let wait = backoff.next(false, jitter());
@@ -1545,7 +1547,7 @@ mod tests {
     mod scenarios;
 
     struct Wired {
-        _release_lookup: std::net::TcpListener,
+        release_lookup: std::net::TcpListener,
         channel: Channel,
         usage: Usage,
         config: SupervisorConfig,
@@ -1600,7 +1602,7 @@ mod tests {
         );
         assert!(updater.first_online());
         Wired {
-            _release_lookup: release_lookup,
+            release_lookup,
             channel,
             usage,
             config,
@@ -1941,7 +1943,7 @@ mod tests {
             answered
         };
         let Wired {
-            _release_lookup,
+            release_lookup: _,
             channel,
             usage,
             config,
@@ -2166,16 +2168,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_protocol_refusal_during_a_settle_still_waits_for_the_handover() {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the live serve and lifecycle share one handover across every refused protocol"
+    )]
+    async fn a_protocol_refusal_during_a_settle_fails_the_pending_snapshot_and_hands_over() {
+        use crate::lifecycle::tests::{Boot, Harness};
         use tumpel_api::types::ChannelProtocol;
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("listener");
-        let address = listener.local_addr().expect("address");
+        let mut lifecycle = crate::lifecycle::tests::host("run-refused-settle", 1, Harness::Echo, Boot::Works);
+        lifecycle.accepting.store(false, std::sync::atomic::Ordering::SeqCst);
+        lifecycle.turn("turn-1", "session-1", "one", Vec::new());
+        lifecycle.settle_until("complete 1").await;
+        lifecycle.snapshot("session-1");
+        lifecycle.settle_until("snapshot done").await;
+        let (listener, url) = listening().await;
         let mut host = host("refused-settle");
-        let url = format!("ws://{address}");
-        let (commands, mut boxes) = unbounded_channel();
-        let (_out, mut from_box) = unbounded_channel();
+        let (commands, mut accepted) = unbounded_channel();
+        let (route, from_run) = unbounded_channel();
+        tokio::spawn(boxes(
+            host.dir.clone(),
+            lifecycle.answers.clone(),
+            lifecycle.cancels.clone(),
+            from_run,
+            lifecycle.commands.clone(),
+        ));
         let (settling, settle_started) = oneshot::channel();
-        let (refused, all_refused) = oneshot::channel();
         let (welcomed, welcome) = oneshot::channel();
         let refusal = || {
             Message::Close(Some(CloseFrame {
@@ -2185,7 +2202,8 @@ mod tests {
         };
         let control_plane = async {
             let mut socket = greeted(&listener).await;
-            let welcome = serde_json::json!({"type": "Welcome", "hostId": "host-1", "protocolVersion": tumpel_channel::CHANNEL_VERSION});
+            let welcome =
+                json!({"type": "Welcome", "hostId": "host-1", "protocolVersion": tumpel_channel::CHANNEL_VERSION});
             socket.send(Message::text(welcome.to_string())).await.expect("welcome");
             settle_started.await.expect("the settle starts");
             socket.send(refusal()).await.expect("refusal");
@@ -2195,42 +2213,44 @@ mod tests {
                 socket.send(refusal()).await.expect("refusal");
                 while let Some(Ok(_)) = socket.next().await {}
             }
-            refused.send(()).expect("the box runner waits for the refusals");
         };
-        let box_runner = async {
-            let Some(BoxCommand::Welcomed(..)) = boxes.recv().await else {
-                panic!("the welcome comes first");
-            };
-            welcomed.send(()).expect("the settle waits for the welcome");
-            let Some(BoxCommand::HandOver(reply)) = boxes.recv().await else {
-                panic!("the handover comes next");
-            };
-            settling.send(()).expect("the control plane waits for the settle");
-            all_refused.await.expect("the control plane refuses every protocol");
-            reply
-                .send(())
-                .expect("the settle waits for the handover after the refusal");
+        let relay = async {
+            let mut welcomed = Some(welcomed);
+            let mut settling = Some(settling);
+            let mut lost = false;
+            while let Some(command) = accepted.recv().await {
+                match &command {
+                    BoxCommand::Welcomed(..) => {
+                        if let Some(welcomed) = welcomed.take() {
+                            welcomed.send(()).expect("the settle waits for the welcome");
+                        }
+                    }
+                    BoxCommand::HandOver(_) => {
+                        if let Some(settling) = settling.take() {
+                            settling.send(()).expect("the control plane waits for the settle");
+                        }
+                    }
+                    BoxCommand::AnswersLost => lost = true,
+                    _ => {}
+                }
+                assert!(route.send(command).is_ok());
+                if lost {
+                    return;
+                }
+            }
+            panic!("serve stopped sending commands before it said the answers are lost");
         };
-        let Wired {
-            _release_lookup,
-            channel,
-            usage,
-            config,
-            updates,
-            layout,
-            dir,
-        } = &mut host;
         let mut serving = Box::pin(
             serve(
-                channel,
+                &mut host.channel,
                 &url,
                 Duration::from_secs(1),
-                usage,
+                &host.usage,
                 &commands,
-                &mut from_box,
-                config,
-                dir,
-                updates,
+                &mut lifecycle.received,
+                &host.config,
+                &host.dir,
+                &host.updates,
             )
             .fuse(),
         );
@@ -2239,33 +2259,88 @@ mod tests {
                 _ = &mut serving => panic!("serving ended before the settle"),
                 _ = welcome => {}
             }
-            hand_over(&commands, updates, serving.as_mut(), Ok(Stopped::Updated)).await
+            hand_over(&commands, &host.updates, serving.as_mut(), Ok(Stopped::Updated)).await
         };
-        let (settled, (), ()) = tokio::time::timeout(Duration::from_secs(30), async {
-            tokio::join!(settle, box_runner, control_plane)
+        let ((settled, ready), (), ()) = tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(settle, relay, control_plane)
         })
         .await
         .expect("the settle ends");
-        let (settled, ready) = settled;
-        assert!(matches!(settled, Ok(Stopped::Updated)));
+        drop(serving);
+        assert!(matches!(
+            settled,
+            Err(Failure {
+                kind: SupervisorFailure::ProtocolError,
+                ..
+            })
+        ));
         assert!(ready);
-        assert!(!layout.handover().exists());
+        let handover = settle_boxes(&route)
+            .await
+            .unwrap_or_else(|failure| panic!("{}", failure.detail));
+        assert!(handover.boxes[0].dirty, "no accepted snapshot holds the turn");
+        assert!(!host.layout.handover().exists());
+    }
+
+    fn serve_the_running_release(
+        listener: &std::net::TcpListener,
+    ) -> Result<Arc<std::sync::atomic::AtomicUsize>, Box<dyn std::error::Error>> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let release_lookup = listener.try_clone()?;
+        release_lookup.set_nonblocking(true)?;
+        let release_lookup = tokio::net::TcpListener::from_std(release_lookup)?;
+        let lookups = Arc::new(AtomicUsize::new(0));
+        let running = |architecture: &str| json!({"architecture": architecture, "sha256": "a".repeat(64), "supervisorVersion": "0.1.0"});
+        let manifest = json!({
+            "releaseVersion": "v0.1.0",
+            "channelProtocolVersion": tumpel_channel::CHANNEL_VERSION,
+            "supervisors": [running("Amd64"), running("Arm64")]
+        })
+        .to_string();
+        let counted = Arc::clone(&lookups);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = release_lookup.accept().await {
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0; 1];
+                    if stream.read(&mut byte).await.unwrap_or(0) == 0 {
+                        break;
+                    }
+                    head.push(byte[0]);
+                }
+                assert!(
+                    head.starts_with(b"GET /v1/releases/current "),
+                    "{}",
+                    String::from_utf8_lossy(&head)
+                );
+                counted.fetch_add(1, Ordering::SeqCst);
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{manifest}",
+                    manifest.len()
+                );
+                stream.write_all(reply.as_bytes()).await.expect("the manifest is sent");
+            }
+        });
+        Ok(lookups)
     }
 
     #[tokio::test]
-    async fn a_refused_protocol_without_an_update_reconnects_with_the_newest_protocol(
+    async fn a_refused_protocol_on_the_current_release_looks_the_release_up_again_on_the_next_refusal(
     ) -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::atomic::Ordering;
         use tumpel_api::types::ChannelProtocol;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let url = format!("ws://{}", listener.local_addr()?);
-        let mut host = host("refused-without-update");
-        host.updates.updater.close();
+        let mut host = host("refused-on-current");
+        let lookups = serve_the_running_release(&host.release_lookup)?;
         let (commands, _boxes) = unbounded_channel();
         let (_out, mut from_box) = unbounded_channel();
-        let expected: Vec<serde_json::Value> = (ChannelProtocol::OLDEST..=tumpel_channel::CHANNEL_VERSION)
-            .rev()
-            .chain([tumpel_channel::CHANNEL_VERSION])
-            .map(|version| json!(version))
+        let cycle = || (ChannelProtocol::OLDEST..=tumpel_channel::CHANNEL_VERSION).rev();
+        let expected: Vec<(serde_json::Value, usize)> = cycle()
+            .map(|version| (json!(version), 0))
+            .chain(cycle().map(|version| (json!(version), 1)))
+            .chain([(json!(tumpel_channel::CHANNEL_VERSION), 2)])
             .collect();
         let control_plane = async {
             let mut offered = Vec::new();
@@ -2278,7 +2353,7 @@ mod tests {
                     return Err("the supervisor sends a Hello".into());
                 };
                 let hello: serde_json::Value = serde_json::from_str(hello.to_text()?)?;
-                offered.push(hello["protocolVersion"].clone());
+                offered.push((hello["protocolVersion"].clone(), lookups.load(Ordering::SeqCst)));
                 socket
                     .send(Message::Close(Some(CloseFrame {
                         code: CloseCode::from(ChannelCloseCode::UNSUPPORTED_VERSION),

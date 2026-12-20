@@ -1074,8 +1074,7 @@ fn decode_envelope(text: &str, open_version: Option<u16>) -> Result<ChannelContr
                     .flatten()
                     .filter_map(Value::as_object_mut)
                 {
-                    file.entry("mediaType")
-                        .or_insert_with(|| Value::from(UNTYPED_PERSONA_FILE_MEDIA_TYPE));
+                    file.insert("mediaType".to_string(), Value::from(UNTYPED_PERSONA_FILE_MEDIA_TYPE));
                 }
             }
             message
