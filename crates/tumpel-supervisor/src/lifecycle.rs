@@ -23,17 +23,18 @@ use tumpel_api::types::{
     ChannelChunkPlacement, ChannelDispatchGrant, ChannelHostMessage, ChannelPersonaFileDownload, ChannelRestoreChunks,
     ChannelRestoreChunksType, ChannelRestoreDownloads, ChannelSnapshotCapture, ChannelSnapshotDone,
     ChannelSnapshotDoneType, ChannelSnapshotDownload, ChannelSnapshotFailed, ChannelSnapshotFailedType,
-    ChannelSnapshotFailureReason, ChannelSnapshotRequest, ChannelSuspendedDiskEvicted, ChannelSuspendedDiskEvictedType,
-    ChannelToolDownload, ChannelTurnClaim, ChannelTurnClaimType, ChannelTurnComplete, ChannelTurnCompleteType,
-    ChannelTurnCompleteWarning, ChannelTurnFailed, ChannelTurnFailedType, ChannelTurnImageFetching,
-    ChannelTurnImageFetchingType, ChannelTurnLines, ChannelTurnLinesType, ChannelTurnRepositoryCloneFailed,
-    ChannelTurnRepositoryCloneFailedType, ChannelTurnRepositoryReady, ChannelTurnRepositoryReadyType, CredentialText,
-    DisplayName, EmailAddress, EntityId, GuestHarnessProtocol, GuestHello, GuestInput, GuestMessage, GuestProtocol,
-    GuestSnapshotCapture, GuestSnapshotCaptureType, GuestSnapshotFailureReason, GuestSnapshotWritten, GuestTurnCancel,
-    GuestTurnCancelType, GuestTurnLine, GuestTurnStart, GuestTurnStartPrebuildCommitSha, GuestTurnStartType, ModelName,
-    Prompt, RepositoryCloneFailureCause, RepositoryUrl, Sequence, Sha256Digest, SupervisorChannelState,
-    SupervisorHandover, SupervisorHandoverBox, SupervisorHandoverBoxState, SupervisorHandoverCommand,
-    SupervisorHandoverDiscard, SupervisorHandoverDiscardKind, SupervisorHandoverMachine, SupervisorHandoverSnapshot,
+    ChannelSnapshotFailureReason, ChannelSnapshotFormat, ChannelSnapshotRequest, ChannelSuspendedDiskEvicted,
+    ChannelSuspendedDiskEvictedType, ChannelToolDownload, ChannelTurnClaim, ChannelTurnClaimType, ChannelTurnComplete,
+    ChannelTurnCompleteType, ChannelTurnCompleteWarning, ChannelTurnFailed, ChannelTurnFailedType,
+    ChannelTurnImageFetching, ChannelTurnImageFetchingType, ChannelTurnLines, ChannelTurnLinesType,
+    ChannelTurnRepositoryCloneFailed, ChannelTurnRepositoryCloneFailedType, ChannelTurnRepositoryReady,
+    ChannelTurnRepositoryReadyType, CredentialText, DisplayName, EmailAddress, EntityId, GuestHarnessProtocol,
+    GuestHello, GuestInput, GuestMessage, GuestProtocol, GuestSnapshotCapture, GuestSnapshotCaptureType,
+    GuestSnapshotFailureReason, GuestSnapshotWritten, GuestTurnCancel, GuestTurnCancelType, GuestTurnLine,
+    GuestTurnStart, GuestTurnStartPrebuildCommitSha, GuestTurnStartType, ModelName, Prompt,
+    RepositoryCloneFailureCause, RepositoryUrl, Sequence, Sha256Digest, SupervisorChannelState, SupervisorHandover,
+    SupervisorHandoverBox, SupervisorHandoverBoxState, SupervisorHandoverCommand, SupervisorHandoverDiscard,
+    SupervisorHandoverDiscardKind, SupervisorHandoverMachine, SupervisorHandoverSnapshot,
     SupervisorHandoverSnapshotKind, SupervisorHandoverTeardown, SupervisorHandoverTeardownKind, SupervisorHandoverTurn,
     SupervisorHandoverTurnError, SupervisorHandoverTurnKind, SupervisorHandoverTurnTelemetry, SupervisorHandoverWarm,
     SupervisorHandoverWarmKind, TurnFailureReason,
@@ -1213,6 +1214,29 @@ impl Drop for CancelOnDrop {
     }
 }
 
+fn work_totals(path: &Path) -> Result<(u64, Totals), String> {
+    let file = std::fs::File::open(path).map_err(|error| format!("opening {}: {error}", path.display()))?;
+    let archived = file
+        .metadata()
+        .map_err(|error| format!("reading the size of {}: {error}", path.display()))?
+        .len();
+    let mut archive = tar::Archive::new(std::io::BufReader::new(file));
+    let entries = archive
+        .entries()
+        .map_err(|error| format!("reading {} as a tar: {error}", path.display()))?;
+    let (mut bytes, mut count) = (0_u64, 0_u64);
+    for entry in entries {
+        let entry = entry.map_err(|error| format!("reading {} as a tar: {error}", path.display()))?;
+        let size = entry
+            .header()
+            .size()
+            .map_err(|error| format!("reading an entry of {}: {error}", path.display()))?;
+        bytes = bytes.saturating_add(size);
+        count += 1;
+    }
+    Ok((archived, (bytes, count)))
+}
+
 fn rebuild_archive(
     layout: Layout,
     cache: &ChunkCache,
@@ -2239,6 +2263,41 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         Ok(self.staging.charge(charge_mib))
     }
 
+    async fn restore_work(
+        &self,
+        snapshot: &ChannelSnapshotDownload,
+        dir: &Path,
+        named: &str,
+        tap: &Tap,
+    ) -> Result<Restored, RestoreFailure> {
+        let target = dir.join("restore.tar");
+        self.restore_root(snapshot, &target, named)
+            .await
+            .map_err(RestoreFailure::from)?;
+        let measured = self.measure_work(&target, named, tap).await;
+        if measured.is_err() {
+            remove_file(&target).map_err(RestoreFailure::from)?;
+        }
+        let (archived, entries, charge) = measured?;
+        Ok((target, Base::default(), archived, entries, charge))
+    }
+
+    async fn measure_work(&self, target: &Path, named: &str, tap: &Tap) -> Result<(u64, u64, Charge), RestoreFailure> {
+        let reading = target.to_path_buf();
+        let (archived, totals) = tokio::task::spawn_blocking(move || work_totals(&reading))
+            .await
+            .map_err(|error| RestoreFailure::from(format!("reading the work of {named} stopped: {error}")))?
+            .map_err(|error| {
+                RestoreFailure::from(format!(
+                    "{named} is unreadable: {error}; the stored snapshot is damaged, so start a new session"
+                ))
+            })?;
+        let overlay = u64::from(tap.disk_mib().get()) * 1024 * 1024;
+        let (bytes, entries) = fits(named, totals, overlay).map_err(RestoreFailure::from)?;
+        let charge = self.charge_restore(named, bytes, tap)?;
+        Ok((archived, entries, charge))
+    }
+
     async fn restore_snapshot(&self, turn: &BoxTurn, tap: &Tap) -> Result<Option<Restored>, RestoreFailure> {
         let unreadable = RestoreFailure::from;
         let Some(snapshot) = turn.snapshots.last() else {
@@ -2250,6 +2309,16 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         );
         let dir = self.vmm.staging(&turn.session_id).map_err(unreadable)?;
         std::fs::create_dir_all(&dir).map_err(|error| unreadable(format!("creating {}: {error}", dir.display())))?;
+        match &snapshot.format {
+            ChannelSnapshotFormat::LegacyRoot => {}
+            ChannelSnapshotFormat::Work => return self.restore_work(snapshot, &dir, &named, tap).await.map(Some),
+            ChannelSnapshotFormat::Unrecognised(format) => {
+                tumpel_channel::update_required();
+                return Err(unreadable(format!(
+                    "{named} is stored as {format}, which this supervisor cannot restore; update the supervisor"
+                )));
+            }
+        }
         let expires = snapshot.download_expires_at;
         let file = dir.join("restore-root.json");
         self.restore_root(snapshot, &file, &named).await.map_err(unreadable)?;

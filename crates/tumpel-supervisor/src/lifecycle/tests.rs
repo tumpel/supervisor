@@ -138,31 +138,47 @@ fn message(value: serde_json::Value) -> GuestMessage {
     serde_json::from_value(value).expect("a guest message")
 }
 
+fn work_tar(session: &str) -> Vec<u8> {
+    let text = format!("commit of {session}\n").into_bytes();
+    let mut header = tar::Header::new_gnu();
+    header.set_size(text.len() as u64);
+    header.set_mode(0o644);
+    let mut tar = tar::Builder::new(Vec::new());
+    tar.append_data(&mut header, "var/lib/tumpel/work/head", text.as_slice())
+        .expect("a tar entry");
+    tar.into_inner().expect("a tar")
+}
+
 impl MemoryGuest {
+    fn capture(&mut self, snapshot_id: &EntityId) {
+        note(&self.log, format!("capture {}", **snapshot_id));
+        let text = work_tar(&self.session);
+        let digest = crate::snapshot::hex(ring::digest::digest(&ring::digest::SHA256, &text).as_ref());
+        self.pending.push_back(message(json!({
+            "type": "SnapshotWritten", "snapshotId": **snapshot_id, "digest": digest, "sizeBytes": text.len()
+        })));
+        let found = Entry {
+            kind: Kind::File {
+                size: text.len() as u64,
+            },
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            mtime: 1,
+            mtime_nanos: 0,
+        };
+        self.drives
+            .lock()
+            .expect("drives")
+            .entry(self.drive.clone())
+            .or_default()
+            .insert(format!("snapshot/{}", **snapshot_id).into_bytes(), (found, text));
+    }
+
     fn send_now(&mut self, input: &GuestInput) {
         if let GuestInput::SnapshotCapture(capture) = input {
-            note(&self.log, format!("capture {}", *capture.snapshot_id));
-            let text = format!("work of {}", self.session).into_bytes();
-            let digest = crate::snapshot::hex(ring::digest::digest(&ring::digest::SHA256, &text).as_ref());
-            self.pending.push_back(message(json!({
-                "type": "SnapshotWritten", "snapshotId": *capture.snapshot_id, "digest": digest, "sizeBytes": text.len()
-            })));
-            let found = Entry {
-                kind: Kind::File {
-                    size: text.len() as u64,
-                },
-                mode: 0o644,
-                uid: 0,
-                gid: 0,
-                mtime: 1,
-                mtime_nanos: 0,
-            };
-            self.drives
-                .lock()
-                .expect("drives")
-                .entry(self.drive.clone())
-                .or_default()
-                .insert(format!("snapshot/{}", *capture.snapshot_id).into_bytes(), (found, text));
+            self.capture(&capture.snapshot_id);
+            return;
         }
         if let GuestInput::TurnCancel(cancel) = input {
             note(&self.log, format!("cancel {}", *cancel.turn_id));
@@ -2061,9 +2077,34 @@ async fn a_snapshot_on_channel_57_stores_the_guest_file_as_one_object_at_the_upl
         ["resume session-1", "capture snapshot-1", "pause session-1"]
     );
     assert_eq!(host.store.uploads(), [stored.download_url.to_string()]);
+    assert_eq!(host.store.get(stored.download_url.as_str()), Ok(work_tar("session-1")));
+}
+
+#[tokio::test]
+async fn a_work_snapshot_restores_its_single_object_into_a_cold_box() {
+    let mut host = host("work-restore", 1, Harness::Echo, Boot::Works);
+    host.welcome(57);
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    host.settle(SETTLE).await;
+    let mut stored = host.snapshot("session-1");
+    stored.format = tumpel_api::types::ChannelSnapshotFormat::Work;
+    host.teardown("session-1");
     assert_eq!(
-        host.store.get(stored.download_url.as_str()),
-        Ok(b"work of session-1".to_vec())
+        host.settle_until("box gone session-1 box-session-1").await,
+        ["snapshot done", "box gone session-1 box-session-1"]
+    );
+    host.log();
+
+    host.turn("turn-2", "session-1", "two", vec![stored]);
+    assert_eq!(host.settle(SETTLE).await, ["claim turn-2", "line 1 two", "complete 1"]);
+    assert_eq!(
+        host.log(),
+        [
+            "restore session-1 var/lib/tumpel/work/head",
+            "boot session-1 on tumpel0",
+            "reconnect session-1",
+            "pause session-1"
+        ]
     );
 }
 
