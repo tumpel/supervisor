@@ -34,7 +34,7 @@ fn completed(read: &[serde_json::Value]) -> Vec<&str> {
 }
 
 #[tokio::test(start_paused = true)]
-async fn turns_offered_while_the_host_is_offline_for_eighteen_minutes_run_once_it_returns() {
+async fn a_host_back_after_eighteen_minutes_offline_runs_the_turns_offered_on_its_return() {
     tokio::time::timeout(Duration::from_hours(24), async {
         let mut lifecycle = host_on_socket("run-scenario-offline", 1, Harness::Echo, Boot::Works);
         let mut host = host("scenario-offline");
@@ -88,7 +88,7 @@ async fn a_turn_offered_after_idle_suspended_its_sessions_box_wakes_the_box_and_
             "downloadExpiresAt": (chrono::Utc::now() + chrono::Duration::minutes(5)).to_rfc3339()
         }]);
         let first = offer(&image, "turn-1", "session-1", "one", &json!([]));
-        let crew_event = offer(&image, "turn-2", "session-1", "two", &download);
+        let second = offer(&image, "turn-2", "session-1", "two", &download);
         let store = lifecycle.store.clone();
         let (listener, url) = listening().await;
         served(&mut host, &mut lifecycle, &url, async {
@@ -109,7 +109,7 @@ async fn a_turn_offered_after_idle_suspended_its_sessions_box_wakes_the_box_and_
         let (suspended, read) = served(&mut host, &mut lifecycle, &url, async {
             let mut peer = Peer::welcome(&listener, store, None).await;
             let suspended = peer.until("BoxSuspended").await;
-            peer.send(&crew_event).await;
+            peer.send(&second).await;
             let read = peer.until("TurnComplete").await;
             peer.hang_up().await;
             (suspended, read)

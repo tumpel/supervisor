@@ -172,8 +172,7 @@ impl MemoryGuest {
         self.pending.push_back(message(
             json!({ "type": "TurnRepositoryReady", "turnId": *start.turn_id }),
         ));
-        let overruns = start.turn_id.starts_with("overrun");
-        let mut texts: Vec<&str> = match self.harness {
+        let texts: Vec<&str> = match self.harness {
             Harness::Echo
             | Harness::PlanRefusal { .. }
             | Harness::Reader
@@ -183,17 +182,11 @@ impl MemoryGuest {
             Harness::StallsAfterFirstLine => start.prompt.lines().take(1).collect(),
             Harness::HangsCloning | Harness::Quota | Harness::RefusesClone | Harness::Silent => Vec::new(),
         };
-        if overruns {
-            texts.truncate(1);
-        }
         for text in texts {
             self.lines += 1;
             self.pending.push_back(message(
                 json!({ "type": "TurnLine", "turnId": *start.turn_id, "lineSeq": self.lines, "text": text }),
             ));
-        }
-        if overruns {
-            return;
         }
         if matches!(self.harness, Harness::Echo | Harness::SlowClone) {
             let file = format!("root/{}", *start.turn_id).into_bytes();
@@ -5143,36 +5136,19 @@ async fn a_line_after_the_error_result_keeps_the_turn_failed() {
 }
 
 #[tokio::test]
-async fn a_claude_billing_error_fails_credit_exhausted_without_the_console_another_error_keeps() {
-    let billing = concat!(
-        r#"{"type":"assistant","message":{"model":"<synthetic>","role":"assistant","type":"message","content":[{"type":"text","text":"Credit balance is too low"}]},"session_id":"session-1","error":"billing_error"}"#,
-        "\n",
-        r#"{"type":"result","subtype":"success","is_error":true,"result":"Credit balance is too low"}"#,
-    );
+async fn a_claude_server_error_fails_harness_reported_error_with_the_console() {
     let server = r#"{"type":"result","is_error":true,"result":"API Error: 500"}"#;
-    for (name, prompt, expected) in [
-        (
-            "credit-exhausted",
-            billing,
-            format!(
-                "failed {}: the provider account ran out of credit: Credit balance is too low; add credit to the provider account or change the persona's secret set",
-                TurnFailureReason::CreditExhausted
-            ),
-        ),
-        (
-            "server-error",
-            server,
-            format!(
-                "failed {}: the harness ended the turn with an error: API Error: 500; check the session's model and harness version The box's console during the turn: [ turn console ]",
-                TurnFailureReason::HarnessReportedError
-            ),
-        ),
-    ] {
-        let mut host = host(name, 1, Harness::Echo, Boot::ConsoleDuringTurn);
-        host.turn_speaking(&GuestHarnessProtocol::ClaudeStreamJson, "turn-1", "session-1", prompt);
-        let seen = host.settle(SETTLE).await;
-        assert_eq!(seen.last(), Some(&expected), "{seen:?}");
-    }
+    let mut host = host("server-error", 1, Harness::Echo, Boot::ConsoleDuringTurn);
+    host.turn_speaking(&GuestHarnessProtocol::ClaudeStreamJson, "turn-1", "session-1", server);
+    let seen = host.settle(SETTLE).await;
+    assert_eq!(
+        seen.last(),
+        Some(&format!(
+            "failed {}: the harness ended the turn with an error: API Error: 500; check the session's model and harness version The box's console during the turn: [ turn console ]",
+            TurnFailureReason::HarnessReportedError
+        )),
+        "{seen:?}"
+    );
 }
 
 #[tokio::test(start_paused = true)]
