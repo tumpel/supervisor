@@ -138,8 +138,51 @@ fn message(value: serde_json::Value) -> GuestMessage {
     serde_json::from_value(value).expect("a guest message")
 }
 
+fn work_tar(session: &str) -> Vec<u8> {
+    let text = format!("commit of {session}\n").into_bytes();
+    let mut header = tar::Header::new_gnu();
+    header.set_size(text.len() as u64);
+    header.set_mode(0o644);
+    header.set_uid(0);
+    header.set_gid(0);
+    header.set_mtime(1);
+    let mut tar = tar::Builder::new(Vec::new());
+    tar.append_data(&mut header, "var/lib/tumpel/work/head", text.as_slice())
+        .expect("a tar entry");
+    tar.into_inner().expect("a tar")
+}
+
 impl MemoryGuest {
+    fn capture(&mut self, snapshot_id: &EntityId) {
+        note(&self.log, format!("capture {}", **snapshot_id));
+        let text = work_tar(&self.session);
+        let digest = crate::snapshot::hex(ring::digest::digest(&ring::digest::SHA256, &text).as_ref());
+        self.pending.push_back(message(json!({
+            "type": "SnapshotWritten", "snapshotId": **snapshot_id, "digest": digest, "sizeBytes": text.len()
+        })));
+        let found = Entry {
+            kind: Kind::File {
+                size: text.len() as u64,
+            },
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            mtime: 1,
+            mtime_nanos: 0,
+        };
+        self.drives
+            .lock()
+            .expect("drives")
+            .entry(self.drive.clone())
+            .or_default()
+            .insert(format!("snapshot/{}", **snapshot_id).into_bytes(), (found, text));
+    }
+
     fn send_now(&mut self, input: &GuestInput) {
+        if let GuestInput::SnapshotCapture(capture) = input {
+            self.capture(&capture.snapshot_id);
+            return;
+        }
         if let GuestInput::TurnCancel(cancel) = input {
             note(&self.log, format!("cancel {}", *cancel.turn_id));
         }
@@ -729,6 +772,23 @@ impl Vmm for MemoryVmm {
             .ok_or_else(|| format!("no drive at {}", drive.display()))
     }
 
+    fn copy_snapshot(&self, drive: &Path, snapshot_id: &EntityId, to: &Path, size: u64) -> Result<u64, String> {
+        let file = format!("snapshot/{}", **snapshot_id).into_bytes();
+        let text = self
+            .drives
+            .lock()
+            .expect("drives")
+            .get(drive)
+            .and_then(|files| files.get(&file))
+            .map(|(_, text)| text.clone())
+            .ok_or_else(|| format!("no snapshot {} on {}", **snapshot_id, drive.display()))?;
+        if text.len() as u64 > size {
+            return Err(format!("snapshot {} holds more than {size} bytes", **snapshot_id));
+        }
+        std::fs::write(to, &text).map_err(|error| format!("writing {}: {error}", to.display()))?;
+        Ok(text.len() as u64)
+    }
+
     fn staging(&self, session_id: &EntityId) -> Result<PathBuf, String> {
         Ok(self.staging.join(&**session_id))
     }
@@ -1275,12 +1335,17 @@ fn acking(
     let (forward, acked) = unbounded_channel();
     tokio::spawn(async move {
         while let Some(Outgoing { message, saved }) = received.recv().await {
-            let accepted = match wire(&message) {
-                v56::ChannelHostMessage::SnapshotDone(done) if accepting.load(Ordering::SeqCst) => {
-                    Some(Input::SnapshotAccepted(current_id(&done.snapshot_id)))
-                }
+            let done = match &message {
+                ChannelHostMessage::SnapshotDone(done) => Some(done.snapshot_id.clone()),
+                ChannelHostMessage::Unrecognised(legacy) => match wire(legacy) {
+                    v56::ChannelHostMessage::SnapshotDone(done) => Some(current_id(&done.snapshot_id)),
+                    _ => None,
+                },
                 _ => None,
             };
+            let accepted = done
+                .filter(|_| accepting.load(Ordering::SeqCst))
+                .map(Input::SnapshotAccepted);
             let saved = match saved {
                 Some(saved) if !holding.load(Ordering::SeqCst) => {
                     let _ = saved.send(());
@@ -1313,7 +1378,7 @@ fn host_on(
         settings,
         clone_seconds,
         None,
-        Some(tumpel_channel::CHANNEL_VERSION),
+        Some(55),
         None,
         false,
     )
@@ -1481,7 +1546,7 @@ impl Host {
     }
 
     fn successor(self, handover: &SupervisorHandover) -> Host {
-        self.successor_welcomed(handover, Some(tumpel_channel::CHANNEL_VERSION))
+        self.successor_welcomed(handover, Some(55))
     }
 
     pub(crate) fn successor_welcomed(self, handover: &SupervisorHandover, welcome: Option<u16>) -> Host {
@@ -1559,7 +1624,7 @@ impl Host {
                 standing: None,
                 taken: Taken::Crashed,
             }),
-            (!on_socket).then_some(tumpel_channel::CHANNEL_VERSION),
+            (!on_socket).then_some(55),
             None,
             on_socket,
         )
@@ -2005,6 +2070,52 @@ async fn a_warm_box_outlives_any_delay_once_a_snapshot_holds_it() {
     assert_eq!(
         host.log(),
         ["resume session-1", "reconnect session-1", "pause session-1"]
+    );
+}
+
+#[tokio::test]
+async fn a_snapshot_on_channel_57_stores_the_guest_file_as_one_object_at_the_upload_url() {
+    let mut host = host("object-snapshot", 1, Harness::Echo, Boot::Works);
+    host.welcome(57);
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    assert_eq!(host.settle(SETTLE).await, ["claim turn-1", "line 1 one", "complete 1"]);
+    host.log();
+    host.store.uploads();
+    let stored = host.snapshot("session-1");
+    assert_eq!(host.settle_until("snapshot done").await, ["snapshot done"]);
+    assert_eq!(
+        host.log(),
+        ["resume session-1", "capture snapshot-1", "pause session-1"]
+    );
+    assert_eq!(host.store.uploads(), [stored.download_url.to_string()]);
+    assert_eq!(host.store.get(stored.download_url.as_str()), Ok(work_tar("session-1")));
+}
+
+#[tokio::test]
+async fn a_work_snapshot_restores_its_single_object_into_a_cold_box() {
+    let mut host = host("work-restore", 1, Harness::Echo, Boot::Works);
+    host.welcome(57);
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    host.settle(SETTLE).await;
+    let mut stored = host.snapshot("session-1");
+    stored.format = tumpel_api::types::ChannelSnapshotFormat::Work;
+    host.teardown("session-1");
+    assert_eq!(
+        host.settle_until("box gone session-1 box-session-1").await,
+        ["snapshot done", "box gone session-1 box-session-1"]
+    );
+    host.log();
+
+    host.turn("turn-2", "session-1", "two", vec![stored]);
+    assert_eq!(host.settle(SETTLE).await, ["claim turn-2", "line 1 two", "complete 1"]);
+    assert_eq!(
+        host.log(),
+        [
+            "restore session-1 var/lib/tumpel/work/head",
+            "boot session-1 on tumpel0",
+            "reconnect session-1",
+            "pause session-1"
+        ]
     );
 }
 
@@ -4904,7 +5015,7 @@ async fn a_snapshot_handed_over_in_the_queue_waits_for_the_control_plane_welcome
         }));
     let mut new = old.successor_welcomed(&handover, None);
     assert_eq!(new.settle(SETTLE).await, Vec::<String>::new());
-    new.welcome(tumpel_channel::CHANNEL_VERSION);
+    new.welcome(55);
     assert_eq!(new.settle_until("snapshot done").await, ["snapshot done"]);
 }
 
@@ -6994,7 +7105,7 @@ fn host_in_slice(name: &str, boot: Boot, slice: &Path) -> Host {
         settings(),
         120,
         None,
-        Some(tumpel_channel::CHANNEL_VERSION),
+        Some(55),
         Some(slice.to_path_buf()),
         false,
     )

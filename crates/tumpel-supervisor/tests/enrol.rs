@@ -142,7 +142,7 @@ async fn accept_channel_until_heartbeat(control_plane: &TcpListener, host_id: &s
         .map_err(io::Error::other)?;
     let hello: Value = serde_json::from_str(hello.to_text().map_err(io::Error::other)?).map_err(io::Error::other)?;
     assert_eq!(hello["hostId"], host_id);
-    let welcome = json!({"type": "Welcome", "hostId": host_id, "protocolVersion": tumpel_channel::CHANNEL_VERSION});
+    let welcome = json!({"type": "Welcome", "hostId": host_id, "protocolVersion": 55});
     socket
         .send(Message::text(welcome.to_string()))
         .await

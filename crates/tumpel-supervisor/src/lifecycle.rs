@@ -21,14 +21,16 @@ use tumpel_api::types::{
     BoxBudgets, BoxRetention, ChannelBoxGone, ChannelBoxGoneType, ChannelBoxHold, ChannelBoxSuspended,
     ChannelBoxSuspendedType, ChannelBoxTeardownFailed, ChannelBoxTeardownFailedType, ChannelBoxTeardownFailureReason,
     ChannelChunkPlacement, ChannelDispatchGrant, ChannelHostMessage, ChannelPersonaFileDownload, ChannelRestoreChunks,
-    ChannelRestoreChunksType, ChannelRestoreDownloads, ChannelSnapshotDownload, ChannelSnapshotFailed,
-    ChannelSnapshotFailedType, ChannelSnapshotFailureReason, ChannelSnapshotRequest, ChannelSuspendedDiskEvicted,
+    ChannelRestoreChunksType, ChannelRestoreDownloads, ChannelSnapshotCapture, ChannelSnapshotDone,
+    ChannelSnapshotDoneType, ChannelSnapshotDownload, ChannelSnapshotFailed, ChannelSnapshotFailedType,
+    ChannelSnapshotFailureReason, ChannelSnapshotFormat, ChannelSnapshotRequest, ChannelSuspendedDiskEvicted,
     ChannelSuspendedDiskEvictedType, ChannelToolDownload, ChannelTurnClaim, ChannelTurnClaimType, ChannelTurnComplete,
     ChannelTurnCompleteType, ChannelTurnCompleteWarning, ChannelTurnFailed, ChannelTurnFailedType,
     ChannelTurnImageFetching, ChannelTurnImageFetchingType, ChannelTurnLines, ChannelTurnLinesType,
     ChannelTurnRepositoryCloneFailed, ChannelTurnRepositoryCloneFailedType, ChannelTurnRepositoryReady,
     ChannelTurnRepositoryReadyType, CredentialText, DisplayName, EmailAddress, EntityId, GuestHarnessProtocol,
-    GuestHello, GuestInput, GuestMessage, GuestProtocol, GuestTurnCancel, GuestTurnCancelType, GuestTurnLine,
+    GuestHello, GuestInput, GuestMessage, GuestProtocol, GuestSnapshotCapture, GuestSnapshotCaptureType,
+    GuestSnapshotFailureReason, GuestSnapshotWritten, GuestTurnCancel, GuestTurnCancelType, GuestTurnLine,
     GuestTurnStart, GuestTurnStartPrebuildCommitSha, GuestTurnStartType, ModelName, Prompt,
     RepositoryCloneFailureCause, RepositoryUrl, Sequence, Sha256Digest, SupervisorChannelState, SupervisorHandover,
     SupervisorHandoverBox, SupervisorHandoverBoxState, SupervisorHandoverCommand, SupervisorHandoverDiscard,
@@ -51,7 +53,7 @@ use crate::harness_result::{error_result, exit_result, responds, turn_end};
 use crate::images;
 use crate::layers::LayerCache;
 use crate::persona_files::Attachments;
-use crate::pool::{mib, restore_charge_mib, Charge, Disk, Held, PoolExhausted, Size, Tally, Tap, TapPool};
+use crate::pool::{mib, reserve_mib, restore_charge_mib, Charge, Disk, Held, PoolExhausted, Size, Tally, Tap, TapPool};
 use crate::pressure::{disk_low, Health, Reading, Signal, CALM, HOLD};
 use crate::snapshot::{
     assemble, cut_stream, decode_layout, decode_root, fetches, fresh, lacking, pack_parts, restore_parts, stage_stream,
@@ -75,8 +77,13 @@ const CANCEL_END: Duration = Duration::from_secs(10);
 const RESTORE_BYTES_PER_SECOND: u64 = 32 * 1024 * 1024;
 const RESTORE_ENTRIES_PER_SECOND: u64 = 2_000;
 const OVERLAY_BYTES_PER_INODE: u64 = 16 * 1024;
+const TAR_ENTRY_OVERHEAD: u64 = 4 * 1024;
+const TAR_TRAILER: u64 = 10 * 1024;
 const STAGING_BLOCK: u64 = 4096;
 const SUSPEND_PROTOCOL: u16 = 52;
+const SNAPSHOT_OBJECT_PROTOCOL: u16 = 57;
+const SNAPSHOT_CAPTURE_GUEST_PROTOCOL: u32 = 20;
+const SNAPSHOT_OBJECT: &str = "snapshot";
 const HANDOVER_SUSPEND_KIND: &str = "Suspend";
 const SUSPENDED_FILE: &str = "suspended.json";
 const EVICT_RESERVE_FILE: &str = "evict.reserve";
@@ -119,6 +126,10 @@ fn restore_size(named: &str, layout: &Layout, overlay: u64) -> Result<Totals, St
         })
         .fold(0, u64::saturating_add);
     fits(named, (bytes, manifest.len() as u64), overlay)
+}
+
+fn work_archive_bound(overlay: u64) -> u64 {
+    overlay + overlay / OVERLAY_BYTES_PER_INODE * TAR_ENTRY_OVERHEAD + TAR_TRAILER
 }
 
 fn fits(named: &str, (bytes, entries): Totals, overlay: u64) -> Result<Totals, String> {
@@ -247,6 +258,7 @@ pub trait Vmm: Send + Sync + 'static {
     fn scan(&self) -> Result<ScannedBoxes, String>;
     fn remove_leftovers(&self, boxes: &[u8], sessions: &[EntityId]) -> Result<(), String>;
     fn open_upper(&self, drive: &Path) -> Result<Self::Upper, String>;
+    fn copy_snapshot(&self, drive: &Path, snapshot_id: &EntityId, to: &Path, size: u64) -> Result<u64, String>;
     fn staging(&self, session_id: &EntityId) -> Result<PathBuf, String>;
     fn image_cache(&self) -> PathBuf;
 }
@@ -1206,6 +1218,42 @@ impl Drop for CancelOnDrop {
     fn drop(&mut self) {
         self.0.store(true, Ordering::Relaxed);
     }
+}
+
+async fn measure_work(target: &Path, named: &str, overlay: u64) -> Result<(u64, Totals), RestoreFailure> {
+    let reading = target.to_path_buf();
+    let (archived, totals) = tokio::task::spawn_blocking(move || work_totals(&reading))
+        .await
+        .map_err(|error| RestoreFailure::from(format!("reading the work of {named} stopped: {error}")))?
+        .map_err(|error| {
+            RestoreFailure::from(format!(
+                "{named} is unreadable: {error}; the stored snapshot is damaged, so start a new session"
+            ))
+        })?;
+    Ok((archived, fits(named, totals, overlay).map_err(RestoreFailure::from)?))
+}
+
+fn work_totals(path: &Path) -> Result<(u64, Totals), String> {
+    let file = std::fs::File::open(path).map_err(|error| format!("opening {}: {error}", path.display()))?;
+    let archived = file
+        .metadata()
+        .map_err(|error| format!("reading the size of {}: {error}", path.display()))?
+        .len();
+    let mut archive = tar::Archive::new(std::io::BufReader::new(file));
+    let entries = archive
+        .entries()
+        .map_err(|error| format!("reading {} as a tar: {error}", path.display()))?;
+    let (mut bytes, mut count) = (0_u64, 0_u64);
+    for entry in entries {
+        let entry = entry.map_err(|error| format!("reading {} as a tar: {error}", path.display()))?;
+        let size = entry
+            .header()
+            .size()
+            .map_err(|error| format!("reading an entry of {}: {error}", path.display()))?;
+        bytes = bytes.saturating_add(size);
+        count += 1;
+    }
+    Ok((archived, (bytes, count)))
 }
 
 fn rebuild_archive(
@@ -2178,11 +2226,17 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         .await
     }
 
-    async fn restore_root(&self, snapshot: &ChannelSnapshotDownload, file: &Path, named: &str) -> Result<(), String> {
+    async fn restore_root(
+        &self,
+        snapshot: &ChannelSnapshotDownload,
+        file: &Path,
+        named: &str,
+        max_bytes: Option<u64>,
+    ) -> Result<(), String> {
         let expires = snapshot.download_expires_at;
         let download = transfer::<GaveUp, _, _, Unrenewable>(
             snapshot.download_url.to_string(),
-            |url| async move { self.store.download(&url, file).await },
+            |url| async move { self.store.download_bounded(&url, file, max_bytes).await },
             None,
         );
         match timeout_at(instant_at(expires), download).await {
@@ -2201,8 +2255,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         }
     }
 
-    fn charge_restore(&self, named: &str, bytes: u64, tap: &Tap) -> Result<Charge, RestoreFailure> {
-        let charge_mib = restore_charge_mib(bytes, tap.disk_mib());
+    fn charge_restore(&self, named: &str, bytes: u64, charge_mib: u64) -> Result<Charge, RestoreFailure> {
         let disk = self.vmm.disk(&[]).map_err(|error| RestoreFailure {
             report: Some(TurnFailureReason::BoxBootFailed),
             detail: format!("restoring {named} of {bytes} bytes: reading the host's free disk failed: {error}; check the disk under the supervisor's data directory"),
@@ -2234,6 +2287,36 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         Ok(self.staging.charge(charge_mib))
     }
 
+    async fn restore_work(
+        &self,
+        snapshot: &ChannelSnapshotDownload,
+        dir: &Path,
+        named: &str,
+        tap: &Tap,
+    ) -> Result<Restored, RestoreFailure> {
+        let overlay = u64::from(tap.disk_mib().get()) * 1024 * 1024;
+        let bound = work_archive_bound(overlay);
+        let download_mib = bound.div_ceil(1024 * 1024).saturating_sub(reserve_mib(tap.disk_mib()));
+        let download = self.charge_restore(named, bound, download_mib)?;
+        let target = dir.join("restore.tar");
+        let measured = match self.restore_root(snapshot, &target, named, Some(bound)).await {
+            Ok(()) => measure_work(&target, named, overlay).await,
+            Err(detail) => Err(RestoreFailure::from(format!(
+                "{detail}; a work archive for a box disk of {overlay} bytes holds at most {bound} bytes"
+            ))),
+        };
+        drop(download);
+        let charged = measured.and_then(|(archived, (bytes, entries))| {
+            let charge = self.charge_restore(named, bytes, restore_charge_mib(bytes, tap.disk_mib()))?;
+            Ok((archived, entries, charge))
+        });
+        if charged.is_err() {
+            remove_file(&target).map_err(RestoreFailure::from)?;
+        }
+        let (archived, entries, charge) = charged?;
+        Ok((target, Base::default(), archived, entries, charge))
+    }
+
     async fn restore_snapshot(&self, turn: &BoxTurn, tap: &Tap) -> Result<Option<Restored>, RestoreFailure> {
         let unreadable = RestoreFailure::from;
         let Some(snapshot) = turn.snapshots.last() else {
@@ -2245,9 +2328,32 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         );
         let dir = self.vmm.staging(&turn.session_id).map_err(unreadable)?;
         std::fs::create_dir_all(&dir).map_err(|error| unreadable(format!("creating {}: {error}", dir.display())))?;
+        match &snapshot.format {
+            ChannelSnapshotFormat::LegacyRoot => self.restore_legacy(turn, snapshot, &dir, &named, tap).await.map(Some),
+            ChannelSnapshotFormat::Work => self.restore_work(snapshot, &dir, &named, tap).await.map(Some),
+            ChannelSnapshotFormat::Unrecognised(format) => {
+                tumpel_channel::update_required();
+                Err(unreadable(format!(
+                    "{named} is stored as {format}, which this supervisor cannot restore; update the supervisor"
+                )))
+            }
+        }
+    }
+
+    async fn restore_legacy(
+        &self,
+        turn: &BoxTurn,
+        snapshot: &ChannelSnapshotDownload,
+        dir: &Path,
+        named: &str,
+        tap: &Tap,
+    ) -> Result<Restored, RestoreFailure> {
+        let unreadable = RestoreFailure::from;
         let expires = snapshot.download_expires_at;
         let file = dir.join("restore-root.json");
-        self.restore_root(snapshot, &file, &named).await.map_err(unreadable)?;
+        self.restore_root(snapshot, &file, named, None)
+            .await
+            .map_err(unreadable)?;
         let damaged = |error: String| {
             unreadable(format!(
                 "{named} is unreadable: {error}; the stored snapshot is damaged, so start a new session"
@@ -2268,7 +2374,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         .map_err(|error| unreadable(format!("reading the root of {named} stopped: {error}")))?;
         remove_file(&file).map_err(unreadable)?;
         let (root, wanted) = read.map_err(damaged)?;
-        self.fetch_within(turn, wanted, &cache, &dir, &named, expires).await?;
+        self.fetch_within(turn, wanted, &cache, dir, named, expires).await?;
         let reading = Arc::clone(&cache);
         let manifest_places = root.clone();
         let read = tokio::task::spawn_blocking(move || -> Result<(Layout, Vec<Place>), String> {
@@ -2285,9 +2391,9 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         .map_err(|error| unreadable(format!("reading the manifest of {named} stopped: {error}")))?;
         let (layout, wanted) = read.map_err(damaged)?;
         let overlay = u64::from(tap.disk_mib().get()) * 1024 * 1024;
-        let (bytes, entries) = restore_size(&named, &layout, overlay).map_err(unreadable)?;
-        let charge = self.charge_restore(&named, bytes, tap)?;
-        self.fetch_within(turn, wanted, &cache, &dir, &named, expires).await?;
+        let (bytes, entries) = restore_size(named, &layout, overlay).map_err(unreadable)?;
+        let charge = self.charge_restore(named, bytes, restore_charge_mib(bytes, tap.disk_mib()))?;
+        self.fetch_within(turn, wanted, &cache, dir, named, expires).await?;
         let target = dir.join("restore.tar");
         let output = target.clone();
         let chunks = dir.join(CHUNKS);
@@ -2313,15 +2419,9 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             Ok(Ok((placed, archived, extracted))) => {
                 remove_dir(&chunks).map_err(unreadable)?;
                 let (_, entries) = extracted
-                    .map_or(Ok((bytes, entries)), |parsed| fits(&named, parsed, overlay))
+                    .map_or(Ok((bytes, entries)), |parsed| fits(named, parsed, overlay))
                     .map_err(unreadable)?;
-                Ok(Some((
-                    target,
-                    Base { chunks: placed, root },
-                    archived,
-                    entries,
-                    charge,
-                )))
+                Ok((target, Base { chunks: placed, root }, archived, entries, charge))
             }
             Ok(Err(error)) => Err(unreadable(format!(
                 "reassembling the files of {named} failed: {error}; the stored snapshot is damaged, so start a new session"
@@ -2791,6 +2891,13 @@ impl<V: Vmm, S: Store> Runner<V, S> {
     }
 
     async fn snapshot(&self, mut live: LiveBox<V::Machine>, order: &SnapshotOrder) -> Outcome<V::Machine> {
+        let object = self
+            .channel_protocol
+            .borrow()
+            .is_some_and(|version| version >= SNAPSHOT_OBJECT_PROTOCOL);
+        if object {
+            return self.capture_snapshot(live, order).await;
+        }
         let drive = live.machine.drive();
         let stored = self.store_snapshot(drive, &live.base, order).await;
         self.cancels.forget(&order.snapshot_id);
@@ -2820,6 +2927,272 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         telemetry::ended(&outgoing);
         send_out(&self.out, outgoing);
         outcome(live)
+    }
+
+    async fn capture_snapshot(&self, mut live: LiveBox<V::Machine>, order: &SnapshotOrder) -> Outcome<V::Machine> {
+        let capturing = live
+            .machine
+            .guest_protocol_version()
+            .is_some_and(|version| version.get() >= SNAPSHOT_CAPTURE_GUEST_PROTOCOL);
+        if !capturing {
+            let detail = format!(
+                "the box of session {} runs a guest image older than guest protocol {SNAPSHOT_CAPTURE_GUEST_PROTOCOL}, which cannot write a snapshot file; tear the box down so the next turn boots a current image",
+                *order.session_id
+            );
+            self.answer_snapshot(order, Err((ChannelSnapshotFailureReason::SnapshotUnwritable, detail)));
+            return Outcome::SnapshotFailed(live);
+        }
+        if let Some(failed) = self.resume_for_snapshot(&mut live, order).await {
+            let gone = gone_order(&live);
+            let (tap, tail, stopped) = stop_box(live, BoxEnd::ResumeFailed).await;
+            let detail = format!("{failed}. Console: {tail}");
+            self.answer_snapshot(order, Err((ChannelSnapshotFailureReason::SnapshotUnwritable, detail)));
+            return Outcome::Gone(tap, stopped, false, Some(gone.box_id.clone()), Some(gone));
+        }
+        let captured = self.write_snapshot(&mut live, order).await;
+        let kept = match captured {
+            Captured::Lost(..) => self.recover(live).await,
+            Captured::Written(_) | Captured::Refused(..) => self.pause(live, Outcome::Kept).await,
+        };
+        let Outcome::Kept(live) = kept else {
+            let failed = match captured {
+                Captured::Written(_) => (
+                    ChannelSnapshotFailureReason::SnapshotUnwritable,
+                    format!(
+                        "the box of session {} wrote snapshot {} but could not be paused afterwards and was stopped",
+                        *order.session_id, *order.snapshot_id
+                    ),
+                ),
+                Captured::Refused(reason, detail) | Captured::Lost(reason, detail) => (reason, detail),
+            };
+            self.answer_snapshot(order, Err(failed));
+            return kept;
+        };
+        let written = match captured {
+            Captured::Written(written) => written,
+            Captured::Refused(reason, detail) | Captured::Lost(reason, detail) => {
+                self.answer_snapshot(order, Err((reason, detail)));
+                return Outcome::SnapshotFailed(live);
+            }
+        };
+        let stored = tokio::select! {
+            biased;
+            _ = self.cancels.cancelled(&order.snapshot_id) => None,
+            stored = self.store_object(live.machine.drive(), order, &written) => Some(stored),
+        };
+        let Some(stored) = stored else {
+            self.cancels.forget(&order.snapshot_id);
+            return Outcome::Kept(live);
+        };
+        let failed = stored.is_err();
+        self.answer_snapshot(order, stored.map(|()| written));
+        if failed {
+            return Outcome::SnapshotFailed(live);
+        }
+        Outcome::Kept(live)
+    }
+
+    async fn resume_for_snapshot(&self, live: &mut LiveBox<V::Machine>, order: &SnapshotOrder) -> Option<String> {
+        let (session, snapshot) = (&*order.session_id, &*order.snapshot_id);
+        match self.resume(live).await {
+            Resume::Resumed => None,
+            Resume::Failed(error) => Some(format!(
+                "resuming the paused box of session {session} to write snapshot {snapshot} failed: {error}"
+            )),
+            Resume::TimedOut => Some(format!(
+                "the paused box of session {session} did not resume within {} s to write snapshot {snapshot}",
+                self.settings.budgets.boot.as_secs()
+            )),
+            Resume::Exited => Some(format!(
+                "the Firecracker process of the paused box of session {session} ended while it resumed to write snapshot {snapshot}"
+            )),
+        }
+    }
+
+    async fn write_snapshot(&self, live: &mut LiveBox<V::Machine>, order: &SnapshotOrder) -> Captured {
+        let capture = GuestInput::SnapshotCapture(GuestSnapshotCapture {
+            capture: order.capture.clone().unwrap_or(ChannelSnapshotCapture::Work),
+            snapshot_id: order.snapshot_id.clone(),
+            type_: GuestSnapshotCaptureType::SnapshotCapture,
+        });
+        if let Err(error) = live.guest.send(&capture).await {
+            return Captured::Lost(
+                ChannelSnapshotFailureReason::SnapshotUnwritable,
+                format!("asking the guest for snapshot {} failed: {error}", *order.snapshot_id),
+            );
+        }
+        let deadline = instant_at(order.upload_expires_at);
+        loop {
+            let Ok(received) = timeout_at(deadline, live.guest.receive()).await else {
+                return Captured::Lost(
+                    ChannelSnapshotFailureReason::SnapshotTimedOut,
+                    format!(
+                        "the guest did not write snapshot {} before its upload URL expired at {}; raise snapshotDeadlineSeconds on the control plane",
+                        *order.snapshot_id,
+                        order.upload_expires_at.to_rfc3339()
+                    ),
+                );
+            };
+            match received {
+                Ok(GuestMessage::Unrecognised(_)) => tumpel_channel::update_required(),
+                Ok(GuestMessage::SnapshotWritten(written)) if written.snapshot_id == order.snapshot_id => {
+                    return Captured::Written(written)
+                }
+                Ok(GuestMessage::SnapshotFailed(failed)) if failed.snapshot_id == order.snapshot_id => {
+                    let reason = match failed.reason {
+                        GuestSnapshotFailureReason::WorkUnreadable => ChannelSnapshotFailureReason::WorkUnreadable,
+                        GuestSnapshotFailureReason::UpperDirectoryUnreadable => {
+                            ChannelSnapshotFailureReason::UpperDirectoryUnreadable
+                        }
+                        GuestSnapshotFailureReason::SnapshotUnwritable
+                        | GuestSnapshotFailureReason::Unrecognised(_) => {
+                            ChannelSnapshotFailureReason::SnapshotUnwritable
+                        }
+                    };
+                    return Captured::Refused(reason, String::from(failed.detail));
+                }
+                Ok(other) => {
+                    return Captured::Lost(
+                        ChannelSnapshotFailureReason::SnapshotUnwritable,
+                        format!("the guest sent {other:?} while writing snapshot {}", *order.snapshot_id),
+                    )
+                }
+                Err(error) => {
+                    return Captured::Lost(
+                        ChannelSnapshotFailureReason::SnapshotUnwritable,
+                        format!(
+                            "the guest connection dropped while writing snapshot {}: {error}",
+                            *order.snapshot_id
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    async fn store_object(
+        &self,
+        drive: PathBuf,
+        order: &SnapshotOrder,
+        written: &GuestSnapshotWritten,
+    ) -> Result<(), (ChannelSnapshotFailureReason, String)> {
+        let deadline = instant_at(order.upload_expires_at);
+        if deadline <= Instant::now() {
+            return Err(upload_expired(order, "the guest wrote the snapshot too late"));
+        }
+        let charge = self.charge_object(written.size_bytes.get()).map_err(unreadable)?;
+        let dir = self
+            .vmm
+            .staging(&order.session_id)
+            .map_err(unreadable)?
+            .join(format!("snapshot-{:08}", order.snapshot_seq.0));
+        std::fs::create_dir_all(&dir).map_err(|error| unreadable(format!("creating {}: {error}", dir.display())))?;
+        let staged = Arc::new(Staged { dir, _charge: charge });
+        let stored = self.upload_object(drive, order, written, &staged, deadline).await;
+        let removed = Arc::into_inner(staged)
+            .map_or(Ok(()), Staged::remove)
+            .map_err(unreadable);
+        stored?;
+        removed
+    }
+
+    fn charge_object(&self, bytes: u64) -> Result<Charge, String> {
+        let charge_mib = bytes.div_ceil(1024 * 1024);
+        let disk = self.vmm.disk(&[]).map_err(|error| {
+            format!(
+                "reading the host's free disk failed: {error}; check the disk under the supervisor's data directory"
+            )
+        })?;
+        disk.stages(self.reserves.mib(), self.staging.mib(), charge_mib)
+            .map_err(|detail| {
+                format!("staging the snapshot's {bytes} bytes: {detail}; the next turn's snapshot tries again")
+            })?;
+        Ok(self.staging.charge(charge_mib))
+    }
+
+    async fn upload_object(
+        &self,
+        drive: PathBuf,
+        order: &SnapshotOrder,
+        written: &GuestSnapshotWritten,
+        staged: &Arc<Staged>,
+        deadline: Instant,
+    ) -> Result<(), (ChannelSnapshotFailureReason, String)> {
+        let file = staged.dir.join(SNAPSHOT_OBJECT);
+        let copying = {
+            let (vmm, owner, snapshot_id) = (Arc::clone(&self.vmm), Arc::clone(staged), order.snapshot_id.clone());
+            let size = written.size_bytes.get();
+            tokio::task::spawn_blocking(move || {
+                vmm.copy_snapshot(&drive, &snapshot_id, &owner.dir.join(SNAPSHOT_OBJECT), size)
+            })
+        };
+        let copied = match timeout_at(deadline, copying).await {
+            Ok(Ok(Ok(copied))) => copied,
+            Ok(Ok(Err(error))) => {
+                return Err((
+                    ChannelSnapshotFailureReason::SnapshotUnwritable,
+                    format!(
+                        "reading snapshot {} off the box's drive failed: {error}",
+                        *order.snapshot_id
+                    ),
+                ))
+            }
+            Ok(Err(error)) => return Err(unreadable(format!("copying the snapshot file stopped: {error}"))),
+            Err(_) => {
+                return Err(upload_expired(
+                    order,
+                    "its file was still being copied off the box's drive",
+                ))
+            }
+        };
+        if copied != written.size_bytes.get() {
+            return Err((
+                ChannelSnapshotFailureReason::SnapshotUnwritable,
+                format!(
+                    "the guest wrote snapshot {} as {} bytes but the box's drive holds {copied}; the next turn's snapshot tries again",
+                    *order.snapshot_id, written.size_bytes
+                ),
+            ));
+        }
+        let store = &*self.store;
+        let file = &file;
+        let upload = transfer::<GaveUp, _, _, Unrenewable>(
+            order.upload_url.clone(),
+            |url| async move { store.upload(&url, file).await },
+            None,
+        );
+        match timeout_at(deadline, upload).await {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(gave)) => Err(not_stored(order, &gave)),
+            Err(_) => Err(upload_expired(order, "its file was still uploading")),
+        }
+    }
+
+    fn answer_snapshot(
+        &self,
+        order: &SnapshotOrder,
+        answer: Result<GuestSnapshotWritten, (ChannelSnapshotFailureReason, String)>,
+    ) {
+        self.cancels.forget(&order.snapshot_id);
+        let outgoing: ChannelHostMessage = match answer {
+            Ok(written) => ChannelSnapshotDone {
+                digest: written.digest,
+                size_bytes: written.size_bytes,
+                snapshot_id: order.snapshot_id.clone(),
+                type_: ChannelSnapshotDoneType::SnapshotDone,
+            }
+            .into(),
+            Err((reason, detail)) => ChannelSnapshotFailed {
+                detail: reported("the snapshot failure detail", &detail),
+                failed_at: now(),
+                reason,
+                snapshot_id: order.snapshot_id.clone(),
+                type_: ChannelSnapshotFailedType::SnapshotFailed,
+            }
+            .into(),
+        };
+        telemetry::ended(&outgoing);
+        send_out(&self.out, outgoing);
     }
 
     async fn store_snapshot(
@@ -3105,6 +3478,12 @@ fn url_of(urls: &BTreeMap<String, String>, pack: &str) -> Result<String, String>
     urls.get(pack).cloned().ok_or_else(|| format!("pack {pack} has no URL"))
 }
 
+enum Captured {
+    Written(GuestSnapshotWritten),
+    Refused(ChannelSnapshotFailureReason, String),
+    Lost(ChannelSnapshotFailureReason, String),
+}
+
 struct Scratch {
     dir: PathBuf,
     cache: ChunkCache,
@@ -3118,6 +3497,25 @@ impl Scratch {
 }
 
 impl Drop for Scratch {
+    fn drop(&mut self) {
+        if !self.dir.as_os_str().is_empty() {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+}
+
+struct Staged {
+    dir: PathBuf,
+    _charge: Charge,
+}
+
+impl Staged {
+    fn remove(mut self) -> Result<(), String> {
+        remove_dir(&std::mem::take(&mut self.dir))
+    }
+}
+
+impl Drop for Staged {
     fn drop(&mut self) {
         if !self.dir.as_os_str().is_empty() {
             let _ = std::fs::remove_dir_all(&self.dir);
