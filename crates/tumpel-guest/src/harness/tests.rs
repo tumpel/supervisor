@@ -1363,3 +1363,62 @@ fn a_line_count_that_fails_keeps_the_turn_result_and_its_metrics_and_warns() {
         .expect("a warning")
         .starts_with("the box disk is full; counting the lines the turn pushed failed"));
 }
+
+#[test]
+fn a_reused_harness_reads_the_deadline_of_each_turn_it_runs() {
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    let file = dir.path().join("state/turn-ends-at");
+    let state = shell_state(forwarder());
+    let turn = start("m", &json!([]), &json!([]));
+    let mut harness = state
+        .start_process(std::process::Command::new("sh"), Vec::new(), false, &turn)
+        .expect("the harness starts");
+    for (now, seconds, deadline) in [
+        ("2026-12-20T10:00:00Z", 3600, "2026-12-20T11:00:00Z"),
+        ("2026-12-20T11:30:00Z", 600, "2026-12-20T11:40:00Z"),
+    ] {
+        super::write_turn_end(
+            &file,
+            now.parse().expect("a UTC time"),
+            std::num::NonZeroU32::new(seconds),
+        )
+        .expect("the deadline is written");
+        harness
+            .stdin
+            .write_all(format!("cat '{}'\n", file.display()).as_bytes())
+            .and_then(|()| harness.stdin.flush())
+            .expect("the harness reads its prompt");
+        assert!(matches!(
+            harness.output.recv_timeout(Duration::from_secs(5)),
+            Ok(Output::Line(line)) if line == deadline
+        ));
+    }
+    harness.stop();
+}
+
+#[test]
+fn a_failed_redaction_setup_still_ends_the_turn_harness_start_failed() {
+    let mut guest = shell_state(forwarder());
+    let mut turn = start("m", &json!([]), &json!([]));
+    turn.last_line_seq = tumpel_api::types::Sequence(41);
+    let (mut host, mut peer) = std::os::unix::net::UnixStream::pair().expect("a host connection");
+    guest
+        .settle(
+            &turn,
+            &mut host,
+            Err("preparing credential redaction: too big".to_string()),
+        )
+        .expect("the turn end is sent");
+    drop(host);
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut peer, &mut bytes).expect("the host reads the turn end");
+    let mut decoder = tumpel_guest::Decoder::default();
+    decoder.push(&bytes);
+    let Some(tumpel_api::types::GuestMessage::TurnEnd(end)) = decoder.take().expect("a frame") else {
+        panic!("a turn end");
+    };
+    assert_eq!(end.reason, GuestTurnEndReason::HarnessStartFailed);
+    assert_eq!(end.last_line_seq.0, 41);
+    assert_eq!(end.turn_id.as_str(), "turn-1");
+    assert_eq!(end.detail.as_str(), "preparing credential redaction: too big");
+}

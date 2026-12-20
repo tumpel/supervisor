@@ -785,17 +785,65 @@ fn write_constraints(memory_mib: u64, turn_seconds: Option<NonZeroU32>) -> Resul
     std::fs::write(CONSTRAINTS_FILE, note).map_err(|error| format!("writing {CONSTRAINTS_FILE}: {error}"))
 }
 
-fn write_turn_end(turn_seconds: Option<NonZeroU32>) -> Result<(), String> {
+fn write_turn_end(file: &Path, now: DateTime<Utc>, turn_seconds: Option<NonZeroU32>) -> Result<(), String> {
     let Some(seconds) = turn_seconds else {
         return Ok(());
     };
-    let ends_at = Utc::now() + TimeDelta::seconds(i64::from(seconds.get()));
-    std::fs::create_dir_all(STATE_DIR).map_err(|error| format!("creating {STATE_DIR}: {error}"))?;
+    let ends_at = now + TimeDelta::seconds(i64::from(seconds.get()));
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir).map_err(|error| format!("creating {}: {error}", dir.display()))?;
+    }
     std::fs::write(
-        TURN_END_FILE,
+        file,
         format!("{}\n", ends_at.to_rfc3339_opts(SecondsFormat::Secs, true)),
     )
-    .map_err(|error| format!("writing {TURN_END_FILE}: {error}"))
+    .map_err(|error| format!("writing {}: {error}", file.display()))
+}
+
+fn end_frame(
+    start: &GuestTurnStart,
+    last_line_seq: i64,
+    credential_file: Option<String>,
+    ending: Ending,
+    redact: impl Fn(&str) -> String,
+) -> Result<GuestMessage, String> {
+    Ok(match ending {
+        Ending::Turn {
+            reason,
+            detail,
+            metrics,
+            plan_limit_resets_at,
+            warning,
+        } => GuestTurnEnd {
+            credential_file: credential_file
+                .map(TryInto::try_into)
+                .transpose()
+                .map_err(|error| format!("the credential file the harness left: {error}"))?,
+            detail: tumpel_guest::tail(&redact(&detail), 16384)
+                .try_into()
+                .map_err(|error| format!("the turn end detail: {error}"))?,
+            last_line_seq: Sequence(last_line_seq),
+            metrics,
+            plan_limit_resets_at: plan_limit_resets_at.map(|reset| reset.fixed_offset()),
+            reason,
+            turn_id: start.turn_id.clone(),
+            type_: GuestTurnEndType::TurnEnd,
+            warning: warning
+                .map(|warning| tumpel_guest::tail(&redact(&warning), 16384).try_into())
+                .transpose()
+                .map_err(|error| format!("the turn warning: {error}"))?,
+        }
+        .into(),
+        Ending::Clone(failure) => GuestTurnRepositoryCloneFailed {
+            cause: failure.cause,
+            detail: tumpel_guest::tail(&redact(&failure.detail), 16384)
+                .try_into()
+                .map_err(|error| format!("the repository clone failure detail: {error}"))?,
+            turn_id: start.turn_id.clone(),
+            type_: GuestTurnRepositoryCloneFailedType::TurnRepositoryCloneFailed,
+        }
+        .into(),
+    })
 }
 
 fn disk_full(mut ending: Ending, disk: Space) -> Ending {
@@ -1122,30 +1170,30 @@ impl GuestState {
     }
 
     pub fn run(&mut self, start: &GuestTurnStart, host: &mut (impl Write + AsFd)) -> Result<(), String> {
+        let redaction = CredentialRedaction::new(&start.credential, None);
+        self.settle(start, host, redaction)
+    }
+
+    fn settle(
+        &mut self,
+        start: &GuestTurnStart,
+        host: &mut (impl Write + AsFd),
+        redaction: Result<CredentialRedaction, String>,
+    ) -> Result<(), String> {
         let began = clock_gettime(ClockId::RealtimeCoarse);
         self.last_line_seq = start.last_line_seq.0;
         let first = self.last_line_seq;
-        let redaction = match CredentialRedaction::new(&start.credential, None) {
+        let redaction = match redaction {
             Ok(redaction) => redaction,
             Err(error) => {
-                let end: GuestMessage = GuestTurnEnd {
-                    credential_file: None,
-                    detail: tumpel_guest::tail(&error, 16384)
-                        .try_into()
-                        .map_err(|error| format!("the turn end detail: {error}"))?,
-                    last_line_seq: Sequence(self.last_line_seq),
-                    metrics: Vec::new(),
-                    plan_limit_resets_at: None,
-                    reason: GuestTurnEndReason::HarnessStartFailed,
-                    turn_id: start.turn_id.clone(),
-                    type_: GuestTurnEndType::TurnEnd,
-                    warning: None,
-                }
-                .into();
-                return send(host, &end);
+                let ending = ended(GuestTurnEndReason::HarnessStartFailed, error);
+                return send(
+                    host,
+                    &end_frame(start, self.last_line_seq, None, ending, str::to_owned)?,
+                );
             }
         };
-        let prepared = write_turn_end(start.turn_seconds)
+        let prepared = write_turn_end(Path::new(TURN_END_FILE), Utc::now(), start.turn_seconds)
             .and_then(|()| self.forwarder.begin(&start.credential.connectors))
             .and_then(|()| crate::tools::publish(Path::new(STATE_DIR), &start.tools));
         let ending = match prepared {
@@ -1198,44 +1246,9 @@ impl GuestState {
         let credential_file = credential_file.map_err(redact_error)?;
         let ending = ending.map_err(redact_error)?;
         recorded.map_err(redact_error)?;
-        let redact = |text: &str| redaction.apply(text);
-        let end: GuestMessage = match ending {
-            Ending::Turn {
-                reason,
-                detail,
-                metrics,
-                plan_limit_resets_at,
-                warning,
-            } => GuestTurnEnd {
-                credential_file: credential_file
-                    .map(TryInto::try_into)
-                    .transpose()
-                    .map_err(|error| format!("the credential file the harness left: {error}"))?,
-                detail: tumpel_guest::tail(&redact(&detail), 16384)
-                    .try_into()
-                    .map_err(|error| format!("the turn end detail: {error}"))?,
-                last_line_seq: Sequence(self.last_line_seq),
-                metrics,
-                plan_limit_resets_at: plan_limit_resets_at.map(|reset| reset.fixed_offset()),
-                reason,
-                turn_id: start.turn_id.clone(),
-                type_: GuestTurnEndType::TurnEnd,
-                warning: warning
-                    .map(|warning| tumpel_guest::tail(&redact(&warning), 16384).try_into())
-                    .transpose()
-                    .map_err(|error| format!("the turn warning: {error}"))?,
-            }
-            .into(),
-            Ending::Clone(failure) => GuestTurnRepositoryCloneFailed {
-                cause: failure.cause,
-                detail: tumpel_guest::tail(&redact(&failure.detail), 16384)
-                    .try_into()
-                    .map_err(|error| format!("the repository clone failure detail: {error}"))?,
-                turn_id: start.turn_id.clone(),
-                type_: GuestTurnRepositoryCloneFailedType::TurnRepositoryCloneFailed,
-            }
-            .into(),
-        };
+        let end = end_frame(start, self.last_line_seq, credential_file, ending, |text| {
+            redaction.apply(text)
+        })?;
         send(host, &end)
     }
 
