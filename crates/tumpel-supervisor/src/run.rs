@@ -1536,6 +1536,8 @@ mod tests {
     use tracing_subscriber::layer::SubscriberExt;
     use tumpel_api::types::ChannelProtocol;
 
+    mod scenarios;
+
     struct Wired {
         _release_lookup: std::net::TcpListener,
         channel: Channel,
@@ -2839,22 +2841,28 @@ mod tests {
             self.socket.send(Message::text(ack.to_string())).await.expect("the ack");
         }
 
-        fn answer(&self, message: v56::ChannelHostMessage) -> Option<serde_json::Value> {
+        fn answer(&self, message: &serde_json::Value) -> Option<serde_json::Value> {
             use crate::exchange::current_id;
-            use crate::lifecycle::tests::{check_answer, claim_answer, index_answer, packs_answer};
+            use crate::lifecycle::tests::{check_answer, claim_answer, index_answer, packs_answer, restore_answer};
             let mut index = self.store.2.lock().expect("index");
-            let answer = match message {
-                v56::ChannelHostMessage::SnapshotChunkCheck(check) => check_answer(&index, &check),
-                v56::ChannelHostMessage::SnapshotIndexAsk(ask) => index_answer(&self.store, &index, &ask),
-                v56::ChannelHostMessage::SnapshotPacks(packs) => packs_answer(&self.store, &mut index, &packs),
-                v56::ChannelHostMessage::TurnClaim(claim) => claim_answer(current_id(&claim.turn_id)),
-                _ => return None,
+            let answer = if message["type"] == "RestoreChunks" {
+                let chunks = serde_json::from_value(message.clone()).expect("a RestoreChunks ask");
+                restore_answer(&self.store, &mut index, chunks)
+            } else {
+                match serde_json::from_value(message.clone()).expect("a host message") {
+                    v56::ChannelHostMessage::SnapshotChunkCheck(check) => check_answer(&index, &check),
+                    v56::ChannelHostMessage::SnapshotIndexAsk(ask) => index_answer(&self.store, &index, &ask),
+                    v56::ChannelHostMessage::SnapshotPacks(packs) => packs_answer(&self.store, &mut index, &packs),
+                    v56::ChannelHostMessage::TurnClaim(claim) => claim_answer(current_id(&claim.turn_id)),
+                    _ => return None,
+                }
             };
             Some(
                 match answer {
                     Answer::ChunkCheckHeld(held) => serde_json::to_value(held),
                     Answer::IndexUpload(upload) => serde_json::to_value(upload),
                     Answer::PackUploads(uploads) => serde_json::to_value(uploads),
+                    Answer::Downloads(downloads) => serde_json::to_value(downloads),
                     Answer::Claimed(claimed) => serde_json::to_value(claimed),
                     _ => panic!("the peer answers each ask it reads"),
                 }
@@ -2877,9 +2885,9 @@ mod tests {
                     continue;
                 }
                 let found = wire["message"]["type"] == kind;
-                let message = serde_json::from_value(wire["message"].clone()).expect("a host message");
+                let answer = self.answer(&wire["message"]);
                 read.push(wire);
-                if let Some(answer) = self.answer(message) {
+                if let Some(answer) = answer {
                     self.send(&answer).await;
                 }
                 if found {

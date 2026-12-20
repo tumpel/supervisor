@@ -13,12 +13,12 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::sync::{oneshot, Notify};
 use tumpel_api::types::{
     BoxRetention, ChannelBoxTeardownFailureReason, ChannelChunkPlacement, ChannelHostMessage, ChannelPackUrl,
-    ChannelRestoreDownloads, ChannelRestoreDownloadsType, ChannelSnapshotDownload, ChannelSnapshotFailureReason,
-    ChannelTurnClaimed, ChannelTurnClaimedType, ChannelTurnWithdrawn, ChannelTurnWithdrawnType, EntityId,
-    GuestHarnessProtocol, GuestHello, GuestInput, GuestMessage, Sequence, SupervisorChannelState, SupervisorHandover,
-    SupervisorHandoverBox, SupervisorHandoverBoxState, SupervisorHandoverCommand, SupervisorHandoverMachine,
-    SupervisorHandoverSnapshot, SupervisorHandoverSnapshotKind, SupervisorHandoverTeardown,
-    SupervisorHandoverTeardownKind, TurnFailureReason,
+    ChannelRestoreChunks, ChannelRestoreDownloads, ChannelRestoreDownloadsType, ChannelSnapshotDownload,
+    ChannelSnapshotFailureReason, ChannelTurnClaimed, ChannelTurnClaimedType, ChannelTurnWithdrawn,
+    ChannelTurnWithdrawnType, EntityId, GuestHarnessProtocol, GuestHello, GuestInput, GuestMessage, Sequence,
+    SupervisorChannelState, SupervisorHandover, SupervisorHandoverBox, SupervisorHandoverBoxState,
+    SupervisorHandoverCommand, SupervisorHandoverMachine, SupervisorHandoverSnapshot, SupervisorHandoverSnapshotKind,
+    SupervisorHandoverTeardown, SupervisorHandoverTeardownKind, TurnFailureReason,
 };
 use tumpel_channel::{Ask, Key};
 
@@ -38,6 +38,8 @@ use crate::snapshot::{decode_layout, decode_root, Base, Entry, Ext4Upper, Kind, 
 use crate::store::{HttpStore, Store, TransferError};
 use crate::telemetry::BoxGuest;
 use crate::test_http::{backed_off, Fault, ObjectServer, Seen, BUCKET};
+
+mod scenarios;
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Harness {
@@ -1107,6 +1109,33 @@ pub(crate) fn index_answer(store: &MemoryStore, index: &Index, ask: &v56::Channe
     )
 }
 
+pub(crate) fn restore_answer(store: &MemoryStore, index: &mut Index, chunks: ChannelRestoreChunks) -> Answer {
+    index.restore_asks += 1;
+    let mut packs: Vec<ChannelPackUrl> = Vec::new();
+    for chunk in &chunks.chunks {
+        let Some(size) = index.packs.get(chunk.pack_digest.as_str()).copied() else {
+            continue;
+        };
+        if packs.iter().all(|pack| pack.pack_digest != chunk.pack_digest) {
+            packs.push(ChannelPackUrl {
+                pack_digest: chunk.pack_digest.clone(),
+                size_bytes: size,
+                url: store
+                    .signed(format!("{}?ask={}", pack_url(&chunk.pack_digest), index.restore_asks))
+                    .parse()
+                    .expect("a pack URL"),
+            });
+        }
+    }
+    Answer::Downloads(ChannelRestoreDownloads {
+        download_expires_at: in_seconds(60),
+        packs,
+        part: chunks.part,
+        turn_id: chunks.turn_id,
+        type_: ChannelRestoreDownloadsType::RestoreDownloads,
+    })
+}
+
 pub(crate) fn packs_answer(store: &MemoryStore, index: &mut Index, packs: &v56::ChannelSnapshotPacks) -> Answer {
     for pack in &packs.packs {
         index
@@ -1202,30 +1231,7 @@ fn control_plane(
                     }
                 },
                 ChannelHostMessage::RestoreChunks(chunks) if chunks.turn_id.as_str() != WITHHOLD_RESTORE_ANSWER => {
-                    index.restore_asks += 1;
-                    let mut packs: Vec<ChannelPackUrl> = Vec::new();
-                    for chunk in &chunks.chunks {
-                        let Some(size) = index.packs.get(chunk.pack_digest.as_str()).copied() else {
-                            continue;
-                        };
-                        if packs.iter().all(|pack| pack.pack_digest != chunk.pack_digest) {
-                            packs.push(ChannelPackUrl {
-                                pack_digest: chunk.pack_digest.clone(),
-                                size_bytes: size,
-                                url: store
-                                    .signed(format!("{}?ask={}", pack_url(&chunk.pack_digest), index.restore_asks))
-                                    .parse()
-                                    .expect("a pack URL"),
-                            });
-                        }
-                    }
-                    answers.deliver(Answer::Downloads(ChannelRestoreDownloads {
-                        download_expires_at: in_seconds(60),
-                        packs,
-                        part: chunks.part,
-                        turn_id: chunks.turn_id,
-                        type_: ChannelRestoreDownloadsType::RestoreDownloads,
-                    }));
+                    answers.deliver(restore_answer(&store, &mut index, chunks));
                 }
                 ChannelHostMessage::TurnClaim(claim) => {
                     let turn_id = claim.turn_id.clone();
@@ -1606,7 +1612,7 @@ impl Host {
         self.send(Command::Turn(Box::new(turn)));
     }
 
-    fn cached_image(&self, protocol: &GuestHarnessProtocol) -> ImageOrder {
+    pub(crate) fn cached_image(&self, protocol: &GuestHarnessProtocol) -> ImageOrder {
         let image_digest = format!("{:0>64}", format!("{}{}", self.clone_seconds, protocol_digit(protocol)));
         std::fs::create_dir_all(&self.images).expect("the image cache is created");
         std::fs::write(
@@ -5134,36 +5140,19 @@ async fn a_line_after_the_error_result_keeps_the_turn_failed() {
 }
 
 #[tokio::test]
-async fn a_claude_billing_error_fails_credit_exhausted_without_the_console_another_error_keeps() {
-    let billing = concat!(
-        r#"{"type":"assistant","message":{"model":"<synthetic>","role":"assistant","type":"message","content":[{"type":"text","text":"Credit balance is too low"}]},"session_id":"session-1","error":"billing_error"}"#,
-        "\n",
-        r#"{"type":"result","subtype":"success","is_error":true,"result":"Credit balance is too low"}"#,
-    );
+async fn a_claude_server_error_fails_harness_reported_error_with_the_console() {
     let server = r#"{"type":"result","is_error":true,"result":"API Error: 500"}"#;
-    for (name, prompt, expected) in [
-        (
-            "credit-exhausted",
-            billing,
-            format!(
-                "failed {}: the provider account ran out of credit: Credit balance is too low; add credit to the provider account or change the persona's secret set",
-                TurnFailureReason::CreditExhausted
-            ),
-        ),
-        (
-            "server-error",
-            server,
-            format!(
-                "failed {}: the harness ended the turn with an error: API Error: 500; check the session's model and harness version The box's console during the turn: [ turn console ]",
-                TurnFailureReason::HarnessReportedError
-            ),
-        ),
-    ] {
-        let mut host = host(name, 1, Harness::Echo, Boot::ConsoleDuringTurn);
-        host.turn_speaking(&GuestHarnessProtocol::ClaudeStreamJson, "turn-1", "session-1", prompt);
-        let seen = host.settle(SETTLE).await;
-        assert_eq!(seen.last(), Some(&expected), "{seen:?}");
-    }
+    let mut host = host("server-error", 1, Harness::Echo, Boot::ConsoleDuringTurn);
+    host.turn_speaking(&GuestHarnessProtocol::ClaudeStreamJson, "turn-1", "session-1", server);
+    let seen = host.settle(SETTLE).await;
+    assert_eq!(
+        seen.last(),
+        Some(&format!(
+            "failed {}: the harness ended the turn with an error: API Error: 500; check the session's model and harness version The box's console during the turn: [ turn console ]",
+            TurnFailureReason::HarnessReportedError
+        )),
+        "{seen:?}"
+    );
 }
 
 #[tokio::test(start_paused = true)]
