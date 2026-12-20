@@ -309,9 +309,11 @@ const TOOL_OFFER_PROTOCOL: u16 = 49;
 const DETERIORATED_PROTOCOL: u16 = 50;
 const NOT_STOPPED_PROTOCOL: u16 = 54;
 const PERSONA_PROTOCOL: u16 = 55;
+const PERSONA_FILE_MEDIA_PROTOCOL: u16 = 56;
 const SNAPSHOT_CAPTURE_PROTOCOL: u16 = 57;
 const UNKNOWN_PERSONA_ID: &str = "unknown";
 const UNKNOWN_PERSONA_NAME: &str = "Unknown";
+const UNTYPED_PERSONA_FILE_MEDIA_TYPE: &str = "application/octet-stream";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SnapshotAnswer {
@@ -1063,6 +1065,17 @@ fn decode_envelope(text: &str, open_version: Option<u16>) -> Result<ChannelContr
                 message
                     .entry("personaName")
                     .or_insert_with(|| Value::from(UNKNOWN_PERSONA_NAME));
+            }
+            if version < PERSONA_FILE_MEDIA_PROTOCOL {
+                for file in message
+                    .get_mut("personaFiles")
+                    .and_then(Value::as_array_mut)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_object_mut)
+                {
+                    file.insert("mediaType".to_string(), Value::from(UNTYPED_PERSONA_FILE_MEDIA_TYPE));
+                }
             }
             message
                 .entry("prebuildLayers")

@@ -2156,6 +2156,39 @@ fn a_tool_offer_on_49_preserves_the_download_descriptors() {
 }
 
 #[test]
+fn a_persona_file_offered_on_55_is_delivered_as_untyped_bytes_even_with_an_extra_media_type(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let disk = Disk::default();
+    let mut channel = channel(&disk, &Recorder::default());
+    let mut wire = Wire::default();
+    open_at(&mut channel, &mut wire, 55);
+    let mut offered: Value = serde_json::from_str(&offer(1, "grant"))?;
+    let file = |path: &str| {
+        json!({
+            "path": path, "digest": "e".repeat(64), "sizeBytes": 12,
+            "downloadUrl": "https://r2.example.test/file", "downloadExpiresAt": "2026-11-14T12:00:00+01:00"
+        })
+    };
+    offered["message"]["personaFiles"] = json!([file("notes.md"), file("logo.png")]);
+    let frozen: tumpel_api::frozen::v55::types::ChannelControlEnvelope = serde_json::from_value(offered.clone())?;
+    assert_eq!(serde_json::to_value(frozen)?, offered);
+    offered["message"]["personaFiles"][1]["mediaType"] = json!("text/plain");
+    let Ok(Event::Message(message)) = channel.receive(&offered.to_string()) else {
+        return Err("the version 55 offer is delivered".into());
+    };
+    let ChannelControlMessage::TurnOffer(accepted) = *message else {
+        return Err("the delivered message is a turn offer".into());
+    };
+    let media_types: Vec<&str> = accepted
+        .persona_files
+        .iter()
+        .map(|file| file.media_type.as_str())
+        .collect();
+    assert_eq!(media_types, ["application/octet-stream", "application/octet-stream"]);
+    Ok(())
+}
+
+#[test]
 fn suspended_disk_mib_is_sent_on_channel_52_and_left_out_below_it() {
     let sent_at = chrono::DateTime::parse_from_rfc3339("2026-11-18T10:00:00+01:00").expect("time");
     let usage_with = |suspended: i64| {
