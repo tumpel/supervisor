@@ -1177,7 +1177,7 @@ fn codex_turn_end_warns_about_bad_or_missing_plan_readings_and_keeps_good_window
 fn the_box_limits_note_names_the_memory_disk_cpus_and_turn_limit_the_box_got() {
     assert_eq!(
         super::constraints(4096, 32_096, 2, std::num::NonZeroU32::new(3600)),
-        "# Box limits\n\n- Memory: 4096 MiB\n- Disk: 32096 MiB\n- CPUs: 2\n- Turn time limit: 3600 seconds\n\nA turn fails BoxDiskFull when the harness fails on a full disk and otherwise completes with a warning; it fails HarnessOutOfMemory when memory runs out and TurnTimedOut past its time limit.\n"
+        "# Box limits\n\n- Memory: 4096 MiB\n- Disk: 32096 MiB\n- CPUs: 2\n- Turn time limit: 3600 seconds. This turn ends at the UTC time in /var/lib/tumpel/turn-ends-at; compare it with `date -u` to see the time left.\n\nA turn fails BoxDiskFull when the harness fails on a full disk and otherwise completes with a warning; it fails HarnessOutOfMemory when memory runs out and TurnTimedOut past its time limit.\n"
     );
     assert_eq!(
         super::constraints(4096, 32_096, 2, None),
