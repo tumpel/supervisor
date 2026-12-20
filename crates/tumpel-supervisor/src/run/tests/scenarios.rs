@@ -57,7 +57,10 @@ async fn a_host_back_after_eighteen_minutes_offline_reports_nothing_received_or_
         tokio::time::sleep(Duration::from_mins(18)).await;
 
         assert!(host.usage.turns.borrow().is_empty(), "no turn is held after the outage");
-        assert!(host.usage.sessions.borrow().is_empty(), "no session is held after the outage");
+        assert!(
+            host.usage.sessions.borrow().is_empty(),
+            "no session is held after the outage"
+        );
         let store = lifecycle.store.clone();
         let (listener, url) = listening().await;
         let (hello, read) = served(&mut host, &mut lifecycle, &url, async {
