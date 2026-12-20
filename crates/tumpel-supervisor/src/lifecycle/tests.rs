@@ -1329,12 +1329,17 @@ fn acking(
     let (forward, acked) = unbounded_channel();
     tokio::spawn(async move {
         while let Some(Outgoing { message, saved }) = received.recv().await {
-            let accepted = match wire(&message) {
-                v56::ChannelHostMessage::SnapshotDone(done) if accepting.load(Ordering::SeqCst) => {
-                    Some(Input::SnapshotAccepted(current_id(&done.snapshot_id)))
-                }
+            let done = match &message {
+                ChannelHostMessage::SnapshotDone(done) => Some(done.snapshot_id.clone()),
+                ChannelHostMessage::Unrecognised(legacy) => match wire(legacy) {
+                    v56::ChannelHostMessage::SnapshotDone(done) => Some(current_id(&done.snapshot_id)),
+                    _ => None,
+                },
                 _ => None,
             };
+            let accepted = done
+                .filter(|_| accepting.load(Ordering::SeqCst))
+                .map(Input::SnapshotAccepted);
             let saved = match saved {
                 Some(saved) if !holding.load(Ordering::SeqCst) => {
                     let _ = saved.send(());
