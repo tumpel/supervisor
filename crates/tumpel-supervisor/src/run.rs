@@ -1237,8 +1237,7 @@ async fn serve(
                 return Ok(Stopped::Revoked);
             }
             Next::Update(reason) => {
-                eprintln!("the control plane refused this supervisor's protocol ({reason}); updating now");
-                if updates.updater.now().await == Outcome::Restart {
+                if updates.updater.outgrown().await == Outcome::Restart {
                     return Ok(Stopped::Updated);
                 }
                 return Err(fail(SupervisorFailure::ProtocolError, reason));
@@ -2250,6 +2249,99 @@ mod tests {
         ));
         assert!(ready);
         assert!(!layout.handover().exists());
+    }
+
+    #[tokio::test]
+    async fn a_control_plane_that_refuses_every_protocol_gets_the_newer_supervisor_of_the_current_release() {
+        use crate::test_http::{ObjectServer, BUCKET};
+        let newer = u32::from(tumpel_channel::CHANNEL_VERSION) + 1;
+        let script = format!("#!/bin/sh\necho 'PASS channel protocol {newer}'\n");
+        let sha256 = update::sha256_hex(script.as_bytes());
+        let manifest = json!({
+            "releaseVersion": "v999.0.0",
+            "channelProtocolVersion": newer,
+            "supervisors": [
+                {"architecture": "Amd64", "sha256": sha256, "supervisorVersion": "999.0.0"},
+                {"architecture": "Arm64", "sha256": sha256, "supervisorVersion": "999.0.0"}
+            ]
+        });
+        let releases = ObjectServer::start(Arc::new(std::sync::Mutex::new(
+            [
+                (
+                    format!("{BUCKET}/v1/releases/current"),
+                    manifest.to_string().into_bytes(),
+                ),
+                (
+                    format!("{BUCKET}/v1/releases/supervisor/Amd64"),
+                    script.clone().into_bytes(),
+                ),
+                (
+                    format!("{BUCKET}/v1/releases/supervisor/Arm64"),
+                    script.clone().into_bytes(),
+                ),
+            ]
+            .into(),
+        )))
+        .await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("listener");
+        let url = format!("ws://{}", listener.local_addr().expect("address"));
+        let mut host = host("refused-upgrade");
+        let (commands, _boxes) = unbounded_channel();
+        let (_out, mut from_box) = unbounded_channel();
+        host.updates.updater = Arc::new(Updater::new(
+            HttpSource::new(&releases.base).expect("the update source"),
+            host.layout.clone(),
+            Limits::HOST,
+            "a".repeat(64).try_into().expect("a digest"),
+            env!("TUMPEL_RELEASE_VERSION").parse().expect("the version"),
+            IdleGate::new(watch::channel(0).1, watch::channel(0).1),
+            unbounded_channel().0,
+        ));
+        let control_plane = async {
+            for _ in ChannelProtocol::OLDEST..=tumpel_channel::CHANNEL_VERSION {
+                let mut socket = greeted(&listener).await;
+                let refusal = CloseFrame {
+                    code: CloseCode::from(ChannelCloseCode::UNSUPPORTED_VERSION),
+                    reason: format!("this control plane speaks {newer} to {newer}, update the supervisor").into(),
+                };
+                socket.send(Message::Close(Some(refusal))).await.expect("refusal");
+                while let Some(Ok(_)) = socket.next().await {}
+            }
+        };
+        let Wired {
+            channel,
+            usage,
+            config,
+            updates,
+            layout,
+            dir,
+            ..
+        } = &mut host;
+        let serving = serve(
+            channel,
+            &url,
+            Duration::from_secs(1),
+            usage,
+            &commands,
+            &mut from_box,
+            config,
+            dir,
+            updates,
+        );
+        let (served, ()) =
+            tokio::time::timeout(Duration::from_secs(30), async { tokio::join!(serving, control_plane) })
+                .await
+                .expect("serving ends");
+
+        assert!(matches!(served, Ok(Stopped::Updated)));
+        assert_eq!(
+            releases.seen().first().map(|seen| seen.target.clone()),
+            Some("/v1/releases/current".to_string())
+        );
+        assert_eq!(
+            std::fs::read_to_string(&layout.binary).expect("the swapped binary"),
+            script
+        );
     }
 
     #[test]

@@ -7,8 +7,8 @@ use std::time::Duration;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 use tokio::sync::watch;
 use tumpel_api::types::{
-    ChannelHostMessage, HostArchitecture, Sha256Digest, SupervisorUpdateFailureReason, SupervisorUpdatePhase,
-    SupervisorUpdateRefusal,
+    ChannelHostMessage, ChannelProtocol, HostArchitecture, Sha256Digest, SupervisorUpdateFailureReason,
+    SupervisorUpdatePhase, SupervisorUpdateRefusal,
 };
 
 use super::{
@@ -404,7 +404,7 @@ async fn a_refused_binary_is_never_downloaded_again() {
     std::fs::write(layout.state.join(REFUSAL_FILE), refusal.to_string()).expect("the refusal is written");
     let mut run = updater(&layout, FakeSource::binary(&script), &idle, limits());
     assert_eq!(run.updater.announced(Duration::ZERO).await, Outcome::Refused);
-    assert_eq!(run.updater.now().await, Outcome::Refused);
+    assert_eq!(run.updater.outgrown().await, Outcome::Refused);
     assert_eq!(run.updater.source.downloads.load(Ordering::SeqCst), 0);
     assert_eq!(seen(&mut run.events), vec![]);
     assert!(!layout.candidate.exists());
@@ -604,9 +604,12 @@ async fn an_update_goes_only_to_a_newer_supervisor_version() {
 
     let layout = layout("older-version");
     let idle = FakeIdle::default();
+    let protocol = u32::from(ChannelProtocol::OLDEST) - 1;
+    let older = report_script(protocol);
     let source = FakeSource {
         supervisor_version: "0.2.1-main.1",
-        ..FakeSource::binary(&good_script())
+        channel_protocol_version: protocol,
+        ..FakeSource::binary(&older)
     };
     let run = updater(&layout, source, &idle, limits());
     assert_eq!(run.updater.announced(Duration::ZERO).await, Outcome::Refused);
@@ -616,11 +619,11 @@ async fn an_update_goes_only_to_a_newer_supervisor_version() {
         "an announced downgrade leaves the running binary"
     );
     assert_eq!(
-        run.updater.now().await,
+        run.updater.outgrown().await,
         Outcome::Restart,
-        "a downgrade the control plane demands installs"
+        "a downgrade to the protocol of an older control plane installs"
     );
-    assert_eq!(text(&layout.binary), good_script());
+    assert_eq!(text(&layout.binary), older);
 }
 
 #[tokio::test]
@@ -637,7 +640,7 @@ async fn a_closed_updater_swaps_nothing_even_for_a_notice_already_waiting_for_id
     run.updater.close();
     busy.0.send_replace(0);
     assert_eq!(notice.await, Outcome::Busy);
-    assert_eq!(run.updater.now().await, Outcome::Busy);
+    assert_eq!(run.updater.outgrown().await, Outcome::Busy);
     assert_eq!(run.updater.announced(Duration::ZERO).await, Outcome::Busy);
     assert_eq!(text(&layout.binary), OLD_BINARY);
     assert_eq!(
