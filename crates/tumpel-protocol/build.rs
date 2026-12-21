@@ -583,15 +583,17 @@ fn read_spec(package: &str, root: Option<&str>) -> Result<openapiv3::OpenAPI, St
     })?;
     let parsed: serde_json::Value =
         serde_json::from_str(&text).map_err(|e| format!("parsing {}: {e}.", input.display()))?;
+    let Some(root) = root else {
+        return serde_json::from_value(parsed)
+            .map_err(|e| format!("{} does not hold OpenAPI 3.0: {e}.", input.display()));
+    };
     let mut schemas = parsed
         .pointer("/components/schemas")
         .and_then(serde_json::Value::as_object)
         .cloned()
         .ok_or_else(|| format!("{} holds no components.schemas object.", input.display()))?;
-    if let Some(root) = root {
-        let kept = reachable(&schemas, root);
-        schemas.retain(|name, _| kept.contains(name));
-    }
+    let kept = reachable(&schemas, root);
+    schemas.retain(|name, _| kept.contains(name));
     serde_json::from_value(serde_json::json!({
         "openapi": "3.0.0",
         "info": { "title": package, "version": "0" },
@@ -609,11 +611,16 @@ fn generate_file(spec: &openapiv3::OpenAPI) -> Result<syn::File, String> {
     let mut file = syn::parse2(tokens).map_err(|e| format!("progenitor emitted invalid Rust: {e}."))?;
     open_enums(&mut file)?;
     discriminate_enums(&mut file, spec)?;
-    types_only(file)
+    Ok(file)
 }
 
 fn write_types(out: &Path, name: &str, package: &str, root: Option<&str>) -> Result<(), String> {
-    let file = generate_file(&read_spec(package, root)?)?;
+    let mut file = generate_file(&read_spec(package, root)?)?;
+    if root.is_some() {
+        file = types_only(file)?;
+    } else {
+        string_newtypes(types_module(&mut file)?)?;
+    }
     let output = out.join(format!("{name}.rs"));
     fs::write(&output, quote!(#file).to_string()).map_err(|e| format!("writing {}: {e}.", output.display()))
 }
