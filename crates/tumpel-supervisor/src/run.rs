@@ -3443,7 +3443,7 @@ mod tests {
         );
         let mut backoff = Backoff::default();
         let url = "wss://control.example.test/v1/channel";
-        assert_eq!(hello_version(&mut channel), serde_json::json!(57));
+        assert_eq!(hello_version(&mut channel), serde_json::json!(58));
 
         let refusal = CloseFrame {
             code: CloseCode::from(4426),
@@ -3478,7 +3478,7 @@ mod tests {
             panic!("a dropped connection reconnects");
         };
         assert_eq!(wait, Duration::from_secs(1));
-        assert_eq!(hello_version(&mut channel), serde_json::json!(57));
+        assert_eq!(hello_version(&mut channel), serde_json::json!(58));
     }
 
     #[test]

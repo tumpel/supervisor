@@ -82,6 +82,7 @@ const TAR_TRAILER: u64 = 10 * 1024;
 const STAGING_BLOCK: u64 = 4096;
 const SUSPEND_PROTOCOL: u16 = 52;
 const SNAPSHOT_OBJECT_PROTOCOL: u16 = 57;
+const CONTROL_PLANE_LIFECYCLE_PROTOCOL: u16 = 58;
 const SNAPSHOT_CAPTURE_GUEST_PROTOCOL: u32 = 20;
 const SNAPSHOT_OBJECT: &str = "snapshot";
 const HANDOVER_SUSPEND_KIND: &str = "Suspend";
@@ -3900,7 +3901,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             }
         }
         self.health = self.health.observe(reading.at, !tripped.is_empty());
-        if self.mode == Mode::TakingTurns {
+        if self.mode == Mode::TakingTurns && !self.control_plane_decides_lifecycle() {
             let evicted_suspended = match fresh_disk {
                 Some(disk) => self.evict_suspended_disk(disk)?,
                 None => false,
@@ -5507,6 +5508,12 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         self.slots.get(session).and_then(|slot| slot.live.as_ref())
     }
 
+    fn control_plane_decides_lifecycle(&self) -> bool {
+        self.session_protocol
+            .borrow()
+            .is_some_and(|version| version >= CONTROL_PLANE_LIFECYCLE_PROTOCOL)
+    }
+
     fn can_suspend(&self) -> bool {
         self.session_protocol
             .borrow()
@@ -5980,6 +5987,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         let slot = self.slots.get(session)?;
         if self.mode != Mode::TakingTurns
             || self.session_protocol.borrow().is_none()
+            || self.control_plane_decides_lifecycle()
             || slot.busy
             || slot.parked.is_some()
             || !slot.queue.is_empty()

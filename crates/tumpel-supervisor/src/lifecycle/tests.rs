@@ -6016,7 +6016,7 @@ async fn a_withdrawn_turn_leaves_a_warm_box_on_its_existing_idle_policy() {
     assert_eq!(host.settle(SETTLE).await, ["claim withdrawn-2"]);
     host.log();
 
-    assert_eq!(host.settle(Duration::from_hours(24)).await, Vec::<String>::new());
+    assert_eq!(host.settle(Duration::from_mins(10)).await, Vec::<String>::new());
     assert_eq!(host.log(), Vec::<String>::new());
     assert_eq!(host.standing().boxes[0].max_idle_seconds, None);
 }
@@ -8991,4 +8991,286 @@ async fn disk_low_clears_missing_records_as_box_gone_and_prefers_suspended_disks
         host.settle_until("box gone session-live box-session-live").await,
         ["box gone session-live box-session-live"]
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn on_channel_57_a_paused_box_marked_clean_suspends_when_its_idle_time_runs_out() {
+    let mut host = host("idle-57", 1, Harness::Echo, Boot::Works);
+    host.idle_seconds = NonZeroU32::new(60).expect("one minute");
+    let overlay = host.overlay("session-1");
+    std::fs::create_dir_all(overlay.parent().expect("session dir")).expect("session dir");
+    std::fs::write(&overlay, vec![5u8; 4096]).expect("overlay");
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    host.settle(SETTLE).await;
+    host.log();
+
+    let hold = serde_json::from_value(json!({
+        "sessionId": "session-1",
+        "boxId": "box-session-1",
+        "boxRetention": "Auto",
+        "idleSeconds": 60,
+        "snapshotCurrent": true
+    }))
+    .expect("box hold");
+    host.commands
+        .send(Input::Welcomed(57, Some(vec![hold])))
+        .expect("welcome");
+    host.settle(SETTLE).await;
+    assert!(!host.standing().boxes[0].dirty);
+
+    let seen = host.settle(Duration::from_secs(61)).await;
+    assert!(
+        matches!(seen.as_slice(), [frame] if frame.starts_with("box suspended session-1 box-session-1 ")),
+        "{seen:?}"
+    );
+    assert_eq!(host.log(), ["stop session-1"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn on_channel_58_a_paused_box_marked_clean_stays_past_any_idle_time() {
+    let mut host = host("idle-58", 1, Harness::Echo, Boot::Works);
+    host.idle_seconds = NonZeroU32::new(60).expect("one minute");
+    let overlay = host.overlay("session-1");
+    std::fs::create_dir_all(overlay.parent().expect("session dir")).expect("session dir");
+    std::fs::write(&overlay, vec![5u8; 4096]).expect("overlay");
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    host.settle(SETTLE).await;
+    host.log();
+
+    let hold = serde_json::from_value(json!({
+        "sessionId": "session-1",
+        "boxId": "box-session-1",
+        "snapshotCurrent": true
+    }))
+    .expect("box hold");
+    host.commands
+        .send(Input::Welcomed(58, Some(vec![hold])))
+        .expect("welcome");
+    host.settle(SETTLE).await;
+    assert!(!host.standing().boxes[0].dirty);
+
+    assert_eq!(host.settle(Duration::from_mins(10)).await, Vec::<String>::new());
+    assert_eq!(host.log(), Vec::<String>::new());
+    assert_eq!(host.standing().boxes.len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn on_channel_57_pressure_ends_the_running_turn_host_degraded_and_stops_its_box() {
+    let mut host = host("pressure-57", 2, Harness::StallsAfterFirstLine, Boot::Works);
+    host.welcome(57);
+    host.turn("turn-1", "session-1", "one\ntwo", Vec::new());
+    assert_eq!(host.settle_until("line 1 one").await, ["claim turn-1", "line 1 one"]);
+    let start = tokio::time::Instant::now();
+    for second in 0..=10 {
+        host.commands
+            .send(Input::Reading(Reading {
+                at: start + Duration::from_secs(second),
+                memory_available_mib: 5000,
+                memory_total_mib: 10_000,
+                swap_in_pages_per_second: 0,
+                memory_full_avg10: 12.0,
+                disk: Disk {
+                    total_mib: 100_000,
+                    free_mib: 50_000,
+                    written_mib: 0,
+                    suspended_mib: 0,
+                },
+            }))
+            .expect("the lifecycle reads");
+    }
+
+    let failed = format!(
+        "failed {}: this host deteriorated (memory PSI full avg10 at 12), so it stopped turn turn-1 and its box; the work since the turn started is lost, so send the turn again. The box's console printed nothing during the turn.",
+        TurnFailureReason::HostDegraded
+    );
+    assert_eq!(
+        host.settle_until("box gone session-1 box-session-1").await,
+        [failed, "box gone session-1 box-session-1".to_string()]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn on_channel_58_pressure_stops_no_box_and_the_deteriorated_host_still_refuses_a_turn() {
+    let mut host = host("pressure-58", 2, Harness::StallsAfterFirstLine, Boot::Works);
+    host.welcome(58);
+    host.turn("turn-1", "session-1", "one\ntwo", Vec::new());
+    assert_eq!(host.settle_until("line 1 one").await, ["claim turn-1", "line 1 one"]);
+    host.log();
+    let start = tokio::time::Instant::now();
+    for second in 0..=20 {
+        host.commands
+            .send(Input::Reading(Reading {
+                at: start + Duration::from_secs(second),
+                memory_available_mib: 5000,
+                memory_total_mib: 10_000,
+                swap_in_pages_per_second: 0,
+                memory_full_avg10: 12.0,
+                disk: Disk {
+                    total_mib: 100_000,
+                    free_mib: 50_000,
+                    written_mib: 0,
+                    suspended_mib: 0,
+                },
+            }))
+            .expect("the lifecycle reads");
+    }
+    tokio::time::timeout(SETTLE, host.deteriorated.changed())
+        .await
+        .expect("ten tripped seconds deteriorate the host")
+        .expect("the lifecycle runs");
+    assert!(*host.deteriorated.borrow_and_update());
+    assert_eq!(host.settle(SETTLE).await, Vec::<String>::new());
+    assert_eq!(host.log(), Vec::<String>::new(), "no box stops");
+
+    host.turn("turn-2", "session-2", "cold", Vec::new());
+    let cold = format!(
+        "failed {}: this host is under memory or disk pressure and took no turn turn-2; the control plane offers it again once this host is healthy",
+        TurnFailureReason::HostDegraded
+    );
+    assert_eq!(host.settle_until(&cold).await, [cold]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn on_channel_57_a_full_pool_suspends_its_idle_box_to_make_room() {
+    let mut host = host("full-pool-57", 1, Harness::Echo, Boot::Works);
+    let overlay = host.overlay("session-1");
+    std::fs::create_dir_all(overlay.parent().expect("session dir")).expect("session dir");
+    std::fs::write(&overlay, vec![1u8; 4096]).expect("overlay");
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    host.settle_until("complete 1").await;
+    let hold = serde_json::from_value(json!({
+        "sessionId": "session-1",
+        "boxId": "box-session-1",
+        "boxRetention": "Auto",
+        "idleSeconds": 900,
+        "snapshotCurrent": true
+    }))
+    .expect("box hold");
+    host.commands
+        .send(Input::Welcomed(57, Some(vec![hold])))
+        .expect("welcome");
+    host.settle(SETTLE).await;
+
+    host.turn("turn-2", "session-2", "two", Vec::new());
+    let seen = host.settle(SETTLE).await;
+    assert!(
+        matches!(
+            seen.as_slice(),
+            [suspended, refused]
+                if suspended.starts_with("box suspended session-1 box-session-1 ")
+                    && refused.starts_with(&format!("failed {}", TurnFailureReason::PoolExhausted))
+        ),
+        "{seen:?}"
+    );
+    host.turn("turn-2", "session-2", "two", Vec::new());
+    assert_eq!(host.settle(SETTLE).await, ["claim turn-2", "line 1 two", "complete 1"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn on_channel_58_a_full_pool_refuses_with_pool_exhausted_and_keeps_its_idle_box() {
+    let mut host = host("full-pool-58", 1, Harness::Echo, Boot::Works);
+    let overlay = host.overlay("session-1");
+    std::fs::create_dir_all(overlay.parent().expect("session dir")).expect("session dir");
+    std::fs::write(&overlay, vec![1u8; 4096]).expect("overlay");
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    host.settle_until("complete 1").await;
+    let hold = serde_json::from_value(json!({
+        "sessionId": "session-1",
+        "boxId": "box-session-1",
+        "snapshotCurrent": true
+    }))
+    .expect("box hold");
+    host.commands
+        .send(Input::Welcomed(58, Some(vec![hold])))
+        .expect("welcome");
+    host.settle(SETTLE).await;
+    host.log();
+
+    host.turn("turn-2", "session-2", "two", Vec::new());
+    let refused = host.settle(SETTLE).await;
+    assert!(
+        matches!(
+            refused.as_slice(),
+            [line] if line.starts_with(&format!("failed {}", TurnFailureReason::PoolExhausted))
+                && line.contains("this host's 1 boxes hold 4096 MiB of the 4096 MiB it gives boxes, so a box of 4096 MiB does not fit")
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(host.log(), Vec::<String>::new(), "the idle box keeps running");
+    assert!(overlay.exists());
+}
+
+#[tokio::test(start_paused = true)]
+async fn on_channel_57_disk_low_evicts_the_least_recently_used_suspended_disk() {
+    let mut host = host("disk-low-57", 1, Harness::Echo, Boot::Works);
+    host.welcome(57);
+    *host.vmm.bounded_disk_mib.lock().expect("bounded") = Some(50);
+    let mut expected = BTreeMap::new();
+    for (index, session) in ["session-1", "session-2", "session-3"].iter().enumerate() {
+        let overlay = host.overlay(session);
+        write_synced(&overlay, 2, u8::try_from(index + 1).expect("byte"));
+        let bytes = super::disk_bytes(&overlay)
+            .expect("reading overlay bytes")
+            .expect("nonempty overlay");
+        expected.insert((*session).to_string(), bytes);
+        host.suspend(session);
+        assert_eq!(
+            host.settle(SETTLE).await,
+            [format!("box suspended {session} box-{session} {bytes}")]
+        );
+    }
+
+    let data_dir = host.vmm.staging.clone();
+    write_synced(&data_dir.join("filler.bin"), 40, 7);
+    host.commands
+        .send(disk_reading(
+            tokio::time::Instant::now() + Duration::from_secs(1),
+            50,
+            4,
+        ))
+        .expect("disk low");
+    assert_eq!(
+        host.settle(SETTLE).await,
+        [format!(
+            "suspended disk evicted session-1 box-session-1 {}",
+            expected["session-1"]
+        )]
+    );
+    assert!(!host.overlay("session-1").exists());
+    std::fs::remove_dir_all(&data_dir).expect("cleaning up disk test data");
+}
+
+#[tokio::test(start_paused = true)]
+async fn on_channel_58_disk_low_keeps_every_suspended_disk() {
+    let mut host = host("disk-low-58", 1, Harness::Echo, Boot::Works);
+    host.welcome(58);
+    *host.vmm.bounded_disk_mib.lock().expect("bounded") = Some(50);
+    for (index, session) in ["session-1", "session-2", "session-3"].iter().enumerate() {
+        let overlay = host.overlay(session);
+        write_synced(&overlay, 2, u8::try_from(index + 1).expect("byte"));
+        let bytes = super::disk_bytes(&overlay)
+            .expect("reading overlay bytes")
+            .expect("nonempty overlay");
+        host.suspend(session);
+        assert_eq!(
+            host.settle(SETTLE).await,
+            [format!("box suspended {session} box-{session} {bytes}")]
+        );
+    }
+
+    let data_dir = host.vmm.staging.clone();
+    write_synced(&data_dir.join("filler.bin"), 40, 7);
+    host.commands
+        .send(disk_reading(
+            tokio::time::Instant::now() + Duration::from_secs(1),
+            50,
+            4,
+        ))
+        .expect("disk low");
+    assert_eq!(host.settle(SETTLE).await, Vec::<String>::new());
+    assert_eq!(
+        host.holdings.borrow().suspended_drives,
+        ["session-1", "session-2", "session-3"]
+    );
+    std::fs::remove_dir_all(&data_dir).expect("cleaning up disk test data");
 }

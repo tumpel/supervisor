@@ -2292,3 +2292,27 @@ fn suspended_disk_mib_is_sent_on_channel_52_and_left_out_below_it() {
     );
     assert_eq!(negotiated_beat["diskHeldMib"], json!(6096));
 }
+
+#[test]
+fn an_offer_on_58_without_retention_or_idle_seconds_is_delivered() {
+    let disk = Disk::default();
+    let mut channel = channel(&disk, &Recorder::default());
+    let mut wire = Wire::default();
+    open_at(&mut channel, &mut wire, 58);
+
+    let mut offered: Value = serde_json::from_str(&offer(1, "original")).expect("offer");
+    for field in ["boxRetention", "idleSeconds"] {
+        offered["message"]
+            .as_object_mut()
+            .expect("message object")
+            .remove(field);
+    }
+    let Ok(Event::Message(message)) = channel.receive(&offered.to_string()) else {
+        panic!("the channel 58 offer is delivered");
+    };
+    let ChannelControlMessage::TurnOffer(accepted) = *message else {
+        panic!("the delivered message is a turn offer");
+    };
+    assert_eq!((accepted.box_retention, accepted.idle_seconds), (None, None));
+    assert_eq!(disk.0.borrow().as_ref().expect("state").received.0, 1);
+}
