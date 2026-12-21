@@ -2301,6 +2301,7 @@ fn an_offer_on_58_without_retention_or_idle_seconds_is_delivered() {
     open_at(&mut channel, &mut wire, 58);
 
     let mut offered: Value = serde_json::from_str(&offer(1, "original")).expect("offer");
+    offered["message"]["prebuildLayers"] = json!([]);
     for field in ["boxRetention", "idleSeconds"] {
         offered["message"]
             .as_object_mut()
@@ -2326,6 +2327,7 @@ fn an_offer_on_57_without_retention_or_idle_seconds_closes_the_channel_and_keeps
 
     for field in ["boxRetention", "idleSeconds"] {
         let mut offered: Value = serde_json::from_str(&offer(1, "original")).expect("offer");
+        offered["message"]["prebuildLayers"] = json!([]);
         offered["message"]
             .as_object_mut()
             .expect("message object")
