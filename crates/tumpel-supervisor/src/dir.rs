@@ -5,8 +5,8 @@ use std::io::Write;
 use std::num::NonZeroU32;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use tumpel_api::types::{BoxDiskLimit, BoxMemoryLimit, SupervisorChannelState, SupervisorRuntime};
 use tumpel_channel::{ChannelError, Store};
+use tumpel_protocol::types::{BoxDiskLimit, BoxMemoryLimit, SupervisorChannelState, SupervisorRuntime};
 
 use crate::pool::{default_box_capacity, mib};
 use crate::usage;
@@ -177,7 +177,7 @@ mod tests {
     use std::path::Path;
 
     use serde_json::json;
-    use tumpel_api::types::BoxDiskLimit;
+    use tumpel_protocol::types::BoxDiskLimit;
 
     use super::{default_runtime, default_runtime_for, runtime_with_defaults, runtime_with_defaults_for};
     use crate::pool::TAP_POOL;

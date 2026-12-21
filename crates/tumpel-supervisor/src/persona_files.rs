@@ -5,7 +5,7 @@ use base64::Engine;
 use chrono::{DateTime, FixedOffset};
 use ring::digest::{digest, SHA256};
 use tokio::time::timeout_at;
-use tumpel_api::types::{
+use tumpel_protocol::types::{
     ChannelPersonaFileDownload, ChannelToolDownload, GuestPersonaFile, GuestPersonaFileWithMediaType, GuestTool,
     ToolLimit,
 };

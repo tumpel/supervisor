@@ -1,5 +1,5 @@
-use tumpel_api::types::error::ConversionError;
-use tumpel_api::types::Detail;
+use tumpel_protocol::types::error::ConversionError;
+use tumpel_protocol::types::Detail;
 
 pub fn bounded<T>(what: &str, value: impl Into<String>) -> Result<T, String>
 where

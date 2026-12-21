@@ -18,16 +18,16 @@ use tokio::task::{JoinError, JoinHandle};
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::Message;
-use tumpel_api::types::{
-    BoxDiskLimit, BoxMemoryLimit, ChannelBoxDiscard, ChannelBoxHold, ChannelBoxSuspend, ChannelBoxTeardown,
-    ChannelClaudeSetupBoxOffer, ChannelCloseCode, ChannelControlMessage, ChannelHostMessage,
-    ChannelSupervisorUpdateStepReleaseVersion, ChannelTurnOffer, ClaudeSetupHarness, EntityId, HostReportedHealth,
-    Sha256Digest, SupervisorChannelState, SupervisorConfig, SupervisorFailure, SupervisorHandover,
-    SupervisorHandoverBoxState, SupervisorHostKey, SupervisorRuntime, TurnFailureReason,
-};
 use tumpel_channel::{
     Backoff, ChannelError, Event, HeldIds, HostChannel, Key, Phase, Port, RateBackoff, RateLimit, Signer, Store,
     HEARTBEAT_DEADLINE,
+};
+use tumpel_protocol::types::{
+    BoxDiskLimit, BoxMemoryLimit, BoxRetention, ChannelBoxDiscard, ChannelBoxHold, ChannelBoxSuspend,
+    ChannelBoxTeardown, ChannelClaudeSetupBoxOffer, ChannelCloseCode, ChannelControlMessage, ChannelHostMessage,
+    ChannelSupervisorUpdateStepReleaseVersion, ChannelTurnOffer, ClaudeSetupHarness, EntityId, HostReportedHealth,
+    Sha256Digest, SupervisorChannelState, SupervisorConfig, SupervisorFailure, SupervisorHandover,
+    SupervisorHandoverBoxState, SupervisorHostKey, SupervisorRuntime, TurnFailureReason,
 };
 
 use crate::boot::BootOrder;
@@ -417,7 +417,7 @@ fn command(files_dir: &Path, offer: ChannelTurnOffer, image: BootOrder) -> Comma
         turn_seconds: offer.turn_seconds,
         idle_seconds: offer.idle_seconds,
         max_idle_seconds: offer.max_idle_seconds,
-        box_retention: offer.box_retention,
+        box_retention: offer.box_retention.unwrap_or(BoxRetention::Warm),
         persona_id: offer.persona_id,
         persona_name: offer.persona_name,
     }))
@@ -1542,7 +1542,7 @@ mod tests {
     use super::*;
     use serde_json::json;
     use tracing_subscriber::layer::SubscriberExt;
-    use tumpel_api::types::ChannelProtocol;
+    use tumpel_protocol::types::ChannelProtocol;
 
     mod scenarios;
 
@@ -1744,7 +1744,7 @@ mod tests {
         assert_guest_metrics_carry_the_offered_model(&batch);
     }
 
-    fn assert_guest_metrics_carry_the_offered_model(batch: &tumpel_api::types::MetricBatch) {
+    fn assert_guest_metrics_carry_the_offered_model(batch: &tumpel_protocol::types::MetricBatch) {
         for point in &batch.turns {
             assert_eq!(point.dimensions["model"].as_str(), "claude-test");
         }
@@ -2173,7 +2173,7 @@ mod tests {
     )]
     async fn a_protocol_refusal_during_a_settle_fails_the_pending_snapshot_and_hands_over() {
         use crate::lifecycle::tests::{Boot, Harness};
-        use tumpel_api::types::ChannelProtocol;
+        use tumpel_protocol::types::ChannelProtocol;
         let mut lifecycle = crate::lifecycle::tests::host("run-refused-settle", 1, Harness::Echo, Boot::Works);
         lifecycle.accepting.store(false, std::sync::atomic::Ordering::SeqCst);
         lifecycle.turn("turn-1", "session-1", "one", Vec::new());
@@ -2327,7 +2327,7 @@ mod tests {
     async fn a_refused_protocol_on_the_current_release_looks_the_release_up_again_on_the_next_refusal(
     ) -> Result<(), Box<dyn std::error::Error>> {
         use std::sync::atomic::Ordering;
-        use tumpel_api::types::ChannelProtocol;
+        use tumpel_protocol::types::ChannelProtocol;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let url = format!("ws://{}", listener.local_addr()?);
         let mut host = host("refused-on-current");
@@ -2604,7 +2604,7 @@ mod tests {
             .expect("handover exists");
         assert!(matches!(
             written.boxes[0].queued.as_slice(),
-            [tumpel_api::types::SupervisorHandoverCommand::Teardown(_)]
+            [tumpel_protocol::types::SupervisorHandoverCommand::Teardown(_)]
         ));
         assert_eq!(
             std::fs::read_to_string(overlay).expect("the live overlay survives"),
@@ -3099,7 +3099,7 @@ mod tests {
         session_id: &str,
     ) -> crate::lifecycle::Command {
         let mut turn = lifecycle.box_turn(turn_id, session_id, "one", Vec::new(), 300);
-        turn.box_retention = tumpel_api::types::BoxRetention::Off;
+        turn.box_retention = tumpel_protocol::types::BoxRetention::Off;
         turn.turn_seconds = NonZeroU32::new(3600).expect("an hour");
         crate::lifecycle::Command::Turn(Box::new(turn))
     }
@@ -3398,7 +3398,7 @@ mod tests {
     struct Unsaved;
 
     impl Store for Unsaved {
-        fn save(&mut self, _: &tumpel_api::types::SupervisorChannelState) -> Result<(), ChannelError> {
+        fn save(&mut self, _: &tumpel_protocol::types::SupervisorChannelState) -> Result<(), ChannelError> {
             Ok(())
         }
     }

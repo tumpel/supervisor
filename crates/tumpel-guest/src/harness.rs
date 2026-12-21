@@ -18,16 +18,16 @@ use base64::Engine;
 use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
 use rustix::time::{clock_gettime, ClockId};
 use serde_json::{json, Value};
-use tumpel_api::types::{
+use tumpel_guest::credential_file::{CredentialRedaction, OWNER_TOKENS};
+use tumpel_guest::disk::{self, Space};
+use tumpel_guest::{credential_file, encode, snapshot, Decoder};
+use tumpel_protocol::types::{
     ChannelDispatchGrant, ChannelSnapshotCapture, EntityId, GuestHarness, GuestHarnessProtocol, GuestInput,
     GuestMessage, GuestMetric, GuestSnapshotCapture, GuestSnapshotFailed, GuestSnapshotFailedType,
     GuestSnapshotWritten, GuestSnapshotWrittenType, GuestTurnEnd, GuestTurnEndReason, GuestTurnEndType, GuestTurnLine,
     GuestTurnLineType, GuestTurnRepositoryCloneFailed, GuestTurnRepositoryCloneFailedType, GuestTurnRepositoryReady,
     GuestTurnRepositoryReadyType, GuestTurnStart, LongText, Sequence,
 };
-use tumpel_guest::credential_file::{CredentialRedaction, OWNER_TOKENS};
-use tumpel_guest::disk::{self, Space};
-use tumpel_guest::{credential_file, encode, snapshot, Decoder};
 
 use crate::change::Counting;
 use crate::connectors;

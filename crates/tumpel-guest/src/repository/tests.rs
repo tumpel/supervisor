@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
-use tumpel_api::types::RepositoryCloneFailureCause;
+use tumpel_protocol::types::RepositoryCloneFailureCause;
 
 use super::{git_environment, CloneFailure, GH_WRAPPER};
 use crate::memory::Confinement;

@@ -19,11 +19,11 @@ use tokio::net::unix::pipe;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::process::{Child, Command};
 use tokio::time::Instant;
-use tumpel_api::types::{
-    EntityId, GuestHello, GuestInput, GuestMessage, SupervisorHandoverBox, SupervisorHandoverMachine, SupervisorRuntime,
-};
 use tumpel_guest::setup_output::{redacted, strip_ansi};
 use tumpel_guest::{encode, Decoder, GUEST_CID, GUEST_PORT, READY_PORT};
+use tumpel_protocol::types::{
+    EntityId, GuestHello, GuestInput, GuestMessage, SupervisorHandoverBox, SupervisorHandoverMachine, SupervisorRuntime,
+};
 
 use crate::boot::{Boot, Layered};
 use crate::bounded::bounded;

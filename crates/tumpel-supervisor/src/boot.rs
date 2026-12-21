@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use tokio::sync::Mutex;
 use tokio::time::Instant;
-use tumpel_api::types::{
+use tumpel_protocol::types::{
     BaseImageManifest, ChannelBootImage, GuestHarness, GuestImageManifest, Sha256Digest, SupervisorHandoverFullImage,
     SupervisorHandoverFullImageKind, SupervisorHandoverImage, SupervisorHandoverLayeredImage,
     SupervisorHandoverLayeredImageKind, TurnFailureReason,

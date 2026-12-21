@@ -4,7 +4,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::Path;
 
 use anyhow::{anyhow, bail, Context, Result};
-use tumpel_api::types::{HostArchitecture, HostDiskRoom, HostUsage};
+use tumpel_protocol::types::{HostArchitecture, HostDiskRoom, HostUsage};
 
 use crate::firecracker::OVERLAY_DRIVE;
 use crate::pool::{Disk, Held};

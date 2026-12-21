@@ -4,8 +4,8 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
-use tumpel_api::frozen::v56;
-use tumpel_api::types::{
+use tumpel_protocol::frozen::v56;
+use tumpel_protocol::types::{
     ChannelControlMessage, ChannelHostMessage, ChannelProtocol, EntityId, HostDiskRoom, HostReportedHealth, HostUsage,
     MetricBatch, SupervisorChannelState,
 };
@@ -318,7 +318,7 @@ fn hello_signs_the_documented_bytes() {
     assert_eq!(
         wire.sent(),
         [
-            json!({"type": "Hello", "hostId": "host-1", "protocolVersion": crate::CHANNEL_VERSION, "channelProtocolOldest": ChannelProtocol::OLDEST, "supervisorVersion": "0.1.0", "signature": "c2lnbmF0dXJl", "boxCapacity": 8, "diskAvailableMib": 52_000, "diskFloorMib": 16_384, "usage": {"loadAverage": 0.5, "memoryAvailableMib": 4096, "diskBudgetMib": 70_000, "diskHeldMib": 2000, "memoryBudgetMib": 30_000, "memoryHeldMib": 6144}, "heldTurnIds": [], "received": 0, "resendFrom": 1, "guestProtocol": {"guestProtocolOldest": tumpel_api::types::GuestProtocol::OLDEST, "guestProtocolVersion": tumpel_api::types::GuestProtocol::VERSION}})
+            json!({"type": "Hello", "hostId": "host-1", "protocolVersion": crate::CHANNEL_VERSION, "channelProtocolOldest": ChannelProtocol::OLDEST, "supervisorVersion": "0.1.0", "signature": "c2lnbmF0dXJl", "boxCapacity": 8, "diskAvailableMib": 52_000, "diskFloorMib": 16_384, "usage": {"loadAverage": 0.5, "memoryAvailableMib": 4096, "diskBudgetMib": 70_000, "diskHeldMib": 2000, "memoryBudgetMib": 30_000, "memoryHeldMib": 6144}, "heldTurnIds": [], "received": 0, "resendFrom": 1, "guestProtocol": {"guestProtocolOldest": tumpel_protocol::types::GuestProtocol::OLDEST, "guestProtocolVersion": tumpel_protocol::types::GuestProtocol::VERSION}})
         ]
     );
     assert_eq!(channel.phase(), Phase::AwaitingWelcome);
@@ -586,7 +586,7 @@ fn a_refused_chunk_check_is_returned_to_its_snapshot_and_fails_nothing() {
     );
     assert_eq!(
         disk.0.borrow().clone().expect("saved state").unacked,
-        [] as [tumpel_api::types::ChannelStoredHostFrame; 0]
+        [] as [tumpel_protocol::types::ChannelStoredHostFrame; 0]
     );
     assert_eq!(channel.take_failed(), [] as [EntityId; 0]);
 }
@@ -953,7 +953,7 @@ fn a_channel_that_negotiates_down_to_43_sends_its_hello_and_heartbeat_without_th
     assert_eq!(
         wire.sent(),
         [
-            json!({"type": "Hello", "hostId": "host-1", "protocolVersion": 43, "channelProtocolOldest": ChannelProtocol::OLDEST, "supervisorVersion": "0.1.0", "signature": "c2lnbmF0dXJl", "boxCapacity": 8, "usage": usage_json, "heldTurnIds": [], "resendFrom": 1, "guestProtocol": {"guestProtocolOldest": tumpel_api::types::GuestProtocol::OLDEST, "guestProtocolVersion": tumpel_api::types::GuestProtocol::VERSION}})
+            json!({"type": "Hello", "hostId": "host-1", "protocolVersion": 43, "channelProtocolOldest": ChannelProtocol::OLDEST, "supervisorVersion": "0.1.0", "signature": "c2lnbmF0dXJl", "boxCapacity": 8, "usage": usage_json, "heldTurnIds": [], "resendFrom": 1, "guestProtocol": {"guestProtocolOldest": tumpel_protocol::types::GuestProtocol::OLDEST, "guestProtocolVersion": tumpel_protocol::types::GuestProtocol::VERSION}})
         ]
     );
 }
@@ -2117,7 +2117,7 @@ fn an_offer_after_negotiating_down_to_48_keeps_the_old_wire_and_advances_the_cur
     for field in ["personaId", "personaName"] {
         older["message"].as_object_mut().expect("message object").remove(field);
     }
-    let frozen: tumpel_api::frozen::v48::types::ChannelControlEnvelope =
+    let frozen: tumpel_protocol::frozen::v48::types::ChannelControlEnvelope =
         serde_json::from_value(older.clone()).expect("the version 48 offer");
     assert_eq!(serde_json::to_value(frozen).expect("old envelope writes"), older);
     let Ok(Event::Message(message)) = channel.receive(&older.to_string()) else {
@@ -2126,7 +2126,10 @@ fn an_offer_after_negotiating_down_to_48_keeps_the_old_wire_and_advances_the_cur
     let ChannelControlMessage::TurnOffer(accepted) = *message else {
         panic!("the delivered message is a turn offer");
     };
-    assert_eq!(accepted.tools, Vec::<tumpel_api::types::ChannelToolDownload>::new());
+    assert_eq!(
+        accepted.tools,
+        Vec::<tumpel_protocol::types::ChannelToolDownload>::new()
+    );
     assert_eq!(
         (accepted.persona_id.as_str(), accepted.persona_name.as_str()),
         ("unknown", "Unknown")
@@ -2172,7 +2175,7 @@ fn a_persona_file_offered_on_55_is_delivered_as_untyped_bytes_even_with_an_extra
         })
     };
     offered["message"]["personaFiles"] = json!([file("notes.md"), file("logo.png")]);
-    let frozen: tumpel_api::frozen::v55::types::ChannelControlEnvelope = serde_json::from_value(offered.clone())?;
+    let frozen: tumpel_protocol::frozen::v55::types::ChannelControlEnvelope = serde_json::from_value(offered.clone())?;
     assert_eq!(serde_json::to_value(frozen)?, offered);
     offered["message"]["personaFiles"][1]["mediaType"] = json!("text/plain");
     let Ok(Event::Message(message)) = channel.receive(&offered.to_string()) else {

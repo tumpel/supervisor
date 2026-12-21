@@ -11,7 +11,8 @@ use std::time::Duration;
 use serde_json::json;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::sync::{oneshot, Notify};
-use tumpel_api::types::{
+use tumpel_channel::{Ask, Key};
+use tumpel_protocol::types::{
     BoxRetention, ChannelBoxTeardownFailureReason, ChannelChunkPlacement, ChannelHostMessage, ChannelPackUrl,
     ChannelRestoreChunks, ChannelRestoreDownloads, ChannelRestoreDownloadsType, ChannelSnapshotDownload,
     ChannelSnapshotFailureReason, ChannelTurnClaimed, ChannelTurnClaimedType, ChannelTurnWithdrawn,
@@ -20,7 +21,6 @@ use tumpel_api::types::{
     SupervisorHandoverCommand, SupervisorHandoverMachine, SupervisorHandoverSnapshot, SupervisorHandoverSnapshotKind,
     SupervisorHandoverTeardown, SupervisorHandoverTeardownKind, TurnFailureReason,
 };
-use tumpel_channel::{Ask, Key};
 
 use super::{
     oom_sentence, restore_budget, victim, BoxTurn, Budgets, Command, Guest, Input, Left, Lifecycle, LiveBox, Machine,
@@ -390,7 +390,7 @@ impl Machine for MemoryMachine {
     type Exit = std::pin::Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
 
     fn guest_protocol_version(&self) -> Option<NonZeroU32> {
-        NonZeroU32::new(u32::from(tumpel_api::types::GuestProtocol::VERSION))
+        NonZeroU32::new(u32::from(tumpel_protocol::types::GuestProtocol::VERSION))
     }
 
     async fn start(
@@ -457,7 +457,7 @@ impl Machine for MemoryMachine {
         }
         self.drives.lock().expect("drives").insert(self.drive.clone(), files);
         let hello = serde_json::from_value(json!({
-            "type": "GuestHello", "protocolVersion": match self.boot { Boot::OldImage => 1, Boot::NewImage => tumpel_api::types::GuestProtocol::VERSION + 1, _ => tumpel_api::types::GuestProtocol::VERSION }, "harness": if self.harness == Harness::Quota { "ClaudeCode" } else { "Shell" }, "harnessVersion": "1", "lastLineSeq": 0
+            "type": "GuestHello", "protocolVersion": match self.boot { Boot::OldImage => 1, Boot::NewImage => tumpel_protocol::types::GuestProtocol::VERSION + 1, _ => tumpel_protocol::types::GuestProtocol::VERSION }, "harness": if self.harness == Harness::Quota { "ClaudeCode" } else { "Shell" }, "harnessVersion": "1", "lastLineSeq": 0
         }))
         .expect("hello");
         Ok((self.guest(), hello))
@@ -1834,7 +1834,7 @@ impl Host {
             box_memory_mib: None,
             box_disk_mib: None,
             turn_seconds: self.turn_seconds,
-            idle_seconds: self.idle_seconds,
+            idle_seconds: Some(self.idle_seconds),
             max_idle_seconds: None,
             box_retention: BoxRetention::Auto,
             persona_id: "persona-1".try_into().expect("persona id"),
@@ -1903,7 +1903,7 @@ impl Host {
 
     fn snapshot_order(&self, seq: i64, session_id: &str, box_id: &str) -> SnapshotOrder {
         SnapshotOrder {
-            capture: Some(tumpel_api::types::ChannelSnapshotCapture::Work),
+            capture: Some(tumpel_protocol::types::ChannelSnapshotCapture::Work),
             snapshot_id: format!("snapshot-{seq}").try_into().expect("snapshot id"),
             session_id: session_id.try_into().expect("session id"),
             box_id: box_id.try_into().expect("box id"),
@@ -2098,7 +2098,7 @@ async fn a_work_snapshot_restores_its_single_object_into_a_cold_box() {
     host.turn("turn-1", "session-1", "one", Vec::new());
     host.settle(SETTLE).await;
     let mut stored = host.snapshot("session-1");
-    stored.format = tumpel_api::types::ChannelSnapshotFormat::Work;
+    stored.format = tumpel_protocol::types::ChannelSnapshotFormat::Work;
     host.teardown("session-1");
     assert_eq!(
         host.settle_until("box gone session-1 box-session-1").await,
@@ -5006,7 +5006,7 @@ async fn a_snapshot_handed_over_in_the_queue_waits_for_the_control_plane_welcome
     handover.boxes[0]
         .queued
         .push(SupervisorHandoverCommand::Snapshot(SupervisorHandoverSnapshot {
-            capture: Some(tumpel_api::types::ChannelSnapshotCapture::Work),
+            capture: Some(tumpel_protocol::types::ChannelSnapshotCapture::Work),
             kind: SupervisorHandoverSnapshotKind::Snapshot,
             snapshot_id: "snapshot-9".try_into().expect("snapshot id"),
             snapshot_seq: Sequence(9),
@@ -5066,8 +5066,8 @@ async fn an_upload_past_its_url_expiry_fails_upload_expired_and_keeps_the_box_di
 
 #[tokio::test]
 async fn a_guest_on_another_protocol_fails_the_boot_naming_both_versions_and_the_fix() {
-    let oldest = tumpel_api::types::GuestProtocol::OLDEST;
-    let supported = tumpel_api::types::GuestProtocol::VERSION;
+    let oldest = tumpel_protocol::types::GuestProtocol::OLDEST;
+    let supported = tumpel_protocol::types::GuestProtocol::VERSION;
     let cases = [
         (
             Boot::OldImage,
@@ -7759,7 +7759,7 @@ async fn a_deteriorated_host_refuses_a_setup_box_and_names_the_pressure() {
         host.settle(SETTLE).await,
         [format!(
             "setup failed {}: this host is under memory or disk pressure and took no setup box; start the Claude setup again once the host is back online",
-            tumpel_api::types::ClaudeSetupFailureReason::NoHostOnline
+            tumpel_protocol::types::ClaudeSetupFailureReason::NoHostOnline
         )]
     );
     assert!(host.log().is_empty(), "a refused setup boots no box");
@@ -8768,7 +8768,7 @@ async fn a_handed_over_warm_box_keeps_its_last_turn_time_when_it_suspends_after_
         std::fs::create_dir_all(overlay.parent().expect("session dir")).expect("session dir");
         std::fs::write(&overlay, vec![6u8; 4096]).expect("overlay");
         let mut turn = old.box_turn(&format!("turn-{session}"), session, "one", Vec::new(), 300);
-        turn.idle_seconds = NonZeroU32::new(idle_seconds).expect("positive idle");
+        turn.idle_seconds = NonZeroU32::new(idle_seconds);
         old.send(Command::Turn(Box::new(turn)));
         old.settle_until("complete 1").await;
         old.snapshot(session);
@@ -8817,7 +8817,7 @@ async fn disk_low_orders_eviction_by_last_turn_even_when_a_shorter_idle_suspends
         std::fs::create_dir_all(overlay.parent().expect("session dir")).expect("session dir");
         std::fs::write(&overlay, vec![3u8; 4096]).expect("overlay");
         let mut turn = host.box_turn(&format!("turn-{session}"), session, "one", Vec::new(), 300);
-        turn.idle_seconds = NonZeroU32::new(idle_seconds).expect("positive idle");
+        turn.idle_seconds = NonZeroU32::new(idle_seconds);
         host.send(Command::Turn(Box::new(turn)));
         host.settle_until("complete 1").await;
         host.snapshot(session);

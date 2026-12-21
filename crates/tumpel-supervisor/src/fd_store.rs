@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use sendfd::SendWithFd;
-use tumpel_api::types::SupervisorHandover;
+use tumpel_protocol::types::SupervisorHandover;
 
 pub const GUEST: &str = "guest";
 pub const STDOUT: &str = "stdout";

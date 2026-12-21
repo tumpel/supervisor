@@ -1,5 +1,5 @@
 use serde_json::{json, Value};
-use tumpel_api::types::GuestMessage;
+use tumpel_protocol::types::GuestMessage;
 
 use super::{encode, Decoder, FrameError, MAX_FRAME};
 

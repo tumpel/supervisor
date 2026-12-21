@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
-use tumpel_api::types::{
+use tumpel_protocol::types::{
     BoxRetention, ChannelBoxHold, ChannelHostMessage, ChannelTurnClaimed, ChannelTurnClaimedType, EntityId,
     GuestImageManifest, Sequence, SupervisorHandover, SupervisorRuntime, TurnFailureReason,
 };
@@ -72,7 +72,7 @@ fn turn(image: &GuestImageManifest, turn_id: &str, prompt: &str, last_line_seq: 
         box_memory_mib: None,
         box_disk_mib: None,
         turn_seconds: std::num::NonZeroU32::new(300).expect("five minutes"),
-        idle_seconds: std::num::NonZeroU32::new(900).expect("fifteen minutes"),
+        idle_seconds: std::num::NonZeroU32::new(900),
         max_idle_seconds: None,
         box_retention: BoxRetention::Auto,
         persona_id: "persona-1".try_into().expect("persona id"),
@@ -370,7 +370,7 @@ async fn a_supervisor_started_after_a_crash_takes_over_a_box_mid_turn_and_runs_i
     crashing.wait().expect("the crashed supervisor is reaped");
 
     let standing = data.join("boxes.json");
-    let record: tumpel_api::types::SupervisorHandover =
+    let record: tumpel_protocol::types::SupervisorHandover =
         serde_json::from_str(&std::fs::read_to_string(&standing).expect("boxes.json")).expect("a SupervisorHandover");
     let pid = record.boxes[0].machine.process_id;
     let cgroup = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).expect("the box outlives its supervisor");
@@ -418,7 +418,7 @@ async fn a_supervisor_started_after_a_crash_takes_over_a_box_mid_turn_and_runs_i
         started.elapsed() < Duration::from_secs(25),
         "the next turn did not wait for the cut turn's sleep"
     );
-    let after: tumpel_api::types::SupervisorHandover =
+    let after: tumpel_protocol::types::SupervisorHandover =
         serde_json::from_str(&std::fs::read_to_string(&standing).expect("boxes.json")).expect("a SupervisorHandover");
     assert_eq!(
         after.boxes[0].machine.process_id, pid,
@@ -566,7 +566,7 @@ fn layered_turn(
         box_memory_mib: None,
         box_disk_mib: None,
         turn_seconds: std::num::NonZeroU32::new(300).expect("five minutes"),
-        idle_seconds: std::num::NonZeroU32::new(900).expect("fifteen minutes"),
+        idle_seconds: std::num::NonZeroU32::new(900),
         max_idle_seconds: None,
         box_retention: BoxRetention::Auto,
         persona_id: "persona-1".try_into().expect("persona id"),
@@ -594,7 +594,7 @@ fn suspend(session: &str) -> Input {
 fn with_idle(input: Input, idle_seconds: u32) -> Input {
     match input {
         Input::Command(Command::Turn(mut turn)) => {
-            turn.idle_seconds = std::num::NonZeroU32::new(idle_seconds).expect("positive idle seconds");
+            turn.idle_seconds = std::num::NonZeroU32::new(idle_seconds);
             Input::Command(Command::Turn(turn))
         }
         other => other,
@@ -1080,7 +1080,7 @@ async fn a_layered_box_reads_its_retained_file_on_wake_and_starts_without_it_aft
     let mut descriptors = std::collections::BTreeMap::new();
     let session = "suspended-session";
     let drive = data.join("sessions").join(session).join("overlay.ext4");
-    let recorded_boxes = || -> tumpel_api::types::SupervisorHandover {
+    let recorded_boxes = || -> tumpel_protocol::types::SupervisorHandover {
         serde_json::from_str(&std::fs::read_to_string(&standing).expect("boxes.json")).expect("a SupervisorHandover")
     };
     let drive_bytes = || -> i64 {

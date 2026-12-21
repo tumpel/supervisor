@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/tumpel-channel", "crates/tumpel-guest", "crates/tumpel-supervisor"]
+members = ["crates/tumpel-channel", "crates/tumpel-guest", "crates/tumpel-protocol", "crates/tumpel-supervisor"]
 
 [workspace.package]
 version = "0.1.0"
@@ -21,12 +21,19 @@ futures-util = { version = "0.3.32", default-features = false, features = ["sink
 hostname = "0.4.2"
 httparse = "1.10.1"
 libc = "0.2.191"
+openapiv3 = "2.2.0"
+proc-macro2 = "1.0.107"
+progenitor-impl = "0.16.0"
+quote = "1.0.47"
+regress = "0.12.0"
 reqwest = { version = "0.13.4", features = ["json"] }
 ring = "0.17.14"
 rustix = { version = "1.1.6", features = ["process"] }
+schemars = "0.8.22"
 semver = "1.0.28"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+syn = { version = "3.0.10", features = ["full"] }
 tar = "0.4.46"
 tempfile = "3.27.0"
 zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
@@ -36,9 +43,9 @@ tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3.20", default-features = false, features = ["registry", "std"] }
 sd-notify = { version = "0.5.0", features = ["fdstore"] }
 sendfd = "0.4.5"
-tumpel-api = "=2.0.0-rc.34"
 tumpel-channel = { path = "crates/tumpel-channel", version = "=0.1.0" }
 tumpel-guest = { path = "crates/tumpel-guest", version = "=0.1.0" }
+tumpel-protocol = { path = "crates/tumpel-protocol", version = "=0.1.0" }
 
 [workspace.lints.clippy]
 pedantic = { level = "warn", priority = -1 }

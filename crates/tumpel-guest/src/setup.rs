@@ -10,16 +10,16 @@ use std::time::{Duration, Instant};
 
 use crate::memory::Confinement;
 use serde_json::json;
-use tumpel_api::types::{
-    GuestClaudeSetupCode, GuestClaudeSetupFailed, GuestClaudeSetupFailedType, GuestClaudeSetupFailureReason,
-    GuestClaudeSetupStart, GuestClaudeSetupStored, GuestClaudeSetupStoredType, GuestClaudeSetupUrl,
-    GuestClaudeSetupUrlType, GuestHarness, GuestInput, GuestMessage,
-};
 use tumpel_guest::codex_login::{access_token_expiry, device_prompt, DevicePrompt};
 use tumpel_guest::setup_output::{
     google_refusal, minted_token, printed_lines, redacted, refusal, sign_in_url, strip_ansi,
 };
 use tumpel_guest::{encode, tail, Decoder};
+use tumpel_protocol::types::{
+    GuestClaudeSetupCode, GuestClaudeSetupFailed, GuestClaudeSetupFailedType, GuestClaudeSetupFailureReason,
+    GuestClaudeSetupStart, GuestClaudeSetupStored, GuestClaudeSetupStoredType, GuestClaudeSetupUrl,
+    GuestClaudeSetupUrlType, GuestHarness, GuestInput, GuestMessage,
+};
 
 const COLUMNS: u16 = 4000;
 const SETTLE: Duration = Duration::from_millis(500);

@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::{sleep_until, timeout, Instant};
-use tumpel_api::types::{
+use tumpel_protocol::types::{
     ChannelClaudeSetupBoxFailed, ChannelClaudeSetupBoxFailedType, ChannelClaudeSetupBoxOfferTokenCredential,
     ChannelClaudeSetupBoxUrl, ChannelClaudeSetupBoxUrlType, ClaudeSetupCodeText, ClaudeSetupFailureReason, EntityId,
     GuestClaudeSetupCode, GuestClaudeSetupCodeType, GuestClaudeSetupFailureReason, GuestClaudeSetupStart,

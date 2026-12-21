@@ -7,7 +7,7 @@ use std::time::SystemTime;
 
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio::time::{timeout_at, Instant};
-use tumpel_api::types::{HarnessLayerManifest, ReleaseHarnessLayer, TurnFailureReason};
+use tumpel_protocol::types::{HarnessLayerManifest, ReleaseHarnessLayer, TurnFailureReason};
 
 use crate::boot::Holds;
 use crate::images::{is_digest, remove, supersede, verify, Refusal};

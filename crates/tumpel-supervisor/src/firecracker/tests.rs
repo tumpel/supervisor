@@ -10,8 +10,8 @@ use futures_util::FutureExt;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use serde_json::json;
-use tumpel_api::types::{EntityId, GuestMessage, SupervisorHandoverBox, SupervisorHandoverMachine};
 use tumpel_guest::encode;
+use tumpel_protocol::types::{EntityId, GuestMessage, SupervisorHandoverBox, SupervisorHandoverMachine};
 
 use super::{
     adopt, alive, booted_memory, end_child, keep_tail, memory_controller, own_uid, pin, record_memory, take,
@@ -1067,7 +1067,7 @@ fn a_default_131072_mib_overlay_stays_sparse_and_reports_zero_written_mib() {
     let dir = vmm.data.join("sessions").join(session.as_str());
     std::fs::create_dir_all(&dir).expect("session directory");
     let drive = dir.join(super::OVERLAY_DRIVE);
-    let default_mib = u64::try_from(tumpel_api::types::BoxDiskLimit::DEFAULT_MIB).expect("positive default mib");
+    let default_mib = u64::try_from(tumpel_protocol::types::BoxDiskLimit::DEFAULT_MIB).expect("positive default mib");
     assert_eq!(default_mib, 131_072);
     let bytes = default_mib * 1024 * 1024;
     super::create_private_file(&drive)

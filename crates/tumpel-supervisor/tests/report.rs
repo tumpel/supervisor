@@ -14,7 +14,7 @@ use ring::rand::SystemRandom;
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use serde_json::{json, Value};
 use tokio_tungstenite::tungstenite::Message;
-use tumpel_api::types::{GuestProtocol, SupervisorCheckReport};
+use tumpel_protocol::types::{GuestProtocol, SupervisorCheckReport};
 
 const BINARY: &str = env!("CARGO_BIN_EXE_tumpel-supervisor");
 const CHECKS: [&str; 7] = [

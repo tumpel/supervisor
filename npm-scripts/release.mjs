@@ -17,18 +17,18 @@ const die = (message) => {
 const cargoVersion = (cargo) =>
   cargo.match(/^version = "([^"]+)"$/m)?.[1] ?? die("Cargo.toml names no workspace version");
 
-export const tumpelApiPin = (cargo) =>
-  cargo.match(/^tumpel-api = "=(\d+\.\d+\.\d+(?:-rc\.\d+)?)"$/m)?.[1] ??
-  die('Cargo.toml pins no tumpel-api = "=X.Y.Z[-rc.N]" from crates.io; a git dependency is refused');
+const releasePin = (packageJson, name) =>
+  JSON.parse(packageJson).dependencies?.[`@tumpel/${name}`]?.match(
+    new RegExp(`tumpel-${name}-(\\d+\\.\\d+\\.\\d+(?:-rc\\.\\d+)?)\\.tgz$`),
+  )?.[1] ?? die(`package.json pins no @tumpel/${name} release tarball`);
 
-export const schemasPin = (packageJson) =>
-  JSON.parse(packageJson).dependencies?.["@tumpel/schemas"]?.match(
-    /tumpel-schemas-(\d+\.\d+\.\d+(?:-rc\.\d+)?)\.tgz$/,
-  )?.[1] ?? die("package.json pins no @tumpel/schemas release tarball");
+export const schemasPin = (packageJson) => releasePin(packageJson, "schemas");
+
+export const openapiPin = (packageJson) => releasePin(packageJson, "openapi");
 
 export const assertProtocolPinsAgree = (schemas, api) => {
   if (schemas !== api)
-    die(`@tumpel/schemas is ${schemas} and tumpel-api is ${api}; pin both to the same protocol release`);
+    die(`@tumpel/schemas is ${schemas} and @tumpel/openapi is ${api}; pin both to the same protocol release`);
 };
 
 const implementedChannel = (source, { Oldest, Version }) => {
@@ -67,7 +67,7 @@ const assets = async (version, out) => {
   const { ChannelProtocol, GuestProtocol } = await import("@tumpel/schemas");
   const cargo = readFileSync(CARGO, "utf8");
   if (cargoVersion(cargo) !== version) die(`Cargo.toml names ${cargoVersion(cargo)}, not ${version}; stamp it first`);
-  const api = tumpelApiPin(cargo);
+  const api = openapiPin(readFileSync(join(ROOT, "package.json"), "utf8"));
   const schemas = JSON.parse(readFileSync(join(ROOT, "node_modules/@tumpel/schemas/package.json"), "utf8")).version;
   assertProtocolPinsAgree(schemas, api);
   mkdirSync(out, { recursive: true });
@@ -94,11 +94,10 @@ const assets = async (version, out) => {
   for (const asset of [...binaries, join(out, "release.json")]) console.log(`staged ${basename(asset)}`);
 };
 
-const pins = () =>
-  assertProtocolPinsAgree(
-    schemasPin(readFileSync(join(ROOT, "package.json"), "utf8")),
-    tumpelApiPin(readFileSync(CARGO, "utf8")),
-  );
+const pins = () => {
+  const packageJson = readFileSync(join(ROOT, "package.json"), "utf8");
+  assertProtocolPinsAgree(schemasPin(packageJson), openapiPin(packageJson));
+};
 
 const cli = async ([command, ...args]) => {
   if (command === "pins" && args.length === 0) return pins();

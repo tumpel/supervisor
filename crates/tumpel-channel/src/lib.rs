@@ -6,8 +6,8 @@ use chrono::{DateTime, FixedOffset, Utc};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tumpel_api::frozen::{v43, v56};
-use tumpel_api::types::{
+use tumpel_protocol::frozen::{v43, v56};
+use tumpel_protocol::types::{
     ChannelBoxHold, ChannelControlEnvelope, ChannelControlFrame, ChannelControlMessage, ChannelFrameRateLimited,
     ChannelHello, ChannelHelloType, ChannelHostHeartbeat, ChannelHostHeartbeatType, ChannelHostMessage,
     ChannelProtocol, ChannelSnapshotDone, ChannelSnapshotDoneType, ChannelSnapshotFailed, ChannelSnapshotFailedType,
@@ -117,12 +117,12 @@ fn snapshot_failed(message: &Value, detail: &str) -> Result<Value, ChannelError>
 }
 
 fn understood(message: &ChannelControlMessage) -> bool {
-    use tumpel_api::types::{BoxRetention, ChannelBootImage, ClaudeSetupHarness, Harness};
+    use tumpel_protocol::types::{BoxRetention, ChannelBootImage, ClaudeSetupHarness, Harness};
     match message {
         ChannelControlMessage::Unrecognised(_) => false,
         ChannelControlMessage::TurnOffer(offer) => {
             !matches!(offer.harness, Harness::Unrecognised(_))
-                && !matches!(offer.box_retention, BoxRetention::Unrecognised(_))
+                && !matches!(offer.box_retention, Some(BoxRetention::Unrecognised(_)))
                 && !matches!(offer.image, ChannelBootImage::Unrecognised(_))
         }
         ChannelControlMessage::ClaudeSetupBoxOffer(offer) => {

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use ring::digest::{digest, SHA256};
 use serde_json::json;
-use tumpel_api::types::TurnFailureReason;
+use tumpel_protocol::types::TurnFailureReason;
 
 use super::{adopt, cached, resolve, stage, ImageOrder};
 use crate::boot::Holds;

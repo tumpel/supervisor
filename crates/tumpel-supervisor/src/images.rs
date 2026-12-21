@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio::time::{timeout_at, Instant};
-use tumpel_api::types::{
+use tumpel_protocol::types::{
     BaseImageManifest, ChannelBaseImageDownload, ChannelGuestImageDownload, GuestImageManifest, TurnFailureReason,
 };
 

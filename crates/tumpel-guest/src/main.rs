@@ -15,8 +15,10 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 
-use tumpel_api::types::{GuestHarness, GuestHello, GuestHelloType, GuestInput, GuestMessage, GuestProtocol, Sequence};
 use tumpel_guest::{encode, Decoder, GUEST_PORT, READY_PORT};
+use tumpel_protocol::types::{
+    GuestHarness, GuestHello, GuestHelloType, GuestInput, GuestMessage, GuestProtocol, Sequence,
+};
 
 use crate::harness::GuestState;
 use crate::memory::Memory;

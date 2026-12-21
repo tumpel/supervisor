@@ -8,8 +8,8 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
-use tumpel_api::types::{GuestClaudeSetupStart, GuestHarness, GuestMessage};
 use tumpel_guest::{encode, Decoder};
+use tumpel_protocol::types::{GuestClaudeSetupStart, GuestHarness, GuestMessage};
 
 use super::run;
 use crate::memory::Confinement;

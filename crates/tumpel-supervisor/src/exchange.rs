@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use tokio::sync::{oneshot, watch};
-pub use tumpel_api::frozen::v56::types as v56;
-use tumpel_api::types::{
+pub use tumpel_protocol::frozen::v56::types as v56;
+use tumpel_protocol::types::{
     ChannelHostMessage, ChannelRestoreDownloads, ChannelTurnClaimed, ChannelTurnWithdrawn, ChunkExchange, EntityId,
 };
 

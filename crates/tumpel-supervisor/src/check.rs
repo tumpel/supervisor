@@ -3,7 +3,7 @@ use std::num::NonZeroU32;
 use std::time::Duration;
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
-use tumpel_api::types::{ChannelControlEnvelope, GuestProtocol, SupervisorCheckReport};
+use tumpel_protocol::types::{ChannelControlEnvelope, GuestProtocol, SupervisorCheckReport};
 
 use crate::run::start;
 

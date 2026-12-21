@@ -7,7 +7,7 @@ use std::path::{Component, Path};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use rustix::fs::{renameat_with, RenameFlags, CWD};
-use tumpel_api::types::{GuestTool, ToolLimit};
+use tumpel_protocol::types::{GuestTool, ToolLimit};
 use zip::{CompressionMethod, ZipArchive};
 
 fn extract(bytes: &[u8], root: &Path) -> Result<(), String> {

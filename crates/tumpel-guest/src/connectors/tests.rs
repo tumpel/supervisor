@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use tumpel_api::types::{ChannelDispatchConnector, GuestHarnessProtocol};
+use tumpel_protocol::types::{ChannelDispatchConnector, GuestHarnessProtocol};
 
 use super::{arguments, mask_oauth_caches, pi_config, refuse_reserved, servers, variables, Forwarder, OPENCODE_CONFIG};
 

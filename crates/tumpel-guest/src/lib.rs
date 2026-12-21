@@ -23,7 +23,7 @@ pub const PERSONA_FILE_MEDIA_PROTOCOL: u32 = 18;
 const KILL_GRACE: Duration = Duration::from_secs(2);
 
 #[must_use]
-pub fn persona_file_is_text(media_type: &tumpel_api::types::PersonaFileMediaType) -> bool {
+pub fn persona_file_is_text(media_type: &tumpel_protocol::types::PersonaFileMediaType) -> bool {
     let media_type = media_type.as_str().to_ascii_lowercase();
     let Some((kind, subtype)) = media_type.split_once('/') else {
         return false;

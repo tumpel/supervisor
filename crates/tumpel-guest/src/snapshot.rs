@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use tumpel_api::types::{GuestSnapshotFailureReason, PathText};
+use tumpel_protocol::types::{GuestSnapshotFailureReason, PathText};
 
 pub const STATE: &str = "var/lib/tumpel";
 pub const WORK: &str = "work";
