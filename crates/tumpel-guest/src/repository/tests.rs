@@ -647,6 +647,96 @@ fn a_prebuild_pins_its_commit_and_the_first_turn_restored_from_it_pulls_the_bran
 }
 
 #[test]
+fn a_setup_turn_resets_behind_the_branch_head_and_the_next_turn_in_the_same_box_pulls_the_head_and_starts() {
+    let root = scratch("setup-then-prompt");
+    let environment = box_environment(&root, None);
+    let source = public_repository(&root, &environment);
+    git(&source, &environment, &["switch", "--quiet", "trunk"]);
+    let pinned = text(&git(&source, &environment, &["rev-parse", "HEAD"]));
+    std::fs::write(source.join("README.md"), "head\n").expect("a file is written");
+    git(&source, &environment, &["add", "README.md"]);
+    git(&source, &environment, &["commit", "--quiet", "-m", "feat: head"]);
+    let head = text(&git(&source, &environment, &["rev-parse", "HEAD"]));
+    let work = root.join("workspace");
+    let url = source.display().to_string();
+    let program = root.join("prebuild.mjs");
+    std::fs::write(
+        &program,
+        "#!/bin/sh\necho \"$1 $(cat README.md)\" >> ../calls\ntest \"$1\" = run && mkdir -p node_modules && echo installed > node_modules/marker\nexit 0\n",
+    )
+    .expect("the setup program is written");
+    std::fs::set_permissions(&program, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+        .expect("the setup program is executable");
+    prepare_at(&work, &url, &environment, LIMIT, Some(&pinned), &program).expect("the setup turn resets to its commit");
+    assert_eq!(text(&git(&work, &environment, &["rev-parse", "HEAD"])), pinned);
+    assert_eq!(
+        std::fs::read_to_string(work.join(".git/tumpel-prebuilt")).expect("the setup marker is written"),
+        pinned
+    );
+    let setup = Command::new(&program)
+        .arg("run")
+        .current_dir(&work)
+        .env_clear()
+        .envs(environment.iter().map(|(name, value)| (name, value)))
+        .status()
+        .expect("the setup command runs");
+    assert!(setup.success());
+    prepare_at(&work, &url, &environment, LIMIT, None, &program).expect("the prompt turn pulls the branch head");
+    assert_eq!(text(&git(&work, &environment, &["rev-parse", "HEAD"])), head);
+    assert_eq!(
+        std::fs::read_to_string(root.join("calls")).expect("the setup and start ran"),
+        "run hello\nstart head\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(work.join("node_modules/marker")).expect("the install survives the pull"),
+        "installed\n"
+    );
+    assert!(!work.join(".git/tumpel-prebuilt").exists());
+}
+
+#[test]
+fn after_a_failed_setup_command_the_next_turn_in_the_same_box_pulls_the_head_and_starts() {
+    let root = scratch("setup-fails-then-prompt");
+    let environment = box_environment(&root, None);
+    let source = public_repository(&root, &environment);
+    git(&source, &environment, &["switch", "--quiet", "trunk"]);
+    let pinned = text(&git(&source, &environment, &["rev-parse", "HEAD"]));
+    std::fs::write(source.join("README.md"), "head\n").expect("a file is written");
+    git(&source, &environment, &["add", "README.md"]);
+    git(&source, &environment, &["commit", "--quiet", "-m", "feat: head"]);
+    let head = text(&git(&source, &environment, &["rev-parse", "HEAD"]));
+    let work = root.join("workspace");
+    let url = source.display().to_string();
+    let program = root.join("prebuild.mjs");
+    std::fs::write(
+        &program,
+        "#!/bin/sh\necho \"$1 $(cat README.md)\" >> ../calls\ntest \"$1\" = run && { echo 'npm ci failed' >&2; exit 1; }\nexit 0\n",
+    )
+    .expect("the setup program is written");
+    std::fs::set_permissions(&program, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+        .expect("the setup program is executable");
+    prepare_at(&work, &url, &environment, LIMIT, Some(&pinned), &program).expect("the setup turn resets to its commit");
+    assert_eq!(text(&git(&work, &environment, &["rev-parse", "HEAD"])), pinned);
+    let setup = Command::new(&program)
+        .arg("run")
+        .current_dir(&work)
+        .env_clear()
+        .envs(environment.iter().map(|(name, value)| (name, value)))
+        .stderr(Stdio::null())
+        .status()
+        .expect("the setup command runs");
+    assert_eq!(setup.code(), Some(1));
+    assert!(work.join(".git/tumpel-prebuilt").exists());
+    prepare_at(&work, &url, &environment, LIMIT, None, &program).expect("the prompt turn pulls the branch head");
+    assert_eq!(text(&git(&work, &environment, &["rev-parse", "HEAD"])), head);
+    assert_eq!(
+        std::fs::read_to_string(root.join("calls")).expect("the setup and start ran"),
+        "run hello\nstart head\n"
+    );
+    assert!(!work.join(".git/tumpel-prebuilt").exists());
+}
+
+#[test]
 fn a_failing_start_keeps_the_prebuild_marker_so_the_next_turn_starts_again() {
     let root = scratch("prebuild-start-fails");
     let environment = box_environment(&root, None);
