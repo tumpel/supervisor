@@ -3168,6 +3168,23 @@ async fn a_restore_missing_a_chunk_fails_the_turn_snapshot_unreadable() {
 }
 
 #[tokio::test]
+async fn a_prebuild_setup_turn_fails_instead_of_running_the_harness() {
+    let mut host = host("prebuild-setup-turn", 1, Harness::Echo, Boot::Works);
+    let mut turn = host.box_turn("turn-1", "session-1", "setup", Vec::new(), 300);
+    turn.prebuild_commit_sha = Some("0123456789abcdef0123456789abcdef01234567".into());
+    host.send(Command::Turn(Box::new(turn)));
+    let seen = host.settle_until_starts("failed ").await;
+    assert!(
+        seen.last().is_some_and(
+            |line| line.starts_with(&format!("failed {}", TurnFailureReason::BoxBootFailed))
+                && line.contains("prebuild setup turn")
+        ),
+        "{seen:?}"
+    );
+    assert!(!seen.iter().any(|line| line.starts_with("line ")), "{seen:?}");
+}
+
+#[tokio::test]
 async fn a_failed_wake_preserves_the_retained_overlay_until_an_explicit_discard() {
     let mut host = host("retained-boot-failure", 1, Harness::Echo, Boot::FailsBind);
     let session = host.vmm.staging.join("session-1");

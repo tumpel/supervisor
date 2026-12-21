@@ -47,8 +47,6 @@ const ANTIGRAVITY_CONVERSATION_FILE: &str = "/var/lib/tumpel/antigravity-convers
 const VIBE_SESSION_FILE: &str = "/var/lib/tumpel/vibe-session";
 const CODEX_USAGE_FILE: &str = "/var/lib/tumpel/codex-usage.json";
 const WRITTEN_FILE: &str = "/var/lib/tumpel/persona-files.json";
-const SETUP_PROGRAM: &str = "/opt/tumpel/prebuild.mjs";
-const SESSION_ID: &str = "TUMPEL_SESSION_ID";
 const GH_DIR: &str = "/var/lib/tumpel/bin";
 const GH_WRAPPER: &str = "/var/lib/tumpel/bin/gh";
 const BOX_DISK: &str = "/";
@@ -191,16 +189,6 @@ fn image_environment(config: &GuestHarness) -> Vec<(String, String)> {
         .into_iter()
         .map(|(name, value)| (name.to_string(), value.clone()))
         .collect()
-}
-
-fn setup_environment(config: &GuestHarness, start: &GuestTurnStart) -> Vec<(String, String)> {
-    let session = start
-        .credential
-        .variables
-        .iter()
-        .filter(|variable| variable.name.as_str() == SESSION_ID)
-        .map(|variable| (variable.name.to_string(), variable.value.to_string()));
-    image_environment(config).into_iter().chain(session).collect()
 }
 
 fn owner_tokens(start: &GuestTurnStart) -> bool {
@@ -1091,12 +1079,6 @@ impl GuestState {
         Ok(harness)
     }
 
-    fn spawn_setup(&self, start: &GuestTurnStart) -> Result<Harness, String> {
-        let mut command = Command::new(SETUP_PROGRAM);
-        command.arg("run");
-        self.start_process(command, setup_environment(&self.config, start), true, start)
-    }
-
     fn start_process(
         &self,
         mut command: Command,
@@ -1157,14 +1139,6 @@ impl GuestState {
         self.harness
             .as_mut()
             .ok_or_else(|| "the harness did not start".to_string())
-    }
-
-    fn setup_for(&mut self, start: &GuestTurnStart) -> Result<&mut Harness, String> {
-        if let Some(stale) = self.harness.take() {
-            stale.stop();
-        }
-        let setup = self.spawn_setup(start)?;
-        Ok(self.harness.insert(setup))
     }
 
     pub fn run(&mut self, start: &GuestTurnStart, host: &mut (impl Write + AsFd)) -> Result<(), String> {
@@ -1246,15 +1220,8 @@ impl GuestState {
         let dir = Path::new(&*self.config.working_directory);
         let environment = environment(&self.config, start, &self.forwarder);
         let limit = Duration::from_secs(u64::from(self.config.clone_seconds.get()));
-        if let Err(failure) = repository::prepare(
-            dir,
-            &start.repository,
-            &environment,
-            &self.memory.confinement,
-            limit,
-            start.prebuild_commit_sha.as_deref().map(String::as_str),
-            Path::new(SETUP_PROGRAM),
-        ) {
+        if let Err(failure) = repository::prepare(dir, &start.repository, &environment, &self.memory.confinement, limit)
+        {
             return Ok(Err(Ending::Clone(failure)));
         }
         if let Err(detail) =
@@ -1274,10 +1241,7 @@ impl GuestState {
         Ok(Ok(()))
     }
 
-    fn launched(&mut self, start: &GuestTurnStart, setup: bool) -> Result<&mut Harness, String> {
-        if setup {
-            return self.setup_for(start);
-        }
+    fn launched(&mut self, start: &GuestTurnStart) -> Result<&mut Harness, String> {
         write_constraints(self.memory.box_mib, start.turn_seconds)?;
         self.write_credential(start)?;
         if !self.caches_masked && !start.credential.connectors.is_empty() {
@@ -1296,19 +1260,14 @@ impl GuestState {
         began_at: DateTime<Utc>,
     ) -> Result<Ending, String> {
         let began = Instant::now();
-        let setup = start.prebuild_commit_sha.is_some();
-        let protocol = if setup {
-            GuestHarnessProtocol::PromptOnStdin
-        } else {
-            self.config.protocol.clone()
-        };
+        let protocol = self.config.protocol.clone();
         let priced = protocol != GuestHarnessProtocol::ClaudeStreamJson || priced_by_anthropic(start);
         if let Err(ending) = self.prepare(start, host)? {
             return Ok(ending);
         }
         let counting = self.counting(start, began);
         self.memory.kernel.drain()?;
-        if let Err(error) = self.launched(start, setup) {
+        if let Err(error) = self.launched(start) {
             return Ok(ended(GuestTurnEndReason::HarnessStartFailed, error));
         }
         let mut spend = Spend::new(&protocol);
@@ -1331,7 +1290,6 @@ impl GuestState {
         self.markers += 1;
         let turn = self.markers;
         let marker = format!("tumpel-turn-end-{}-{turn}", std::process::id());
-        let setup = start.prebuild_commit_sha.is_some();
         let mut last_line_seq = self.last_line_seq;
         let harness = self.harness.as_mut().ok_or("the harness did not start")?;
         harness.discard_leftovers(&start.turn_id);
@@ -1339,7 +1297,7 @@ impl GuestState {
         let ends_at = start
             .turn_seconds
             .map(|seconds| began_at + TimeDelta::seconds(i64::from(seconds.get())));
-        let input = prompt_input(protocol, setup, &turn_prompt(&start.prompt, ends_at), &marker);
+        let input = prompt_input(protocol, &turn_prompt(&start.prompt, ends_at), &marker);
         let written = harness
             .stdin
             .write_all(input.as_bytes())
@@ -1393,9 +1351,7 @@ impl GuestState {
                 return Err(error);
             }
             last_line_seq += 1;
-            if !setup {
-                spend.read(&text);
-            }
+            spend.read(&text);
             let finished = ends_turn(protocol, &text);
             let text = if priced { text } else { without_list_price(text) };
             if let Err(error) = send_line(host, &start.turn_id, last_line_seq, redaction.apply(&text)) {
@@ -1464,13 +1420,12 @@ fn exit_reason(
     GuestTurnEndReason::HarnessExited
 }
 
-fn prompt_input(protocol: &GuestHarnessProtocol, setup: bool, prompt: &str, marker: &str) -> String {
+fn prompt_input(protocol: &GuestHarnessProtocol, prompt: &str, marker: &str) -> String {
     match protocol {
         GuestHarnessProtocol::Unrecognised(_) => {
             tumpel_guest::update_required();
             String::new()
         }
-        _ if setup => String::new(),
         GuestHarnessProtocol::ClaudeStreamJson => format!("{}\n", user_message(prompt)),
         GuestHarnessProtocol::PiRpc => pi_prompt(prompt),
         GuestHarnessProtocol::AntigravityStreamJson => {
