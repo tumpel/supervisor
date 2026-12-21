@@ -11,7 +11,7 @@ use tracing::span::{Attributes, Id, Record};
 use tracing::{Event, Instrument, Span, Subscriber};
 use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
 use tracing_subscriber::registry::{LookupSpan, Registry};
-use tumpel_api::types::{
+use tumpel_protocol::types::{
     ChannelHostMessage, EntityId, GuestMetric, MetricBatch, MetricInstrument, MetricKind, MetricName, SamplePoint,
     ShortText, SupervisorHandoverTurnTelemetry, TurnPoint, TurnStartKind,
 };
@@ -692,7 +692,7 @@ mod tests {
 
     use tracing::Instrument;
     use tracing_subscriber::layer::SubscriberExt;
-    use tumpel_api::types::{
+    use tumpel_protocol::types::{
         ChannelTurnComplete, ChannelTurnCompleteType, SamplePoint, Sequence, ShortText,
         SupervisorHandoverTurnTelemetry, TurnPoint, TurnStartKind,
     };
@@ -704,7 +704,7 @@ mod tests {
         let telemetry = Telemetry::new(100);
         let _guard =
             tracing::subscriber::set_default(tracing_subscriber::registry().with(TelemetryLayer(telemetry.clone())));
-        let metrics: Vec<tumpel_api::types::GuestMetric> = serde_json::from_value(serde_json::json!([
+        let metrics: Vec<tumpel_protocol::types::GuestMetric> = serde_json::from_value(serde_json::json!([
             { "metric": "turn.tokens", "unit": "{token}", "kind": "Turn", "description": "Tokens", "value": 12.0, "dimensions": { "tokenKind": "Input" } },
             { "metric": "turn.cost", "unit": "uUSD", "kind": "Turn", "description": "Cost", "value": 233.0, "dimensions": {} },
             { "metric": "change.lines", "unit": "{line}", "kind": "Turn", "description": "Lines", "value": 7.0, "dimensions": { "lineKind": "Code" } }
@@ -845,7 +845,7 @@ mod tests {
         assert_eq!(carried.persona_name.as_str(), "Builder");
         assert_eq!(carried.start_kind, TurnStartKind::Warm);
 
-        let metrics: Vec<tumpel_api::types::GuestMetric> = serde_json::from_value(serde_json::json!([
+        let metrics: Vec<tumpel_protocol::types::GuestMetric> = serde_json::from_value(serde_json::json!([
             { "metric": "turn.tokens", "unit": "{token}", "kind": "Turn", "description": "Tokens", "value": 12.0, "dimensions": { "tokenKind": "Input" } }
         ]))
         .expect("guest metrics");

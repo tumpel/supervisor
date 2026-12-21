@@ -163,7 +163,7 @@ async fn a_layered_boot_fetches_base_kernel_and_layer_and_holds_them_while_its_b
         lock: &lock,
     };
     let fetched = Cell::new(Vec::new());
-    let note = |digest: tumpel_api::types::Sha256Digest| {
+    let note = |digest: tumpel_protocol::types::Sha256Digest| {
         let mut seen = fetched.take();
         seen.push(digest.to_string());
         fetched.set(seen);

@@ -1,0 +1,28 @@
+[package]
+name = "tumpel-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Types and a typed client for the tumpel API and host channel, generated at build time from the pinned tumpel/protocol openapi.json"
+readme = "../../README.md"
+
+[dependencies]
+chrono.workspace = true
+progenitor-client.workspace = true
+regress.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[build-dependencies]
+openapiv3.workspace = true
+proc-macro2.workspace = true
+progenitor-impl.workspace = true
+quote.workspace = true
+schemars.workspace = true
+serde_json.workspace = true
+syn.workspace = true
+
+[lints]
+workspace = true

@@ -10,7 +10,7 @@ The tumpel host supervisor. It enrols a Linux machine with KVM as a tumpel host,
 - `tumpel-guest`: the agent inside each box, shipped inside the supervisor on its guest drive.
 - `tumpel-channel`: the wire protocol between the control plane and a supervisor.
 
-The API types come from `tumpel-api`, generated in [tumpel/protocol](https://github.com/tumpel/protocol).
+The API types come from `tumpel-protocol`, generated at build time from the `openapi.json` that [tumpel/protocol](https://github.com/tumpel/protocol) releases.
 
 ## Install and enrol
 

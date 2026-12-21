@@ -12,7 +12,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::process::Command;
 use tokio_tungstenite::tungstenite::Message;
-use tumpel_api::types::{BoxDiskLimit, HostEnrol, SupervisorRuntime};
+use tumpel_protocol::types::{BoxDiskLimit, HostEnrol, SupervisorRuntime};
 
 const BINARY: &str = env!("CARGO_BIN_EXE_tumpel-supervisor");
 

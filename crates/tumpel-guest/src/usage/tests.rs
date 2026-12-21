@@ -1,4 +1,4 @@
-use tumpel_api::types::GuestHarnessProtocol;
+use tumpel_protocol::types::GuestHarnessProtocol;
 
 use super::{metrics, Cost, Spend, Tokens, Usage};
 
@@ -156,7 +156,7 @@ fn claude_reports_only_observed_windows_with_the_percentage_and_reset_on_one_poi
     spend.read(include_str!("fixtures/claude-rate-limit.jsonl").trim_end());
     assert_eq!(spend.usage(), None);
     assert_eq!(spend.warning(), None);
-    let [point]: [tumpel_api::types::GuestMetric; 1] = spend
+    let [point]: [tumpel_protocol::types::GuestMetric; 1] = spend
         .quota_metrics()
         .expect("quota metrics")
         .try_into()
@@ -173,7 +173,7 @@ fn claude_records_an_over_limit_window_as_fully_used() {
     let mut spend = Spend::new(&GuestHarnessProtocol::ClaudeStreamJson);
     spend.read(include_str!("fixtures/claude-quota-exhausted.jsonl").trim_end());
     assert_eq!(spend.warning(), None);
-    let [point]: [tumpel_api::types::GuestMetric; 1] = spend
+    let [point]: [tumpel_protocol::types::GuestMetric; 1] = spend
         .quota_metrics()
         .expect("quota metrics")
         .try_into()
@@ -267,7 +267,7 @@ fn claude_rejects_an_unreadable_event_and_keeps_only_the_first_fixed_diagnostic(
         spend.read(r#"{"type":"rate_limit_event","rate_limit_info":{}}"#);
         assert_eq!(
             spend.quota_metrics().expect("quota metrics"),
-            [] as [tumpel_api::types::GuestMetric; 0]
+            [] as [tumpel_protocol::types::GuestMetric; 0]
         );
         assert_eq!(
             spend.warning(),

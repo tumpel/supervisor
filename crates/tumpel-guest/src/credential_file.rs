@@ -10,7 +10,7 @@ use std::path::Path;
 use rustix::fs::{openat2, statat, AtFlags, Dir, FileType, Mode, OFlags, ResolveFlags, CWD};
 use rustix::time::Timespec;
 use serde_json::Value;
-use tumpel_api::types::ChannelDispatchGrant;
+use tumpel_protocol::types::ChannelDispatchGrant;
 
 const MODE: u32 = 0o600;
 const MASK_CHUNK: usize = 64 * 1024;

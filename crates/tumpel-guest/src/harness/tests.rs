@@ -5,9 +5,9 @@ use std::path::Path;
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use tumpel_api::types::{GuestHarness, GuestTurnStart};
+use tumpel_protocol::types::{GuestHarness, GuestTurnStart};
 
-use tumpel_api::types::{GuestHarnessProtocol, GuestTurnEndReason};
+use tumpel_protocol::types::{GuestHarnessProtocol, GuestTurnEndReason};
 
 use crate::forwarder::Forwarder;
 
@@ -1080,7 +1080,7 @@ fn codex_session_end_preserves_the_refusal_and_turn_end_uses_the_latest_plan_win
     assert!(warning.is_none());
     assert!(metrics.iter().all(|point| point.metric.as_str() == "codex.quota.used"
         && point.unit.as_str() == "%"
-        && point.kind == tumpel_api::types::MetricKind::Turn));
+        && point.kind == tumpel_protocol::types::MetricKind::Turn));
     let readings: Vec<_> = metrics
         .iter()
         .map(|point| {
@@ -1189,11 +1189,11 @@ fn the_box_limits_note_names_the_memory_disk_cpus_and_turn_limit_the_box_got() {
 #[test]
 fn a_harness_line_over_the_limit_is_sent_as_a_notice_under_its_own_sequence() {
     let mut host = Vec::new();
-    let turn_id = tumpel_api::types::EntityId::try_from("turn-1").expect("a turn id");
+    let turn_id = tumpel_protocol::types::EntityId::try_from("turn-1").expect("a turn id");
     super::send_line(&mut host, &turn_id, 7, "x".repeat(1_048_577)).expect("the notice is sent");
     let mut decoder = tumpel_guest::Decoder::default();
     decoder.push(&host);
-    let Some(tumpel_api::types::GuestMessage::TurnLine(line)) = decoder.take().expect("a frame") else {
+    let Some(tumpel_protocol::types::GuestMessage::TurnLine(line)) = decoder.take().expect("a frame") else {
         panic!("a turn line");
     };
     assert_eq!(line.line_seq.0, 7);
@@ -1208,11 +1208,11 @@ fn a_harness_line_over_the_limit_is_sent_as_a_notice_under_its_own_sequence() {
 #[test]
 fn a_harness_line_within_the_character_limit_but_over_the_host_frame_cap_is_sent_as_a_notice() {
     let mut host = Vec::new();
-    let turn_id = tumpel_api::types::EntityId::try_from("turn-1").expect("a turn id");
+    let turn_id = tumpel_protocol::types::EntityId::try_from("turn-1").expect("a turn id");
     super::send_line(&mut host, &turn_id, 8, "\u{1f600}".repeat(1_000_000)).expect("the notice is sent");
     let mut decoder = tumpel_guest::Decoder::default();
     decoder.push(&host);
-    let Some(tumpel_api::types::GuestMessage::TurnLine(line)) = decoder.take().expect("a frame") else {
+    let Some(tumpel_protocol::types::GuestMessage::TurnLine(line)) = decoder.take().expect("a frame") else {
         panic!("a turn line");
     };
     assert_eq!(line.line_seq.0, 8);
@@ -1270,7 +1270,7 @@ fn stream_json_redacts_tokens_and_preserves_ordinary_values() {
     super::send_line(&mut bytes, &turn.turn_id, 1, redaction.apply(&text)).expect("transcript frame");
     let mut decoder = tumpel_guest::Decoder::default();
     decoder.push(&bytes);
-    let Some(tumpel_api::types::GuestMessage::TurnLine(line)) = decoder.take().expect("valid frame") else {
+    let Some(tumpel_protocol::types::GuestMessage::TurnLine(line)) = decoder.take().expect("valid frame") else {
         panic!("a turn line");
     };
     assert_eq!(
@@ -1322,7 +1322,7 @@ fn a_vibe_export_without_readable_usage_ends_the_turn_with_a_warning_and_keeps_i
             };
             assert_eq!(kept, reason);
             assert_eq!(detail, "stderr tail");
-            assert_eq!(metrics, Vec::<tumpel_api::types::GuestMetric>::new());
+            assert_eq!(metrics, Vec::<tumpel_protocol::types::GuestMetric>::new());
             assert!(reported.expect("a warning").starts_with(warning));
         }
     }
@@ -1368,7 +1368,7 @@ fn a_line_count_that_fails_keeps_the_turn_result_and_its_metrics_and_warns() {
 fn host_frames(
     host: std::os::unix::net::UnixStream,
     mut peer: std::os::unix::net::UnixStream,
-) -> Vec<tumpel_api::types::GuestMessage> {
+) -> Vec<tumpel_protocol::types::GuestMessage> {
     drop(host);
     let mut bytes = Vec::new();
     std::io::Read::read_to_end(&mut peer, &mut bytes).expect("the host reads the frames");
@@ -1422,7 +1422,7 @@ fn a_reused_harness_gets_each_turns_end_time_with_its_prompt() {
     let seen: Vec<String> = host_frames(host, peer)
         .into_iter()
         .map(|frame| match frame {
-            tumpel_api::types::GuestMessage::TurnLine(line) => line.text.as_str().to_string(),
+            tumpel_protocol::types::GuestMessage::TurnLine(line) => line.text.as_str().to_string(),
             _ => panic!("only turn lines"),
         })
         .collect();
@@ -1441,12 +1441,12 @@ fn a_reused_harness_gets_each_turns_end_time_with_its_prompt() {
 fn a_failed_redaction_setup_still_ends_the_turn_harness_start_failed() {
     let mut guest = shell_state(forwarder());
     let mut turn = start("m", &json!([]), &json!([]));
-    turn.last_line_seq = tumpel_api::types::Sequence(41);
+    turn.last_line_seq = tumpel_protocol::types::Sequence(41);
     let (mut host, peer) = std::os::unix::net::UnixStream::pair().expect("a host connection");
     guest.redaction = |_, _| Err("preparing credential redaction: too big".to_string());
     guest.run(&turn, &mut host).expect("the turn end is sent");
     let frames = host_frames(host, peer);
-    let [tumpel_api::types::GuestMessage::TurnEnd(end)] = frames.as_slice() else {
+    let [tumpel_protocol::types::GuestMessage::TurnEnd(end)] = frames.as_slice() else {
         panic!("one turn end");
     };
     assert_eq!(end.reason, GuestTurnEndReason::HarnessStartFailed);

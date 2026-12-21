@@ -17,7 +17,8 @@ use tokio::sync::{oneshot, watch, Mutex, OnceCell};
 use tokio::task::{AbortHandle, JoinHandle};
 use tokio::time::{timeout, timeout_at, Instant};
 use tracing::Instrument;
-use tumpel_api::types::{
+use tumpel_channel::{Ask, Key, SnapshotAnswer};
+use tumpel_protocol::types::{
     BoxBudgets, BoxRetention, ChannelBoxGone, ChannelBoxGoneType, ChannelBoxHold, ChannelBoxSuspended,
     ChannelBoxSuspendedType, ChannelBoxTeardownFailed, ChannelBoxTeardownFailedType, ChannelBoxTeardownFailureReason,
     ChannelChunkPlacement, ChannelDispatchGrant, ChannelHostMessage, ChannelPersonaFileDownload, ChannelRestoreChunks,
@@ -39,7 +40,6 @@ use tumpel_api::types::{
     SupervisorHandoverTurnError, SupervisorHandoverTurnKind, SupervisorHandoverTurnTelemetry, SupervisorHandoverWarm,
     SupervisorHandoverWarmKind, TurnFailureReason,
 };
-use tumpel_channel::{Ask, Key, SnapshotAnswer};
 
 use crate::boot::{self, Boot, BootOrder, Caches, Hold, Holds};
 use crate::bounded::{bounded, reported};
@@ -82,6 +82,7 @@ const TAR_TRAILER: u64 = 10 * 1024;
 const STAGING_BLOCK: u64 = 4096;
 const SUSPEND_PROTOCOL: u16 = 52;
 const SNAPSHOT_OBJECT_PROTOCOL: u16 = 57;
+const CONTROL_PLANE_LIFECYCLE_PROTOCOL: u16 = 58;
 const SNAPSHOT_CAPTURE_GUEST_PROTOCOL: u32 = 20;
 const SNAPSHOT_OBJECT: &str = "snapshot";
 const HANDOVER_SUSPEND_KIND: &str = "Suspend";
@@ -297,7 +298,7 @@ pub struct BoxTurn {
     pub box_memory_mib: Option<i32>,
     pub box_disk_mib: Option<i32>,
     pub turn_seconds: NonZeroU32,
-    pub idle_seconds: NonZeroU32,
+    pub idle_seconds: Option<NonZeroU32>,
     pub max_idle_seconds: Option<NonZeroU32>,
     pub box_retention: BoxRetention,
     pub persona_id: EntityId,
@@ -305,7 +306,7 @@ pub struct BoxTurn {
 }
 
 pub struct SnapshotOrder {
-    pub capture: Option<tumpel_api::types::ChannelSnapshotCapture>,
+    pub capture: Option<tumpel_protocol::types::ChannelSnapshotCapture>,
     pub snapshot_id: EntityId,
     pub session_id: EntityId,
     pub box_id: EntityId,
@@ -474,7 +475,7 @@ fn idles_out(retention: &BoxRetention, max_idle_seconds: Option<NonZeroU32>) -> 
 }
 
 fn idle_limit(turn: &BoxTurn) -> Option<Duration> {
-    let offered = (turn.box_retention == BoxRetention::Auto).then_some(turn.idle_seconds);
+    let offered = turn.idle_seconds.filter(|_| turn.box_retention == BoxRetention::Auto);
     let seconds = offered.into_iter().chain(turn.max_idle_seconds).min()?;
     idles_out(&turn.box_retention, turn.max_idle_seconds).then(|| Duration::from_secs(u64::from(seconds.get())))
 }
@@ -3581,7 +3582,7 @@ pub(crate) fn remove_dir(path: &Path) -> Result<(), String> {
 fn mismatch(hello: &GuestHello, boot: &Boot) -> Option<String> {
     let spoken = hello.protocol_version.get();
     let oldest = u32::from(GuestProtocol::OLDEST);
-    let newest = u32::from(GuestProtocol::VERSION);
+    let newest = u32::from(tumpel_channel::GUEST_PROTOCOL_VERSION);
     let named = boot.named();
     if spoken < oldest {
         return Some(format!(
@@ -3900,7 +3901,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             }
         }
         self.health = self.health.observe(reading.at, !tripped.is_empty());
-        if self.mode == Mode::TakingTurns {
+        if self.mode == Mode::TakingTurns && self.host_decides_lifecycle() {
             let evicted_suspended = match fresh_disk {
                 Some(disk) => self.evict_suspended_disk(disk)?,
                 None => false,
@@ -5152,12 +5153,12 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         if self.setups.contains_key(&id) {
             return;
         }
-        let refused = |detail: String| tumpel_api::types::ChannelClaudeSetupBoxFailed {
+        let refused = |detail: String| tumpel_protocol::types::ChannelClaudeSetupBoxFailed {
             claude_setup_id: order.claude_setup_id.clone(),
             detail: reported("the Claude setup failure detail", &detail),
             failed_at: now(),
-            reason: tumpel_api::types::ClaudeSetupFailureReason::NoHostOnline,
-            type_: tumpel_api::types::ChannelClaudeSetupBoxFailedType::ClaudeSetupBoxFailed,
+            reason: tumpel_protocol::types::ClaudeSetupFailureReason::NoHostOnline,
+            type_: tumpel_protocol::types::ChannelClaudeSetupBoxFailedType::ClaudeSetupBoxFailed,
         };
         if let Some(stuck) = self.stuck.get(&id) {
             emit(
@@ -5401,7 +5402,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 .filter_map(|(session, slot)| slot.box_id().map(|box_id| (session.clone(), box_id.clone()))),
         );
         for hold in holds {
-            if matches!(hold.box_retention, BoxRetention::Unrecognised(_)) {
+            if matches!(hold.box_retention, Some(BoxRetention::Unrecognised(_))) {
                 tumpel_channel::update_required();
                 continue;
             }
@@ -5505,6 +5506,12 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
 
     fn live_box(&self, session: &str) -> Option<&LiveBox<V::Machine>> {
         self.slots.get(session).and_then(|slot| slot.live.as_ref())
+    }
+
+    fn host_decides_lifecycle(&self) -> bool {
+        self.session_protocol
+            .borrow()
+            .is_some_and(|version| version < CONTROL_PLANE_LIFECYCLE_PROTOCOL)
     }
 
     fn can_suspend(&self) -> bool {
@@ -5979,7 +5986,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
     fn idle_box(&self, session: &str) -> Option<(&EntityId, Instant)> {
         let slot = self.slots.get(session)?;
         if self.mode != Mode::TakingTurns
-            || self.session_protocol.borrow().is_none()
+            || !self.host_decides_lifecycle()
             || slot.busy
             || slot.parked.is_some()
             || !slot.queue.is_empty()

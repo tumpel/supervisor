@@ -16,13 +16,13 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tokio::sync::Mutex;
 use tokio::time::timeout;
-use tumpel_api::types::{
+use tumpel_guest::setup_output::{redacted, strip_ansi};
+use tumpel_protocol::types::{
     ChannelHostMessage, ChannelSupervisorUpdateFailed, ChannelSupervisorUpdateFailedType, ChannelSupervisorUpdateStep,
     ChannelSupervisorUpdateStepReleaseVersion, ChannelSupervisorUpdateStepType, HostArchitecture,
     ReleaseManifestReleaseVersion, ReleaseSupervisorSupervisorVersion, Sha256Digest, SupervisorUpdateFailureReason,
     SupervisorUpdatePhase, SupervisorUpdateRefusal,
 };
-use tumpel_guest::setup_output::{redacted, strip_ansi};
 
 use crate::bounded::reported;
 use crate::dir;

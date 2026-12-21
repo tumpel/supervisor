@@ -2,7 +2,7 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use tumpel_api::types::GuestMetric;
+use tumpel_protocol::types::GuestMetric;
 
 use crate::memory::Confinement;
 use crate::repository;

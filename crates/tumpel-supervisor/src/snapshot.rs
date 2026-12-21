@@ -10,7 +10,7 @@ use ext4_view::{Ext4, FileType};
 use fastcdc::v2020::{Normalization, StreamCDC};
 use ring::digest::{Context, SHA256};
 use tar::{Builder, EntryType, Header};
-use tumpel_api::types::{ChannelChunkPlacement, SnapshotEntry, SnapshotManifest, SnapshotRoot};
+use tumpel_protocol::types::{ChannelChunkPlacement, SnapshotEntry, SnapshotManifest, SnapshotRoot};
 
 use cache::sha256;
 pub use cache::{hex, ChunkCache};

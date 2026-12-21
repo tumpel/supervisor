@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde_json::json;
-use tumpel_api::types::{
+use tumpel_protocol::types::{
     BoxRetention, ChannelHostMessage, Sequence, SupervisorHandover, SupervisorHandoverMachine, TurnFailureReason,
 };
 
@@ -470,7 +470,7 @@ async fn a_live_pre_slice_box_adopted_at_start_keeps_the_memory_budget() {
             box_memory_mib: Some(4096),
             box_disk_mib: None,
             turn_seconds: NonZeroU32::new(300).expect("five minutes"),
-            idle_seconds: NonZeroU32::new(900).expect("fifteen minutes"),
+            idle_seconds: NonZeroU32::new(900),
             max_idle_seconds: None,
             box_retention: BoxRetention::Auto,
             persona_id: "persona-1".try_into().expect("persona id"),

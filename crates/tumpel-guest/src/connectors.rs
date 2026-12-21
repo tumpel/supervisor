@@ -3,7 +3,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 use serde_json::{json, Map, Value};
-use tumpel_api::types::{ChannelDispatchConnector, GuestHarnessProtocol};
+use tumpel_protocol::types::{ChannelDispatchConnector, GuestHarnessProtocol};
 
 use crate::forwarder::Forwarder;
 

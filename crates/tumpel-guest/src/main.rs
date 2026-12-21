@@ -15,8 +15,8 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 
-use tumpel_api::types::{GuestHarness, GuestHello, GuestHelloType, GuestInput, GuestMessage, GuestProtocol, Sequence};
 use tumpel_guest::{encode, Decoder, GUEST_PORT, READY_PORT};
+use tumpel_protocol::types::{GuestHarness, GuestHello, GuestHelloType, GuestInput, GuestMessage, Sequence};
 
 use crate::harness::GuestState;
 use crate::memory::Memory;
@@ -112,7 +112,8 @@ fn hello(config: &GuestHarness, last_line_seq: i64) -> Result<Vec<u8>, String> {
             .try_into()
             .map_err(|error| format!("harness version: {error}"))?,
         last_line_seq: Sequence(last_line_seq),
-        protocol_version: std::num::NonZeroU32::new(u32::from(GuestProtocol::VERSION)).ok_or("protocol version 0")?,
+        protocol_version: std::num::NonZeroU32::new(u32::from(tumpel_channel::GUEST_PROTOCOL_VERSION))
+            .ok_or("protocol version 0")?,
         type_: GuestHelloType::GuestHello,
     }
     .into();

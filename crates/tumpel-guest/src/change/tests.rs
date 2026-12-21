@@ -2,7 +2,7 @@ use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use tumpel_api::types::MetricKind;
+use tumpel_protocol::types::MetricKind;
 
 use crate::memory::Confinement;
 

@@ -6,8 +6,8 @@ use chrono::{DateTime, FixedOffset, Utc};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tumpel_api::frozen::{v43, v56};
-use tumpel_api::types::{
+use tumpel_protocol::frozen::{v43, v56};
+use tumpel_protocol::types::{
     ChannelBoxHold, ChannelControlEnvelope, ChannelControlFrame, ChannelControlMessage, ChannelFrameRateLimited,
     ChannelHello, ChannelHelloType, ChannelHostHeartbeat, ChannelHostHeartbeatType, ChannelHostMessage,
     ChannelProtocol, ChannelSnapshotDone, ChannelSnapshotDoneType, ChannelSnapshotFailed, ChannelSnapshotFailedType,
@@ -117,12 +117,12 @@ fn snapshot_failed(message: &Value, detail: &str) -> Result<Value, ChannelError>
 }
 
 fn understood(message: &ChannelControlMessage) -> bool {
-    use tumpel_api::types::{BoxRetention, ChannelBootImage, ClaudeSetupHarness, Harness};
+    use tumpel_protocol::types::{BoxRetention, ChannelBootImage, ClaudeSetupHarness, Harness};
     match message {
         ChannelControlMessage::Unrecognised(_) => false,
         ChannelControlMessage::TurnOffer(offer) => {
             !matches!(offer.harness, Harness::Unrecognised(_))
-                && !matches!(offer.box_retention, BoxRetention::Unrecognised(_))
+                && !matches!(offer.box_retention, Some(BoxRetention::Unrecognised(_)))
                 && !matches!(offer.image, ChannelBootImage::Unrecognised(_))
         }
         ChannelControlMessage::ClaudeSetupBoxOffer(offer) => {
@@ -305,13 +305,15 @@ impl RateLimit {
     }
 }
 
-pub const CHANNEL_VERSION: u16 = 57;
+pub const CHANNEL_VERSION: u16 = 58;
+pub const GUEST_PROTOCOL_VERSION: u16 = 20;
 const TOOL_OFFER_PROTOCOL: u16 = 49;
 const DETERIORATED_PROTOCOL: u16 = 50;
 const NOT_STOPPED_PROTOCOL: u16 = 54;
 const PERSONA_PROTOCOL: u16 = 55;
 const PERSONA_FILE_MEDIA_PROTOCOL: u16 = 56;
 const SNAPSHOT_CAPTURE_PROTOCOL: u16 = 57;
+const LIFECYCLE_PROTOCOL: u16 = 58;
 const UNKNOWN_PERSONA_ID: &str = "unknown";
 const UNKNOWN_PERSONA_NAME: &str = "Unknown";
 const UNTYPED_PERSONA_FILE_MEDIA_TYPE: &str = "application/octet-stream";
@@ -793,7 +795,7 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
             guest_protocol: Some(GuestProtocolRange {
                 guest_protocol_oldest: NonZeroU32::new(u32::from(GuestProtocol::OLDEST))
                     .ok_or_else(|| protocol("oldest guest protocol is 0"))?,
-                guest_protocol_version: NonZeroU32::new(u32::from(GuestProtocol::VERSION))
+                guest_protocol_version: NonZeroU32::new(u32::from(GUEST_PROTOCOL_VERSION))
                     .ok_or_else(|| protocol("newest guest protocol is 0"))?,
             }),
             held_turn_ids: self.held_turns(held_turn_ids),
@@ -881,6 +883,18 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
                     self.offering
                 ))
             })?;
+        if self.version < LIFECYCLE_PROTOCOL
+            && welcome
+                .holds
+                .iter()
+                .flatten()
+                .any(|hold| hold.box_retention.is_none() || hold.idle_seconds.is_none())
+        {
+            return Err(protocol(format!(
+                "a Welcome hold on channel {} lacks boxRetention or idleSeconds, which every channel below {LIFECYCLE_PROTOCOL} sends",
+                self.version
+            )));
+        }
         self.store.save(&self.state)?;
         self.withheld = self.state.unacked.first().map(|first| first.seq.0);
         self.phase = Phase::Open;
@@ -1005,6 +1019,14 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
                 received + 1,
                 frame.seq.0
             )));
+        }
+        if let ChannelControlMessage::TurnOffer(offer) = &frame.message {
+            if self.version < LIFECYCLE_PROTOCOL && (offer.box_retention.is_none() || offer.idle_seconds.is_none()) {
+                return Err(protocol(format!(
+                    "the TurnOffer of turn {} on channel {} lacks boxRetention or idleSeconds, which every channel below {LIFECYCLE_PROTOCOL} sends",
+                    *offer.turn_id, self.version
+                )));
+            }
         }
         self.drop_acked(frame.ack.0)?;
         self.state.received = Sequence(frame.seq.0);

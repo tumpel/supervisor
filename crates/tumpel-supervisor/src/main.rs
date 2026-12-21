@@ -1,7 +1,7 @@
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use std::process::ExitCode;
-use tumpel_api::types::SupervisorFailure;
+use tumpel_protocol::types::SupervisorFailure;
 use tumpel_supervisor::{
     check, enrol, install, install_telemetry, received_descriptors, report, run, take_notify_socket, Enrolment,
     RunFailure, Stopped,

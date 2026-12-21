@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 use tokio::sync::watch;
-use tumpel_api::types::{
+use tumpel_protocol::types::{
     ChannelHostMessage, HostArchitecture, Sha256Digest, SupervisorUpdateFailureReason, SupervisorUpdatePhase,
     SupervisorUpdateRefusal,
 };

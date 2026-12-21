@@ -4,8 +4,8 @@ use base64::Engine;
 use ring::rand::SystemRandom;
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use std::path::Path;
-use tumpel_api::types::{EnrolledHost, HostEnrol, SupervisorConfig, SupervisorHostKey};
-use tumpel_api::{Client, Error};
+use tumpel_protocol::types::{EnrolledHost, HostEnrol, SupervisorConfig, SupervisorHostKey};
+use tumpel_protocol::{Client, Error};
 
 use crate::bounded::bounded;
 use crate::dir::{self, CHANNEL_FILE, CONFIG_FILE, KEY_FILE, RUNTIME_FILE};

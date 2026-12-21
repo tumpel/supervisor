@@ -1,8 +1,8 @@
 use serde_json::Value;
-use tumpel_api::types::{
+use tumpel_guest::tail;
+use tumpel_protocol::types::{
     ChannelTurnCompleteWarning, GuestHarnessProtocol, GuestTurnEnd, GuestTurnEndReason, Sequence, TurnFailureReason,
 };
-use tumpel_guest::tail;
 
 const HARNESS_TEXT_LIMIT: usize = 2048;
 const PLAN_LIMIT_PROTOCOL: u16 = 48;

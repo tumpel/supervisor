@@ -1,6 +1,6 @@
 use super::*;
 use crate::lifecycle::tests::{host_on_socket, Boot, Harness};
-use tumpel_api::types::{ChannelGuestImageDownload, GuestHarnessProtocol};
+use tumpel_protocol::types::{ChannelGuestImageDownload, GuestHarnessProtocol};
 
 fn offer(
     image: &ChannelGuestImageDownload,

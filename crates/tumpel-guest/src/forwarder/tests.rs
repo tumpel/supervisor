@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use chrono::{TimeDelta, Utc};
 use serde_json::json;
-use tumpel_api::types::ChannelDispatchConnector;
+use tumpel_protocol::types::ChannelDispatchConnector;
 
 use super::{destination, fresh, parse_head, Forwarder, RequestRoute, Token};
 

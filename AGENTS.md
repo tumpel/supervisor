@@ -8,8 +8,9 @@ Always follow `rules/errors.md` and `rules/coding-standards.md`.
 - When writing text a user reads, docs, an issue or a PR body, follow `rules/writing.md`.
 - When decoding control-plane messages or changing release handoffs, follow `rules/unknown-values.md`.
 - No comments in code.
-- The API types come from `tumpel-api`, pinned exactly. Change them in tumpel/protocol, release it, then bump the pin.
-- Consume a tumpel/protocol release candidate from crates.io, pinned exactly as `tumpel-api = "=X.Y.Z-rc.N"`, with the `@tumpel/schemas` tarball of the same release. Never use a git dependency: `just pins` refuses it.
+- The API types come from `tumpel-protocol`, which progenitor generates at build time from the `openapi.json` of the pinned tumpel/protocol release. Change them in tumpel/protocol, release it, then bump the pin.
+- Pin a tumpel/protocol release in `package.json` as its `@tumpel/openapi` and `@tumpel/schemas` release tarballs. `package-lock.json` holds their digests, and `just pins` refuses two different releases.
+- Each frozen channel version comes from an `@tumpel/openapi-channel-N` tarball, the last release whose newest channel was N.
 
 ## Commands
 

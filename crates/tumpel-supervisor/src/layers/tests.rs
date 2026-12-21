@@ -9,7 +9,7 @@ use ring::digest::{digest, SHA256};
 use serde_json::json;
 use tokio::sync::Mutex;
 use tokio::time::Instant;
-use tumpel_api::types::TurnFailureReason;
+use tumpel_protocol::types::TurnFailureReason;
 
 use super::{resolve, LayerCache, LayerOrder};
 use crate::boot::Holds;

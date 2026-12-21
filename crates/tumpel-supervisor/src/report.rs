@@ -3,8 +3,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::ExitCode;
 use tokio::time::Instant;
-use tumpel_api::types::SupervisorHandover;
 use tumpel_guest::setup_output::{redacted, strip_ansi};
+use tumpel_protocol::types::SupervisorHandover;
 
 use crate::pressure::{swapped_in_pages, Reading};
 use crate::run::start;

@@ -6,7 +6,7 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
-use tumpel_api::types::{ChannelDispatchConnector, ConnectorAccessToken, Problem, ProblemCode};
+use tumpel_protocol::types::{ChannelDispatchConnector, ConnectorAccessToken, Problem, ProblemCode};
 
 const PORT: u16 = 47160;
 pub const TUMPEL_CONNECTOR_ID: &str = "tumpel";
@@ -564,7 +564,7 @@ async fn token(admitted: &Admitted, client: &reqwest::Client, connector_id: &str
 }
 
 async fn write_refusal(stream: &mut TcpStream, refusal: &Refusal) -> std::io::Result<()> {
-    let over_bound = |field: &str, error: tumpel_api::types::error::ConversionError| {
+    let over_bound = |field: &str, error: tumpel_protocol::types::error::ConversionError| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!(

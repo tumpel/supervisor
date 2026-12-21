@@ -1,7 +1,7 @@
 use std::os::unix::fs::PermissionsExt;
 use std::time::{Duration, Instant};
 
-use tumpel_api::types::GuestSnapshotFailureReason;
+use tumpel_protocol::types::GuestSnapshotFailureReason;
 
 #[test]
 fn a_capture_that_outlives_its_limit_is_stopped_and_fails() {

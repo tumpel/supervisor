@@ -6,7 +6,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use tumpel_api::types::RepositoryCloneFailureCause;
+use tumpel_protocol::types::RepositoryCloneFailureCause;
 
 use crate::harness::STDERR_TAIL;
 use crate::memory::Confinement;
