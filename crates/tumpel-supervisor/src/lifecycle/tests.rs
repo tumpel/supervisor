@@ -1830,7 +1830,6 @@ impl Host {
             git_author_name: "Tumpel Agent".try_into().expect("author name"),
             git_author_email: "agent@tumpel.invalid".try_into().expect("author email"),
             files_dir: Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/lifecycle-tests/persona-files"),
-            prebuild_commit_sha: None,
             box_memory_mib: None,
             box_disk_mib: None,
             turn_seconds: self.turn_seconds,

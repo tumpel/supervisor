@@ -411,7 +411,6 @@ fn command(files_dir: &Path, offer: ChannelTurnOffer, image: BootOrder) -> Comma
         git_author_name: offer.git_author_name,
         git_author_email: offer.git_author_email,
         files_dir: files_dir.to_path_buf(),
-        prebuild_commit_sha: offer.prebuild_commit_sha.map(String::from),
         box_memory_mib: offer.box_memory_mib,
         box_disk_mib: offer.box_disk_mib,
         turn_seconds: offer.turn_seconds,
