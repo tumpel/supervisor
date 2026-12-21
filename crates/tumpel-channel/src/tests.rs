@@ -318,7 +318,7 @@ fn hello_signs_the_documented_bytes() {
     assert_eq!(
         wire.sent(),
         [
-            json!({"type": "Hello", "hostId": "host-1", "protocolVersion": crate::CHANNEL_VERSION, "channelProtocolOldest": ChannelProtocol::OLDEST, "supervisorVersion": "0.1.0", "signature": "c2lnbmF0dXJl", "boxCapacity": 8, "diskAvailableMib": 52_000, "diskFloorMib": 16_384, "usage": {"loadAverage": 0.5, "memoryAvailableMib": 4096, "diskBudgetMib": 70_000, "diskHeldMib": 2000, "memoryBudgetMib": 30_000, "memoryHeldMib": 6144}, "heldTurnIds": [], "received": 0, "resendFrom": 1, "guestProtocol": {"guestProtocolOldest": tumpel_protocol::types::GuestProtocol::OLDEST, "guestProtocolVersion": tumpel_protocol::types::GuestProtocol::VERSION}})
+            json!({"type": "Hello", "hostId": "host-1", "protocolVersion": crate::CHANNEL_VERSION, "channelProtocolOldest": ChannelProtocol::OLDEST, "supervisorVersion": "0.1.0", "signature": "c2lnbmF0dXJl", "boxCapacity": 8, "diskAvailableMib": 52_000, "diskFloorMib": 16_384, "usage": {"loadAverage": 0.5, "memoryAvailableMib": 4096, "diskBudgetMib": 70_000, "diskHeldMib": 2000, "memoryBudgetMib": 30_000, "memoryHeldMib": 6144}, "heldTurnIds": [], "received": 0, "resendFrom": 1, "guestProtocol": {"guestProtocolOldest": tumpel_protocol::types::GuestProtocol::OLDEST, "guestProtocolVersion": crate::GUEST_PROTOCOL_VERSION}})
         ]
     );
     assert_eq!(channel.phase(), Phase::AwaitingWelcome);
@@ -953,7 +953,7 @@ fn a_channel_that_negotiates_down_to_43_sends_its_hello_and_heartbeat_without_th
     assert_eq!(
         wire.sent(),
         [
-            json!({"type": "Hello", "hostId": "host-1", "protocolVersion": 43, "channelProtocolOldest": ChannelProtocol::OLDEST, "supervisorVersion": "0.1.0", "signature": "c2lnbmF0dXJl", "boxCapacity": 8, "usage": usage_json, "heldTurnIds": [], "resendFrom": 1, "guestProtocol": {"guestProtocolOldest": tumpel_protocol::types::GuestProtocol::OLDEST, "guestProtocolVersion": tumpel_protocol::types::GuestProtocol::VERSION}})
+            json!({"type": "Hello", "hostId": "host-1", "protocolVersion": 43, "channelProtocolOldest": ChannelProtocol::OLDEST, "supervisorVersion": "0.1.0", "signature": "c2lnbmF0dXJl", "boxCapacity": 8, "usage": usage_json, "heldTurnIds": [], "resendFrom": 1, "guestProtocol": {"guestProtocolOldest": tumpel_protocol::types::GuestProtocol::OLDEST, "guestProtocolVersion": crate::GUEST_PROTOCOL_VERSION}})
         ]
     );
 }
@@ -2315,4 +2315,49 @@ fn an_offer_on_58_without_retention_or_idle_seconds_is_delivered() {
     };
     assert_eq!((accepted.box_retention, accepted.idle_seconds), (None, None));
     assert_eq!(disk.0.borrow().as_ref().expect("state").received.0, 1);
+}
+
+#[test]
+fn an_offer_on_57_without_retention_or_idle_seconds_closes_the_channel_and_keeps_the_cursor() {
+    let disk = Disk::default();
+    let mut channel = channel(&disk, &Recorder::default());
+    let mut wire = Wire::default();
+    open_at(&mut channel, &mut wire, 57);
+
+    for field in ["boxRetention", "idleSeconds"] {
+        let mut offered: Value = serde_json::from_str(&offer(1, "original")).expect("offer");
+        offered["message"]
+            .as_object_mut()
+            .expect("message object")
+            .remove(field);
+        assert!(matches!(
+            channel.receive(&offered.to_string()),
+            Err(ChannelError::Protocol(reason)) if reason.contains("lacks boxRetention or idleSeconds")
+        ));
+        assert_eq!(channel.phase(), Phase::Closed);
+        assert_eq!(disk.0.borrow().as_ref().map_or(0, |state| state.received.0), 0);
+        open_at(&mut channel, &mut wire, 57);
+    }
+}
+
+#[test]
+fn a_welcome_hold_without_idle_seconds_is_refused_on_57_and_accepted_on_58() {
+    let disk = Disk::default();
+    let mut channel = channel(&disk, &Recorder::default());
+    let mut wire = Wire::default();
+    let welcome_at = |version: u16| {
+        json!({"type": "Welcome", "hostId": "host-1", "protocolVersion": version, "holds": [
+            {"sessionId": "session-1", "boxId": "box-1", "boxRetention": "Warm", "snapshotCurrent": true}
+        ]})
+    };
+
+    assert!(matches!(
+        welcome(&mut channel, &mut wire, &welcome_at(57)),
+        Err(ChannelError::Protocol(reason)) if reason.contains("lacks boxRetention or idleSeconds")
+    ));
+    assert_eq!(channel.phase(), Phase::Closed);
+    assert!(matches!(
+        welcome(&mut channel, &mut wire, &welcome_at(58)),
+        Ok(Event::Welcomed(Some(holds))) if holds.len() == 1
+    ));
 }

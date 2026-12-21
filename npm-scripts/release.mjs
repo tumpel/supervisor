@@ -31,12 +31,13 @@ export const assertProtocolPinsAgree = (schemas, api) => {
     die(`@tumpel/schemas is ${schemas} and @tumpel/openapi is ${api}; pin both to the same protocol release`);
 };
 
-const implementedChannel = (source, { Oldest, Version }) => {
+const implemented = (source, constant, protocol, { Oldest, Version }) => {
   const version = Number(
-    source.match(/^pub const CHANNEL_VERSION: u16 = (\d+);$/m)?.[1] ?? die("tumpel-channel names no CHANNEL_VERSION"),
+    source.match(new RegExp(`^pub const ${constant}: u16 = (\\d+);$`, "m"))?.[1] ??
+      die(`tumpel-channel names no ${constant}`),
   );
   if (version < Oldest || version > Version)
-    die(`the supervisor implements channel ${version}, outside the pinned protocol's ${Oldest} to ${Version}`);
+    die(`the supervisor implements ${protocol} ${version}, outside the pinned protocol's ${Oldest} to ${Version}`);
   return version;
 };
 
@@ -44,9 +45,9 @@ export const releaseManifest = ({ version, api, channelSource, ChannelProtocol, 
   supervisorVersion: version,
   tumpelApiVersion: api,
   channelProtocolOldest: ChannelProtocol.Oldest,
-  channelProtocolVersion: implementedChannel(channelSource, ChannelProtocol),
+  channelProtocolVersion: implemented(channelSource, "CHANNEL_VERSION", "channel", ChannelProtocol),
   guestProtocolOldest: GuestProtocol.Oldest,
-  guestProtocolVersion: GuestProtocol.Version,
+  guestProtocolVersion: implemented(channelSource, "GUEST_PROTOCOL_VERSION", "guest protocol", GuestProtocol),
   binaries: [{ architecture: "Amd64", ...supervisor }],
 });
 

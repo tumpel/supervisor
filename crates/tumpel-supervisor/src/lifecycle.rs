@@ -3582,7 +3582,7 @@ pub(crate) fn remove_dir(path: &Path) -> Result<(), String> {
 fn mismatch(hello: &GuestHello, boot: &Boot) -> Option<String> {
     let spoken = hello.protocol_version.get();
     let oldest = u32::from(GuestProtocol::OLDEST);
-    let newest = u32::from(GuestProtocol::VERSION);
+    let newest = u32::from(tumpel_channel::GUEST_PROTOCOL_VERSION);
     let named = boot.named();
     if spoken < oldest {
         return Some(format!(
@@ -3901,7 +3901,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             }
         }
         self.health = self.health.observe(reading.at, !tripped.is_empty());
-        if self.mode == Mode::TakingTurns && !self.control_plane_decides_lifecycle() {
+        if self.mode == Mode::TakingTurns && self.host_decides_lifecycle() {
             let evicted_suspended = match fresh_disk {
                 Some(disk) => self.evict_suspended_disk(disk)?,
                 None => false,
@@ -5508,10 +5508,10 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         self.slots.get(session).and_then(|slot| slot.live.as_ref())
     }
 
-    fn control_plane_decides_lifecycle(&self) -> bool {
+    fn host_decides_lifecycle(&self) -> bool {
         self.session_protocol
             .borrow()
-            .is_some_and(|version| version >= CONTROL_PLANE_LIFECYCLE_PROTOCOL)
+            .is_some_and(|version| version < CONTROL_PLANE_LIFECYCLE_PROTOCOL)
     }
 
     fn can_suspend(&self) -> bool {
@@ -5986,8 +5986,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
     fn idle_box(&self, session: &str) -> Option<(&EntityId, Instant)> {
         let slot = self.slots.get(session)?;
         if self.mode != Mode::TakingTurns
-            || self.session_protocol.borrow().is_none()
-            || self.control_plane_decides_lifecycle()
+            || !self.host_decides_lifecycle()
             || slot.busy
             || slot.parked.is_some()
             || !slot.queue.is_empty()

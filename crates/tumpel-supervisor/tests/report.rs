@@ -14,7 +14,7 @@ use ring::rand::SystemRandom;
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use serde_json::{json, Value};
 use tokio_tungstenite::tungstenite::Message;
-use tumpel_protocol::types::{GuestProtocol, SupervisorCheckReport};
+use tumpel_protocol::types::SupervisorCheckReport;
 
 const BINARY: &str = env!("CARGO_BIN_EXE_tumpel-supervisor");
 const CHECKS: [&str; 7] = [
@@ -228,7 +228,10 @@ async fn explicit_check_still_dials_for_a_challenge_and_prints_a_supervisor_chec
         report.channel_protocol_version.get(),
         u32::from(tumpel_channel::CHANNEL_VERSION)
     );
-    assert_eq!(report.guest_protocol_version.get(), u32::from(GuestProtocol::VERSION));
+    assert_eq!(
+        report.guest_protocol_version.get(),
+        u32::from(tumpel_channel::GUEST_PROTOCOL_VERSION)
+    );
 }
 
 #[tokio::test]

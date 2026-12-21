@@ -2033,6 +2033,7 @@ dependencies = [
  "tar",
  "tempfile",
  "tokio",
+ "tumpel-channel",
  "tumpel-protocol",
  "zip",
 ]
