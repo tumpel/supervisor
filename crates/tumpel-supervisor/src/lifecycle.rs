@@ -293,6 +293,7 @@ pub struct BoxTurn {
     pub git_author_name: DisplayName,
     pub git_author_email: EmailAddress,
     pub files_dir: PathBuf,
+    pub prebuild_commit_sha: Option<String>,
     pub box_memory_mib: Option<i32>,
     pub box_disk_mib: Option<i32>,
     pub turn_seconds: NonZeroU32,
@@ -2522,15 +2523,22 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         let followed = match answer {
             Some(Answer::Claimed(_)) => {
                 live.take_policy(turn);
-                match self.standing.put(&live, Some(&turn.turn_id)) {
-                    Err(error) => Followed::Ended(Err(Failure::turn(
+                match (self.standing.put(&live, Some(&turn.turn_id)), &turn.prebuild_commit_sha) {
+                    (Err(error), _) => Followed::Ended(Err(Failure::turn(
                         TurnFailureReason::BoxBootFailed,
                         format!(
                             "recording the box of session {} for a supervisor restart failed: {error}",
                             *turn.session_id
                         ),
                     ))),
-                    Ok(()) => self.start(&mut live, turn, start).await,
+                    (Ok(()), Some(commit)) => Followed::Ended(Err(Failure::turn(
+                        TurnFailureReason::BoxBootFailed,
+                        format!(
+                            "turn {} is a prebuild setup turn at commit {commit}, and this supervisor no longer runs prebuild setup turns",
+                            *turn.turn_id
+                        ),
+                    ))),
+                    (Ok(()), None) => self.start(&mut live, turn, start).await,
                 }
             }
             Some(Answer::Withdrawn(_)) => {

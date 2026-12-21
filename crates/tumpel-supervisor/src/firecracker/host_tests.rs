@@ -466,6 +466,7 @@ async fn a_live_pre_slice_box_adopted_at_start_keeps_the_memory_budget() {
             git_author_name: "Tumpel Agent".try_into().expect("author name"),
             git_author_email: "agent@tumpel.invalid".try_into().expect("author email"),
             files_dir: data.join("persona-files"),
+            prebuild_commit_sha: None,
             box_memory_mib: Some(4096),
             box_disk_mib: None,
             turn_seconds: NonZeroU32::new(300).expect("five minutes"),
