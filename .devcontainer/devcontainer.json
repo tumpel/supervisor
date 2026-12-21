@@ -1,14 +1,18 @@
 {
   "name": "tumpel-supervisor",
-  "features": {
-    "ghcr.io/jsburckhardt/devcontainer-features/just:1": {
-      "version": "1.59.0"
-    }
-  },
   "containerEnv": {
     "NPM_CONFIG_AUDIT": "false",
     "NPM_CONFIG_FUND": "false",
     "NPM_CONFIG_UPDATE_NOTIFIER": "false"
   },
-  "onCreateCommand": "just install && cargo fetch --locked"
+  "onCreateCommand": "cargo install just --version 1.59.0 --locked && just install && cargo fetch --locked",
+  "customizations": {
+    "tumpel": {
+      "prebuild": {
+        "cacheKey": {
+          "files": ["Cargo.lock", "rust-toolchain.toml", "justfile", "package.json", "package-lock.json"]
+        }
+      }
+    }
+  }
 }
