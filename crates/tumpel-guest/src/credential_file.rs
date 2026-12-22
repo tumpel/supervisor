@@ -1,3 +1,4 @@
+use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
@@ -8,7 +9,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
 
-use aho_corasick::{AhoCorasick, Input, MatchKind};
+use aho_corasick::AhoCorasick;
 use rustix::fs::{openat2, statat, AtFlags, Dir, FileType, Mode, OFlags, ResolveFlags, CWD};
 use rustix::time::Timespec;
 use serde::Deserialize;
@@ -60,33 +61,78 @@ pub fn take_changed(target: &Path, written: &str) -> Result<Option<String>, Stri
 
 pub const OWNER_TOKENS: &str = "TUMPEL_GITHUB_TOKENS";
 
-fn leftmost_longest<'a>(patterns: impl Iterator<Item = &'a [u8]>) -> Result<AhoCorasick, String> {
-    AhoCorasick::builder()
-        .match_kind(MatchKind::LeftmostLongest)
-        .build(patterns)
-        .map_err(|error| format!("preparing credential redaction: {error}"))
+fn finding<'a>(patterns: impl Iterator<Item = &'a [u8]>) -> Result<AhoCorasick, String> {
+    AhoCorasick::new(patterns).map_err(|error| format!("preparing credential redaction: {error}"))
 }
 
-fn shown(pattern: &str, text: &[u8]) -> usize {
-    let shown = pattern.bytes().zip(text).take_while(|(a, b)| a == *b).count();
-    if shown == pattern.len() {
-        return shown;
+struct Secret {
+    value: String,
+    label: String,
+    fallbacks: Vec<usize>,
+}
+
+impl Secret {
+    fn new(value: &str, label: &str) -> Self {
+        let mut secret = Self {
+            value: value.to_string(),
+            label: label.to_string(),
+            fallbacks: vec![0; value.len() + 1],
+        };
+        let mut matched = 0;
+        for (at, byte) in value.bytes().enumerate().skip(1) {
+            matched = secret.advance(matched, byte);
+            secret.fallbacks[at + 1] = matched;
+        }
+        secret
     }
-    let slashes = text[..shown].iter().rev().take_while(|byte| **byte == b'\\').count();
-    shown - slashes % 2
+
+    fn start(&self) -> &[u8] {
+        &self.value.as_bytes()[..self.value.len().min(RECOGNISED_BYTES)]
+    }
+
+    fn advance(&self, mut matched: usize, byte: u8) -> usize {
+        while self.value.as_bytes().get(matched) != Some(&byte) {
+            if matched == 0 {
+                return 0;
+            }
+            matched = self.fallbacks[matched];
+        }
+        matched + 1
+    }
+
+    fn printed(&self, text: &str) -> Vec<Range<usize>> {
+        let mut spans: Vec<Range<usize>> = Vec::new();
+        let mut matched = 0;
+        for (at, byte) in text.bytes().enumerate() {
+            matched = self.advance(matched, byte);
+            if matched < self.start().len() {
+                continue;
+            }
+            let end = at + 1;
+            match spans.last_mut() {
+                Some(last) if end - matched < last.end => last.end = end,
+                _ => spans.push(end - matched..end),
+            }
+        }
+        for span in &mut spans {
+            span.end = text.floor_char_boundary(span.end);
+            let shown = &text[span.clone()];
+            let slashes = shown.len() - shown.trim_end_matches('\\').len();
+            span.end -= slashes % 2;
+        }
+        spans
+    }
 }
 
 pub struct CredentialRedaction {
-    matcher: AhoCorasick,
+    whole: AhoCorasick,
     starts: AhoCorasick,
-    patterns: Vec<String>,
-    labels: Vec<String>,
+    secrets: Vec<Secret>,
 }
 
 impl CredentialRedaction {
     pub fn new(grant: &ChannelDispatchGrant, refreshed: Option<&str>) -> Result<Self, String> {
-        let mut patterns = Vec::new();
-        let mut labels = Vec::new();
+        let mut secrets = Vec::new();
         {
             let mut add = |value: &str, name: &str| -> Result<(), String> {
                 if value.chars().take(8).count() < 8 {
@@ -95,11 +141,9 @@ impl CredentialRedaction {
                 let label = format!("[redacted {name}]");
                 let json = serde_json::to_string(value).map_err(|error| error.to_string())?;
                 let escaped = &json[1..json.len() - 1];
-                patterns.push(value.to_string());
-                labels.push(label.clone());
+                secrets.push(Secret::new(value, &label));
                 if escaped != value {
-                    patterns.push(escaped.to_string());
-                    labels.push(label);
+                    secrets.push(Secret::new(escaped, &label));
                 }
                 Ok(())
             };
@@ -129,60 +173,50 @@ impl CredentialRedaction {
                 }
             }
         }
-        let matcher = leftmost_longest(patterns.iter().map(String::as_bytes))?;
-        let starts = leftmost_longest(
-            patterns
-                .iter()
-                .map(|pattern| &pattern.as_bytes()[..pattern.len().min(RECOGNISED_BYTES)]),
-        )?;
         Ok(Self {
-            matcher,
-            starts,
-            patterns,
-            labels,
+            whole: finding(secrets.iter().map(|secret| secret.value.as_bytes()))?,
+            starts: finding(secrets.iter().map(Secret::start))?,
+            secrets,
         })
     }
 
     #[must_use]
     pub fn apply(&self, text: &str) -> String {
-        let bytes = text.as_bytes();
+        if !self.starts.is_match(text) {
+            return text.to_string();
+        }
+        let mut spans: Vec<(Range<usize>, &str)> = self
+            .secrets
+            .iter()
+            .flat_map(|secret| {
+                secret
+                    .printed(text)
+                    .into_iter()
+                    .map(|span| (span, secret.label.as_str()))
+            })
+            .collect();
+        spans.sort_by_key(|(span, _)| (span.start, Reverse(span.end)));
         let mut redacted = String::with_capacity(text.len());
         let mut done = 0;
-        while let Some((mut found, label)) = self.printed(bytes, done) {
-            redacted.push_str(&text[done..found.start]);
-            redacted.push_str(label);
-            while let Some((overlapping, _)) = self
-                .printed(bytes, found.start + 1)
-                .filter(|(next, _)| next.start < found.end)
-            {
-                found = overlapping.start..found.end.max(overlapping.end);
+        for (span, label) in spans {
+            if span.start >= done {
+                redacted.push_str(&text[done..span.start]);
+                redacted.push_str(label);
             }
-            done = text.floor_char_boundary(found.end);
+            done = done.max(span.end);
         }
         redacted.push_str(&text[done..]);
         redacted
     }
 
-    fn printed(&self, text: &[u8], from: usize) -> Option<(Range<usize>, &str)> {
-        let start = self.starts.find(Input::new(text).range(from..))?.start();
-        let (length, label) = self
-            .patterns
-            .iter()
-            .map(|pattern| shown(pattern, &text[start..]))
-            .zip(&self.labels)
-            .rev()
-            .max_by_key(|(length, _)| *length)?;
-        Some((start..start + length, label.as_str()))
-    }
-
     pub fn mask_changed(&self, upper: &Path, merged: &Path, work: &Path, began: Timespec) -> Result<(), String> {
-        if self.labels.is_empty() {
+        if self.secrets.is_empty() {
             return Ok(());
         }
         let mut pending = vec![Path::new("").to_path_buf()];
         let mut masked = HashSet::new();
-        let mut buffer = vec![0; MASK_CHUNK + self.matcher.max_pattern_len() - 1];
-        let stars = vec![b'*'; self.matcher.max_pattern_len()];
+        let mut buffer = vec![0; MASK_CHUNK + self.whole.max_pattern_len() - 1];
+        let stars = vec![b'*'; self.whole.max_pattern_len()];
         while let Some(directory) = pending.pop() {
             let upper_directory = upper.join(&directory);
             let merged_directory = merged.join(&directory);
@@ -253,10 +287,9 @@ impl CredentialRedaction {
             }
             let eof = filled < buffer.len();
             let cutoff = if eof { filled } else { MASK_CHUNK };
-            let mut consumed = cutoff;
-            for found in self.matcher.find_iter(&buffer[..filled]) {
+            for found in self.whole.find_overlapping_iter(&buffer[..filled]) {
                 if found.start() >= cutoff {
-                    break;
+                    continue;
                 }
                 let writable = match &writable {
                     Some(writable) => writable,
@@ -269,14 +302,13 @@ impl CredentialRedaction {
                     ),
                 };
                 writable.write_all_at(&stars[..found.len()], offset + found.start() as u64)?;
-                consumed = consumed.max(found.end());
             }
             if eof {
                 return Ok(());
             }
-            buffer.copy_within(consumed..filled, 0);
-            filled -= consumed;
-            offset += consumed as u64;
+            buffer.copy_within(cutoff..filled, 0);
+            filled -= cutoff;
+            offset += cutoff as u64;
         }
     }
 }
@@ -436,7 +468,8 @@ mod tests {
                 {"name": "TUMPEL_GITHUB_TOKENS", "value": "acme=header-of-every-token.acme umbrella=header-of-every-token.umbrella"},
                 {"name": "ACCENTED", "value": "a-long-example-passphrase-é"},
                 {"name": "QUOTED", "value": "another-example-passphrase-\"quoted\""},
-                {"name": "OVERLAPPING", "value": "every-token.umb and more"}
+                {"name": "OVERLAPPING", "value": "every-token.umb and more"},
+                {"name": "REPEATING", "value": "abababababababababababab-end"}
             ]
         }))
         .expect("grant");
@@ -456,6 +489,7 @@ mod tests {
                 "header-of-every-token.umb and more.",
                 "[redacted TUMPEL_GITHUB_TOKENS].",
             ),
+            ("abababababababababababababab-end ababab", "[redacted REPEATING] ababab"),
         ] {
             assert_eq!(redaction.apply(printed), redacted);
         }
@@ -511,7 +545,10 @@ mod tests {
             "credentialHandoverId": "grant-1",
             "expiresAt": "2026-11-14T12:00:00+01:00",
             "connectors": [],
-            "variables": [{"name": "DATABASE_URL", "value": "example-value"}],
+            "variables": [
+                {"name": "DATABASE_URL", "value": "example-value"},
+                {"name": "OVERLAPPING", "value": "value-and-more"}
+            ],
             "credentialFile": {"path": "auth", "value": "original-value"}
         }))
         .expect("grant");
@@ -519,7 +556,7 @@ mod tests {
         let history = home.join("history.jsonl");
         std::fs::write(
             &history,
-            b"{\"text\":\"example-value original-value refreshed-value\"}\n",
+            b"{\"text\":\"example-value-and-more original-value refreshed-value\"}\n",
         )
         .expect("turn history");
         let binary = root.join("binary");
@@ -534,7 +571,7 @@ mod tests {
 
         assert_eq!(
             std::fs::read(&history).expect("masked history"),
-            b"{\"text\":\"************* ************** ***************\"}\n"
+            b"{\"text\":\"********************** ************** ***************\"}\n"
         );
         bytes[MASK_CHUNK - 2..MASK_CHUNK + 11].fill(b'*');
         assert_eq!(std::fs::read(&binary).expect("masked binary"), bytes);
