@@ -625,7 +625,7 @@ fn with_effort(
             *settings = merged.to_string();
         }
         GuestHarnessProtocol::PiRpc => arguments.extend(["--thinking".to_string(), effort]),
-        GuestHarnessProtocol::PromptOnStdin => arguments.extend(["--variant".to_string(), effort]),
+        GuestHarnessProtocol::PromptOnStdin => arguments.push(format!("--variant={effort}")),
         _ => {}
     }
     Ok(arguments)

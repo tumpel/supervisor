@@ -412,9 +412,9 @@ fn the_effort_in_the_persona_settings_file_joins_the_harness_command() {
         (
             GuestHarnessProtocol::PromptOnStdin,
             ".config/opencode/opencode.json",
-            r#"{"agent":{"build":{"model":"anthropic/claude-opus-5-5","variant":"max"}}}"#,
+            r#"{"agent":{"build":{"model":"anthropic/claude-opus-5-5","variant":"--help"}}}"#,
             vec!["run"],
-            vec!["run", "--variant", "max"],
+            vec!["run", "--variant=--help"],
         ),
     ] {
         let target = home.path().join(path);
