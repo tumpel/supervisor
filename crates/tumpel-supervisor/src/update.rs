@@ -19,7 +19,7 @@ use tokio::time::timeout;
 use tumpel_guest::setup_output::{redacted, strip_ansi};
 use tumpel_protocol::types::{
     ChannelHostMessage, ChannelSupervisorUpdateFailed, ChannelSupervisorUpdateFailedType, ChannelSupervisorUpdateStep,
-    ChannelSupervisorUpdateStepReleaseVersion, ChannelSupervisorUpdateStepType, HostArchitecture,
+    ChannelSupervisorUpdateStepReleaseVersion, ChannelSupervisorUpdateStepType, HostArchitecture, HttpUrl,
     ReleaseManifestReleaseVersion, ReleaseSupervisorSupervisorVersion, Sha256Digest, SupervisorUpdateFailureReason,
     SupervisorUpdatePhase, SupervisorUpdateRefusal,
 };
@@ -108,6 +108,7 @@ pub trait Idle: Send + Sync {
 pub struct Release {
     pub version: ChannelSupervisorUpdateStepReleaseVersion,
     pub sha256: Sha256Digest,
+    pub download_url: HttpUrl,
     pub supervisor_version: ReleaseSupervisorSupervisorVersion,
     pub channel_protocol_version: u32,
     pub rollback: bool,
@@ -115,7 +116,7 @@ pub struct Release {
 
 pub trait Source: Send + Sync {
     fn release(&self) -> impl Future<Output = Result<Release, String>> + Send;
-    fn binary(&self) -> impl Future<Output = Result<Vec<u8>, String>> + Send;
+    fn binary(&self, url: &str) -> impl Future<Output = Result<Vec<u8>, String>> + Send;
 }
 
 pub struct HttpSource {
@@ -147,13 +148,13 @@ impl HttpSource {
     async fn get(&self, url: &str) -> Result<reqwest::Response, String> {
         let response = self.client.get(url).send().await.map_err(|error| {
             format!(
-                "GET {url} failed: {}; check that this host reaches the control plane",
+                "GET {url} failed: {}; check that this host reaches it",
                 error.without_url()
             )
         })?;
         if !response.status().is_success() {
             return Err(format!(
-                "GET {url} answered {}; check that the stage has published a release",
+                "GET {url} answered {}; check that the release is published",
                 response.status()
             ));
         }
@@ -173,10 +174,9 @@ impl Source for HttpSource {
         announced_release(&body, &url, &self.architecture)
     }
 
-    async fn binary(&self) -> Result<Vec<u8>, String> {
-        let url = format!("{}/v1/releases/supervisor/{}", self.endpoint, self.architecture);
+    async fn binary(&self, url: &str) -> Result<Vec<u8>, String> {
         let bytes = self
-            .get(&url)
+            .get(url)
             .await?
             .bytes()
             .await
@@ -196,10 +196,11 @@ struct AnnouncedRelease {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct AnnouncedSupervisor {
     architecture: HostArchitecture,
     sha256: Sha256Digest,
-    #[serde(rename = "supervisorVersion")]
+    download_url: HttpUrl,
     supervisor_version: ReleaseSupervisorSupervisorVersion,
 }
 
@@ -230,6 +231,7 @@ fn announced_release(body: &[u8], url: &str, architecture: &HostArchitecture) ->
             .parse()
             .map_err(|error| format!("{url} names an empty release version: {error}"))?,
         sha256: supervisor.sha256,
+        download_url: supervisor.download_url,
         supervisor_version: supervisor.supervisor_version,
         channel_protocol_version: manifest.channel_protocol_version.get(),
         rollback: manifest.rollback,
@@ -421,7 +423,7 @@ impl<S: Source, I: Idle> Updater<S, I> {
         let Ok(_running) = self.running_update.try_lock() else {
             return Outcome::Busy;
         };
-        let release = match self.due().await {
+        let mut release = match self.due().await {
             Ok(release) => release,
             Err(outcome) => return outcome,
         };
@@ -442,6 +444,10 @@ impl<S: Source, I: Idle> Updater<S, I> {
                 () = tokio::time::sleep(grace) => {}
                 () = self.idle.settled() => {}
             }
+            release = match self.due().await {
+                Ok(release) => release,
+                Err(outcome) => return outcome,
+            };
         }
         self.apply(&release).await
     }
@@ -588,7 +594,7 @@ impl<S: Source, I: Idle> Updater<S, I> {
             SupervisorUpdatePhase::Fetching,
             self.idle.boxes(),
         );
-        let bytes = match timeout(self.limits.download, self.source.binary()).await {
+        let bytes = match timeout(self.limits.download, self.source.binary(&release.download_url)).await {
             Ok(Ok(bytes)) => bytes,
             Ok(Err(error)) => return Err(stop(Reason::SupervisorUpdateFetchFailed, error)),
             Err(_) => {
@@ -620,7 +626,7 @@ impl<S: Source, I: Idle> Updater<S, I> {
             return Err(stop(
                 Reason::SupervisorUpdateChecksumMismatch,
                 format!(
-                    "the downloaded supervisor hashes to {actual}, and the release names {}; the release changed during the download or the download broke, so the next trigger downloads it again",
+                    "the downloaded supervisor hashes to {actual}, and the release names {}; the download broke or the release asset changed, so the next trigger downloads it again",
                     *release.sha256
                 ),
             ));

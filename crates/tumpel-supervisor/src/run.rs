@@ -2336,7 +2336,7 @@ mod tests {
         release_lookup.set_nonblocking(true)?;
         let release_lookup = tokio::net::TcpListener::from_std(release_lookup)?;
         let lookups = Arc::new(AtomicUsize::new(0));
-        let running = |architecture: &str| json!({"architecture": architecture, "sha256": "a".repeat(64), "supervisorVersion": "0.1.0"});
+        let running = |architecture: &str| json!({"architecture": architecture, "sha256": "a".repeat(64), "downloadUrl": "https://releases.example/supervisor", "supervisorVersion": "0.1.0"});
         let manifest = json!({
             "releaseVersion": "v0.1.0",
             "channelProtocolVersion": tumpel_channel::CHANNEL_VERSION,
