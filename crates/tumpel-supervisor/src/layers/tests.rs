@@ -248,7 +248,15 @@ async fn attach(
     };
     let staging = staging.clone();
     let budget = NonZeroU32::new(60).expect("a non-zero budget");
-    attach_prebuild(&caches, download, budget, deadline(), move || Ok(staging.charge(1)), to).await
+    attach_prebuild(
+        &caches,
+        download,
+        budget,
+        deadline(),
+        async move { Ok(staging.charge(1)) },
+        to,
+    )
+    .await
 }
 
 #[tokio::test]

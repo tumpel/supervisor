@@ -413,7 +413,7 @@ pub(crate) async fn attach_prebuild<S: Store>(
     offered: &ChannelPrebuildLayerDownload,
     fetch_seconds: NonZeroU32,
     deadline: Instant,
-    admit: impl FnOnce() -> Result<Charge, Refusal> + Send + 'static,
+    admit: impl Future<Output = Result<Charge, Refusal>> + Send,
     to: &Path,
 ) -> Result<(), Refusal> {
     let cache = caches.layers;
@@ -430,9 +430,7 @@ pub(crate) async fn attach_prebuild<S: Store>(
         return Ok(());
     }
     let download = async {
-        let charge = tokio::task::spawn_blocking(admit)
-            .await
-            .map_err(|error| source.failed(format!("reserving disk stopped: {error}; restart the supervisor")))??;
+        let charge = admit.await?;
         let staged = Part(cache.staged(&format!("{digest}.squashfs")));
         caches
             .store

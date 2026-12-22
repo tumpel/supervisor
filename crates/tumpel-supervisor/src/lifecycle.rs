@@ -1590,27 +1590,45 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         boot::resolve(&caches, order, deadline, fetching).await
     }
 
+    fn unreserved(&self, reason: TurnFailureReason, detail: &str) -> images::Refusal {
+        images::Refusal {
+            reason,
+            detail: format!(
+                "reserving {} MiB of host disk for a prebuild layer: {detail}",
+                self.prebuilds.limit_mib
+            ),
+        }
+    }
+
+    fn reclaim_prebuilds(&self) -> Result<(), String> {
+        let charge_mib = u64::from(self.prebuilds.limit_mib.get());
+        let disk = self.vmm.disk(&[])?;
+        let short_mib = disk.short_mib(self.reserves.mib(), self.staging.mib(), charge_mib);
+        if short_mib == 0 {
+            return Ok(());
+        }
+        self.prebuilds.reclaim(short_mib * 1024 * 1024)
+    }
+
     fn charge_prebuild(&self) -> Result<Charge, images::Refusal> {
         let charge_mib = u64::from(self.prebuilds.limit_mib.get());
-        let refused = |reason: TurnFailureReason, detail: String| images::Refusal {
-            reason,
-            detail: format!("reserving {charge_mib} MiB of host disk for a prebuild layer: {detail}"),
-        };
-        let broken = |detail: String| refused(TurnFailureReason::BoxBootFailed, detail);
-        let short_mib =
-            self.vmm
-                .disk(&[])
-                .map_err(broken)?
-                .short_mib(self.reserves.mib(), self.staging.mib(), charge_mib);
-        if short_mib > 0 {
-            self.prebuilds.reclaim(short_mib * 1024 * 1024).map_err(broken)?;
-        }
-        self.vmm
+        let disk = self
+            .vmm
             .disk(&[])
-            .map_err(broken)?
-            .stages(self.reserves.mib(), self.staging.mib(), charge_mib)
-            .map_err(|detail| refused(TurnFailureReason::BoxDiskFull, detail))?;
+            .map_err(|error| self.unreserved(TurnFailureReason::BoxBootFailed, &error))?;
+        disk.stages(self.reserves.mib(), self.staging.mib(), charge_mib)
+            .map_err(|detail| self.unreserved(TurnFailureReason::BoxDiskFull, &detail))?;
         Ok(self.staging.charge(charge_mib))
+    }
+
+    async fn admit_prebuild(&self) -> Result<Charge, images::Refusal> {
+        let broken = |detail: String| self.unreserved(TurnFailureReason::BoxBootFailed, &detail);
+        let runner = self.clone();
+        tokio::task::spawn_blocking(move || runner.reclaim_prebuilds())
+            .await
+            .map_err(|error| broken(format!("dropping unused layers stopped: {error}; restart the supervisor")))?
+            .map_err(broken)?;
+        self.charge_prebuild()
     }
 
     async fn attach_prebuild(&self, turn: &BoxTurn, deadline: Instant) -> Result<(), images::Refusal> {
@@ -1626,13 +1644,12 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         };
         std::fs::create_dir_all(&dir).map_err(|error| refused(format!("creating {}: {error}", dir.display())))?;
         let caches = self.caches(&self.prebuilds.images, &self.prebuilds);
-        let runner = self.clone();
         layers::attach_prebuild(
             &caches,
             layer,
             turn.image.fetch_seconds(),
             deadline,
-            move || runner.charge_prebuild(),
+            self.admit_prebuild(),
             &attached,
         )
         .await

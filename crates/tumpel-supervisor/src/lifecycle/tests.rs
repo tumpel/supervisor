@@ -6745,7 +6745,18 @@ async fn a_restore_without_host_disk_for_its_staging_fails_box_disk_full_and_rel
 
 #[tokio::test]
 async fn a_prebuild_layer_reclaims_an_unused_layer_for_the_last_mib_but_never_one_a_box_links() {
-    let mut host = host("prebuild-disk", 1, Harness::Echo, Boot::Works);
+    let above_the_pool_floor = Settings {
+        layer_cache_mib: NonZeroU32::new(8193).expect("a positive limit"),
+        ..settings()
+    };
+    let mut host = host_with(
+        "prebuild-disk",
+        1,
+        Harness::Echo,
+        Boot::Works,
+        above_the_pool_floor,
+        120,
+    );
     let cache = host.vmm.staging.join("prebuild-layers");
     std::fs::create_dir_all(&cache).expect("the prebuild cache");
     let older = cache.join(format!("{}.squashfs", "a".repeat(64)));
@@ -6754,7 +6765,7 @@ async fn a_prebuild_layer_reclaims_an_unused_layer_for_the_last_mib_but_never_on
     std::fs::create_dir_all(&other_box).expect("another box's directory");
     let linked = other_box.join(PREBUILD_LAYER);
     std::fs::hard_link(&older, &linked).expect("a box links the older layer");
-    *host.vmm.bounded_disk_mib.lock().expect("bounded disk") = Some(8201);
+    *host.vmm.bounded_disk_mib.lock().expect("bounded disk") = Some(16_393);
     let layer = b"installed dependencies".to_vec();
     let digest = crate::snapshot::hex(ring::digest::digest(&ring::digest::SHA256, &layer).as_ref());
     let url = "https://r2.example.test/prebuild/layer";
@@ -6783,7 +6794,7 @@ async fn a_prebuild_layer_reclaims_an_unused_layer_for_the_last_mib_but_never_on
     assert!(
         refused.iter().any(
             |line| line.starts_with(&format!("failed {}", TurnFailureReason::BoxDiskFull))
-                && line.contains("the host has 8193 MiB free, keeps 8192 MiB free, its boxes keep 1 MiB to grow into and other restores hold 0 MiB")
+                && line.contains("the host has 16385 MiB free, keeps 8192 MiB free, its boxes keep 1 MiB to grow into and other restores hold 0 MiB")
         ),
         "{refused:?}"
     );
