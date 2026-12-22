@@ -2115,6 +2115,31 @@ async fn a_snapshot_on_channel_57_stores_the_guest_file_as_one_object_at_the_upl
 }
 
 #[tokio::test]
+async fn a_clean_box_whose_next_snapshot_fails_is_not_suspended() {
+    let mut host = host("failed-next-snapshot", 1, Harness::Echo, Boot::Works);
+    host.welcome(57);
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    host.settle_until("complete 1").await;
+    host.snapshot("session-1");
+    host.settle_until("snapshot done").await;
+    host.settle(SETTLE).await;
+    assert!(!host.standing().boxes[0].dirty);
+
+    host.snapshot_expiring("session-1", -1);
+    host.settle_until_starts("snapshot failed").await;
+    host.suspend("session-1");
+
+    let seen = host.settle(SETTLE).await;
+    assert!(
+        matches!(seen.as_slice(), [failure] if failure.starts_with(&format!(
+            "teardown failed {}:",
+            ChannelBoxTeardownFailureReason::BoxDirty
+        ))),
+        "{seen:?}"
+    );
+}
+
+#[tokio::test]
 async fn the_guest_checkout_digest_reaches_the_channel_frame_on_channel_59() {
     let mut host = host("checkout-digest-59", 1, Harness::Echo, Boot::Works);
     host.welcome(59);

@@ -1087,15 +1087,16 @@ impl GuestState {
                 tumpel_guest::update_required();
                 return Ok(None);
             }
-        }
-        .and_then(|written| {
-            let drive = disk::freeze(Path::new(DRIVE)).map_err(|detail| snapshot::Failure {
+        };
+        let written = disk::freeze(Path::new(DRIVE))
+            .map_err(|detail| snapshot::Failure {
                 reason: GuestSnapshotFailureReason::SnapshotUnwritable,
                 detail,
-            })?;
-            self.frozen = Some(drive);
-            Ok(written)
-        });
+            })
+            .and_then(|drive| {
+                self.frozen = Some(drive);
+                written
+            });
         let message = match written {
             Ok(written) => GuestSnapshotWritten {
                 digest: written

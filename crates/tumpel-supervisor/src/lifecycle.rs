@@ -3055,6 +3055,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             self.answer_snapshot(order, Err((ChannelSnapshotFailureReason::SnapshotUnwritable, detail)));
             return Outcome::Gone(tap, stopped, false, Some(gone.box_id.clone()), Some(gone));
         }
+        live.dirty = true;
         let captured = self.write_snapshot(&mut live, order).await;
         let kept = match captured {
             Captured::Lost(..) => self.recover(live).await,
