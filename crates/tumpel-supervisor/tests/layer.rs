@@ -5,6 +5,7 @@ use std::os::fd::AsFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 fn c_path(path: &Path) -> Result<CString, std::ffi::NulError> {
     CString::new(path.as_os_str().as_bytes())
@@ -58,26 +59,19 @@ fn a_layer_snapshot_keeps_the_whiteout_and_the_opaque_directory_of_the_upper() {
 
     let environment = [("PATH".to_string(), "/usr/sbin:/usr/bin:/sbin:/bin".to_string())];
     let (host, _peer) = std::os::unix::net::UnixStream::pair().expect("a host connection");
-    let until = |ends| tumpel_guest::snapshot::Bound {
-        ends,
-        budget: "the test's limit",
-        host: host.as_fd(),
-    };
-    let now = std::time::Instant::now();
 
-    let late = tumpel_guest::snapshot::layer(&upper, &file, &environment, &until(now));
     let written = tumpel_guest::snapshot::layer(
         &upper,
         &file,
         &environment,
-        &until(now + std::time::Duration::from_mins(1)),
+        &tumpel_guest::snapshot::Bound {
+            ends: Instant::now() + Duration::from_mins(1),
+            budget: "the test's limit",
+            host: host.as_fd(),
+            now: &Instant::now,
+        },
     )
     .expect("the layer is written");
-
-    assert!(
-        late.is_err(),
-        "a layer finished after its deadline is refused: {late:?}"
-    );
 
     assert_eq!(
         written.size_bytes,
@@ -105,5 +99,39 @@ fn a_layer_snapshot_keeps_the_whiteout_and_the_opaque_directory_of_the_upper() {
         pseudo.lines().any(|line| line == "opaque x trusted.overlay.opaque=y"),
         "{pseudo}"
     );
+    std::fs::remove_dir_all(&root).expect("the scratch directory is removed");
+}
+
+#[test]
+fn a_layer_packed_in_time_is_refused_when_its_deadline_passes_while_it_is_finalized() {
+    let root = std::env::temp_dir().join(format!("tumpel-late-layer-{}", std::process::id()));
+    let upper = root.join("upper");
+    std::fs::create_dir_all(&upper).expect("the upper is created");
+    std::fs::write(upper.join("kept.txt"), "kept\n").expect("a file is written");
+    let file = root.join("snapshot/snapshot-1");
+    let (host, _peer) = std::os::unix::net::UnixStream::pair().expect("a host connection");
+    let start = Instant::now();
+    let packed = || std::fs::read(&file).is_ok_and(|layer| layer.starts_with(b"hsqs"));
+
+    let failure = tumpel_guest::snapshot::layer(
+        &upper,
+        &file,
+        &[("PATH".to_string(), "/usr/sbin:/usr/bin:/sbin:/bin".to_string())],
+        &tumpel_guest::snapshot::Bound {
+            ends: start + Duration::from_mins(1),
+            budget: "the test's limit",
+            host: host.as_fd(),
+            now: &|| {
+                if packed() {
+                    start + Duration::from_mins(2)
+                } else {
+                    start
+                }
+            },
+        },
+    )
+    .expect_err("the late layer is refused");
+
+    assert!(failure.detail.starts_with("syncing and hashing"), "{}", failure.detail);
     std::fs::remove_dir_all(&root).expect("the scratch directory is removed");
 }

@@ -1529,44 +1529,110 @@ fn a_failed_redaction_setup_still_ends_the_turn_harness_start_failed() {
     assert_eq!(end.detail.as_str(), "preparing credential redaction: too big");
 }
 
+fn installed(overlay: &Path) {
+    let upper = overlay.join("upper");
+    std::fs::create_dir(&upper).expect("the upper directory");
+    let mut word = 1_u32;
+    let dependencies: Vec<u8> = std::iter::repeat_with(|| {
+        word = word.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        b'a' + (word.to_be_bytes()[0] >> 4)
+    })
+    .take(128 << 20)
+    .collect();
+    std::fs::write(upper.join("dependencies"), dependencies).expect("the installed dependencies");
+}
+
+fn next_frame(
+    peer: &mut std::os::unix::net::UnixStream,
+    decoder: &mut tumpel_guest::Decoder,
+) -> tumpel_protocol::types::GuestMessage {
+    let mut buffer = [0_u8; 4096];
+    loop {
+        if let Some(frame) = decoder.take().expect("a frame") {
+            return frame;
+        }
+        let read = std::io::Read::read(peer, &mut buffer).expect("the guest answers");
+        assert!(read > 0, "the guest hung up");
+        decoder.push(&buffer[..read]);
+    }
+}
+
+fn layer_order() -> Vec<u8> {
+    tumpel_guest::encode(&json!({ "type": "SnapshotCapture", "snapshotId": "snapshot-1", "capture": "Layer" }))
+        .expect("a capture order")
+}
+
 #[test]
-fn a_layer_capture_runs_past_the_clone_limit_and_is_refused_once_the_turn_is_over() {
-    use std::os::fd::AsFd;
-    use std::os::unix::fs::PermissionsExt;
+fn a_layer_capture_outlives_the_clone_limit_and_ends_with_its_turn() {
+    use std::os::fd::OwnedFd;
     use std::time::Instant;
     use tumpel_protocol::types::GuestMessage;
-    let root = tempfile::tempdir().expect("a scratch directory");
-    let upper = root.path().join("upper");
-    std::fs::create_dir(&upper).expect("the upper directory");
-    std::fs::write(upper.join("kept.txt"), "kept\n").expect("a file of the layer");
-    let pack = root.path().join("mksquashfs");
-    std::fs::write(&pack, "#!/bin/sh\nsleep 2\ncat \"$1/kept.txt\" > \"$2\"\n").expect("a slow mksquashfs");
-    std::fs::set_permissions(&pack, std::fs::Permissions::from_mode(0o755)).expect("it is executable");
+    let overlay = tempfile::tempdir().expect("an overlay");
+    installed(overlay.path());
     let mut guest = shell_state(forwarder());
     guest.config.clone_seconds = std::num::NonZeroU32::MIN;
-    guest.config.environment.path = format!("{}:/usr/bin:/bin", root.path().display())
-        .try_into()
-        .expect("a PATH");
-    let (host, _peer) = std::os::unix::net::UnixStream::pair().expect("a host connection");
-    let order =
-        serde_json::from_value(json!({ "type": "SnapshotCapture", "snapshotId": "snapshot-1", "capture": "Layer" }))
-            .expect("a capture order");
+    guest.turn_ends = Some(Instant::now() + Duration::from_mins(10));
+    let guest = std::sync::Mutex::new(guest);
+    let (host, mut peer) = std::os::unix::net::UnixStream::pair().expect("a host connection");
+    let mut decoder = tumpel_guest::Decoder::default();
 
-    guest.turn_ends = Some(Instant::now() + Duration::from_secs(60));
-    let in_time = guest.snapshot(&order, root.path(), host.as_fd()).expect("an answer");
-    guest.turn_ends = Some(Instant::now());
-    let late = guest.snapshot(&order, root.path(), host.as_fd()).expect("an answer");
+    let (in_time, late) = std::thread::scope(|scope| {
+        scope.spawn(|| crate::connection(OwnedFd::from(host).into(), &guest, overlay.path()));
+        next_frame(&mut peer, &mut decoder);
+        peer.write_all(&layer_order()).expect("the capture is ordered");
+        let in_time = next_frame(&mut peer, &mut decoder);
+        guest.lock().expect("the guest").turn_ends = Some(Instant::now());
+        peer.write_all(&layer_order()).expect("the capture is ordered again");
+        let late = next_frame(&mut peer, &mut decoder);
+        drop(peer);
+        (in_time, late)
+    });
 
-    let Some(GuestMessage::SnapshotWritten(written)) = &in_time else {
-        panic!("the capture outlives the clone limit: {in_time:?}");
-    };
-    assert_eq!(written.size_bytes.get(), 5);
-    let Some(GuestMessage::SnapshotFailed(failed)) = &late else {
-        panic!("the capture is refused after the turn: {late:?}");
+    assert!(matches!(&in_time, GuestMessage::SnapshotWritten(_)), "{in_time:?}");
+    let GuestMessage::SnapshotFailed(failed) = &late else {
+        panic!("the capture ends with its turn: {late:?}");
     };
     assert!(
         failed.detail.contains("turnSeconds of the prebuild's turn"),
         "{}",
         failed.detail.as_str()
+    );
+}
+
+#[test]
+fn a_host_that_hangs_up_mid_capture_stops_the_pack_and_is_greeted_on_its_next_connection() {
+    use std::os::fd::OwnedFd;
+    use std::time::Instant;
+    use tumpel_protocol::types::GuestMessage;
+    let overlay = tempfile::tempdir().expect("an overlay");
+    installed(overlay.path());
+    let mut guest = shell_state(forwarder());
+    guest.turn_ends = Some(Instant::now() + Duration::from_mins(10));
+    let guest = std::sync::Mutex::new(guest);
+    let file = overlay.path().join("snapshot/snapshot-1");
+    let (host, mut peer) = std::os::unix::net::UnixStream::pair().expect("a host connection");
+    let (next_host, mut next_peer) = std::os::unix::net::UnixStream::pair().expect("the next host connection");
+
+    let greeting = std::thread::scope(|scope| {
+        scope.spawn(|| crate::connection(OwnedFd::from(host).into(), &guest, overlay.path()));
+        next_frame(&mut peer, &mut tumpel_guest::Decoder::default());
+        peer.write_all(&layer_order()).expect("the capture is ordered");
+        let ordered = Instant::now();
+        while !file.exists() {
+            assert!(ordered.elapsed() < Duration::from_mins(1), "the pack starts");
+            std::thread::yield_now();
+        }
+        drop(peer);
+        scope.spawn(|| crate::connection(OwnedFd::from(next_host).into(), &guest, overlay.path()));
+        let greeting = next_frame(&mut next_peer, &mut tumpel_guest::Decoder::default());
+        drop(next_peer);
+        greeting
+    });
+
+    assert!(matches!(&greeting, GuestMessage::Hello(_)), "{greeting:?}");
+    let packed = std::fs::read(&file).expect("the unfinished layer");
+    assert!(
+        !packed.starts_with(b"hsqs"),
+        "the pack stops before it writes its header"
     );
 }

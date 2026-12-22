@@ -5,7 +5,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tumpel_protocol::types::{GuestSnapshotFailureReason, PathText};
 
@@ -44,9 +44,17 @@ pub struct Bound<'a> {
     pub ends: Instant,
     pub budget: &'static str,
     pub host: BorrowedFd<'a>,
+    pub now: &'a dyn Fn() -> Instant,
 }
 
 impl Bound<'_> {
+    fn remaining(&self) -> Duration {
+        if self.host_gone() {
+            return Duration::ZERO;
+        }
+        self.ends.saturating_duration_since((self.now)())
+    }
+
     fn host_gone(&self) -> bool {
         let mut poll = libc::pollfd {
             fd: self.host.as_raw_fd(),
@@ -87,7 +95,7 @@ fn run(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|error| format!("starting {program} {shown}: {error}"))?;
-    let output = crate::wait_unless(child, bound.ends, || bound.host_gone())
+    let output = crate::wait_while(child, || bound.remaining())
         .map_err(|error| format!("waiting for {program} {shown}: {error}"))?
         .ok_or_else(|| {
             format!(
@@ -243,7 +251,7 @@ pub fn layer(upper: &Path, file: &Path, environment: &[(String, String)], bound:
     })?;
     let written = File::open(file).map_err(|error| unwritable(format!("opening {}: {error}", file.display())))?;
     let written = synced(&written, file, &dir)?;
-    if Instant::now() >= bound.ends {
+    if bound.remaining().is_zero() {
         return Err(unwritable(format!(
             "syncing and hashing {} did not finish before the capture's deadline ({})",
             file.display(),

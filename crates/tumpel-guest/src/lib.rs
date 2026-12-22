@@ -87,21 +87,22 @@ pub fn sha256_file(path: &Path) -> Result<String, String> {
 /// # Errors
 /// Fails when the child's process id is not a `pid_t` or waiting for it fails.
 pub fn wait_within(child: Child, limit: Duration) -> Result<Option<Output>, String> {
-    wait_unless(child, Instant::now() + limit, || false)
+    let ends = Instant::now() + limit;
+    wait_while(child, || ends.saturating_duration_since(Instant::now()))
 }
 
-pub fn wait_unless(child: Child, ends: Instant, stopped: impl Fn() -> bool) -> Result<Option<Output>, String> {
+pub fn wait_while(child: Child, remaining: impl Fn() -> Duration) -> Result<Option<Output>, String> {
     let group = libc::pid_t::try_from(child.id()).map_err(|error| format!("the process id: {error}"))?;
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || {
         let _ = sender.send(child.wait_with_output());
     });
     loop {
-        let left = ends.saturating_duration_since(Instant::now());
+        let left = remaining();
         if let Ok(output) = receiver.recv_timeout(left.min(STOP_POLL)) {
             return output.map(Some).map_err(|error| error.to_string());
         }
-        if left.is_zero() || stopped() {
+        if left.is_zero() {
             unsafe { libc::kill(-group, libc::SIGKILL) };
             let _ = receiver.recv_timeout(KILL_GRACE);
             return Ok(None);
