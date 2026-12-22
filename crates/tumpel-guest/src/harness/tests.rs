@@ -509,6 +509,36 @@ fn a_gemini_exit_41_ends_the_turn_credential_refused_and_other_failures_harness_
     assert_eq!(exit_reason(&CODEX, &exit("41")), GuestTurnEndReason::HarnessExited);
 }
 
+#[test]
+fn a_turn_without_a_model_starts_each_harness_with_its_other_arguments_only() {
+    let forwarder = forwarder();
+    let mut turn = codex_turn(&json!(["-c", "model_provider=openrouter"]));
+    turn.model = None;
+    for (protocol, session, expected) in [
+        (GuestHarnessProtocol::ClaudeStreamJson, None, vec!["--continue"]),
+        (GuestHarnessProtocol::PiRpc, None, vec!["--continue"]),
+        (GuestHarnessProtocol::PromptOnStdin, None, vec!["--continue"]),
+        (
+            CODEX,
+            Some("thread-1"),
+            vec!["-c", "model_provider=openrouter", "resume", "thread-1"],
+        ),
+        (GEMINI, None, vec!["--resume", "latest"]),
+        (
+            GuestHarnessProtocol::AntigravityStreamJson,
+            Some("conversation-1"),
+            vec!["-c", "model_provider=openrouter", "--conversation", "conversation-1"],
+        ),
+        (VIBE, None, vec!["--output-dir", "/var/lib/tumpel/vibe-export"]),
+    ] {
+        assert_eq!(
+            turn_arguments(&protocol, &turn, true, session, &forwarder).expect("the harness arguments"),
+            expected,
+            "{protocol}"
+        );
+    }
+}
+
 const VIBE: GuestHarnessProtocol = GuestHarnessProtocol::VibeStreaming;
 
 #[test]

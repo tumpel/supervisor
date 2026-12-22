@@ -147,7 +147,7 @@ struct Harness {
 
 #[derive(Debug, PartialEq, Eq)]
 struct Launch {
-    model: String,
+    model: Option<String>,
     variables: u64,
     files: u64,
     tools: u64,
@@ -170,7 +170,7 @@ fn launch(keys: &RandomState, start: &GuestTurnStart) -> Launch {
         .collect();
     files.sort_unstable();
     Launch {
-        model: start.model.to_string(),
+        model: start.model.as_ref().map(ToString::to_string),
         variables: keys.hash_one(&variables),
         files: keys.hash_one(&files),
         tools: keys.hash_one(
@@ -638,7 +638,11 @@ fn turn_arguments(
     session: Option<&str>,
     forwarder: &Forwarder,
 ) -> Result<Vec<String>, String> {
-    let model = start.model.to_string();
+    let model: Vec<String> = start
+        .model
+        .iter()
+        .flat_map(|model| ["--model".to_string(), model.to_string()])
+        .collect();
     let connectors = connectors::arguments(protocol, &start.credential.connectors, forwarder);
     Ok(match protocol {
         GuestHarnessProtocol::Unrecognised(_) => {
@@ -650,7 +654,7 @@ fn turn_arguments(
             if start.credential.arguments.is_empty() {
                 return Err("the turn's credential names no Codex model provider; grant the persona's secret set a credential the Codex catalog entry lists".to_string());
             }
-            let mut arguments = vec!["--model".to_string(), model];
+            let mut arguments = model;
             arguments.extend(start.credential.arguments.iter().map(ToString::to_string));
             arguments.extend(connectors);
             if let Some(thread) = session {
@@ -659,7 +663,7 @@ fn turn_arguments(
             arguments
         }
         GuestHarnessProtocol::AntigravityStreamJson => {
-            let mut arguments = vec!["--model".to_string(), model];
+            let mut arguments = model;
             arguments.extend(start.credential.arguments.iter().map(ToString::to_string));
             if let Some(conversation) = session {
                 arguments.extend(["--conversation".to_string(), conversation.to_string()]);
@@ -667,7 +671,7 @@ fn turn_arguments(
             arguments
         }
         GuestHarnessProtocol::GeminiStreamJson => {
-            let mut arguments = vec!["--model".to_string(), model];
+            let mut arguments = model;
             if started {
                 arguments.extend(["--resume".to_string(), "latest".to_string()]);
             }
@@ -684,7 +688,7 @@ fn turn_arguments(
             };
             let mut arguments = Vec::new();
             if !continues || *protocol != GuestHarnessProtocol::VibeStreaming {
-                arguments.extend(["--model".to_string(), model]);
+                arguments.extend(model);
             }
             if *protocol == GuestHarnessProtocol::VibeStreaming {
                 arguments.extend(["--output-dir".to_string(), usage::VIBE_EXPORT_DIR.to_string()]);

@@ -85,6 +85,7 @@ const SNAPSHOT_OBJECT_PROTOCOL: u16 = 57;
 const CONTROL_PLANE_LIFECYCLE_PROTOCOL: u16 = 58;
 const PREBUILD_DIGEST_PROTOCOL: u16 = 59;
 const SNAPSHOT_CAPTURE_GUEST_PROTOCOL: u32 = 20;
+const OPTIONAL_MODEL_GUEST_PROTOCOL: u32 = 23;
 const SNAPSHOT_OBJECT: &str = "snapshot";
 const HANDOVER_SUSPEND_KIND: &str = "Suspend";
 const SUSPENDED_FILE: &str = "suspended.json";
@@ -285,7 +286,7 @@ pub struct BoxTurn {
     pub session_id: EntityId,
     pub box_id: EntityId,
     pub image: BootOrder,
-    pub model: ModelName,
+    pub model: Option<ModelName>,
     pub prompt: Prompt,
     pub credential: ChannelDispatchGrant,
     pub last_line_seq: Sequence,
@@ -2569,44 +2570,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         attachments: Attachments,
         mut claiming: Claiming,
     ) -> Outcome<V::Machine> {
-        let typed_files = live
-            .machine
-            .guest_protocol_version()
-            .is_some_and(|version| version.get() >= tumpel_guest::PERSONA_FILE_MEDIA_PROTOCOL);
-        let start = turn
-            .prebuild_commit_sha
-            .as_deref()
-            .map(GuestTurnStartPrebuildCommitSha::try_from)
-            .transpose()
-            .map(|prebuild_commit_sha| GuestTurnStart {
-                credential: turn.credential.clone(),
-                files: if typed_files { Vec::new() } else { attachments.files },
-                files_with_media_type: if typed_files {
-                    attachments.files_with_media_type
-                } else {
-                    Vec::new()
-                },
-                tools: attachments.tools,
-                git_author_email: turn.git_author_email.clone(),
-                git_author_name: turn.git_author_name.clone(),
-                last_line_seq: turn.last_line_seq.clone(),
-                model: turn.model.clone(),
-                prompt: turn.prompt.clone(),
-                repository: turn.repository.clone(),
-                turn_id: turn.turn_id.clone(),
-                type_: GuestTurnStartType::TurnStart,
-                prebuild_commit_sha,
-                turn_seconds: Some(turn.turn_seconds),
-            })
-            .map_err(|error| {
-                Failure::turn(
-                    TurnFailureReason::BoxBootFailed,
-                    format!(
-                        "turn {} names a prebuild commit the guest does not take: {error}",
-                        *turn.turn_id
-                    ),
-                )
-            });
+        let start = turn_start(turn, attachments, live.machine.guest_protocol_version());
         let mut parking = self.parking.clone();
         let answered = tokio::select! {
             biased;
@@ -3674,6 +3638,58 @@ pub(crate) fn remove_dir(path: &Path) -> Result<(), String> {
         }
         _ => Ok(()),
     }
+}
+
+fn turn_start(
+    turn: &BoxTurn,
+    attachments: Attachments,
+    guest_protocol: Option<NonZeroU32>,
+) -> Result<GuestTurnStart, Failure> {
+    let spoken = guest_protocol.map_or(0, NonZeroU32::get);
+    if turn.model.is_none() && spoken < OPTIONAL_MODEL_GUEST_PROTOCOL {
+        return Err(Failure::turn(
+            TurnFailureReason::BoxBootFailed,
+            format!(
+                "turn {} names no model, which takes guest protocol {OPTIONAL_MODEL_GUEST_PROTOCOL}, and the box of session {} speaks guest protocol {spoken}; stop the session and send the turn again to boot a current box, or name a model",
+                *turn.turn_id, *turn.session_id
+            ),
+        ));
+    }
+    let typed_files = spoken >= tumpel_guest::PERSONA_FILE_MEDIA_PROTOCOL;
+    let prebuild_commit_sha = turn
+        .prebuild_commit_sha
+        .as_deref()
+        .map(GuestTurnStartPrebuildCommitSha::try_from)
+        .transpose()
+        .map_err(|error| {
+            Failure::turn(
+                TurnFailureReason::BoxBootFailed,
+                format!(
+                    "turn {} names a prebuild commit the guest does not take: {error}",
+                    *turn.turn_id
+                ),
+            )
+        })?;
+    Ok(GuestTurnStart {
+        credential: turn.credential.clone(),
+        files: if typed_files { Vec::new() } else { attachments.files },
+        files_with_media_type: if typed_files {
+            attachments.files_with_media_type
+        } else {
+            Vec::new()
+        },
+        tools: attachments.tools,
+        git_author_email: turn.git_author_email.clone(),
+        git_author_name: turn.git_author_name.clone(),
+        last_line_seq: turn.last_line_seq.clone(),
+        model: turn.model.clone(),
+        prompt: turn.prompt.clone(),
+        repository: turn.repository.clone(),
+        turn_id: turn.turn_id.clone(),
+        type_: GuestTurnStartType::TurnStart,
+        prebuild_commit_sha,
+        turn_seconds: Some(turn.turn_seconds),
+    })
 }
 
 fn mismatch(hello: &GuestHello, boot: &Boot) -> Option<String> {
@@ -5380,7 +5396,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             &turn.session_id,
             harness,
             harness_version,
-            &turn.model,
+            turn.model.as_ref().map(ModelName::as_str),
             turn.credential.secret_set_id.as_ref().map(EntityId::as_str),
             &turn.persona_id,
             &turn.persona_name,
