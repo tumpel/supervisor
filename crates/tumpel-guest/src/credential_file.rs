@@ -2,11 +2,13 @@ use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::ops::Range;
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
 
+use aho_corasick::Input;
 use rustix::fs::{openat2, statat, AtFlags, Dir, FileType, Mode, OFlags, ResolveFlags, CWD};
 use rustix::time::Timespec;
 use serde::Deserialize;
@@ -15,6 +17,7 @@ use tumpel_protocol::types::ChannelDispatchGrant;
 
 const MODE: u32 = 0o600;
 const MASK_CHUNK: usize = 64 * 1024;
+const RECOGNISED_BYTES: usize = 20;
 pub const VIBE_HOOK_GRANT: &str = "/run/tumpel-vibe-hook.json";
 const VIBE_PLUGIN: &str = r#"{"$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json", "name": "tumpel", "version": "1.0.0", "description": "Tumpel", "extensions": {"ai.mistral.vibe": {"schemaVersion": 1}}}
 "#;
@@ -59,13 +62,12 @@ pub const OWNER_TOKENS: &str = "TUMPEL_GITHUB_TOKENS";
 
 pub struct CredentialRedaction {
     matcher: aho_corasick::AhoCorasick,
-    labels: Vec<String>,
+    secrets: Vec<(String, String)>,
 }
 
 impl CredentialRedaction {
     pub fn new(grant: &ChannelDispatchGrant, refreshed: Option<&str>) -> Result<Self, String> {
-        let mut patterns = Vec::new();
-        let mut labels = Vec::new();
+        let mut secrets = Vec::new();
         {
             let mut add = |value: &str, name: &str| -> Result<(), String> {
                 if value.chars().take(8).count() < 8 {
@@ -74,11 +76,9 @@ impl CredentialRedaction {
                 let label = format!("[redacted {name}]");
                 let json = serde_json::to_string(value).map_err(|error| error.to_string())?;
                 let escaped = &json[1..json.len() - 1];
-                patterns.push(value.to_string());
-                labels.push(label.clone());
+                secrets.push((value.to_string(), label.clone()));
                 if escaped != value {
-                    patterns.push(escaped.to_string());
-                    labels.push(label);
+                    secrets.push((escaped.to_string(), label));
                 }
                 Ok(())
             };
@@ -110,24 +110,51 @@ impl CredentialRedaction {
         }
         let matcher = aho_corasick::AhoCorasick::builder()
             .match_kind(aho_corasick::MatchKind::LeftmostLongest)
-            .build(patterns)
+            .build(
+                secrets
+                    .iter()
+                    .map(|(value, _)| &value.as_bytes()[..value.len().min(RECOGNISED_BYTES)]),
+            )
             .map_err(|error| format!("preparing credential redaction: {error}"))?;
-        Ok(Self { matcher, labels })
+        Ok(Self { matcher, secrets })
     }
 
     #[must_use]
     pub fn apply(&self, text: &str) -> String {
-        self.matcher.replace_all(text, &self.labels)
+        let mut redacted = String::with_capacity(text.len());
+        let mut done = 0;
+        while let Some((found, label)) = self.find(text.as_bytes(), done) {
+            redacted.push_str(&text[done..found.start]);
+            redacted.push_str(label);
+            done = text.floor_char_boundary(found.end);
+        }
+        redacted.push_str(&text[done..]);
+        redacted
+    }
+
+    fn find(&self, bytes: &[u8], from: usize) -> Option<(Range<usize>, &str)> {
+        let found = self.matcher.find(Input::new(bytes).range(from..))?;
+        let start = found.start();
+        let recognised = (found.end(), self.secrets[found.pattern()].1.as_str());
+        let (end, label) = self.secrets.iter().fold(recognised, |longest, (value, label)| {
+            let shown = value.bytes().zip(&bytes[start..]).take_while(|(a, b)| a == *b).count();
+            if start + shown > longest.0 {
+                (start + shown, label.as_str())
+            } else {
+                longest
+            }
+        });
+        Some((start..end, label))
     }
 
     pub fn mask_changed(&self, upper: &Path, merged: &Path, work: &Path, began: Timespec) -> Result<(), String> {
-        if self.labels.is_empty() {
+        let Some(longest) = self.secrets.iter().map(|(value, _)| value.len()).max() else {
             return Ok(());
-        }
+        };
         let mut pending = vec![Path::new("").to_path_buf()];
         let mut masked = HashSet::new();
-        let mut buffer = vec![0; MASK_CHUNK + self.matcher.max_pattern_len() - 1];
-        let stars = vec![b'*'; self.matcher.max_pattern_len()];
+        let mut buffer = vec![0; MASK_CHUNK + longest - 1];
+        let stars = vec![b'*'; longest];
         while let Some(directory) = pending.pop() {
             let upper_directory = upper.join(&directory);
             let merged_directory = merged.join(&directory);
@@ -198,11 +225,11 @@ impl CredentialRedaction {
             }
             let eof = filled < buffer.len();
             let cutoff = if eof { filled } else { MASK_CHUNK };
-            let mut consumed = cutoff;
-            for found in self.matcher.find_iter(&buffer[..filled]) {
-                if found.start() >= cutoff {
-                    break;
-                }
+            let mut masked = 0;
+            while let Some((found, _)) = self
+                .find(&buffer[..filled], masked)
+                .filter(|(found, _)| found.start < cutoff)
+            {
                 let writable = match &writable {
                     Some(writable) => writable,
                     None => writable.insert(
@@ -213,12 +240,13 @@ impl CredentialRedaction {
                             .open(format!("/proc/self/fd/{}", file.as_raw_fd()))?,
                     ),
                 };
-                writable.write_all_at(&stars[..found.len()], offset + found.start() as u64)?;
-                consumed = consumed.max(found.end());
+                writable.write_all_at(&stars[..found.len()], offset + found.start as u64)?;
+                masked = found.end;
             }
             if eof {
                 return Ok(());
             }
+            let consumed = cutoff.max(masked);
             buffer.copy_within(consumed..filled, 0);
             filled -= consumed;
             offset += consumed as u64;
@@ -368,6 +396,49 @@ mod tests {
         assert_eq!(
             redaction.apply("url=example-value session=session-id-123"),
             "url=[redacted DATABASE_URL] session=session-id-123"
+        );
+    }
+
+    #[test]
+    fn a_credential_cut_off_by_the_command_that_printed_it_is_redacted_in_text_and_on_disk() {
+        let grant = serde_json::from_value(json!({
+            "credentialHandoverId": "grant-1",
+            "expiresAt": "2026-11-14T12:00:00+01:00",
+            "connectors": [],
+            "variables": [
+                {
+                    "name": "TUMPEL_GITHUB_TOKENS",
+                    "value": "acme=example-header-of-every-token.acme-claims.signature umbrella=example-header-of-every-token.umbrella-claims.signature"
+                },
+                {"name": "PASSPHRASE", "value": "a-long-example-passphrase-é"}
+            ]
+        }))
+        .expect("grant");
+        let redaction = CredentialRedaction::new(&grant, None).expect("redaction");
+        assert_eq!(
+            redaction.apply(
+                "umbrella=example-header-of-every-token.umbrella-cl\nan example-header, a-long-example-passphrase-è"
+            ),
+            "umbrella=[redacted TUMPEL_GITHUB_TOKENS]\nan example-header, [redacted PASSPHRASE]è"
+        );
+        let overlay = tempfile::tempdir().expect("overlay");
+        let root = overlay.path();
+        let printed = root.join("printed");
+        let before = "-".repeat(MASK_CHUNK - 30);
+        std::fs::write(
+            &printed,
+            format!("{before}example-header-of-every-token.umbrella-cl\n{before}"),
+        )
+        .expect("tool output");
+        let began = Timespec { tv_sec: 0, tv_nsec: 0 };
+
+        redaction
+            .mask_changed(root, root, &root.join("workspace"), began)
+            .expect("mask files");
+
+        assert_eq!(
+            std::fs::read_to_string(&printed).expect("masked output"),
+            format!("{before}{}\n{before}", "*".repeat(41))
         );
     }
 
