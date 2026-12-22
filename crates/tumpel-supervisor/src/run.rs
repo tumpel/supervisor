@@ -235,6 +235,7 @@ struct Usage {
     claude_setups: watch::Receiver<Vec<EntityId>>,
     turns: watch::Receiver<Vec<EntityId>>,
     deteriorated: watch::Receiver<bool>,
+    kvm_refused: watch::Receiver<Option<String>>,
     holdings: watch::Receiver<Held>,
     guests: watch::Receiver<Vec<BoxGuest>>,
     staging: Tally,
@@ -560,6 +561,7 @@ fn start_boxes(
         claude_setups: lifecycle.claude_setups(),
         turns: lifecycle.turns(),
         deteriorated: lifecycle.deteriorated(),
+        kvm_refused: lifecycle.kvm_refused(),
         holdings: lifecycle.holdings(),
         guests: lifecycle.guests(),
         staging: lifecycle.staging(),
@@ -1514,7 +1516,8 @@ async fn session(
                     Some(Ok(dropped(channel.progressed(), format!("nothing arrived for {} seconds", HEARTBEAT_DEADLINE.as_secs()))))
                 } else if channel.phase() == Phase::Open && last_beat.elapsed() >= heartbeat {
                     last_beat = Instant::now();
-                    let health = channel.health(*usage.deteriorated.borrow(), limit.health(now));
+                    let deteriorated = *usage.deteriorated.borrow() || usage.kvm_refused.borrow().is_some();
+                    let health = channel.health(deteriorated, limit.health(now));
                     beat(channel, usage, from_box, health, &mut outbox, commands).err().map(Err)
                 } else if channel.phase() == Phase::Open && channel.withholding() && !limit.paused(now) {
                     channel.release(limit.release_budget(TICK), &mut outbox).err().map(|error| Err(store_lost(&error)))
@@ -1585,6 +1588,7 @@ mod tests {
             claude_setups: watch::channel(Vec::new()).1,
             turns: watch::channel(Vec::new()).1,
             deteriorated: watch::channel(false).1,
+            kvm_refused: watch::channel(None).1,
             holdings: watch::channel(Held::default()).1,
             guests: watch::channel(Vec::new()).1,
             staging: Tally::default(),
@@ -1985,6 +1989,48 @@ mod tests {
             !layout.handover().exists(),
             "the run writes the handover only after it saves the queue"
         );
+    }
+
+    #[tokio::test]
+    async fn a_host_started_without_kvm_access_reports_itself_deteriorated() {
+        let mut lifecycle = crate::lifecycle::tests::host_without_kvm("run-without-kvm");
+        let mut host = host("without-kvm");
+        host.usage.kvm_refused = lifecycle.kvm_refused.clone();
+        let (commands, _boxes) = unbounded_channel();
+        let (listener, url) = listening().await;
+        let store = lifecycle.store.clone();
+        let control_plane = async {
+            let mut peer = Peer::welcome(&listener, store, None).await;
+            loop {
+                let message = peer
+                    .socket
+                    .next()
+                    .await
+                    .expect("the host stays connected")
+                    .expect("a frame");
+                let wire: serde_json::Value =
+                    serde_json::from_str(message.to_text().expect("a text frame")).expect("a JSON frame");
+                if wire["type"] == "Heartbeat" {
+                    return wire;
+                }
+            }
+        };
+        let mut limit = RateLimit::default();
+        let serving = session(
+            &mut host.channel,
+            &url,
+            Duration::from_millis(10),
+            &host.usage,
+            &commands,
+            &mut lifecycle.received,
+            &host.updates,
+            &mut limit,
+        );
+        let heartbeat = tokio::select! {
+            _ = serving => panic!("the session ended before its heartbeat"),
+            heartbeat = control_plane => heartbeat,
+        };
+        assert_eq!(heartbeat["health"], "Deteriorated");
     }
 
     #[tokio::test]

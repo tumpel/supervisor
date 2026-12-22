@@ -1,8 +1,20 @@
 use serde_json::json;
 
 use super::{
-    host_network, link_index, migrate_runtime, tap_index, tap_unit_text, HostNetwork, FILTER_TEXT, NETWORK_MANAGER_TEXT,
+    group_ids, host_network, link_index, migrate_runtime, opens_without_login, tap_index, tap_unit_text, HostNetwork,
+    FILTER_TEXT, NETWORK_MANAGER_TEXT,
 };
+
+#[test]
+fn a_service_outside_group_kvm_needs_the_group_even_while_a_login_opens_the_device() {
+    let kvm = 995;
+    let before = group_ids("Name:\tsystemd\nGroups:\t27 1000 \nVmPeak:\t1 kB\n").expect("groups");
+    let after = group_ids("Name:\tsystemd\nGroups:\t27 995 1000 \nVmPeak:\t1 kB\n").expect("groups");
+
+    assert!(!opens_without_login(0o20660, kvm, &before));
+    assert!(opens_without_login(0o20660, kvm, &after));
+    assert!(opens_without_login(0o20666, kvm, &before));
+}
 
 #[test]
 fn an_old_budgets_object_gets_the_missing_field_and_keeps_its_values() {

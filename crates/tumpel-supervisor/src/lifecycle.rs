@@ -264,6 +264,7 @@ pub trait Vmm: Send + Sync + 'static {
     fn copy_snapshot(&self, drive: &Path, snapshot_id: &EntityId, to: &Path, size: u64) -> Result<u64, String>;
     fn staging(&self, session_id: &EntityId) -> Result<PathBuf, String>;
     fn image_cache(&self) -> PathBuf;
+    fn kvm(&self) -> Result<(), String>;
     fn data_dir(&self) -> PathBuf;
 }
 
@@ -1520,6 +1521,7 @@ struct Runner<V: Vmm, S: Store> {
     staging: Tally,
     reserves: Tally,
     slice: Option<PathBuf>,
+    kvm_refused: watch::Sender<Option<String>>,
 }
 
 impl<V: Vmm, S: Store> Clone for Runner<V, S> {
@@ -1541,11 +1543,26 @@ impl<V: Vmm, S: Store> Clone for Runner<V, S> {
             staging: self.staging.clone(),
             reserves: self.reserves.clone(),
             slice: self.slice.clone(),
+            kvm_refused: self.kvm_refused.clone(),
         }
     }
 }
 
 impl<V: Vmm, S: Store> Runner<V, S> {
+    fn check_kvm(&self) -> Option<String> {
+        let refused = self.vmm.kvm().err()?;
+        eprintln!("tumpel-supervisor: this host {refused}, so it takes no boxes");
+        self.kvm_refused.send_replace(Some(refused.clone()));
+        Some(refused)
+    }
+
+    fn boot_failure(&self, failed: String) -> String {
+        match self.check_kvm() {
+            Some(refused) => format!("{failed}; this host {refused}"),
+            None => failed,
+        }
+    }
+
     fn oom_baseline(&self) -> Option<u64> {
         let slice = self.slice.as_deref()?;
         match oom_kills(slice) {
@@ -1968,6 +1985,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         counted: Option<String>,
         retained: bool,
     ) -> Outcome<V::Machine> {
+        let failed = self.boot_failure(failed);
         let tail = machine.console_tail();
         let stopped = end_box(machine, tap.index(), &turn.session_id, &turn.box_id, BoxEnd::BootFailed).await;
         turn_failed(
@@ -3910,6 +3928,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 slice: pool
                     .slice()
                     .map(|slice| Path::new(CGROUP_MOUNT).join(slice.trim_start_matches('/'))),
+                kvm_refused: watch::Sender::new(None),
             },
             pool,
             slots: HashMap::new(),
@@ -3953,6 +3972,11 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
     #[must_use]
     pub fn deteriorated(&self) -> watch::Receiver<bool> {
         self.deteriorated.subscribe()
+    }
+
+    #[must_use]
+    pub fn kvm_refused(&self) -> watch::Receiver<Option<String>> {
+        self.runner.kvm_refused.subscribe()
     }
 
     #[must_use]
@@ -4284,14 +4308,19 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         HANDOVER_REPORT_ALLOWANCE + budgets.boot + budgets.snapshot
     }
 
-    fn refusal(&self) -> Option<(TurnFailureReason, &'static str)> {
-        match self.mode {
-            Mode::HandingOver => Some((TurnFailureReason::HostUpdating, HANDING_OVER)),
-            Mode::TakingTurns if self.health.deteriorated() => {
-                Some((TurnFailureReason::HostDegraded, "is under memory or disk pressure"))
-            }
-            Mode::TakingTurns => None,
+    fn refusal(&self) -> Option<(TurnFailureReason, String)> {
+        if self.mode == Mode::HandingOver {
+            return Some((TurnFailureReason::HostUpdating, HANDING_OVER.to_string()));
         }
+        if let Some(refused) = &*self.runner.kvm_refused.borrow() {
+            return Some((TurnFailureReason::HostDegraded, refused.clone()));
+        }
+        self.health.deteriorated().then(|| {
+            (
+                TurnFailureReason::HostDegraded,
+                "is under memory or disk pressure".to_string(),
+            )
+        })
     }
 
     fn refuse_turn(&self, turn_id: &EntityId, reason: TurnFailureReason, why: &str) {
@@ -4591,6 +4620,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
     /// # Errors
     /// Fails when the record of running boxes cannot be written, a box this supervisor did not take over cannot be stopped or the files of an ended box cannot be deleted.
     pub fn start(&mut self, taken: Option<Startup>) -> Result<(), String> {
+        self.runner.check_kvm();
         let recorded = taken.is_some();
         let (suspended_record, suspended_changed) = self.read_suspended()?;
         let suspended_boxes: BTreeSet<(String, String)> = suspended_record
@@ -5124,7 +5154,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
 
     async fn command(&mut self, command: Command) -> Result<(), String> {
         if let (Some((reason, why)), Command::Turn(turn)) = (self.refusal(), &command) {
-            self.refuse_turn(&turn.turn_id, reason, why);
+            self.refuse_turn(&turn.turn_id, reason, &why);
             return Ok(());
         }
         if let Command::Snapshot(order) = &command {
@@ -5210,7 +5240,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         match command {
             Command::Turn(turn) => {
                 if let Some((reason, why)) = self.refusal() {
-                    self.refuse_turn(&turn.turn_id, reason, why);
+                    self.refuse_turn(&turn.turn_id, reason, &why);
                     self.prune(&session);
                     return Ok(());
                 }

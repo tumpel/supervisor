@@ -45,6 +45,7 @@ pub(crate) const BOX_SLICE: &str = "tumpel-boxes.slice";
 const API_WAIT_STEP: Duration = Duration::from_millis(5);
 const API_ANSWER: Duration = Duration::from_secs(5);
 const MEMORY_RECORD: &str = "memory";
+pub(crate) const KVM: &str = "/dev/kvm";
 
 struct Layout {
     rootfs: PathBuf,
@@ -452,6 +453,10 @@ fn scope_args(scope: &str) -> [&str; 8] {
         "--unit",
         scope,
     ]
+}
+
+pub(crate) fn open_kvm() -> std::io::Result<()> {
+    std::fs::OpenOptions::new().read(true).write(true).open(KVM).map(drop)
 }
 
 pub fn memory_delegated(uid: u32) -> Result<&'static str, String> {
@@ -1147,6 +1152,12 @@ impl Vmm for Firecracker {
 
     fn image_cache(&self) -> PathBuf {
         self.images.clone()
+    }
+
+    fn kvm(&self) -> Result<(), String> {
+        open_kvm().map_err(|error| {
+            format!("cannot open {KVM} ({error}; to fix it, run tumpel-supervisor install on the host)")
+        })
     }
 
     fn data_dir(&self) -> PathBuf {
