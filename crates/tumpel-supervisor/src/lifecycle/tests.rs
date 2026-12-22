@@ -3269,10 +3269,9 @@ async fn a_retained_overlay_wakes_without_downloading_an_offered_snapshot() {
 
     host.turn("turn-1", "session-1", "one", vec![snapshot]);
 
-    assert_eq!(
-        host.settle_until("complete 1").await,
-        ["claim turn-1", "line 1 one", "complete 1"]
-    );
+    let claim = host.received.recv().await.expect("claim").message;
+    assert!(matches!(claim, ChannelHostMessage::TurnClaim(claim) if claim.retained_disk.is_some()));
+    assert_eq!(host.settle_until("complete 1").await, ["line 1 one", "complete 1"]);
     assert_eq!(
         host.log(),
         ["boot session-1 on tumpel0", "reconnect session-1", "pause session-1"]
@@ -3302,7 +3301,11 @@ async fn a_refused_claim_stops_a_cold_turn_while_its_restore_root_is_held() {
     );
     second.turn("refused-claim", "session-1", "two", vec![snapshot]);
     let claim = second.received.recv().await.expect("claim").message;
-    assert!(matches!(&claim, ChannelHostMessage::TurnClaim(claim) if claim.turn_id.as_str() == "refused-claim"));
+    assert!(matches!(
+        &claim,
+        ChannelHostMessage::TurnClaim(claim)
+            if claim.turn_id.as_str() == "refused-claim" && claim.retained_disk.is_none()
+    ));
     tokio::time::timeout(Duration::from_secs(5), hold.0.notified())
         .await
         .expect("the restore downloads its root");
