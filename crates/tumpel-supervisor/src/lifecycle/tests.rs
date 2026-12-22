@@ -30,7 +30,7 @@ use super::{
 use crate::boot::{BootOrder, Holds};
 use crate::dir;
 use crate::exchange::{current_id, rewire, v56, Answer, Answers, Cancels};
-use crate::firecracker::OVERLAY_DRIVE;
+use crate::firecracker::{OVERLAY_DRIVE, PREBUILD_LAYER};
 use crate::images::ImageOrder;
 use crate::pool::{Disk, Held, Size, Tally, Tap, TapPool};
 use crate::pressure::Reading;
@@ -6741,6 +6741,59 @@ async fn a_restore_without_host_disk_for_its_staging_fails_box_disk_full_and_rel
     hold.1.notify_one();
     let restored = host.settle_until("complete 1").await;
     assert!(!restored.iter().any(|line| line.starts_with("failed")), "{restored:?}");
+}
+
+#[tokio::test]
+async fn a_prebuild_layer_reclaims_unused_layers_for_disk_but_never_one_a_box_links() {
+    let mut host = host("prebuild-disk", 1, Harness::Echo, Boot::Works);
+    let cache = host.vmm.staging.join("layers");
+    std::fs::create_dir_all(&cache).expect("the prebuild cache");
+    let older = cache.join(format!("{}.squashfs", "a".repeat(64)));
+    std::fs::write(&older, vec![1u8; 8 * 1024 * 1024]).expect("an older layer");
+    let linked = host.vmm.staging.join("linked-by-a-box");
+    std::fs::hard_link(&older, &linked).expect("a box links the older layer");
+    *host.vmm.bounded_disk_mib.lock().expect("bounded disk") = Some(8200);
+    let layer = b"installed dependencies".to_vec();
+    let digest = crate::snapshot::hex(ring::digest::digest(&ring::digest::SHA256, &layer).as_ref());
+    let url = "https://r2.example.test/prebuild/layer";
+    host.store
+        .0
+        .lock()
+        .expect("store")
+        .insert(url.to_string(), layer.clone());
+    let offered = |host: &Host, turn_id: &str| {
+        let mut turn = host.box_turn(turn_id, "session-1", "one", Vec::new(), 300);
+        turn.box_disk_mib = Some(1);
+        turn.prebuild_layers = vec![serde_json::from_value(json!({
+            "snapshotId": "prebuild-1",
+            "snapshotSeq": 1,
+            "storageKey": "prebuild/layer",
+            "downloadUrl": url,
+            "downloadExpiresAt": in_seconds(300).to_rfc3339(),
+            "digest": digest
+        }))
+        .expect("a prebuild layer")];
+        Command::Turn(Box::new(turn))
+    };
+
+    host.send(offered(&host, "turn-1"));
+    let refused = host.settle(Duration::from_secs(1)).await;
+    assert!(
+        refused.iter().any(
+            |line| line.starts_with(&format!("failed {}", TurnFailureReason::BoxDiskFull))
+                && line.contains("its boxes keep 1 MiB to grow into")
+        ),
+        "{refused:?}"
+    );
+    assert!(older.exists(), "a layer a box links stays");
+
+    std::fs::remove_file(&linked).expect("the box goes");
+    host.send(offered(&host, "turn-2"));
+    let ran = host.settle_until("complete 1").await;
+    assert!(!ran.iter().any(|line| line.starts_with("failed")), "{ran:?}");
+    assert!(!older.exists(), "the unused layer makes room");
+    let attached = host.overlay("session-1").with_file_name(PREBUILD_LAYER);
+    assert_eq!(std::fs::read(attached).expect("the attached layer"), layer);
 }
 
 #[tokio::test]

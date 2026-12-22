@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio::time::{timeout_at, Instant};
 use tumpel_protocol::types::{
     ChannelPrebuildLayerDownload, HarnessLayerManifest, ReleaseHarnessLayer, TurnFailureReason,
@@ -236,20 +236,47 @@ fn listed(cache: &LayerCache) -> Result<Vec<Cached>, String> {
     Ok(layers)
 }
 
-fn evict(cache: &LayerCache, landed: &str, held: &BTreeSet<String>) -> Result<(), String> {
-    let mut layers = listed(cache)?;
-    let mut total: u64 = layers.iter().map(|layer| layer.bytes).sum();
-    layers.retain(|layer| layer.digest != landed && !layer.linked && !held.contains(&layer.digest));
+fn unused(mut layers: Vec<Cached>, held: &BTreeSet<String>) -> Vec<Cached> {
+    layers.retain(|layer| !layer.linked && !held.contains(&layer.digest));
     layers.sort_by_key(|layer| layer.attached);
-    for layer in layers {
+    layers
+}
+
+fn discard(cache: &LayerCache, layer: &Cached) -> Result<(), String> {
+    remove(&cache.manifest(&layer.digest))?;
+    remove(&cache.layer(&layer.digest))
+}
+
+fn evict(cache: &LayerCache, landed: &str, held: &BTreeSet<String>) -> Result<(), String> {
+    let layers = listed(cache)?;
+    let mut total: u64 = layers.iter().map(|layer| layer.bytes).sum();
+    for layer in unused(layers, held) {
         if total <= cache.limit_bytes() {
             break;
         }
-        remove(&cache.manifest(&layer.digest))?;
-        remove(&cache.layer(&layer.digest))?;
-        total = total.saturating_sub(layer.bytes);
+        if layer.digest != landed {
+            discard(cache, &layer)?;
+            total = total.saturating_sub(layer.bytes);
+        }
     }
     Ok(())
+}
+
+fn admitted(
+    cache: &LayerCache,
+    source: &Source,
+    admit: impl Fn() -> Result<Charge, Refusal>,
+) -> Result<Charge, Refusal> {
+    let layers = listed(cache).map_err(|detail| source.failed(detail))?;
+    for layer in unused(layers, &BTreeSet::new()) {
+        match admit() {
+            Err(refusal) if refusal.reason == TurnFailureReason::BoxDiskFull => {
+                discard(cache, &layer).map_err(|detail| source.failed(detail))?;
+            }
+            answer => return answer,
+        }
+    }
+    admit()
 }
 
 fn place(
@@ -271,34 +298,27 @@ fn place(
     Ok(Layer { path, manifest: read })
 }
 
+async fn locked(source: &Source, lock: &Arc<Mutex<()>>, deadline: Instant) -> Result<OwnedMutexGuard<()>, Refusal> {
+    timeout_at(deadline, Arc::clone(lock).lock_owned())
+        .await
+        .map_err(|_| source.timed_out())
+}
+
 async fn fetched<S: Send + 'static, T: Send + 'static>(
     source: &Source,
     dir: &Path,
-    lock: &Arc<Mutex<()>>,
     deadline: Instant,
-    cached: impl Fn() -> Result<Option<T>, Refusal>,
+    fetching: OwnedMutexGuard<()>,
     download: impl Future<Output = Result<S, Refusal>>,
     place: impl FnOnce(S) -> Result<T, String> + Send + 'static,
-) -> Result<T, Refusal> {
-    if let Some(found) = cached()? {
-        return Ok(found);
-    }
-    let Ok(fetching) = timeout_at(deadline, Arc::clone(lock).lock_owned()).await else {
-        return Err(source.timed_out());
-    };
-    if let Some(found) = cached()? {
-        return Ok(found);
-    }
+) -> Result<(T, OwnedMutexGuard<()>), Refusal> {
     std::fs::create_dir_all(dir)
         .map_err(|error| source.failed(format!("creating the layer cache {}: {error}", dir.display())))?;
     let Ok(staged) = timeout_at(deadline, download).await else {
         return Err(source.timed_out());
     };
     let staged = staged?;
-    let placing = tokio::task::spawn_blocking(move || {
-        let _fetching = fetching;
-        place(staged)
-    });
+    let placing = tokio::task::spawn_blocking(move || place(staged).map(|placed| (placed, fetching)));
     match timeout_at(deadline, placing).await {
         Ok(Ok(placed)) => placed.map_err(|detail| source.failed(detail)),
         Ok(Err(error)) => Err(source.failed(format!("verifying it stopped: {error}; restart the supervisor"))),
@@ -316,6 +336,13 @@ pub async fn resolve(
 ) -> Result<Layer, Refusal> {
     let source = order.source();
     let digest = order.digest();
+    if let Some(layer) = cached(cache, digest)? {
+        return Ok(layer);
+    }
+    let fetching = locked(&source, lock, deadline).await?;
+    if let Some(layer) = cached(cache, digest)? {
+        return Ok(layer);
+    }
     let download = async {
         let staged = [
             Part(cache.staged(&format!("{digest}.squashfs"))),
@@ -330,64 +357,50 @@ pub async fn resolve(
         Ok::<_, Refusal>(staged)
     };
     let placing = (cache.clone(), order.clone(), holds.clone());
-    fetched(
-        &source,
-        &cache.dir,
-        lock,
-        deadline,
-        || cached(cache, digest),
-        download,
-        move |staged| {
-            let (cache, order, holds) = placing;
-            place(&cache, &order, &staged, &holds)
-        },
-    )
+    fetched(&source, &cache.dir, deadline, fetching, download, move |staged| {
+        let (cache, order, holds) = placing;
+        place(&cache, &order, &staged, &holds)
+    })
     .await
+    .map(|(layer, _)| layer)
 }
 
-fn cached_prebuild(cache: &LayerCache, digest: &str) -> Result<Option<PathBuf>, String> {
-    let path = cache.layer(digest);
-    match std::fs::File::open(&path).and_then(|file| file.set_modified(SystemTime::now())) {
-        Ok(()) => Ok(Some(path)),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(format!("marking {} attached: {error}", path.display())),
-    }
-}
-
-fn place_prebuild(cache: &LayerCache, digest: &str, layer: &Part, holds: &Holds) -> Result<PathBuf, String> {
+fn place_prebuild(cache: &LayerCache, digest: &str, layer: &Part) -> Result<(), String> {
     let actual = sha256_file(&layer.0)?;
     if actual != digest {
         return Err(format!(
             "the downloaded layer has sha256 {actual}, the offer names {digest}; the stored layer is damaged, set the prebuild configuration Active to build it again"
         ));
     }
-    let path = cache.layer(digest);
-    rename(&layer.0, &path)?;
-    evict(cache, digest, &holds.held())?;
-    Ok(path)
+    rename(&layer.0, &cache.layer(digest))?;
+    evict(cache, digest, &BTreeSet::new())
 }
 
 pub(crate) async fn attach_prebuild<S: Store>(
     caches: &Caches<'_, S>,
-    download: &ChannelPrebuildLayerDownload,
+    offered: &ChannelPrebuildLayerDownload,
     fetch_seconds: NonZeroU32,
     deadline: Instant,
-    admit: impl FnOnce() -> Result<Charge, Refusal>,
+    admit: impl Fn() -> Result<Charge, Refusal>,
     to: &Path,
 ) -> Result<(), Refusal> {
     let cache = caches.layers;
-    let digest = download.digest.to_string();
+    let digest = offered.digest.to_string();
     let source = Source {
         named: format!("prebuild layer {digest}"),
         fetch_seconds,
     };
-    let _hold = caches.holds.hold(vec![digest.clone()]);
-    let bounded = async {
-        let charge = admit()?;
-        let layer = Part(cache.staged(&format!("{digest}.squashfs")));
+    let layer = cache.layer(&digest);
+    let fetching = locked(&source, caches.lock, deadline).await?;
+    let cached = layer
+        .try_exists()
+        .map_err(|error| source.failed(format!("looking up {}: {error}", layer.display())))?;
+    let download = async {
+        let charge = admitted(cache, &source, &admit)?;
+        let staged = Part(cache.staged(&format!("{digest}.squashfs")));
         caches
             .store
-            .download_bounded(&download.download_url, &layer.0, Some(cache.limit_bytes()))
+            .download_bounded(&offered.download_url, &staged.0, Some(cache.limit_bytes()))
             .await
             .map_err(|error| {
                 source.failed(format!(
@@ -395,24 +408,23 @@ pub(crate) async fn attach_prebuild<S: Store>(
                     cache.limit_mib
                 ))
             })?;
-        Ok::<_, Refusal>((layer, charge))
+        Ok::<_, Refusal>((staged, charge))
     };
-    let placing = (cache.clone(), digest.clone(), caches.holds.clone());
-    let layer = fetched(
-        &source,
-        &cache.dir,
-        caches.lock,
-        deadline,
-        || cached_prebuild(cache, &digest).map_err(|detail| source.failed(detail)),
-        bounded,
-        move |(layer, _charge)| {
-            let (cache, digest, holds) = placing;
-            place_prebuild(&cache, &digest, &layer, &holds)
-        },
-    )
-    .await?;
+    let placing = (cache.clone(), digest.clone());
+    let _fetching = if cached {
+        fetching
+    } else {
+        let place = move |(staged, _charge): (Part, Charge)| {
+            let (cache, digest) = placing;
+            place_prebuild(&cache, &digest, &staged)
+        };
+        fetched(&source, &cache.dir, deadline, fetching, download, place)
+            .await?
+            .1
+    };
     std::fs::hard_link(&layer, to)
-        .map_err(|error| source.failed(format!("linking {} to {}: {error}", layer.display(), to.display())))
+        .and_then(|()| std::fs::File::open(&layer)?.set_modified(SystemTime::now()))
+        .map_err(|error| source.failed(format!("attaching {} as {}: {error}", layer.display(), to.display())))
 }
 
 #[cfg(test)]

@@ -604,25 +604,6 @@ fn with_idle(input: Input, idle_seconds: u32) -> Input {
 }
 
 #[cfg(test)]
-fn on_prebuild(input: Input, url: &str, layer: &std::path::Path) -> Input {
-    match input {
-        Input::Command(Command::Turn(mut turn)) => {
-            turn.prebuild_layers = vec![serde_json::from_value(json!({
-                "snapshotId": "host-test-prebuild",
-                "snapshotSeq": 1,
-                "storageKey": "prebuild/layer",
-                "downloadUrl": url,
-                "downloadExpiresAt": (chrono::Utc::now() + chrono::Duration::minutes(5)).to_rfc3339(),
-                "digest": sha256_file(layer).expect("the prebuild layer hashes")
-            }))
-            .expect("a prebuild layer")];
-            Input::Command(Command::Turn(turn))
-        }
-        other => other,
-    }
-}
-
-#[cfg(test)]
 fn clean_hold(session: &str, idle_seconds: u32) -> Input {
     let hold: ChannelBoxHold = serde_json::from_value(json!({
         "sessionId": session,
@@ -1125,22 +1106,27 @@ async fn a_layered_box_reads_its_retained_file_and_prebuild_layer_on_wake_and_st
         i64::try_from(bytes).expect("overlay bytes fit in i64")
     };
 
+    let mut first = layered_turn(
+        "wake-write",
+        session,
+        &base_manifest,
+        &source_layer,
+        "echo retained > /root/probe\ncat /opt/prebuilt",
+        0,
+    );
+    if let Input::Command(Command::Turn(turn)) = &mut first {
+        turn.prebuild_layers = vec![serde_json::from_value(json!({
+            "snapshotId": "host-test-prebuild",
+            "snapshotSeq": 1,
+            "storageKey": "prebuild/layer",
+            "downloadUrl": prebuild_url,
+            "downloadExpiresAt": (chrono::Utc::now() + chrono::Duration::minutes(5)).to_rfc3339(),
+            "digest": sha256_file(&prebuild).expect("the prebuild layer hashes")
+        }))
+        .expect("a prebuild layer")];
+    }
     commands
-        .send(on_prebuild(
-            with_idle(
-                layered_turn(
-                    "wake-write",
-                    session,
-                    &base_manifest,
-                    &source_layer,
-                    "echo retained > /root/probe\ncat /opt/prebuilt",
-                    0,
-                ),
-                1,
-            ),
-            prebuild_url,
-            &prebuild,
-        ))
+        .send(with_idle(first, 1))
         .expect("send the initial layered turn");
     assert_eq!(
         until_complete(&mut received, &answers).await,

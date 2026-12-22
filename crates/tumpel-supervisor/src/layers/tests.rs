@@ -13,7 +13,7 @@ use tumpel_protocol::types::{ChannelPrebuildLayerDownload, TurnFailureReason};
 
 use super::{attach_prebuild, resolve, LayerCache, LayerOrder, Refusal};
 use crate::boot::{Caches, Holds};
-use crate::pool::{Charge, Tally};
+use crate::pool::Tally;
 use crate::snapshot::hex;
 use crate::store::{Store, TransferError};
 
@@ -234,7 +234,7 @@ async fn attach(
     bucket: &Bucket,
     cache: &LayerCache,
     download: &ChannelPrebuildLayerDownload,
-    admit: impl FnOnce() -> Result<Charge, Refusal>,
+    staging: &Tally,
     to: &Path,
 ) -> Result<(), Refusal> {
     let holds = Holds::default();
@@ -247,7 +247,7 @@ async fn attach(
         lock: &lock,
     };
     let budget = NonZeroU32::new(60).expect("a non-zero budget");
-    attach_prebuild(&caches, download, budget, deadline(), admit, to).await
+    attach_prebuild(&caches, download, budget, deadline(), || Ok(staging.charge(1)), to).await
 }
 
 #[tokio::test]
@@ -269,21 +269,15 @@ async fn a_prebuild_layer_counts_against_the_cache_until_the_last_box_on_it_is_g
     };
 
     for index in [0, 1] {
-        attach(
-            &bucket,
-            &cache,
-            &layers[index].1,
-            || Ok(staging.charge(1)),
-            &boxes[index],
-        )
-        .await
-        .expect("the layer is fetched");
+        attach(&bucket, &cache, &layers[index].1, &staging, &boxes[index])
+            .await
+            .expect("the layer is fetched");
     }
     assert_eq!(names(&cache.dir), cached(&[0, 1]), "a box still runs on each layer");
     assert_eq!(staging.mib(), 0, "a landed layer returns its staging charge");
 
     std::fs::remove_file(&boxes[0]).expect("the first box goes");
-    attach(&bucket, &cache, &layers[2].1, || Ok(staging.charge(1)), &boxes[2])
+    attach(&bucket, &cache, &layers[2].1, &staging, &boxes[2])
         .await
         .expect("the third layer is fetched");
 
@@ -292,47 +286,30 @@ async fn a_prebuild_layer_counts_against_the_cache_until_the_last_box_on_it_is_g
 }
 
 #[tokio::test]
-async fn a_prebuild_layer_the_host_cannot_take_is_neither_cached_nor_attached() {
+async fn a_damaged_or_oversized_prebuild_layer_is_neither_cached_nor_attached() {
     let cache = cache("prebuild-refused", 1);
+    let staging = Tally::default();
     let attached = cache.images.join("box");
     let (_, damaged) = prebuild(1, 1024);
     let (large, over_limit) = prebuild(2, 1024 * 1024 + 1);
-    let (_, unadmitted) = prebuild(3, 1024);
     let bucket = Bucket(HashMap::from([
         (damaged.download_url.to_string(), b"tampered layer".to_vec()),
         (over_limit.download_url.to_string(), large),
     ]));
-    let full = || {
-        Err(Refusal {
-            reason: TurnFailureReason::BoxDiskFull,
-            detail: "the host disk is full".to_string(),
-        })
-    };
 
-    let refusals = [
-        attach(&bucket, &cache, &damaged, || Ok(Tally::default().charge(1)), &attached).await,
-        attach(
-            &bucket,
-            &cache,
-            &over_limit,
-            || Ok(Tally::default().charge(1)),
-            &attached,
-        )
-        .await,
-        attach(&bucket, &cache, &unadmitted, full, &attached).await,
-    ]
-    .map(|refused| refused.expect_err("the layer is refused"));
-
-    for (refusal, (reason, detail)) in refusals.iter().zip([
-        (TurnFailureReason::ImageFetchFailed, "the stored layer is damaged"),
-        (TurnFailureReason::ImageFetchFailed, "layerCacheMib 1 MiB"),
-        (TurnFailureReason::BoxDiskFull, "the host disk is full"),
-    ]) {
-        assert_eq!(refusal.reason, reason);
+    for (download, detail) in [
+        (damaged, "the stored layer is damaged"),
+        (over_limit, "layerCacheMib 1 MiB"),
+    ] {
+        let refusal = attach(&bucket, &cache, &download, &staging, &attached)
+            .await
+            .expect_err("the layer is refused");
+        assert_eq!(refusal.reason, TurnFailureReason::ImageFetchFailed);
         assert!(refusal.detail.contains(detail), "{}", refusal.detail);
     }
     assert_eq!(names(&cache.dir), BTreeSet::new());
     assert!(!attached.exists());
+    assert_eq!(staging.mib(), 0, "a refused layer returns its staging charge");
 }
 
 #[tokio::test(start_paused = true)]
