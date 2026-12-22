@@ -11,8 +11,9 @@ use tokio::sync::Mutex;
 use tokio::time::Instant;
 use tumpel_protocol::types::{ChannelPrebuildLayerDownload, TurnFailureReason};
 
-use super::{attach_prebuild, resolve, LayerCache, LayerOrder};
-use crate::boot::Holds;
+use super::{attach_prebuild, resolve, LayerCache, LayerOrder, Refusal};
+use crate::boot::{Caches, Holds};
+use crate::pool::{Charge, Tally};
 use crate::snapshot::hex;
 use crate::store::{Store, TransferError};
 
@@ -94,9 +95,12 @@ impl Store for Bucket {
         &self,
         url: &str,
         file: &Path,
-        _max_bytes: Option<u64>,
+        max_bytes: Option<u64>,
     ) -> impl Future<Output = Result<(), TransferError>> + Send {
         std::future::ready(match self.0.get(url) {
+            Some(bytes) if max_bytes.is_some_and(|max| bytes.len() as u64 > max) => {
+                Err(TransferError::Refused(format!("GET {url} exceeded its declared size")))
+            }
             Some(bytes) => std::fs::write(file, bytes).map_err(|error| TransferError::Refused(error.to_string())),
             None => Err(TransferError::Refused(format!("GET {url} answered 404 Not Found"))),
         })
@@ -226,66 +230,107 @@ fn prebuild(fill: u8, bytes: usize) -> (Vec<u8>, ChannelPrebuildLayerDownload) {
     (layer, download)
 }
 
-#[tokio::test]
-async fn a_box_keeps_its_prebuild_layer_after_a_newer_one_evicts_it_from_the_cache() {
-    let cache = cache("prebuild-evict", 1);
+async fn attach(
+    bucket: &Bucket,
+    cache: &LayerCache,
+    download: &ChannelPrebuildLayerDownload,
+    admit: impl FnOnce() -> Result<Charge, Refusal>,
+    to: &Path,
+) -> Result<(), Refusal> {
+    let holds = Holds::default();
     let lock = Arc::new(Mutex::new(()));
+    let caches = Caches {
+        store: bucket,
+        images: &cache.images,
+        layers: cache,
+        holds: &holds,
+        lock: &lock,
+    };
     let budget = NonZeroU32::new(60).expect("a non-zero budget");
-    let (older, older_download) = prebuild(1, 700 * 1024);
-    let (newer, newer_download) = prebuild(2, 700 * 1024);
-    let bucket = Bucket(HashMap::from([
-        (older_download.download_url.to_string(), older.clone()),
-        (newer_download.download_url.to_string(), newer.clone()),
-    ]));
-    let boxes = ["first", "second", "third"].map(|name| cache.images.join(name));
-
-    attach_prebuild(&bucket, &cache, &older_download, budget, &lock, &boxes[0])
-        .await
-        .expect("the older layer is fetched");
-    attach_prebuild(&Bucket::default(), &cache, &older_download, budget, &lock, &boxes[1])
-        .await
-        .expect("a cached layer is attached without a download");
-    attach_prebuild(&bucket, &cache, &newer_download, budget, &lock, &boxes[2])
-        .await
-        .expect("the newer layer is fetched");
-
-    assert_eq!(
-        names(&cache.dir),
-        BTreeSet::from([format!("{}.squashfs", *newer_download.digest)])
-    );
-    assert_eq!(
-        boxes.map(|path| std::fs::read(path).expect("the box's layer")),
-        [older.clone(), older, newer]
-    );
+    attach_prebuild(&caches, download, budget, deadline(), admit, to).await
 }
 
 #[tokio::test]
-async fn a_prebuild_layer_whose_bytes_miss_the_offered_digest_is_neither_cached_nor_attached() {
-    let cache = cache("prebuild-wrong-digest", 64);
-    let (_, download) = prebuild(1, 1024);
-    let bucket = Bucket(HashMap::from([(
-        download.download_url.to_string(),
-        b"tampered layer".to_vec(),
-    )]));
-    let attached = cache.images.join("box");
-
-    let refusal = attach_prebuild(
-        &bucket,
-        &cache,
-        &download,
-        NonZeroU32::new(60).expect("a non-zero budget"),
-        &Arc::new(Mutex::new(())),
-        &attached,
-    )
-    .await
-    .expect_err("a wrong digest is refused");
-
-    assert_eq!(refusal.reason, TurnFailureReason::ImageFetchFailed);
-    assert!(
-        refusal.detail.contains("the stored layer is damaged"),
-        "{}",
-        refusal.detail
+async fn a_prebuild_layer_counts_against_the_cache_until_the_last_box_on_it_is_gone() {
+    let cache = cache("prebuild-evict", 1);
+    let staging = Tally::default();
+    let layers = [1, 2, 3].map(|fill| prebuild(fill, 700 * 1024));
+    let bucket = Bucket(
+        layers
+            .iter()
+            .map(|(bytes, download)| (download.download_url.to_string(), bytes.clone()))
+            .collect(),
     );
+    let boxes = ["first", "second", "third"].map(|name| cache.images.join(name));
+    let cached = |kept: &[usize]| -> BTreeSet<String> {
+        kept.iter()
+            .map(|index| format!("{}.squashfs", *layers[*index].1.digest))
+            .collect()
+    };
+
+    for index in [0, 1] {
+        attach(
+            &bucket,
+            &cache,
+            &layers[index].1,
+            || Ok(staging.charge(1)),
+            &boxes[index],
+        )
+        .await
+        .expect("the layer is fetched");
+    }
+    assert_eq!(names(&cache.dir), cached(&[0, 1]), "a box still runs on each layer");
+    assert_eq!(staging.mib(), 0, "a landed layer returns its staging charge");
+
+    std::fs::remove_file(&boxes[0]).expect("the first box goes");
+    attach(&bucket, &cache, &layers[2].1, || Ok(staging.charge(1)), &boxes[2])
+        .await
+        .expect("the third layer is fetched");
+
+    assert_eq!(names(&cache.dir), cached(&[1, 2]));
+    assert_eq!(std::fs::read(&boxes[1]).expect("the second box's layer"), layers[1].0);
+}
+
+#[tokio::test]
+async fn a_prebuild_layer_the_host_cannot_take_is_neither_cached_nor_attached() {
+    let cache = cache("prebuild-refused", 1);
+    let attached = cache.images.join("box");
+    let (_, damaged) = prebuild(1, 1024);
+    let (large, over_limit) = prebuild(2, 1024 * 1024 + 1);
+    let (_, unadmitted) = prebuild(3, 1024);
+    let bucket = Bucket(HashMap::from([
+        (damaged.download_url.to_string(), b"tampered layer".to_vec()),
+        (over_limit.download_url.to_string(), large),
+    ]));
+    let full = || {
+        Err(Refusal {
+            reason: TurnFailureReason::BoxDiskFull,
+            detail: "the host disk is full".to_string(),
+        })
+    };
+
+    let refusals = [
+        attach(&bucket, &cache, &damaged, || Ok(Tally::default().charge(1)), &attached).await,
+        attach(
+            &bucket,
+            &cache,
+            &over_limit,
+            || Ok(Tally::default().charge(1)),
+            &attached,
+        )
+        .await,
+        attach(&bucket, &cache, &unadmitted, full, &attached).await,
+    ]
+    .map(|refused| refused.expect_err("the layer is refused"));
+
+    for (refusal, (reason, detail)) in refusals.iter().zip([
+        (TurnFailureReason::ImageFetchFailed, "the stored layer is damaged"),
+        (TurnFailureReason::ImageFetchFailed, "layerCacheMib 1 MiB"),
+        (TurnFailureReason::BoxDiskFull, "the host disk is full"),
+    ]) {
+        assert_eq!(refusal.reason, reason);
+        assert!(refusal.detail.contains(detail), "{}", refusal.detail);
+    }
     assert_eq!(names(&cache.dir), BTreeSet::new());
     assert!(!attached.exists());
 }

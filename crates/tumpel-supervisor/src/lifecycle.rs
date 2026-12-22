@@ -1569,23 +1569,42 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         }
     }
 
+    fn caches<'a>(&'a self, images: &'a Path, layers: &'a LayerCache) -> Caches<'a, S> {
+        Caches {
+            store: &*self.store,
+            images,
+            layers,
+            holds: &self.holds,
+            lock: &self.fetching,
+        }
+    }
+
     async fn boot(
         &self,
         order: &BootOrder,
+        deadline: Instant,
         fetching: impl FnOnce(Sha256Digest),
     ) -> Result<(Boot, Hold), images::Refusal> {
         let images = self.vmm.image_cache();
-        let caches = Caches {
-            store: &*self.store,
-            images: &images,
-            layers: &self.layers,
-            holds: &self.holds,
-            lock: &self.fetching,
-        };
-        boot::resolve(&caches, order, fetching).await
+        let caches = self.caches(&images, &self.layers);
+        boot::resolve(&caches, order, deadline, fetching).await
     }
 
-    async fn attach_prebuild(&self, turn: &BoxTurn) -> Result<(), images::Refusal> {
+    fn charge_prebuild(&self) -> Result<Charge, images::Refusal> {
+        let charge_mib = u64::from(self.prebuilds.limit_mib.get());
+        let disk = self.vmm.disk(&[]).map_err(|error| images::Refusal {
+            reason: TurnFailureReason::BoxBootFailed,
+            detail: format!("reading the host's free disk before fetching a prebuild layer failed: {error}; check the disk under the supervisor's data directory"),
+        })?;
+        disk.stages(self.reserves.mib(), self.staging.mib(), charge_mib)
+            .map_err(|detail| images::Refusal {
+                reason: TurnFailureReason::BoxDiskFull,
+                detail: format!("fetching a prebuild layer of at most {charge_mib} MiB: {detail}"),
+            })?;
+        Ok(self.staging.charge(charge_mib))
+    }
+
+    async fn attach_prebuild(&self, turn: &BoxTurn, deadline: Instant) -> Result<(), images::Refusal> {
         let refused = |detail: String| images::Refusal {
             reason: TurnFailureReason::BoxBootFailed,
             detail,
@@ -1597,18 +1616,20 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             return Ok(());
         };
         std::fs::create_dir_all(&dir).map_err(|error| refused(format!("creating {}: {error}", dir.display())))?;
+        let caches = self.caches(&self.prebuilds.images, &self.prebuilds);
         layers::attach_prebuild(
-            &*self.store,
-            &self.prebuilds,
+            &caches,
             layer,
             turn.image.fetch_seconds(),
-            &self.fetching,
+            deadline,
+            || self.charge_prebuild(),
             &attached,
         )
         .await
     }
 
     async fn image(&self, turn: &BoxTurn, retained: bool) -> Result<(Boot, Hold), images::Refusal> {
+        let deadline = turn.image.deadline();
         let fetching = |image_digest| {
             emit(
                 &self.out,
@@ -1619,10 +1640,14 @@ impl<V: Vmm, S: Store> Runner<V, S> {
                 },
             );
         };
-        let booted = telemetry::timed(Phase::ImageFetch, self.boot(&turn.image, fetching), Result::is_ok).await?;
-        if !retained {
-            self.attach_prebuild(turn).await?;
-        }
+        let fetch = async {
+            let booted = self.boot(&turn.image, deadline, fetching).await?;
+            if !retained {
+                self.attach_prebuild(turn, deadline).await?;
+            }
+            Ok::<_, images::Refusal>(booted)
+        };
+        let booted = telemetry::timed(Phase::ImageFetch, fetch, Result::is_ok).await?;
         expired(&turn.credential, "after its guest image was fetched").map_or(Ok(booted), |detail| {
             Err(images::Refusal {
                 reason: TurnFailureReason::DispatchCredentialExpired,

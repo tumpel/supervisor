@@ -48,6 +48,10 @@ impl BootOrder {
         }
     }
 
+    pub(crate) fn deadline(&self) -> Instant {
+        Instant::now() + Duration::from_secs(u64::from(self.fetch_seconds().get()))
+    }
+
     /// # Errors
     /// Fails on an image kind this supervisor does not know.
     pub fn from_offer(image: ChannelBootImage, harness: String, harness_version: String) -> Result<Self, String> {
@@ -227,6 +231,7 @@ fn digest(value: &str) -> Result<Sha256Digest, Refusal> {
 pub async fn resolve<S: Store>(
     caches: &Caches<'_, S>,
     order: &BootOrder,
+    deadline: Instant,
     fetching: impl FnOnce(Sha256Digest),
 ) -> Result<(Boot, Hold), Refusal> {
     match order {
@@ -244,7 +249,7 @@ pub async fn resolve<S: Store>(
                 layered.base.digest().to_string(),
                 layered.layer.layer.layer_digest.to_string(),
             ]);
-            let boot = resolve_layered(caches, layered, fetching).await?;
+            let boot = resolve_layered(caches, layered, deadline, fetching).await?;
             Ok((Boot::Layered(boot), hold))
         }
     }
@@ -253,6 +258,7 @@ pub async fn resolve<S: Store>(
 async fn resolve_layered<S: Store>(
     caches: &Caches<'_, S>,
     order: &LayeredOrder,
+    deadline: Instant,
     fetching: impl FnOnce(Sha256Digest),
 ) -> Result<Layered, Refusal> {
     let layer = &order.layer.layer;
@@ -263,7 +269,6 @@ async fn resolve_layered<S: Store>(
             order.harness, order.harness_version, *layer.layer_digest, carried.0, carried.1
         )));
     }
-    let deadline = Instant::now() + Duration::from_secs(u64::from(order.base.fetch_seconds.get()));
     let base = images::cached_base(caches.images, order.base.digest())?;
     let cached_layer = layers::cached(caches.layers, order.layer.digest())?;
     match (&base, &cached_layer) {
