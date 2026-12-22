@@ -7293,6 +7293,7 @@ fn host_in_slice(name: &str, boot: Boot, slice: &Path) -> Host {
         line_gate: Arc::new(tokio::sync::Semaphore::new(0)),
         sizes: Arc::default(),
         fails_reattach: Arc::default(),
+        thawed: Arc::default(),
     };
     start_host(
         vmm,
