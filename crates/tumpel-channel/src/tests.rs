@@ -1073,35 +1073,6 @@ fn a_not_stopped_failure_saved_on_54_goes_out_as_box_dirty_at_its_seq_after_a_re
 }
 
 #[test]
-fn a_claim_saved_on_61_goes_out_without_its_retained_disk_at_its_seq_after_a_reconnect_on_60() {
-    let disk = Disk::default();
-    let mut channel = channel(&disk, &Recorder::default());
-    let mut wire = Wire::default();
-    open_at(&mut channel, &mut wire, 61);
-    let claim: ChannelHostMessage = serde_json::from_value(json!({
-        "type": "TurnClaim", "turnId": "turn-1", "boxId": "box-2", "retainedDisk": true
-    }))
-    .expect("a claim");
-    channel.send(claim, &mut wire).expect("send");
-    let sent = wire.sent();
-    assert_eq!(
-        (sent[0]["seq"].clone(), sent[0]["message"]["retainedDisk"].clone()),
-        (json!(1), json!(true))
-    );
-
-    channel.disconnect();
-    open_at(&mut channel, &mut wire, 60);
-    let resent = wire.sent();
-    assert_eq!(
-        (resent[0]["seq"].clone(), resent[0]["message"].clone()),
-        (
-            json!(1),
-            json!({"type": "TurnClaim", "turnId": "turn-1", "boxId": "box-2"})
-        )
-    );
-}
-
-#[test]
 fn a_frame_the_control_plane_never_acks_is_resent_unchanged_after_every_welcome_and_after_a_restart() {
     let disk = Disk::default();
     let mut channel = channel(&disk, &Recorder::default());

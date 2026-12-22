@@ -314,7 +314,6 @@ const PERSONA_PROTOCOL: u16 = 55;
 const PERSONA_FILE_MEDIA_PROTOCOL: u16 = 56;
 const SNAPSHOT_CAPTURE_PROTOCOL: u16 = 57;
 const LIFECYCLE_PROTOCOL: u16 = 58;
-const RETAINED_DISK_PROTOCOL: u16 = 61;
 const UNKNOWN_PERSONA_ID: &str = "unknown";
 const UNKNOWN_PERSONA_NAME: &str = "Unknown";
 const UNTYPED_PERSONA_FILE_MEDIA_TYPE: &str = "application/octet-stream";
@@ -643,11 +642,6 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
             && sent.message.get("reason").and_then(Value::as_str) == Some("BoxNotStopped")
         {
             sent.message["reason"] = Value::from("BoxDirty");
-        }
-        if self.version < RETAINED_DISK_PROTOCOL {
-            if let Some(message) = sent.message.as_object_mut() {
-                message.remove("retainedDisk");
-            }
         }
         serde_json::to_string(&sent).map_err(|error| protocol(format!("encoding a stored frame: {error}")))
     }
