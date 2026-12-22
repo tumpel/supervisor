@@ -4,7 +4,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tumpel_protocol::types::{RepositoryCloneFailureCause, Sha256Digest};
 
@@ -113,15 +113,11 @@ pub fn prepare(
     confinement: &Confinement,
     limit: Duration,
     prebuild_commit: Option<&str>,
-    start: &Path,
-) -> Result<Option<Sha256Digest>, CloneFailure> {
-    let began = Instant::now();
+) -> Result<(), CloneFailure> {
     if !dir.join(".git").exists() {
         clone(dir, repository, environment, confinement, limit)?;
     }
     let marker = dir.join(PREBUILT);
-    let other = |detail: String| failure(RepositoryCloneFailureCause::Other, detail);
-    let mut digest = None;
     if let Some(commit) = prebuild_commit {
         git(
             dir,
@@ -130,20 +126,33 @@ pub fn prepare(
             confinement,
             limit,
         )?;
-        std::fs::write(&marker, commit).map_err(|error| other(format!("writing {}: {error}", marker.display())))?;
+        std::fs::write(&marker, commit).map_err(|error| {
+            failure(
+                RepositoryCloneFailureCause::Other,
+                format!("writing {}: {error}", marker.display()),
+            )
+        })?;
     } else if marker.exists() {
         git(dir, &["pull", "--quiet", "--ff-only"], environment, confinement, limit)?;
-        run_start(
-            dir,
-            start,
-            environment,
-            confinement,
-            limit.saturating_sub(began.elapsed()),
-        )?;
-        digest = checkout_digest(&dir.join(CHECKOUT_DIGEST)).map_err(other)?;
-        remove_file(&marker).map_err(other)?;
     }
-    guard_pushes(dir)?;
+    guard_pushes(dir)
+}
+
+pub fn start_prebuilt(
+    dir: &Path,
+    start: &Path,
+    environment: &[(String, String)],
+    confinement: &Confinement,
+    limit: Duration,
+) -> Result<Option<Sha256Digest>, CloneFailure> {
+    let marker = dir.join(PREBUILT);
+    if !marker.exists() {
+        return Ok(None);
+    }
+    let other = |detail: String| failure(RepositoryCloneFailureCause::Other, detail);
+    run_start(dir, start, environment, confinement, limit)?;
+    let digest = checkout_digest(&dir.join(CHECKOUT_DIGEST)).map_err(other)?;
+    remove_file(&marker).map_err(other)?;
     Ok(digest)
 }
 

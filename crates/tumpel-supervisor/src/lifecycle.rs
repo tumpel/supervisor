@@ -2448,7 +2448,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             end: started + Duration::from_secs(u64::from(turn.turn_seconds.get())),
             first_line: started + clone + self.settings.budgets.first_line,
             repository_ready: false,
-            seen_line: false,
+            seen_line: turn.prebuild_commit_sha.is_some(),
             error: None,
         };
         let phases = (

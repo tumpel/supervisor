@@ -40,15 +40,11 @@ fn prepare_at(
     let confinement = Confinement::Score {
         score: c"/proc/self/oom_score_adj".to_owned(),
     };
-    super::prepare(
-        dir,
-        repository,
-        environment,
-        &confinement,
-        limit,
-        prebuild_commit,
-        start,
-    )
+    super::prepare(dir, repository, environment, &confinement, limit, prebuild_commit)?;
+    if prebuild_commit.is_some() {
+        return Ok(None);
+    }
+    super::start_prebuilt(dir, start, environment, &confinement, limit)
 }
 
 fn scratch(name: &str) -> PathBuf {

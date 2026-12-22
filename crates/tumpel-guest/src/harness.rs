@@ -1244,18 +1244,17 @@ impl GuestState {
         let dir = Path::new(&*self.config.working_directory);
         let environment = environment(&self.config, start, &self.forwarder);
         let limit = Duration::from_secs(u64::from(self.config.clone_seconds.get()));
-        let prebuild_input_digest = match repository::prepare(
+        let setup = start.prebuild_commit_sha.as_deref().map(String::as_str);
+        if let Err(failure) = repository::prepare(
             dir,
             &start.repository,
             &environment,
             &self.memory.confinement,
             limit,
-            start.prebuild_commit_sha.as_deref().map(String::as_str),
-            Path::new(SETUP_PROGRAM),
+            setup,
         ) {
-            Ok(digest) => digest,
-            Err(failure) => return Ok(Err(Ending::Clone(failure))),
-        };
+            return Ok(Err(Ending::Clone(failure)));
+        }
         if let Err(detail) =
             repository::restore(dir, Path::new(WORK_DIR), &environment, &self.memory.confinement, limit)
         {
@@ -1264,6 +1263,20 @@ impl GuestState {
                 format!("the work of the last snapshot did not apply to the workspace: {detail}"),
             )));
         }
+        let prebuild_input_digest = if setup.is_some() {
+            None
+        } else {
+            match repository::start_prebuilt(
+                dir,
+                Path::new(SETUP_PROGRAM),
+                &environment,
+                &self.memory.confinement,
+                limit,
+            ) {
+                Ok(digest) => digest,
+                Err(failure) => return Ok(Err(Ending::Clone(failure))),
+            }
+        };
         let ready: GuestMessage = GuestTurnRepositoryReady {
             turn_id: start.turn_id.clone(),
             type_: GuestTurnRepositoryReadyType::TurnRepositoryReady,
@@ -1334,7 +1347,9 @@ impl GuestState {
         let setup = start.prebuild_commit_sha.is_some();
         let mut last_line_seq = self.last_line_seq;
         let harness = self.harness.as_mut().ok_or("the harness did not start")?;
-        harness.discard_leftovers(&start.turn_id);
+        if !setup {
+            harness.discard_leftovers(&start.turn_id);
+        }
         let _host = HostWatch::watch(host.as_fd(), harness.sender.clone(), turn, start.turn_id.clone())?;
         let ends_at = start
             .turn_seconds

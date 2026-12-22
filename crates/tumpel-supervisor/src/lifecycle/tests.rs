@@ -5235,6 +5235,15 @@ async fn a_clone_that_hangs_fails_no_first_output_after_clone_seconds_and_the_fi
 }
 
 #[tokio::test]
+async fn a_silent_prebuild_setup_turn_waits_for_its_turn_deadline_instead_of_a_first_response() {
+    let mut host = host_with("silent-setup", 1, Harness::Silent, Boot::Works, settings(), 1);
+    let mut turn = host.box_turn("turn-1", "session-1", "setup", Vec::new(), 300);
+    turn.prebuild_commit_sha = Some("0123456789abcdef0123456789abcdef01234567".into());
+    host.send(Command::Turn(Box::new(turn)));
+    assert_eq!(host.settle(Duration::from_millis(1500)).await, ["claim turn-1"]);
+}
+
+#[tokio::test]
 async fn a_refused_clone_reaches_the_channel_with_its_cause_after_the_claim() {
     let mut host = host("refuses-clone", 1, Harness::RefusesClone, Boot::Works);
     host.turn("turn-1", "session-1", "one", Vec::new());
