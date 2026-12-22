@@ -1,22 +1,29 @@
-name: mark-agent-review-pending
+name: mark-agent-review
 
 on:
-  pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+  pull_request_target:
+    types: [opened, synchronize, reopened, ready_for_review, edited]
+  workflow_run:
+    workflows: [agent-review-submitted]
+    types: [completed]
 
 permissions:
   contents: read
   pull-requests: read
   statuses: write
 
+concurrency:
+  group: mark-agent-review-${{ github.event.pull_request.head.sha || github.event.workflow_run.head_sha }}
+
 jobs:
-  mark-agent-review-pending:
+  mark-agent-review:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
         with:
+          fetch-depth: 0
           persist-credentials: false
       - run: node npm-scripts/agent-review.mjs
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PULL: ${{ github.event.pull_request.number }}
+          SHA: ${{ github.event.pull_request.head.sha || github.event.workflow_run.head_sha }}

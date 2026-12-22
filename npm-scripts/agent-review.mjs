@@ -3,68 +3,64 @@ import { fileURLToPath } from "node:url";
 
 const REVIEWER = "tumpel-dev[bot]";
 const VERDICT_HEADER = /^\W*verdict:\W*(\w+)/i;
-const DOC = /^doc\/|\.md$/;
+const DOC = /\.md$|^docs?\/.*\.(png|svg)$/;
 const MAINTAINER = ["OWNER", "MEMBER", "COLLABORATOR"];
+const VERDICT = { APPROVED: "success", CHANGES_REQUESTED: "failure" };
 
-export const docsOnly = (files) =>
-  files.every((file) => [file.filename, file.previous_filename ?? file.filename].every((name) => DOC.test(name)));
+export const docsOnly = (files) => files.every((file) => DOC.test(file));
 
-export const humanApproval = (reviews, sha) =>
-  reviews.find(
-    (review) =>
-      review.commit_id === sha &&
-      review.state === "APPROVED" &&
-      review.user.type !== "Bot" &&
-      MAINTAINER.includes(review.author_association),
-  );
+export const humanVerdict = (review) =>
+  review.user.type !== "Bot" && MAINTAINER.includes(review.author_association) ? VERDICT[review.state] : undefined;
 
-export const approves = (review) => {
-  if (review.user.login !== REVIEWER) return false;
-  if (review.state === "APPROVED") return true;
-  if (review.state !== "COMMENTED") return false;
-  const header = (review.body ?? "").trim().split("\n")[0];
-  return /^approved?$/i.test(header.match(VERDICT_HEADER)?.[1] ?? "");
+export const agentVerdict = (review) => {
+  if (review.user.login !== REVIEWER) return undefined;
+  if (review.state !== "COMMENTED") return VERDICT[review.state];
+  const word = (review.body ?? "").trim().split("\n")[0].match(VERDICT_HEADER)?.[1];
+  if (!word) return undefined;
+  return /^approved?$/i.test(word) ? "success" : "failure";
 };
 
-export const latestReview = (reviews, sha) =>
-  reviews.filter((review) => review.commit_id === sha && review.user.login === REVIEWER).at(-1);
+export const latestVerdict = (reviews, sha, verdict) =>
+  reviews.findLast((review) => review.commit_id === sha && verdict(review));
+
+export const keeps = (current, state) =>
+  current?.state === state ||
+  (state !== "success" && ["failure", "error"].includes(current?.state) && current.creator?.login === REVIEWER);
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  const { GITHUB_REPOSITORY: repository, PULL: pull } = process.env;
-  const gh = (...args) => JSON.parse(execFileSync("gh", ["api", ...args], { encoding: "utf8" }));
-  const mark = (sha, state, description, ...extra) =>
-    gh(
-      `repos/${repository}/statuses/${sha}`,
-      "-f",
-      `state=${state}`,
-      "-f",
-      "context=agent-review",
-      "-f",
-      `description=${description}`,
-      ...extra,
-    );
-  const sha = gh(`repos/${repository}/pulls/${pull}`).head.sha;
-  const reviews = gh("--paginate", "--slurp", `repos/${repository}/pulls/${pull}/reviews`).flat();
-  const files = execFileSync(
-    "gh",
-    ["api", "--paginate", "--jq", ".[] | {filename, previous_filename}", `repos/${repository}/pulls/${pull}/files`],
-    { encoding: "utf8" },
-  )
-    .split("\n")
-    .filter(Boolean)
-    .map((line) => JSON.parse(line));
-  if (docsOnly(files)) {
-    const approval = humanApproval(reviews, sha);
-    if (approval) {
-      mark(sha, "success", `Docs approved by ${approval.user.login}`, "-f", `target_url=${approval.html_url}`);
-    }
-  } else {
-    if (!gh(`repos/${repository}/commits/${sha}/statuses`).some((status) => status.context === "agent-review")) {
-      mark(sha, "pending", "Waiting for agent review");
-    }
-    const review = latestReview(reviews, sha);
-    if (review && approves(review)) {
-      mark(sha, "success", `Approved by ${REVIEWER}`, "-f", `target_url=${review.html_url}`);
+  const { GITHUB_REPOSITORY: repository, SHA: sha } = process.env;
+  const run = (command, ...args) => execFileSync(command, args, { encoding: "utf8", maxBuffer: Infinity });
+  const gh = (...args) => JSON.parse(run("gh", "api", ...args));
+  const list = (path) => gh("--paginate", "--slurp", `repos/${repository}/${path}`).flat();
+  const judge = (pull) => {
+    run("git", "fetch", "--quiet", "origin", sha);
+    const diff = run("git", "diff", "--name-only", "--no-renames", "-z", `origin/${pull.base.ref}...${sha}`);
+    const docs = docsOnly(diff.split("\0").filter(Boolean));
+    const verdict = docs ? humanVerdict : agentVerdict;
+    const review = latestVerdict(list(`pulls/${pull.number}/reviews`), sha, verdict);
+    if (!review) return ["pending", `Waiting for ${docs ? "a maintainer's approval" : "agent review"}`, pull.html_url];
+    const state = verdict(review);
+    const outcome = state === "success" ? "Approved by" : "Changes requested by";
+    return [state, `${outcome} ${review.user.login}`, review.html_url];
+  };
+  const [pull, other] = list("pulls?state=open&per_page=100").filter((open) => open.head.sha === sha);
+  if (pull) {
+    const [state, description, url] = other
+      ? ["pending", "Several open pull requests share this commit", pull.html_url]
+      : judge(pull);
+    const current = list(`commits/${sha}/statuses?per_page=100`).find((status) => status.context === "agent-review");
+    if (!keeps(current, state)) {
+      gh(
+        `repos/${repository}/statuses/${sha}`,
+        "-f",
+        `state=${state}`,
+        "-f",
+        "context=agent-review",
+        "-f",
+        `description=${description}`,
+        "-f",
+        `target_url=${url}`,
+      );
     }
   }
 }
