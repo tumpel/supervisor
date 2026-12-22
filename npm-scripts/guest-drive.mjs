@@ -44,6 +44,7 @@ actual=$(cat /etc/tumpel/base-layout)
 [ "$actual" = "$expected" ] || fail base-layout "the base image has base layout $actual and this guest drive needs $expected; push an image release tag images-vX.Y.Z on the supervisor's commit"
 harness=$(argument tumpel.harness)
 [ -n "$harness" ] || fail harness "the kernel command line names no tumpel.harness=<harness>/<version>"
+prebuild=$(argument tumpel.prebuild)
 restore=$(argument tumpel.restore)
 retained=$(argument tumpel.retained)
 run scratch mount -t tmpfs -o mode=0755 tmpfs /run
@@ -57,7 +58,13 @@ if ! mount -t ext4 -o noatime /dev/vdb /overlay 2>/dev/null; then
   fi
 fi
 mkdir -p /overlay/upper /overlay/work
-run overlay mount -t overlay overlay -o "lowerdir=/,upperdir=/overlay/upper,workdir=/overlay/work" /mnt
+lower=/
+if [ -n "$prebuild" ]; then
+  mkdir -p /run/tumpel/prebuild
+  run prebuild mount -t squashfs -o ro "/dev/$prebuild" /run/tumpel/prebuild
+  lower=/run/tumpel/prebuild:/
+fi
+run overlay mount -t overlay overlay -o "lowerdir=$lower,upperdir=/overlay/upper,workdir=/overlay/work" /mnt
 [ -d /mnt/opt/harness ] || fail harness "the base image has no /opt/harness"
 run harness mount -t tmpfs -o mode=0755 tmpfs /mnt/opt/harness
 mkdir -p "/mnt/opt/harness/$harness"

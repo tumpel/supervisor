@@ -212,9 +212,12 @@ impl MemoryGuest {
             })));
             return;
         }
-        self.pending.push_back(message(
-            json!({ "type": "TurnRepositoryReady", "turnId": *start.turn_id }),
-        ));
+        let ready = if start.prompt.starts_with("prebuilt") {
+            json!({ "type": "TurnRepositoryReady", "turnId": *start.turn_id, "prebuildInputDigest": CHECKOUT_DIGEST })
+        } else {
+            json!({ "type": "TurnRepositoryReady", "turnId": *start.turn_id })
+        };
+        self.pending.push_back(message(ready));
         let texts: Vec<&str> = match self.harness {
             Harness::Echo
             | Harness::PlanRefusal { .. }
@@ -969,6 +972,8 @@ fn settings() -> Settings {
     }
 }
 
+const CHECKOUT_DIGEST: &str = "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0";
+
 fn describe(message: ChannelHostMessage) -> Option<String> {
     Some(match message {
         ChannelHostMessage::TurnClaim(claim) => format!("claim {}", *claim.turn_id),
@@ -976,8 +981,8 @@ fn describe(message: ChannelHostMessage) -> Option<String> {
             v56::ChannelHostMessage::SnapshotDone(_) => "snapshot done".to_string(),
             _ => return None,
         },
-        ChannelHostMessage::TurnRepositoryReady(_)
-        | ChannelHostMessage::RestoreChunks(_)
+        ChannelHostMessage::TurnRepositoryReady(ready) => format!("ready {}", *ready.prebuild_input_digest?),
+        ChannelHostMessage::RestoreChunks(_)
         | ChannelHostMessage::SupervisorUpdateStep(_)
         | ChannelHostMessage::SupervisorUpdateFailed(_) => return None,
         ChannelHostMessage::TurnImageFetching(fetching) => format!("fetching {}", *fetching.image_digest),
@@ -2092,6 +2097,33 @@ async fn a_snapshot_on_channel_57_stores_the_guest_file_as_one_object_at_the_upl
 }
 
 #[tokio::test]
+async fn the_guest_checkout_digest_reaches_the_channel_frame_on_channel_59() {
+    let mut host = host("checkout-digest-59", 1, Harness::Echo, Boot::Works);
+    host.welcome(59);
+    host.turn("turn-1", "session-1", "prebuilt", Vec::new());
+    assert_eq!(
+        host.settle(SETTLE).await,
+        [
+            "claim turn-1",
+            "ready 0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0",
+            "line 1 prebuilt",
+            "complete 1"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn the_guest_checkout_digest_stays_off_the_channel_frame_on_channel_58() {
+    let mut host = host("checkout-digest-58", 1, Harness::Echo, Boot::Works);
+    host.welcome(58);
+    host.turn("turn-1", "session-1", "prebuilt", Vec::new());
+    assert_eq!(
+        host.settle(SETTLE).await,
+        ["claim turn-1", "line 1 prebuilt", "complete 1"]
+    );
+}
+
+#[tokio::test]
 async fn a_work_snapshot_restores_its_single_object_into_a_cold_box() {
     let mut host = host("work-restore", 1, Harness::Echo, Boot::Works);
     host.welcome(57);
@@ -3168,23 +3200,6 @@ async fn a_restore_missing_a_chunk_fails_the_turn_snapshot_unreadable() {
 }
 
 #[tokio::test]
-async fn a_prebuild_setup_turn_fails_instead_of_running_the_harness() {
-    let mut host = host("prebuild-setup-turn", 1, Harness::Echo, Boot::Works);
-    let mut turn = host.box_turn("turn-1", "session-1", "setup", Vec::new(), 300);
-    turn.prebuild_commit_sha = Some("0123456789abcdef0123456789abcdef01234567".into());
-    host.send(Command::Turn(Box::new(turn)));
-    let seen = host.settle_until_starts("failed ").await;
-    assert!(
-        seen.last().is_some_and(
-            |line| line.starts_with(&format!("failed {}", TurnFailureReason::BoxBootFailed))
-                && line.contains("prebuild setup turn")
-        ),
-        "{seen:?}"
-    );
-    assert!(!seen.iter().any(|line| line.starts_with("line ")), "{seen:?}");
-}
-
-#[tokio::test]
 async fn a_failed_wake_preserves_the_retained_overlay_until_an_explicit_discard() {
     let mut host = host("retained-boot-failure", 1, Harness::Echo, Boot::FailsBind);
     let session = host.vmm.staging.join("session-1");
@@ -3858,7 +3873,7 @@ async fn the_lifecycle_reports_the_guest_protocol_of_each_box() {
         [BoxGuest {
             session_id: "session-1".try_into().expect("a session id"),
             box_id: "box-session-1".try_into().expect("a box id"),
-            protocol: NonZeroU32::new(20).expect("a protocol"),
+            protocol: NonZeroU32::new(u32::from(tumpel_channel::GUEST_PROTOCOL_VERSION)).expect("a protocol"),
         }]
     );
 }
@@ -5216,6 +5231,22 @@ async fn a_clone_that_hangs_fails_no_first_output_after_clone_seconds_and_the_fi
     assert!(
         last.contains("cloneSeconds 1") && last.contains("firstLineSeconds"),
         "{last}"
+    );
+}
+
+#[tokio::test]
+async fn a_silent_prebuild_setup_turn_runs_past_the_first_output_deadline_to_its_turn_deadline() {
+    let mut host = host_with("silent-setup", 1, Harness::Silent, Boot::Works, settings(), 1);
+    host.turn_seconds = NonZeroU32::new(3).expect("three seconds");
+    let mut turn = host.box_turn("turn-1", "session-1", "setup", Vec::new(), 300);
+    turn.prebuild_commit_sha = Some("0123456789abcdef0123456789abcdef01234567".into());
+    host.send(Command::Turn(Box::new(turn)));
+    assert_eq!(host.settle(Duration::from_millis(1500)).await, ["claim turn-1"]);
+    let seen = host.settle(Duration::from_secs(3)).await;
+    assert!(
+        seen.last()
+            .is_some_and(|line| line.starts_with(&format!("failed {}", TurnFailureReason::TurnTimedOut))),
+        "{seen:?}"
     );
 }
 

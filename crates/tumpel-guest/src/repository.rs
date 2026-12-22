@@ -6,7 +6,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use tumpel_protocol::types::RepositoryCloneFailureCause;
+use tumpel_protocol::types::{RepositoryCloneFailureCause, Sha256Digest};
 
 use crate::harness::STDERR_TAIL;
 use crate::memory::Confinement;
@@ -21,7 +21,10 @@ const PRE_PUSH: &str = include_str!("repository/pre-push.sh");
 const ASKED: &str = "TUMPEL_CLONE_CREDENTIAL_LOG";
 const RECORDER: &str = "credential.helper=!f() { printf '%s\\n' \"$1\" >> \"$TUMPEL_CLONE_CREDENTIAL_LOG\"; }; f";
 const BLOB_FILTER: &str = "--filter=blob:none";
+const PREBUILT: &str = ".git/tumpel-prebuilt";
+const CHECKOUT_DIGEST: &str = ".git/tumpel-prebuild-digest";
 const SET_ASIDE: &str = ".git/tumpel-setup";
+const START_BUDGET: &str = "TUMPEL_PREBUILD_SECONDS";
 
 #[derive(Debug)]
 pub struct CloneFailure {
@@ -109,11 +112,63 @@ pub fn prepare(
     environment: &[(String, String)],
     confinement: &Confinement,
     limit: Duration,
+    prebuild_commit: Option<&str>,
 ) -> Result<(), CloneFailure> {
     if !dir.join(".git").exists() {
         clone(dir, repository, environment, confinement, limit)?;
     }
+    let marker = dir.join(PREBUILT);
+    if let Some(commit) = prebuild_commit {
+        git(
+            dir,
+            &["reset", "--quiet", "--hard", commit],
+            environment,
+            confinement,
+            limit,
+        )?;
+        std::fs::write(&marker, commit).map_err(|error| {
+            failure(
+                RepositoryCloneFailureCause::Other,
+                format!("writing {}: {error}", marker.display()),
+            )
+        })?;
+    } else if marker.exists() {
+        git(dir, &["pull", "--quiet", "--ff-only"], environment, confinement, limit)?;
+    }
     guard_pushes(dir)
+}
+
+pub fn start_prebuilt(
+    dir: &Path,
+    start: &Path,
+    environment: &[(String, String)],
+    confinement: &Confinement,
+    limit: Duration,
+) -> Result<Option<Sha256Digest>, CloneFailure> {
+    let marker = dir.join(PREBUILT);
+    if !marker.exists() {
+        return Ok(None);
+    }
+    let other = |detail: String| failure(RepositoryCloneFailureCause::Other, detail);
+    run_start(dir, start, environment, confinement, limit)?;
+    let digest = checkout_digest(&dir.join(CHECKOUT_DIGEST)).map_err(other)?;
+    remove_file(&marker).map_err(other)?;
+    Ok(digest)
+}
+
+fn checkout_digest(path: &Path) -> Result<Option<Sha256Digest>, String> {
+    let text = match std::fs::read_to_string(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        read => read.map_err(|error| format!("reading {}: {error}", path.display()))?,
+    };
+    let digest = text.trim().parse().map_err(|error| {
+        format!(
+            "{} holds no checkout digest ({error}); /opt/tumpel/prebuild.mjs start writes 64 lower-case hex characters there",
+            path.display()
+        )
+    })?;
+    remove_file(path)?;
+    Ok(Some(digest))
 }
 
 pub fn restore(
@@ -146,8 +201,13 @@ pub fn restore(
     };
     git(at)?;
     git(&["reset", "--quiet", "--hard"])?;
-    let output =
-        |args: &[&OsStr]| run(dir, args, true, environment, confinement, limit).map_err(|failure| failure.detail);
+    let output = |args: &[&OsStr]| {
+        let task = Task {
+            fix: GIT_FIX,
+            capture: true,
+        };
+        run(dir, "git", args, &task, environment, confinement, limit).map_err(|failure| failure.detail)
+    };
     let staged = work.join(STAGED);
     let size = std::fs::metadata(&staged).map_err(|error| format!("reading {}: {error}", staged.display()))?;
     let numstat = if size.len() == 0 {
@@ -283,6 +343,11 @@ fn copy_tree(from: &Path, to: &Path) -> Result<(), String> {
     Ok(())
 }
 
+struct Task<'a> {
+    fix: &'a str,
+    capture: bool,
+}
+
 const GIT_FIX: &str = "check that the guest image has git on its PATH and that the repository host answers from the box within cloneSeconds of the harness";
 
 fn git(
@@ -292,7 +357,11 @@ fn git(
     confinement: &Confinement,
     limit: Duration,
 ) -> Result<(), CloneFailure> {
-    run(dir, args, false, environment, confinement, limit).map(drop)
+    let task = Task {
+        fix: GIT_FIX,
+        capture: false,
+    };
+    run(dir, "git", args, &task, environment, confinement, limit).map(drop)
 }
 
 pub fn git_output(
@@ -302,7 +371,11 @@ pub fn git_output(
     confinement: &Confinement,
     limit: Duration,
 ) -> Result<String, CloneFailure> {
-    let stdout = run(dir, args, true, environment, confinement, limit)?;
+    let task = Task {
+        fix: GIT_FIX,
+        capture: true,
+    };
+    let stdout = run(dir, "git", args, &task, environment, confinement, limit)?;
     String::from_utf8(stdout).map_err(|error| {
         failure(
             RepositoryCloneFailureCause::Other,
@@ -311,21 +384,46 @@ pub fn git_output(
     })
 }
 
+fn run_start(
+    dir: &Path,
+    start: &Path,
+    environment: &[(String, String)],
+    confinement: &Confinement,
+    limit: Duration,
+) -> Result<(), CloneFailure> {
+    let program = start.display().to_string();
+    let task = Task {
+        fix: "make postStartCommand in devcontainer.json pass within cloneSeconds; the next turn runs it again",
+        capture: false,
+    };
+    let budget = limit.as_secs().saturating_sub(1).max(1).to_string();
+    let mut started = environment.to_vec();
+    started.push((START_BUDGET.to_string(), budget));
+    run(dir, &program, &["start"], &task, &started, confinement, limit)
+        .map(drop)
+        .map_err(|failed| match failed.cause {
+            RepositoryCloneFailureCause::Other => failure(failed.cause, format!("PostStartFailed: {}", failed.detail)),
+            _ => failed,
+        })
+}
+
 fn run<S: AsRef<OsStr>>(
     dir: &Path,
+    program: &str,
     args: &[S],
-    capture: bool,
+    task: &Task,
     environment: &[(String, String)],
     confinement: &Confinement,
     limit: Duration,
 ) -> Result<Vec<u8>, CloneFailure> {
     use RepositoryCloneFailureCause::{Other, TimedOut};
+    let fix = task.fix;
     let shown = args
         .iter()
         .map(|arg| arg.as_ref().to_string_lossy())
         .collect::<Vec<_>>()
         .join(" ");
-    let mut command = Command::new("git");
+    let mut command = Command::new(program);
     confinement.apply(&mut command);
     let child = command
         .args(args)
@@ -334,17 +432,17 @@ fn run<S: AsRef<OsStr>>(
         .envs(environment.iter().map(|(name, value)| (name, value)))
         .process_group(0)
         .stdin(Stdio::null())
-        .stdout(if capture { Stdio::piped() } else { Stdio::null() })
+        .stdout(if task.capture { Stdio::piped() } else { Stdio::null() })
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|error| failure(Other, format!("starting git {shown}: {error}; {GIT_FIX}")))?;
+        .map_err(|error| failure(Other, format!("starting {program} {shown}: {error}; {fix}")))?;
     let waited = tumpel_guest::wait_within(child, limit)
-        .map_err(|error| failure(Other, format!("waiting for git {shown}: {error}")))?;
+        .map_err(|error| failure(Other, format!("waiting for {program} {shown}: {error}")))?;
     let Some(output) = waited else {
         return Err(failure(
             TimedOut,
             format!(
-                "git {shown} in {} did not finish within {} s, so git was stopped; {GIT_FIX}",
+                "{program} {shown} in {} did not finish within {} s, so {program} was stopped; {fix}",
                 dir.display(),
                 limit.as_secs()
             ),
@@ -357,7 +455,7 @@ fn run<S: AsRef<OsStr>>(
     Err(failure(
         Other,
         format!(
-            "git {shown} in {} failed ({}); git reported: {}",
+            "{program} {shown} in {} failed ({}); {program} reported: {}",
             dir.display(),
             output.status,
             tumpel_guest::tail(stderr.trim(), STDERR_TAIL)

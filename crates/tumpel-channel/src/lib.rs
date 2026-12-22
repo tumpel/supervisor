@@ -305,8 +305,8 @@ impl RateLimit {
     }
 }
 
-pub const CHANNEL_VERSION: u16 = 58;
-pub const GUEST_PROTOCOL_VERSION: u16 = 20;
+pub const CHANNEL_VERSION: u16 = 59;
+pub const GUEST_PROTOCOL_VERSION: u16 = 22;
 const TOOL_OFFER_PROTOCOL: u16 = 49;
 const DETERIORATED_PROTOCOL: u16 = 50;
 const NOT_STOPPED_PROTOCOL: u16 = 54;
