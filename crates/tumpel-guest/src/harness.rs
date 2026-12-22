@@ -1,4 +1,3 @@
-use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::fs::File;
 use std::hash::{BuildHasher, RandomState};
@@ -21,20 +20,20 @@ use rustix::time::{clock_gettime, ClockId};
 use serde_json::{json, Value};
 use tumpel_guest::credential_file::{CredentialRedaction, OWNER_TOKENS};
 use tumpel_guest::disk::{self, Space};
-use tumpel_guest::{credential_file, encode, snapshot, Decoder};
+use tumpel_guest::{credential_file, encode, snapshot, Decoder, Event};
 use tumpel_protocol::types::{
     ChannelDispatchGrant, ChannelSnapshotCapture, EntityId, GuestHarness, GuestHarnessProtocol, GuestInput,
     GuestMessage, GuestMetric, GuestSnapshotCapture, GuestSnapshotFailed, GuestSnapshotFailedType,
     GuestSnapshotWritten, GuestSnapshotWrittenType, GuestTurnEnd, GuestTurnEndReason, GuestTurnEndType, GuestTurnLine,
     GuestTurnLineType, GuestTurnRepositoryCloneFailed, GuestTurnRepositoryCloneFailedType, GuestTurnRepositoryReady,
-    GuestTurnRepositoryReadyType, GuestTurnStart, LongText, Sequence, Sha256Digest,
+    GuestTurnRepositoryReadyType, GuestTurnStart, LongText, Sequence,
 };
 
 use crate::change::Counting;
 use crate::connectors;
 use crate::forwarder::{self, Forwarder};
 use crate::memory::Memory;
-use crate::repository;
+use crate::repository::{self, Setup};
 use crate::usage::{self, Spend, Tokens, Usage};
 
 const STATE_DIR: &str = "/var/lib/tumpel";
@@ -66,11 +65,17 @@ enum Output {
 
 struct HostWatch {
     done: Arc<AtomicBool>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    thread: Option<std::thread::JoinHandle<Decoder>>,
 }
 
 impl HostWatch {
-    fn watch(host: BorrowedFd<'_>, sender: mpsc::Sender<Output>, turn: u64, turn_id: EntityId) -> Result<Self, String> {
+    fn watch(
+        host: BorrowedFd<'_>,
+        mut decoder: Decoder,
+        notify: impl Fn(Output) + Send + 'static,
+        turn: u64,
+        turn_id: EntityId,
+    ) -> Result<Self, String> {
         let host = File::from(
             host.try_clone_to_owned()
                 .map_err(|error| format!("watching the host connection: {error}"))?,
@@ -83,24 +88,23 @@ impl HostWatch {
                 events: libc::POLLIN | libc::POLLRDHUP,
                 revents: 0,
             };
-            let mut decoder = Decoder::default();
             let mut buffer = [0u8; 4096];
             while !watching.load(Ordering::Relaxed) {
                 if unsafe { libc::poll(&raw mut poll, 1, HOST_POLL_MILLISECONDS) } <= 0 || poll.revents == 0 {
                     continue;
                 }
                 if watching.load(Ordering::Relaxed) {
-                    return;
+                    break;
                 }
                 let read = match (&host).read(&mut buffer) {
                     Ok(0) => {
-                        let _ = sender.send(Output::HostGone(turn, "the host hung up".to_string()));
-                        return;
+                        notify(Output::HostGone(turn, "the host hung up".to_string()));
+                        break;
                     }
                     Ok(read) => read,
                     Err(error) => {
-                        let _ = sender.send(Output::HostGone(turn, format!("reading from the host failed: {error}")));
-                        return;
+                        notify(Output::HostGone(turn, format!("reading from the host failed: {error}")));
+                        break;
                     }
                 };
                 decoder.push(&buffer[..read]);
@@ -108,22 +112,31 @@ impl HostWatch {
                     match decoder.take::<GuestInput>() {
                         Ok(None) => break,
                         Ok(Some(GuestInput::TurnCancel(cancel))) if cancel.turn_id == turn_id => {
-                            let _ = sender.send(Output::Cancelled(turn));
+                            notify(Output::Cancelled(turn));
                         }
                         Ok(Some(GuestInput::Unrecognised(_))) => tumpel_guest::update_required(),
                         Ok(Some(_)) => {}
                         Err(error) => {
-                            let _ = sender.send(Output::HostGone(turn, format!("the host sent {error}")));
-                            return;
+                            notify(Output::HostGone(turn, format!("the host sent {error}")));
+                            return decoder;
                         }
                     }
                 }
             }
+            decoder
         });
         Ok(Self {
             done,
             thread: Some(thread),
         })
+    }
+
+    fn finish(mut self) -> Result<Decoder, String> {
+        self.done.store(true, Ordering::Relaxed);
+        match self.thread.take().map(std::thread::JoinHandle::join) {
+            Some(Ok(decoder)) => Ok(decoder),
+            _ => Err("watching the host connection panicked".to_string()),
+        }
     }
 }
 
@@ -382,6 +395,7 @@ pub struct GuestState {
     credential: Option<(PathBuf, String)>,
     last_line_seq: i64,
     turn_ends: Option<Instant>,
+    from_host: Decoder,
     markers: u64,
     memory: Memory,
     forwarder: Forwarder,
@@ -1037,6 +1051,7 @@ impl GuestState {
             credential: None,
             last_line_seq: read_line_seq()?,
             turn_ends: None,
+            from_host: Decoder::default(),
             markers: 0,
             memory,
             forwarder,
@@ -1283,6 +1298,7 @@ impl GuestState {
         self.turn_ends = start
             .turn_seconds
             .map(|seconds| Instant::now() + Duration::from_secs(u64::from(seconds.get())));
+        self.from_host = Decoder::default();
         self.last_line_seq = start.last_line_seq.0;
         let first = self.last_line_seq;
         let redaction = match (self.redaction)(&start.credential, None) {
@@ -1362,50 +1378,49 @@ impl GuestState {
     }
 
     fn start_prebuilt(
-        &self,
+        &mut self,
         start: &GuestTurnStart,
         environment: &[(String, String)],
         host: &impl AsFd,
-    ) -> Result<Result<(Option<Sha256Digest>, Option<String>), Ending>, String> {
+    ) -> Result<Result<Setup<Output>, repository::CloneFailure>, String> {
         let dir = Path::new(&*self.config.working_directory);
         if !repository::prebuilt(dir) {
-            return Ok(Ok((None, None)));
+            return Ok(Ok(Setup::Passed(None)));
         }
         let clone = Duration::from_secs(u64::from(self.config.clone_seconds.get()));
-        let (sender, messages) = mpsc::channel();
-        let watch = HostWatch::watch(host.as_fd(), sender, self.markers, start.turn_id.clone())?;
-        let stopped = RefCell::new(None);
-        let wanted = || {
-            let mut stopped = stopped.borrow_mut();
-            if stopped.is_none() {
-                *stopped = messages.try_iter().next();
-            }
-            stopped.is_none()
-        };
-        let started = repository::start_prebuilt(
+        let (sender, events) = mpsc::channel();
+        let stop = sender.clone();
+        let watch = HostWatch::watch(
+            host.as_fd(),
+            Decoder::default(),
+            move |output| {
+                let _ = stop.send(Ok(Event::Stopped(output)));
+            },
+            self.markers,
+            start.turn_id.clone(),
+        )?;
+        let setup = repository::start_prebuilt(
             dir,
             &self.setup_program,
             environment,
             &self.memory.confinement,
             self.turn_left().unwrap_or(clone),
-            &wanted,
+            sender,
+            &events,
         );
-        drop(watch);
-        if !wanted() {
-            if let Some(Output::HostGone(_, why)) = stopped.into_inner() {
-                return Err(format!("{why} during turn {}", *start.turn_id));
-            }
-            return Ok(Err(ended(GuestTurnEndReason::Cancelled, "the host cancelled the turn")));
-        }
-        Ok(match started {
-            Ok(Ok(digest)) => Ok((digest, None)),
-            Ok(Err(detail)) => Ok((None, Some(detail))),
-            Err(failure) => Err(Ending::Clone(failure)),
+        self.from_host = watch.finish()?;
+        let late = events.try_iter().find_map(|event| match event {
+            Ok(Event::Stopped(output)) => Some(output),
+            _ => None,
+        });
+        Ok(match late {
+            Some(output) => Ok(Setup::Stopped(output)),
+            None => setup,
         })
     }
 
     fn prepare(
-        &self,
+        &mut self,
         start: &GuestTurnStart,
         host: &mut (impl Write + AsFd),
     ) -> Result<Result<Option<String>, Ending>, String> {
@@ -1435,8 +1450,15 @@ impl GuestState {
             (None, None)
         } else {
             match self.start_prebuilt(start, &environment, host)? {
-                Ok(started) => started,
-                Err(ending) => return Ok(Err(ending)),
+                Ok(Setup::Passed(digest)) => (digest, None),
+                Ok(Setup::Failed(detail)) => (None, Some(detail)),
+                Ok(Setup::Stopped(Output::HostGone(_, why))) => {
+                    return Err(format!("{why} during turn {}", *start.turn_id));
+                }
+                Ok(Setup::Stopped(_)) => {
+                    return Ok(Err(ended(GuestTurnEndReason::Cancelled, "the host cancelled the turn")));
+                }
+                Err(failure) => return Ok(Err(Ending::Clone(failure))),
             }
         };
         let ready: GuestMessage = GuestTurnRepositoryReady {
@@ -1537,7 +1559,16 @@ impl GuestState {
         if !setup {
             harness.discard_leftovers(&start.turn_id);
         }
-        let _host = HostWatch::watch(host.as_fd(), harness.sender.clone(), turn, start.turn_id.clone())?;
+        let sender = harness.sender.clone();
+        let _host = HostWatch::watch(
+            host.as_fd(),
+            std::mem::take(&mut self.from_host),
+            move |output| {
+                let _ = sender.send(output);
+            },
+            turn,
+            start.turn_id.clone(),
+        )?;
         let ends_at = start
             .turn_seconds
             .map(|seconds| began_at + TimeDelta::seconds(i64::from(seconds.get())));

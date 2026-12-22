@@ -9,7 +9,7 @@ use std::io::Read;
 use std::path::Path;
 use std::process::{Child, Output};
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use ring::digest::{Context, SHA256};
 use serde::de::DeserializeOwned;
@@ -21,7 +21,6 @@ pub const GUEST_CID: u32 = 3;
 pub const MAX_FRAME: usize = 4 * 1024 * 1024;
 pub const PERSONA_FILE_MEDIA_PROTOCOL: u32 = 18;
 const KILL_GRACE: Duration = Duration::from_secs(2);
-const WANTED_POLL: Duration = Duration::from_millis(200);
 
 #[must_use]
 pub fn persona_file_is_text(media_type: &tumpel_protocol::types::PersonaFileMediaType) -> bool {
@@ -87,32 +86,42 @@ pub fn sha256_file(path: &Path) -> Result<String, String> {
 /// # Errors
 /// Fails when the child's process id is not a `pid_t` or waiting for it fails.
 pub fn wait_within(child: Child, limit: Duration) -> Result<Option<Output>, String> {
-    wait_while(child, limit, &|| true)
+    let (sender, events) = mpsc::channel();
+    Ok(match wait_or_stop::<()>(child, limit, sender, &events)? {
+        Some(Event::Exited(output)) => Some(output),
+        _ => None,
+    })
 }
 
-/// Waits like `wait_within`, and also kills the group once `wanted` answers false.
+pub enum Event<S> {
+    Exited(Output),
+    Stopped(S),
+}
+
+/// Waits like `wait_within`, and also kills the group once another holder of `sender` sends `Stopped`.
 ///
 /// # Errors
 /// Fails when the child's process id is not a `pid_t` or waiting for it fails.
-pub fn wait_while(child: Child, limit: Duration, wanted: &dyn Fn() -> bool) -> Result<Option<Output>, String> {
-    let began = Instant::now();
+pub fn wait_or_stop<S: Send + 'static>(
+    child: Child,
+    limit: Duration,
+    sender: mpsc::Sender<Result<Event<S>, String>>,
+    events: &mpsc::Receiver<Result<Event<S>, String>>,
+) -> Result<Option<Event<S>>, String> {
     let group = libc::pid_t::try_from(child.id()).map_err(|error| format!("the process id: {error}"))?;
-    let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || {
-        let _ = sender.send(child.wait_with_output());
+        let exited = child.wait_with_output();
+        let _ = sender.send(exited.map(Event::Exited).map_err(|error| error.to_string()));
     });
-    loop {
-        let left = limit.saturating_sub(began.elapsed());
-        match receiver.recv_timeout(left.min(WANTED_POLL)) {
-            Ok(output) => return output.map(Some).map_err(|error| error.to_string()),
-            Err(mpsc::RecvTimeoutError::Timeout) if !left.is_zero() && wanted() => {}
-            Err(_) => {
-                unsafe { libc::kill(-group, libc::SIGKILL) };
-                let _ = receiver.recv_timeout(KILL_GRACE);
-                return Ok(None);
-            }
-        }
+    let event = match events.recv_timeout(limit) {
+        Ok(event) => Some(event?),
+        Err(_) => None,
+    };
+    if !matches!(event, Some(Event::Exited(_))) {
+        unsafe { libc::kill(-group, libc::SIGKILL) };
+        let _ = events.recv_timeout(KILL_GRACE);
     }
+    Ok(event)
 }
 
 #[derive(Debug, PartialEq, Eq)]

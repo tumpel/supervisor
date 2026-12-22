@@ -3,9 +3,11 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
 use std::time::Duration;
 
+use tumpel_guest::Event;
 use tumpel_protocol::types::{RepositoryCloneFailureCause, Sha256Digest};
 
 use crate::harness::STDERR_TAIL;
@@ -141,28 +143,49 @@ pub fn prebuilt(dir: &Path) -> bool {
     dir.join(PREBUILT).exists()
 }
 
-pub fn start_prebuilt(
+pub enum Setup<S> {
+    Passed(Option<Sha256Digest>),
+    Failed(String),
+    Stopped(S),
+}
+
+pub fn start_prebuilt<S: Send + 'static>(
     dir: &Path,
     start: &Path,
     environment: &[(String, String)],
     confinement: &Confinement,
     limit: Duration,
-    wanted: &dyn Fn() -> bool,
-) -> Result<Result<Option<Sha256Digest>, String>, CloneFailure> {
+    sender: mpsc::Sender<Result<Event<S>, String>>,
+    events: &mpsc::Receiver<Result<Event<S>, String>>,
+) -> Result<Setup<S>, CloneFailure> {
     let other = |detail: String| failure(RepositoryCloneFailureCause::Other, detail);
     let task = Task {
         fix: "make the setup commands and postStartCommand in devcontainer.json pass within the turn's time",
         capture: false,
-        wanted,
     };
     let program = start.display().to_string();
-    let digest = match run(dir, &program, &["start"], &task, environment, confinement, limit) {
-        Ok(_) => Ok(checkout_digest(&dir.join(CHECKOUT_DIGEST)).map_err(other)?),
-        Err(failed) if !wanted() => return Ok(Err(failed.detail)),
-        Err(failed) => Err(failed.detail),
+    let waited = spawn(dir, &program, &["start"], &task, environment, confinement)
+        .map_err(|failed| failed.detail)
+        .and_then(|child| tumpel_guest::wait_or_stop(child, limit, sender, events));
+    let setup = match waited {
+        Ok(Some(Event::Stopped(stop))) => return Ok(Setup::Stopped(stop)),
+        Ok(Some(Event::Exited(output))) if output.status.success() => {
+            Setup::Passed(checkout_digest(&dir.join(CHECKOUT_DIGEST)).map_err(other)?)
+        }
+        Ok(Some(Event::Exited(output))) => Setup::Failed(format!(
+            "{program} start failed ({}) and reported: {}",
+            output.status,
+            tumpel_guest::tail(String::from_utf8_lossy(&output.stderr).trim(), STDERR_TAIL)
+        )),
+        Ok(None) => Setup::Failed(format!(
+            "{program} start did not finish within {} s, so it was stopped; {}",
+            limit.as_secs(),
+            task.fix
+        )),
+        Err(detail) => Setup::Failed(detail),
     };
     remove_file(&dir.join(PREBUILT)).map_err(other)?;
-    Ok(digest)
+    Ok(setup)
 }
 
 fn checkout_digest(path: &Path) -> Result<Option<Sha256Digest>, String> {
@@ -214,7 +237,6 @@ pub fn restore(
         let task = Task {
             fix: GIT_FIX,
             capture: true,
-            wanted: &|| true,
         };
         run(dir, "git", args, &task, environment, confinement, limit).map_err(|failure| failure.detail)
     };
@@ -356,7 +378,6 @@ fn copy_tree(from: &Path, to: &Path) -> Result<(), String> {
 struct Task<'a> {
     fix: &'a str,
     capture: bool,
-    wanted: &'a dyn Fn() -> bool,
 }
 
 const GIT_FIX: &str = "check that the guest image has git on its PATH and that the repository host answers from the box within cloneSeconds of the harness";
@@ -371,7 +392,6 @@ fn git(
     let task = Task {
         fix: GIT_FIX,
         capture: false,
-        wanted: &|| true,
     };
     run(dir, "git", args, &task, environment, confinement, limit).map(drop)
 }
@@ -386,7 +406,6 @@ pub fn git_output(
     let task = Task {
         fix: GIT_FIX,
         capture: true,
-        wanted: &|| true,
     };
     let stdout = run(dir, "git", args, &task, environment, confinement, limit)?;
     String::from_utf8(stdout).map_err(|error| {
@@ -395,6 +414,41 @@ pub fn git_output(
             format!("git {} printed invalid UTF-8: {error}", args.join(" ")),
         )
     })
+}
+
+fn shown<S: AsRef<OsStr>>(args: &[S]) -> String {
+    args.iter()
+        .map(|arg| arg.as_ref().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn spawn<S: AsRef<OsStr>>(
+    dir: &Path,
+    program: &str,
+    args: &[S],
+    task: &Task,
+    environment: &[(String, String)],
+    confinement: &Confinement,
+) -> Result<Child, CloneFailure> {
+    let mut command = Command::new(program);
+    confinement.apply(&mut command);
+    command
+        .args(args)
+        .current_dir(dir)
+        .env_clear()
+        .envs(environment.iter().map(|(name, value)| (name, value)))
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(if task.capture { Stdio::piped() } else { Stdio::null() })
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| {
+            failure(
+                RepositoryCloneFailureCause::Other,
+                format!("starting {program} {}: {error}; {}", shown(args), task.fix),
+            )
+        })
 }
 
 fn run<S: AsRef<OsStr>>(
@@ -408,25 +462,9 @@ fn run<S: AsRef<OsStr>>(
 ) -> Result<Vec<u8>, CloneFailure> {
     use RepositoryCloneFailureCause::{Other, TimedOut};
     let fix = task.fix;
-    let shown = args
-        .iter()
-        .map(|arg| arg.as_ref().to_string_lossy())
-        .collect::<Vec<_>>()
-        .join(" ");
-    let mut command = Command::new(program);
-    confinement.apply(&mut command);
-    let child = command
-        .args(args)
-        .current_dir(dir)
-        .env_clear()
-        .envs(environment.iter().map(|(name, value)| (name, value)))
-        .process_group(0)
-        .stdin(Stdio::null())
-        .stdout(if task.capture { Stdio::piped() } else { Stdio::null() })
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| failure(Other, format!("starting {program} {shown}: {error}; {fix}")))?;
-    let waited = tumpel_guest::wait_while(child, limit, task.wanted)
+    let shown = shown(args);
+    let child = spawn(dir, program, args, task, environment, confinement)?;
+    let waited = tumpel_guest::wait_within(child, limit)
         .map_err(|error| failure(Other, format!("waiting for {program} {shown}: {error}")))?;
     let Some(output) = waited else {
         return Err(failure(
