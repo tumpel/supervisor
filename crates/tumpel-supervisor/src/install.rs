@@ -273,75 +273,45 @@ fn opens_without_login(mode: u32, owner_group: u32, groups: &[u32]) -> bool {
     mode & 0o006 == 0o006 || (mode & 0o060 == 0o060 && groups.contains(&owner_group))
 }
 
-fn service_opens_kvm(manager: &str) -> Result<bool> {
-    let device = std::fs::metadata(KVM).with_context(|| format!("reading the group and mode of {KVM}"))?;
-    let pid = output("systemctl", &["show", "--property=MainPID", "--value", manager])?;
-    let path = format!("/proc/{pid}/status");
-    let status =
-        std::fs::read_to_string(&path).with_context(|| format!("reading {path} for the groups of {manager}"))?;
-    let groups = group_ids(&status).with_context(|| format!("reading the groups of {manager}"))?;
-    if !opens_without_login(device.mode(), device.gid(), &groups) {
-        return Ok(false);
-    }
-    let opened = Command::new("systemd-run")
-        .args([
-            "--user",
-            "--wait",
-            "--quiet",
-            "--collect",
-            "/bin/sh",
-            "-c",
-            &format!("exec 3<>{KVM}"),
-        ])
-        .status()
-        .with_context(|| format!("starting systemd-run to open {KVM} as a service"))?;
-    Ok(opened.success())
-}
-
 fn check_kvm(account: &Account) -> Result<()> {
-    match firecracker::open_kvm() {
+    let device = match std::fs::metadata(KVM) {
         Err(error) if error.kind() == ErrorKind::NotFound => {
             bail!("{KVM} is missing; enable KVM on this machine (nested virtualisation on a VM) and rerun install")
         }
-        Err(error) if error.kind() != ErrorKind::PermissionDenied => {
-            return Err(error).with_context(|| format!("opening {KVM}"));
-        }
-        Ok(()) | Err(_) => {}
-    }
+        device => device.with_context(|| format!("reading the group and mode of {KVM}"))?,
+    };
     let manager = format!("user@{}.service", account.uid);
-    if service_opens_kvm(&manager)? {
+    let pid = output("systemctl", &["show", "--property=MainPID", "--value", &manager])?;
+    let path = format!("/proc/{pid}/status");
+    let status =
+        std::fs::read_to_string(&path).with_context(|| format!("reading {path} for the groups of {manager}"))?;
+    let running = group_ids(&status).with_context(|| format!("reading the groups of {manager}"))?;
+    if opens_without_login(device.mode(), device.gid(), &running) {
+        let open = format!("exec 3<>{KVM}");
+        output(
+            "systemd-run",
+            &[
+                "--user",
+                "--wait",
+                "--pipe",
+                "--quiet",
+                "--collect",
+                "/bin/sh",
+                "-c",
+                &open,
+            ],
+        )
+        .with_context(|| format!("checking that a service of {} opens {KVM}", account.name))?;
         return Ok(());
     }
     let groups = output("id", &["-nG", &account.name])?;
     if !groups.split_whitespace().any(|group| group == "kvm") {
         as_root(&["usermod", "-aG", "kvm", &account.name])?;
     }
-    let own_cgroup = std::fs::read_to_string("/proc/self/cgroup").context("reading /proc/self/cgroup")?;
-    if own_cgroup.contains(&format!("/{manager}/")) {
-        bail!(
-            "{} is in group kvm, and {manager} gets the group only when it restarts, which would end this terminal; reboot this machine and rerun install",
-            account.name
-        );
-    }
-    let boxes = firecracker::box_scopes(&["list-units", "--plain", "--no-legend"]).map_err(|error| anyhow!(error))?;
-    if !boxes.trim().is_empty() {
-        bail!(
-            "{} is in group kvm, and {manager} gets the group only when it restarts, which would end the boxes that run on this host; drain the host, stop its boxes with systemctl --user stop 'tumpel-box*.scope' and rerun install",
-            account.name
-        );
-    }
-    as_root(&["systemctl", "try-restart", &manager])?;
-    if !service_opens_kvm(&manager)? {
-        bail!(
-            "{} is in group kvm and its services still cannot open {KVM}; check that ls -l {KVM} shows group kvm with mode 0660 and rerun install",
-            account.name
-        );
-    }
-    eprintln!(
-        "{} is in group kvm; the supervisor gets it from the restarted user manager",
-        account.name
-    );
-    Ok(())
+    bail!(
+        "{name} is in group kvm, but its services cannot open {KVM} until {manager} restarts, which ends every box on this host; check that ls -l {KVM} shows group kvm with mode 0660, drain the host if it is enrolled, run sudo systemctl restart {manager} or reboot, and rerun install",
+        name = account.name
+    )
 }
 
 async fn install_firecracker(runtime: &SupervisorRuntime, staging: &Path) -> Result<()> {

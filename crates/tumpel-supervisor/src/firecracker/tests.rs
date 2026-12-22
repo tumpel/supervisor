@@ -15,7 +15,7 @@ use tumpel_protocol::types::{EntityId, GuestMessage, SupervisorHandoverBox, Supe
 
 use super::{
     adopt, alive, booted_memory, end_child, keep_tail, memory_controller, own_uid, pin, record_memory, take,
-    Firecracker, KvmAccess, Owner, Process, Records, Taken, API_ANSWER,
+    Firecracker, KvmAccess, Owner, Process, Records, Taken, API_ANSWER, KVM,
 };
 use crate::lifecycle::{Guest, Machine, Vmm};
 use crate::pool::{Disk, Size, TapPool};
@@ -31,18 +31,6 @@ const ROOMY: Disk = Disk {
     written_mib: 0,
     suspended_mib: 0,
 };
-
-#[test]
-fn a_start_that_firecracker_refuses_for_kvm_marks_the_host_and_names_the_fix() {
-    let kvm = KvmAccess(tokio::sync::watch::Sender::new(None));
-    let refused = r#"Firecracker refused PUT /actions: HTTP/1.1 400 {"fault_message":"Start microvm error: Kvm error: Error creating KVM object: Permission denied (os error 13)"}"#;
-
-    let failure = kvm.start_failure(refused.to_string());
-
-    let fix = "cannot open /dev/kvm (Permission denied; to fix it, run tumpel-supervisor install on the host)";
-    assert_eq!(failure, format!("{refused}; this host {fix}"));
-    assert_eq!(kvm.0.borrow().as_deref(), Some(fix));
-}
 
 pub(crate) fn sleeper() -> libc::pid_t {
     let id = std::process::Command::new("sleep")
@@ -171,7 +159,7 @@ pub(crate) struct Handed {
 
 pub(crate) fn firecracker_on(data: PathBuf) -> Firecracker {
     Firecracker {
-        kvm: KvmAccess(tokio::sync::watch::Sender::new(None)),
+        kvm: KvmAccess::to(KVM),
         binary: PathBuf::from("firecracker"),
         images: data.join("images"),
         data,
@@ -289,6 +277,21 @@ fn reattach_adopts_a_live_child_and_its_guest_connection_where_the_old_binary_le
             assert!(reaped(pid), "stopping an adopted box kills and reaps its process");
         },
     );
+}
+
+#[tokio::test]
+async fn a_box_launch_refused_the_kvm_device_marks_the_host_and_names_the_fix() {
+    let mut vmm = firecracker("kvm-refused");
+    vmm.kvm = KvmAccess::to("/sys/kernel/uevent_seqnum");
+    let tap = TapPool::new(4096, BOX).claim(BOX, ROOMY).expect("tap");
+    let session = "session-1".try_into().expect("session id");
+    let mut machine = vmm.machine(&session, &tap).expect("a box");
+
+    let failure = machine.spawn().await;
+
+    let fix = "cannot open /sys/kernel/uevent_seqnum (Permission denied (os error 13); to fix it, run tumpel-supervisor install on the host)";
+    assert_eq!(failure, Err(format!("this host {fix}")));
+    assert_eq!(vmm.kvm_refused().borrow().as_deref(), Some(fix));
 }
 
 #[tokio::test]
@@ -798,7 +801,7 @@ fn a_scan_tells_each_running_box_its_index_process_session_image_and_size() {
         answer_machine_config(&data.join("box5/api.sock"), 4096),
     ];
     let vmm = Firecracker {
-        kvm: KvmAccess(tokio::sync::watch::Sender::new(None)),
+        kvm: KvmAccess::to(KVM),
         binary: PathBuf::from("firecracker"),
         images: images.clone(),
         data,
@@ -872,7 +875,7 @@ fn a_scan_reports_the_step_that_fails_for_each_box_and_scans_the_rest() {
         std::fs::write(cgroups.join(group).join("cgroup.procs"), procs).expect("cgroup.procs");
     }
     let vmm = Firecracker {
-        kvm: KvmAccess(tokio::sync::watch::Sender::new(None)),
+        kvm: KvmAccess::to(KVM),
         binary: PathBuf::from("firecracker"),
         images,
         data,

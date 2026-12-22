@@ -46,7 +46,6 @@ const API_WAIT_STEP: Duration = Duration::from_millis(5);
 const API_ANSWER: Duration = Duration::from_secs(5);
 const MEMORY_RECORD: &str = "memory";
 pub(crate) const KVM: &str = "/dev/kvm";
-const KVM_DENIED: &str = "Error creating KVM object: Permission denied";
 
 struct Layout {
     rootfs: PathBuf,
@@ -456,26 +455,45 @@ fn scope_args(scope: &str) -> [&str; 8] {
     ]
 }
 
-pub(crate) fn open_kvm() -> std::io::Result<()> {
-    std::fs::OpenOptions::new().read(true).write(true).open(KVM).map(drop)
+#[derive(Clone)]
+struct KvmAccess {
+    device: &'static str,
+    refused: tokio::sync::watch::Sender<Option<String>>,
 }
 
-#[derive(Clone)]
-struct KvmAccess(tokio::sync::watch::Sender<Option<String>>);
-
 impl KvmAccess {
-    fn refuse(&self, error: &str) -> String {
-        let refused = format!("cannot open {KVM} ({error}; to fix it, run tumpel-supervisor install on the host)");
+    fn to(device: &'static str) -> Self {
+        Self {
+            device,
+            refused: tokio::sync::watch::Sender::new(None),
+        }
+    }
+
+    fn open(&self) -> std::io::Result<()> {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(self.device)
+            .map(drop)
+    }
+
+    fn refuse(&self, error: &std::io::Error) -> String {
+        let refused = format!(
+            "cannot open {} ({error}; to fix it, run tumpel-supervisor install on the host)",
+            self.device
+        );
         eprintln!("tumpel-supervisor: this host {refused}, so it takes no boxes");
-        self.0.send_replace(Some(refused.clone()));
+        self.refused.send_replace(Some(refused.clone()));
         refused
     }
 
-    fn start_failure(&self, error: String) -> String {
-        if !error.contains(KVM_DENIED) {
-            return error;
-        }
-        format!("{error}; this host {}", self.refuse("Permission denied"))
+    fn open_for_box(&self) -> Result<(), String> {
+        self.open().map_err(|error| {
+            if error.kind() == std::io::ErrorKind::PermissionDenied {
+                return format!("this host {}", self.refuse(&error));
+            }
+            format!("opening {}: {error}", self.device)
+        })
     }
 }
 
@@ -815,9 +833,9 @@ pub struct Firecracker {
 impl Firecracker {
     #[must_use]
     pub fn new(runtime: &SupervisorRuntime) -> Self {
-        let kvm = KvmAccess(tokio::sync::watch::Sender::new(None));
-        if let Err(error) = open_kvm() {
-            kvm.refuse(&error.to_string());
+        let kvm = KvmAccess::to(KVM);
+        if let Err(error) = kvm.open() {
+            kvm.refuse(&error);
         }
         Self {
             kvm,
@@ -904,7 +922,7 @@ fn scopes(listing: &str) -> Vec<(u8, String)> {
         .collect()
 }
 
-pub(crate) fn box_scopes(command: &[&str]) -> Result<String, String> {
+fn box_scopes(command: &[&str]) -> Result<String, String> {
     let listed = std::process::Command::new("systemctl")
         .arg("--user")
         .args(command)
@@ -1182,7 +1200,7 @@ impl Vmm for Firecracker {
     }
 
     fn kvm_refused(&self) -> tokio::sync::watch::Receiver<Option<String>> {
-        self.kvm.0.subscribe()
+        self.kvm.refused.subscribe()
     }
 
     fn data_dir(&self) -> PathBuf {
@@ -1280,6 +1298,7 @@ impl FirecrackerBox {
     async fn spawn(&mut self) -> Result<(), String> {
         create_private_dir(&self.dir)?;
         self.clear_sockets()?;
+        self.kvm.open_for_box()?;
         let mut child = Command::new("systemd-run")
             .args(scope_args(&scope_of(self.index)))
             .arg("--")
@@ -1511,8 +1530,7 @@ impl Machine for FirecrackerBox {
         )
         .await?;
         self.call("PUT", "/actions", &json!({ "action_type": "InstanceStart" }))
-            .await
-            .map_err(|error| self.kvm.start_failure(error))?;
+            .await?;
         self.instance_started = Some(Instant::now());
         let Some(Process::Spawned(process)) = self.process.as_mut() else {
             return Err("the box is not running".to_string());
