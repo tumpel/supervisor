@@ -3873,7 +3873,7 @@ async fn the_lifecycle_reports_the_guest_protocol_of_each_box() {
         [BoxGuest {
             session_id: "session-1".try_into().expect("a session id"),
             box_id: "box-session-1".try_into().expect("a box id"),
-            protocol: NonZeroU32::new(20).expect("a protocol"),
+            protocol: NonZeroU32::new(u32::from(tumpel_channel::GUEST_PROTOCOL_VERSION)).expect("a protocol"),
         }]
     );
 }
