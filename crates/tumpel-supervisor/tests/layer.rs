@@ -1,6 +1,7 @@
 #![cfg(feature = "host-tests")]
 
 use std::ffi::CString;
+use std::os::fd::AsFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::process::Command;
@@ -55,13 +56,28 @@ fn a_layer_snapshot_keeps_the_whiteout_and_the_opaque_directory_of_the_upper() {
     );
     let file = root.join("snapshot/snapshot-1");
 
+    let environment = [("PATH".to_string(), "/usr/sbin:/usr/bin:/sbin:/bin".to_string())];
+    let (host, _peer) = std::os::unix::net::UnixStream::pair().expect("a host connection");
+    let until = |ends| tumpel_guest::snapshot::Bound {
+        ends,
+        budget: "the test's limit",
+        host: host.as_fd(),
+    };
+    let now = std::time::Instant::now();
+
+    let late = tumpel_guest::snapshot::layer(&upper, &file, &environment, &until(now));
     let written = tumpel_guest::snapshot::layer(
         &upper,
         &file,
-        &[("PATH".to_string(), "/usr/sbin:/usr/bin:/sbin:/bin".to_string())],
-        std::time::Duration::from_mins(1),
+        &environment,
+        &until(now + std::time::Duration::from_mins(1)),
     )
     .expect("the layer is written");
+
+    assert!(
+        late.is_err(),
+        "a layer finished after its deadline is refused: {late:?}"
+    );
 
     assert_eq!(
         written.size_bytes,

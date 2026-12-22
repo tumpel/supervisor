@@ -1530,17 +1530,43 @@ fn a_failed_redaction_setup_still_ends_the_turn_harness_start_failed() {
 }
 
 #[test]
-fn a_layer_capture_has_what_is_left_of_the_turn_not_the_clone_limit() {
+fn a_layer_capture_runs_past_the_clone_limit_and_is_refused_once_the_turn_is_over() {
+    use std::os::fd::AsFd;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Instant;
+    use tumpel_protocol::types::GuestMessage;
+    let root = tempfile::tempdir().expect("a scratch directory");
+    let upper = root.path().join("upper");
+    std::fs::create_dir(&upper).expect("the upper directory");
+    std::fs::write(upper.join("kept.txt"), "kept\n").expect("a file of the layer");
+    let pack = root.path().join("mksquashfs");
+    std::fs::write(&pack, "#!/bin/sh\nsleep 2\ncat \"$1/kept.txt\" > \"$2\"\n").expect("a slow mksquashfs");
+    std::fs::set_permissions(&pack, std::fs::Permissions::from_mode(0o755)).expect("it is executable");
     let mut guest = shell_state(forwarder());
-    let mut turn = start("m", &json!([]), &json!([]));
-    turn.turn_seconds = std::num::NonZeroU32::new(14400);
-    let (mut host, _peer) = std::os::unix::net::UnixStream::pair().expect("a host connection");
-    guest.redaction = |_, _| Err("the turn ends at once".to_string());
-    guest.run(&turn, &mut host).expect("the turn end is sent");
+    guest.config.clone_seconds = std::num::NonZeroU32::MIN;
+    guest.config.environment.path = format!("{}:/usr/bin:/bin", root.path().display())
+        .try_into()
+        .expect("a PATH");
+    let (host, _peer) = std::os::unix::net::UnixStream::pair().expect("a host connection");
+    let order =
+        serde_json::from_value(json!({ "type": "SnapshotCapture", "snapshotId": "snapshot-1", "capture": "Layer" }))
+            .expect("a capture order");
 
-    let limit = guest.layer_limit().expect("the turn sets the limit");
+    guest.turn_ends = Some(Instant::now() + Duration::from_secs(60));
+    let in_time = guest.snapshot(&order, root.path(), host.as_fd()).expect("an answer");
+    guest.turn_ends = Some(Instant::now());
+    let late = guest.snapshot(&order, root.path(), host.as_fd()).expect("an answer");
 
-    assert_eq!(guest.config.clone_seconds.get(), 120);
-    assert!(limit > Duration::from_secs(14000), "{limit:?}");
-    assert!(limit <= Duration::from_secs(14400), "{limit:?}");
+    let Some(GuestMessage::SnapshotWritten(written)) = &in_time else {
+        panic!("the capture outlives the clone limit: {in_time:?}");
+    };
+    assert_eq!(written.size_bytes.get(), 5);
+    let Some(GuestMessage::SnapshotFailed(failed)) = &late else {
+        panic!("the capture is refused after the turn: {late:?}");
+    };
+    assert!(
+        failed.detail.contains("turnSeconds of the prebuild's turn"),
+        "{}",
+        failed.detail.as_str()
+    );
 }

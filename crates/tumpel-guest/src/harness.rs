@@ -38,7 +38,6 @@ use crate::usage::{self, Spend, Tokens, Usage};
 
 const STATE_DIR: &str = "/var/lib/tumpel";
 const WORK_DIR: &str = "/var/lib/tumpel/work";
-const SNAPSHOT_DIR: &str = "/rom/overlay/snapshot";
 const HOST_POLL_MILLISECONDS: i32 = 200;
 const LINE_SEQ_FILE: &str = "/var/lib/tumpel/line-seq";
 const STARTED_FILE: &str = "/var/lib/tumpel/harness-started";
@@ -51,7 +50,8 @@ const SETUP_PROGRAM: &str = "/opt/tumpel/prebuild.mjs";
 const GH_DIR: &str = "/var/lib/tumpel/bin";
 const GH_WRAPPER: &str = "/var/lib/tumpel/bin/gh";
 const BOX_DISK: &str = "/";
-const OVERLAY_UPPER: &str = "/rom/overlay/upper";
+pub const OVERLAY: &str = "/rom/overlay";
+const UPPER: &str = "upper";
 const CONSTRAINTS_DIR: &str = "/etc/claude-code";
 const CONSTRAINTS_FILE: &str = "/etc/claude-code/CLAUDE.md";
 pub const STDERR_TAIL: usize = 4096;
@@ -1031,16 +1031,13 @@ impl GuestState {
         self.last_line_seq
     }
 
-    fn layer_limit(&self) -> Result<Duration, String> {
-        self.turn_ends
-            .map(|ends| ends.saturating_duration_since(Instant::now()))
-            .ok_or_else(|| {
-                "a Layer capture needs a turn with turnSeconds before it; run the prebuild again".to_string()
-            })
-    }
-
-    pub fn snapshot(&self, capture: &GuestSnapshotCapture) -> Result<Option<GuestMessage>, String> {
-        let file = Path::new(SNAPSHOT_DIR).join(capture.snapshot_id.as_str());
+    pub fn snapshot(
+        &self,
+        capture: &GuestSnapshotCapture,
+        overlay: &Path,
+        host: BorrowedFd<'_>,
+    ) -> Result<Option<GuestMessage>, String> {
+        let file = overlay.join("snapshot").join(capture.snapshot_id.as_str());
         let environment = image_environment(&self.config);
         let written = match capture.capture {
             ChannelSnapshotCapture::Work => snapshot::work(
@@ -1050,12 +1047,23 @@ impl GuestState {
                     home: &self.home,
                     state_paths: &self.config.state_paths,
                     environment: &environment,
-                    limit: Duration::from_secs(u64::from(self.config.clone_seconds.get())),
+                    bound: snapshot::Bound {
+                        ends: Instant::now() + Duration::from_secs(u64::from(self.config.clone_seconds.get())),
+                        budget: "cloneSeconds of the harness",
+                        host,
+                    },
                 },
                 &file,
             ),
             ChannelSnapshotCapture::Layer => {
-                snapshot::layer(Path::new(OVERLAY_UPPER), &file, &environment, self.layer_limit()?)
+                let bound = snapshot::Bound {
+                    ends: self
+                        .turn_ends
+                        .ok_or("a Layer capture needs a turn with turnSeconds before it; run the prebuild again")?,
+                    budget: "turnSeconds of the prebuild's turn",
+                    host,
+                };
+                snapshot::layer(&overlay.join(UPPER), &file, &environment, &bound)
             }
             ChannelSnapshotCapture::Unrecognised(_) => {
                 tumpel_guest::update_required();
@@ -1302,7 +1310,7 @@ impl GuestState {
             _ => &redaction,
         };
         let masked = disk_redaction.mask_changed(
-            Path::new(OVERLAY_UPPER),
+            &Path::new(OVERLAY).join(UPPER),
             Path::new("/"),
             Path::new(&*self.config.working_directory),
             began,

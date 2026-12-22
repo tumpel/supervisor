@@ -10,7 +10,7 @@ mod usage;
 
 use std::fs::File;
 use std::io::{Read, Write};
-use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, FromRawFd, OwnedFd};
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
@@ -149,7 +149,7 @@ fn connection(mut stream: File, guest: &Mutex<GuestState>) -> Result<(), String>
                     let answer = guest
                         .lock()
                         .map_err(|_| "the box state was poisoned by a panic")?
-                        .snapshot(&capture)?;
+                        .snapshot(&capture, Path::new(harness::OVERLAY), stream.as_fd())?;
                     if let Some(answer) = answer {
                         let frame = encode(&answer).map_err(|error| error.to_string())?;
                         stream
