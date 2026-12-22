@@ -5273,19 +5273,16 @@ async fn a_boot_that_runs_out_its_budget_fails_box_boot_failed_and_returns_the_t
 }
 
 #[tokio::test]
-async fn a_clone_that_hangs_fails_no_first_output_after_clone_seconds_and_the_first_line_budget() {
+async fn a_repository_not_ready_after_clone_seconds_and_the_first_line_budget_has_until_the_turn_deadline() {
     let mut host = host_with("hangs-cloning", 1, Harness::HangsCloning, Boot::Works, settings(), 1);
-    host.turn_seconds = NonZeroU32::new(5).expect("five seconds");
+    host.turn_seconds = NonZeroU32::new(3).expect("three seconds");
     host.turn("turn-1", "session-1", "one", Vec::new());
-    let seen = host.settle(Duration::from_millis(1500)).await;
-    let last = seen.last().expect("a failure");
+    assert_eq!(host.settle(Duration::from_millis(1500)).await, ["claim turn-1"]);
+    let seen = host.settle(Duration::from_secs(3)).await;
     assert!(
-        last.starts_with(&format!("failed {}", TurnFailureReason::NoFirstOutput)),
+        seen.last()
+            .is_some_and(|line| line.starts_with(&format!("failed {}", TurnFailureReason::TurnTimedOut))),
         "{seen:?}"
-    );
-    assert!(
-        last.contains("cloneSeconds 1") && last.contains("firstLineSeconds"),
-        "{last}"
     );
 }
 
