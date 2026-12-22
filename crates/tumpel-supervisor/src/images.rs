@@ -233,7 +233,7 @@ fn manifests(cache: &Path) -> Result<Manifests, String> {
     Ok(manifests)
 }
 
-fn rename(from: &Path, to: &Path) -> Result<(), String> {
+pub(crate) fn rename(from: &Path, to: &Path) -> Result<(), String> {
     std::fs::rename(from, to).map_err(|error| format!("moving {} to {}: {error}", from.display(), to.display()))
 }
 

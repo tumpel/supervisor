@@ -125,8 +125,13 @@ impl Disk {
         (self.free_mib + self.written_mib).saturating_sub(self.headroom_mib())
     }
 
+    #[must_use]
+    pub fn short_mib(&self, held_mib: u64, staged_mib: u64, charge_mib: u64) -> u64 {
+        (held_mib + staged_mib + charge_mib + self.headroom_mib()).saturating_sub(self.free_mib)
+    }
+
     pub fn stages(&self, held_mib: u64, staged_mib: u64, charge_mib: u64) -> Result<(), String> {
-        if held_mib + staged_mib + charge_mib + self.headroom_mib() <= self.free_mib {
+        if self.short_mib(held_mib, staged_mib, charge_mib) == 0 {
             return Ok(());
         }
         Err(format!(

@@ -60,6 +60,7 @@ fn turn(image: &GuestImageManifest, turn_id: &str, prompt: &str, last_line_seq: 
         .expect("grant"),
         last_line_seq: Sequence(last_line_seq),
         snapshots: Vec::new(),
+        prebuild_layers: Vec::new(),
         persona_files: Vec::new(),
         tools: Vec::new(),
         repository: "https://github.com/octocat/Hello-World.git"
@@ -554,6 +555,7 @@ fn layered_turn(
         .expect("grant"),
         last_line_seq: Sequence(last_line_seq),
         snapshots: Vec::new(),
+        prebuild_layers: Vec::new(),
         persona_files: Vec::new(),
         tools: Vec::new(),
         repository: "https://github.com/octocat/Hello-World.git"
@@ -982,7 +984,7 @@ async fn an_ext4_base_box_outlives_the_switch_to_a_squashfs_base_and_a_handover_
     clippy::too_many_lines,
     reason = "the host test walks one layered Auto box through idle suspend, retained wake, BoxSuspend and disk removal in order"
 )]
-async fn a_layered_box_reads_its_retained_file_on_wake_and_starts_without_it_after_disk_removal() {
+async fn a_layered_box_reads_its_retained_file_and_prebuild_layer_on_wake_and_starts_without_them_after_disk_removal() {
     assert_eq!(
         std::env::var("TUMPEL_KVM").as_deref(),
         Ok("1"),
@@ -1037,6 +1039,17 @@ async fn a_layered_box_reads_its_retained_file_on_wake_and_starts_without_it_aft
         images.join("guest").join(format!("{drive_digest}.squashfs")),
     )
     .expect("the guest drive copies");
+    let tree = data.join("prebuild");
+    std::fs::create_dir_all(tree.join("opt")).expect("the prebuild tree");
+    std::fs::write(tree.join("opt").join("prebuilt"), "installed\n").expect("the prebuilt file");
+    let prebuild = data.join("prebuild-layer");
+    let packed = std::process::Command::new("mksquashfs")
+        .args([&tree, &prebuild])
+        .args(["-quiet", "-no-progress"])
+        .status()
+        .expect("mksquashfs starts");
+    assert!(packed.success(), "mksquashfs packs the prebuild layer: {packed}");
+    let prebuild_url = "https://r2.example.test/prebuild";
     let systemd = std::os::unix::net::UnixDatagram::bind(data.join("notify.sock")).expect("a stand-in for systemd");
     std::env::set_var("NOTIFY_SOCKET", data.join("notify.sock"));
     unsafe { take_notify_socket(false) }.expect("the stand-in notify socket");
@@ -1067,7 +1080,10 @@ async fn a_layered_box_reads_its_retained_file_on_wake_and_starts_without_it_aft
     let (out, mut received) = unbounded_channel();
     let lifecycle = Lifecycle::new(
         Firecracker::new(&runtime),
-        Bucket(std::collections::BTreeMap::new()),
+        Bucket(std::collections::BTreeMap::from([(
+            prebuild_url.to_string(),
+            prebuild.clone(),
+        )])),
         settings,
         TapPool::new(1024, size),
         out,
@@ -1090,22 +1106,31 @@ async fn a_layered_box_reads_its_retained_file_on_wake_and_starts_without_it_aft
         i64::try_from(bytes).expect("overlay bytes fit in i64")
     };
 
+    let mut first = layered_turn(
+        "wake-write",
+        session,
+        &base_manifest,
+        &source_layer,
+        "echo retained > /root/probe\ncat /opt/prebuilt",
+        0,
+    );
+    if let Input::Command(Command::Turn(turn)) = &mut first {
+        turn.prebuild_layers = vec![serde_json::from_value(json!({
+            "snapshotId": "host-test-prebuild",
+            "snapshotSeq": 1,
+            "storageKey": "prebuild/layer",
+            "downloadUrl": prebuild_url,
+            "downloadExpiresAt": (chrono::Utc::now() + chrono::Duration::minutes(5)).to_rfc3339(),
+            "digest": sha256_file(&prebuild).expect("the prebuild layer hashes")
+        }))
+        .expect("a prebuild layer")];
+    }
     commands
-        .send(with_idle(
-            layered_turn(
-                "wake-write",
-                session,
-                &base_manifest,
-                &source_layer,
-                "printf retained > /root/probe\necho wrote",
-                0,
-            ),
-            1,
-        ))
+        .send(with_idle(first, 1))
         .expect("send the initial layered turn");
     assert_eq!(
         until_complete(&mut received, &answers).await,
-        ["claim wake-write", "ready wake-write", "line 1 wrote", "complete 1"]
+        ["claim wake-write", "ready wake-write", "line 1 installed", "complete 1"]
     );
     tokio::time::timeout(Duration::from_secs(10), warm.wait_for(|count| *count == 1))
         .await
@@ -1139,7 +1164,7 @@ async fn a_layered_box_reads_its_retained_file_on_wake_and_starts_without_it_aft
             session,
             &base_manifest,
             &source_layer,
-            "cat /root/probe",
+            "cat /root/probe /opt/prebuilt",
             1,
         ))
         .expect("send the retained wake");
@@ -1149,7 +1174,8 @@ async fn a_layered_box_reads_its_retained_file_on_wake_and_starts_without_it_aft
             "claim wake-retained",
             "ready wake-retained",
             "line 2 retained",
-            "complete 2"
+            "line 3 installed",
+            "complete 3"
         ]
     );
     tokio::time::timeout(Duration::from_secs(10), warm.wait_for(|count| *count == 1))
@@ -1234,13 +1260,13 @@ async fn a_layered_box_reads_its_retained_file_on_wake_and_starts_without_it_aft
             session,
             &base_manifest,
             &source_layer,
-            "if [ -e /root/probe ]; then echo present; else echo absent; fi",
-            2,
+            "if [ -e /root/probe ] || [ -e /opt/prebuilt ]; then echo present; else echo absent; fi",
+            3,
         ))
         .expect("send the fresh wake");
     assert_eq!(
         until_complete(&mut received, &answers).await,
-        ["claim wake-fresh", "ready wake-fresh", "line 3 absent", "complete 3"]
+        ["claim wake-fresh", "ready wake-fresh", "line 4 absent", "complete 4"]
     );
     stored(&systemd, &mut descriptors);
     commands.send(discard(session)).expect("stop the fresh box");
