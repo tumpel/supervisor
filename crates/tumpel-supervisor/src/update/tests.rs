@@ -524,6 +524,64 @@ async fn a_release_notice_to_a_busy_host_updates_once_its_turns_finish_inside_th
     assert_eq!(text(&layout.binary), good_script());
 }
 
+struct MovingSource {
+    scripts: [String; 3],
+    reads: AtomicU32,
+}
+
+impl MovingSource {
+    fn current(&self) -> &str {
+        &self.scripts[self.reads.load(Ordering::SeqCst) as usize]
+    }
+}
+
+impl Source for MovingSource {
+    fn release(&self) -> impl Future<Output = Result<Release, String>> + Send {
+        let sha256 = digest(&sha256_hex(self.current().as_bytes()));
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        std::future::ready(Ok(Release {
+            version: RELEASE_VERSION.parse().expect("a release version"),
+            sha256,
+            supervisor_version: "0.4.0".parse().expect("a supervisor version"),
+            channel_protocol_version: u32::from(tumpel_channel::CHANNEL_VERSION),
+            rollback: false,
+        }))
+    }
+
+    fn binary(&self) -> impl Future<Output = Result<Vec<u8>, String>> + Send {
+        std::future::ready(Ok(self.current().as_bytes().to_vec()))
+    }
+}
+
+#[tokio::test]
+async fn a_busy_host_installs_the_release_current_after_its_wait_while_newer_ones_keep_coming_out() {
+    let layout = layout("newer-release");
+    let busy = FakeIdle(watch::Sender::new(1));
+    let scripts = ["first", "second", "third"].map(|name| format!("{}# {name}\n", good_script()));
+    let (out, _events) = unbounded_channel();
+    let updater = Updater::new(
+        MovingSource {
+            scripts: scripts.clone(),
+            reads: AtomicU32::new(0),
+        },
+        layout.clone(),
+        limits(),
+        digest(&sha256_hex(OLD_BINARY.as_bytes())),
+        "0.3.0-rc.5".parse().expect("the version fits"),
+        &busy,
+        out,
+    );
+    let notice = updater.announced(GRACE);
+    tokio::pin!(notice);
+    tokio::select! {
+        outcome = &mut notice => panic!("the busy host updated while its turns ran: {outcome:?}"),
+        () = tokio::task::yield_now() => {}
+    }
+    busy.0.send_replace(0);
+    assert_eq!(notice.await, Outcome::Restart);
+    assert_eq!(text(&layout.binary), scripts[1]);
+}
+
 #[test]
 fn a_release_manifest_with_unknown_architectures_and_extra_fields_keeps_the_known_release() {
     use tracing_subscriber::layer::SubscriberExt;
