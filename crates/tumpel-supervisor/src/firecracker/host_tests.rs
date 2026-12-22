@@ -21,7 +21,7 @@ use crate::{fd_store, run};
 
 const UNIT: &str = "tumpel-restart-test.service";
 const SLICE_TEST_UNIT: &str = "tumpel-slice-test.service";
-const BUDGET_MIB: u64 = 8192;
+const MEMORY_CAP_MIB: u64 = 8192;
 static MANAGER: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
@@ -156,7 +156,9 @@ async fn exec_handed_supervisor() {
     };
     unsafe { fd_store::take_notify_socket(true) }.expect("the user manager's notify socket");
     let layout = Layout::new(data.join("tumpel-supervisor"), data.clone(), unit_path(UNIT));
-    run::refresh_unit(&layout, BUDGET_MIB).await.expect("refresh the unit");
+    run::refresh_unit(&layout, MEMORY_CAP_MIB)
+        .await
+        .expect("refresh the unit");
     let vmm = Firecracker {
         kvm: super::KvmAccess::to("/dev/null"),
         binary: data.join("firecracker"),
@@ -284,13 +286,15 @@ fn a_restart_keeps_the_boxes_an_exec_handed_over_and_started_and_no_box_inherits
     clippy::await_holding_lock,
     reason = "the user manager lock serialises the host tests on their single-threaded runtimes"
 )]
-async fn a_box_scope_runs_under_the_box_slice_capped_at_the_budget() {
+async fn a_box_scope_runs_under_the_capped_box_slice() {
     let _manager = manager();
     assert_no_supervisor();
     let data = data("tumpel-host-slice-test");
     std::fs::create_dir_all(&data).expect("the test directory");
     let layout = Layout::new(data.join("tumpel-supervisor"), data.clone(), unit_path(SLICE_TEST_UNIT));
-    run::refresh_unit(&layout, BUDGET_MIB).await.expect("refresh the units");
+    run::refresh_unit(&layout, MEMORY_CAP_MIB)
+        .await
+        .expect("refresh the units");
     let mut sleeper = std::process::Command::new("systemd-run")
         .args(scope_args("tumpel-slice-test.scope"))
         .args(["--", "/bin/sh", "-c", "cat /proc/self/cgroup; exec sleep 60"])
@@ -349,7 +353,7 @@ async fn a_live_pre_slice_box_adopted_at_start_keeps_the_memory_budget() {
     let Ok(pool) = run::box_pool(&layout, size, NonZeroU32::new(2).expect("two boxes")).await else {
         panic!("the supervisor does not start");
     };
-    assert!(pool.slice().is_some(), "the start finds the slice capped at the budget");
+    assert!(pool.slice().is_some(), "the start finds the slice cap in force");
     let budget = u32::try_from(pool.budget_mib()).expect("a budget in MiB");
     let mut pre_slice = Scope(
         std::process::Command::new("systemd-run")
@@ -551,7 +555,7 @@ async fn an_oom_kill_in_one_box_scope_notes_the_slice_count_in_that_turn_and_the
     let Ok(pool) = run::box_pool(&layout, size, NonZeroU32::new(2).expect("two boxes")).await else {
         panic!("the supervisor does not start");
     };
-    assert!(pool.slice().is_some(), "the start finds the slice capped at the budget");
+    assert!(pool.slice().is_some(), "the start finds the slice cap in force");
     let mut victim = box_scope(
         0,
         &["-p", "MemoryMax=64M", "-p", "MemorySwapMax=0"],

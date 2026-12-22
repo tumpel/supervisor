@@ -4001,7 +4001,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         self.runner.cancels.clone()
     }
 
-    fn observe(&mut self, reading: &Reading) -> Result<(), String> {
+    fn observe(&mut self, mut reading: Reading) -> Result<(), String> {
         let mut tripped = reading.tripped();
         let mut fresh_disk = None;
         if tripped.contains(&Signal::DiskLow) {
@@ -4010,6 +4010,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             if stale || !disk_low(disk) {
                 tripped.retain(|signal| *signal != Signal::DiskLow);
             } else {
+                reading.disk = disk;
                 fresh_disk = Some(disk);
             }
         }
@@ -4022,11 +4023,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             let only_disk = evicted_suspended && tripped.as_slice() == [Signal::DiskLow];
             if !only_disk && self.health.due(reading.at) {
                 if let Some(victim) = victim(&self.slots) {
-                    let live_reading = Reading {
-                        disk: fresh_disk.unwrap_or(reading.disk),
-                        ..*reading
-                    };
-                    self.evict(victim, live_reading.named());
+                    self.evict(victim, reading.named(&tripped));
                     self.health = self.health.acted(reading.at);
                 }
             }
@@ -4040,7 +4037,8 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         }
         if deteriorated {
             eprintln!(
-                "tumpel-supervisor: this host deteriorated: {tripped:?} held for {} s",
+                "tumpel-supervisor: this host deteriorated: {}, held for {} s",
+                reading.named(&tripped),
                 HOLD.as_secs()
             );
         } else {
@@ -4240,7 +4238,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                     Some(Input::RetiredStored(session_id, box_id)) => {
                         self.confirm_retired_stored(&session_id, &box_id)?;
                     }
-                    Some(Input::Reading(reading)) => self.observe(&reading)?,
+                    Some(Input::Reading(reading)) => self.observe(reading)?,
                     None => break,
                 },
                 Some(event) = finished.recv() => self.event(event).await?,

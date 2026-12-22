@@ -788,11 +788,11 @@ pub fn forget_handover(layout: &Layout) -> Result<(), String> {
     remove(&layout.handover())
 }
 
-pub fn refresh_unit(layout: &Layout, memory_budget_mib: u64) -> Result<bool, String> {
+pub fn refresh_unit(layout: &Layout, memory_cap_mib: u64) -> Result<bool, String> {
     let unit = refresh_file(&layout.unit, &supervisor_unit_text(&layout.binary))?;
     let slice = refresh_file(
         &layout.unit.with_file_name(BOX_SLICE),
-        &format!("[Slice]\nMemoryMax={memory_budget_mib}M\n"),
+        &format!("[Slice]\nMemoryMax={memory_cap_mib}M\n"),
     )?;
     Ok(unit || slice)
 }

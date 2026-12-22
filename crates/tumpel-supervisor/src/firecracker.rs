@@ -442,7 +442,7 @@ fn scope_index(scope: &str) -> Option<u8> {
         .filter(|index| scope_of(*index) == scope)
 }
 
-fn scope_args(scope: &str) -> [&str; 8] {
+fn scope_args(scope: &str) -> [&str; 9] {
     [
         "--user",
         "--scope",
@@ -450,6 +450,7 @@ fn scope_args(scope: &str) -> [&str; 8] {
         "--collect",
         "--slice",
         BOX_SLICE,
+        "--property=MemorySwapMax=0",
         "--unit",
         scope,
     ]

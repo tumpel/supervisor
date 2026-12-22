@@ -93,9 +93,9 @@ impl Reading {
     }
 
     #[must_use]
-    pub fn named(&self) -> String {
-        self.tripped()
-            .into_iter()
+    pub fn named(&self, signals: &[Signal]) -> String {
+        signals
+            .iter()
             .map(|signal| match signal {
                 Signal::MemoryLow => format!(
                     "MemAvailable at {} of {} MiB",
