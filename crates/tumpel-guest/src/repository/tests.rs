@@ -45,7 +45,12 @@ fn prepare_at(
         return Ok(None);
     }
     let (sender, events) = std::sync::mpsc::channel();
-    match super::start_prebuilt::<()>(dir, start, environment, &confinement, limit, sender, &events)? {
+    let until = super::Until {
+        limit,
+        sender,
+        events: &events,
+    };
+    match super::start_prebuilt::<()>(dir, start, environment, &confinement, until)? {
         super::Setup::Passed(digest) => Ok(digest),
         super::Setup::Failed(detail) => panic!("{detail}"),
         super::Setup::Stopped(()) => panic!("nothing stops the setup commands"),

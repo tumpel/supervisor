@@ -1672,13 +1672,13 @@ fn a_turn_runs_after_setup_commands_that_take_longer_than_clone_seconds() {
     let root = tempfile::tempdir().expect("a scratch directory");
     shell(
         root.path(),
-        r#"git init --quiet source
+        r"git init --quiet source
         git -C source -c user.name=box -c user.email=box@acme.test commit --quiet --allow-empty -m start
         git clone --quiet source workspace
         touch workspace/.git/tumpel-prebuilt
         echo '#!/bin/sh' > setup
         echo 'sleep 3' >> setup
-        chmod +x setup"#,
+        chmod +x setup",
     );
     let mut guest = shell_state_in(&root.path().join("workspace"), 2, forwarder());
     guest.setup_program = root.path().join("setup");
@@ -1742,13 +1742,13 @@ fn a_cancel_stops_the_setup_commands_and_leaves_them_for_the_next_turn() {
     let root = tempfile::tempdir().expect("a scratch directory");
     shell(
         root.path(),
-        r#"git init --quiet source
+        r"git init --quiet source
         git -C source -c user.name=box -c user.email=box@acme.test commit --quiet --allow-empty -m start
         git clone --quiet source workspace
         touch workspace/.git/tumpel-prebuilt
         echo '#!/bin/sh' > setup
         echo 'sleep 30' >> setup
-        chmod +x setup"#,
+        chmod +x setup",
     );
     let mut guest = shell_state_in(&root.path().join("workspace"), 2, forwarder());
     guest.setup_program = root.path().join("setup");
@@ -1771,13 +1771,13 @@ fn a_cancel_that_arrives_half_during_the_setup_commands_and_half_after_them_canc
     let root = tempfile::tempdir().expect("a scratch directory");
     shell(
         root.path(),
-        r#"git init --quiet source
+        r"git init --quiet source
         git -C source -c user.name=box -c user.email=box@acme.test commit --quiet --allow-empty -m start
         git clone --quiet source workspace
         touch workspace/.git/tumpel-prebuilt
         echo '#!/bin/sh' > setup
         echo 'sleep 1' >> setup
-        chmod +x setup"#,
+        chmod +x setup",
     );
     let mut guest = shell_state_in(&root.path().join("workspace"), 2, forwarder());
     guest.setup_program = root.path().join("setup");

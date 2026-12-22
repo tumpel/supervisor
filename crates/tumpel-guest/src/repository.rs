@@ -1,9 +1,10 @@
+use std::convert::Infallible;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -143,6 +144,12 @@ pub fn prebuilt(dir: &Path) -> bool {
     dir.join(PREBUILT).exists()
 }
 
+pub struct Until<'a, S> {
+    pub limit: Duration,
+    pub sender: mpsc::Sender<Result<Event<S>, String>>,
+    pub events: &'a mpsc::Receiver<Result<Event<S>, String>>,
+}
+
 pub enum Setup<S> {
     Passed(Option<Sha256Digest>),
     Failed(String),
@@ -154,9 +161,7 @@ pub fn start_prebuilt<S: Send + 'static>(
     start: &Path,
     environment: &[(String, String)],
     confinement: &Confinement,
-    limit: Duration,
-    sender: mpsc::Sender<Result<Event<S>, String>>,
-    events: &mpsc::Receiver<Result<Event<S>, String>>,
+    until: Until<'_, S>,
 ) -> Result<Setup<S>, CloneFailure> {
     let other = |detail: String| failure(RepositoryCloneFailureCause::Other, detail);
     let task = Task {
@@ -164,25 +169,10 @@ pub fn start_prebuilt<S: Send + 'static>(
         capture: false,
     };
     let program = start.display().to_string();
-    let waited = spawn(dir, &program, &["start"], &task, environment, confinement)
-        .map_err(|failed| failed.detail)
-        .and_then(|child| tumpel_guest::wait_or_stop(child, limit, sender, events));
-    let setup = match waited {
-        Ok(Some(Event::Stopped(stop))) => return Ok(Setup::Stopped(stop)),
-        Ok(Some(Event::Exited(output))) if output.status.success() => {
-            Setup::Passed(checkout_digest(&dir.join(CHECKOUT_DIGEST)).map_err(other)?)
-        }
-        Ok(Some(Event::Exited(output))) => Setup::Failed(format!(
-            "{program} start failed ({}) and reported: {}",
-            output.status,
-            tumpel_guest::tail(String::from_utf8_lossy(&output.stderr).trim(), STDERR_TAIL)
-        )),
-        Ok(None) => Setup::Failed(format!(
-            "{program} start did not finish within {} s, so it was stopped; {}",
-            limit.as_secs(),
-            task.fix
-        )),
-        Err(detail) => Setup::Failed(detail),
+    let setup = match run_until(dir, &program, &["start"], &task, environment, confinement, until) {
+        Ok(Ok(_)) => Setup::Passed(checkout_digest(&dir.join(CHECKOUT_DIGEST)).map_err(other)?),
+        Ok(Err(stop)) => return Ok(Setup::Stopped(stop)),
+        Err(failed) => Setup::Failed(failed.detail),
     };
     remove_file(&dir.join(PREBUILT)).map_err(other)?;
     Ok(setup)
@@ -416,24 +406,44 @@ pub fn git_output(
     })
 }
 
-fn shown<S: AsRef<OsStr>>(args: &[S]) -> String {
-    args.iter()
-        .map(|arg| arg.as_ref().to_string_lossy())
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-fn spawn<S: AsRef<OsStr>>(
+fn run<A: AsRef<OsStr>>(
     dir: &Path,
     program: &str,
-    args: &[S],
+    args: &[A],
     task: &Task,
     environment: &[(String, String)],
     confinement: &Confinement,
-) -> Result<Child, CloneFailure> {
+    limit: Duration,
+) -> Result<Vec<u8>, CloneFailure> {
+    let (sender, events) = mpsc::channel::<Result<Event<Infallible>, String>>();
+    let until = Until {
+        limit,
+        sender,
+        events: &events,
+    };
+    let Ok(stdout) = run_until(dir, program, args, task, environment, confinement, until)?;
+    Ok(stdout)
+}
+
+fn run_until<A: AsRef<OsStr>, S: Send + 'static>(
+    dir: &Path,
+    program: &str,
+    args: &[A],
+    task: &Task,
+    environment: &[(String, String)],
+    confinement: &Confinement,
+    until: Until<'_, S>,
+) -> Result<Result<Vec<u8>, S>, CloneFailure> {
+    use RepositoryCloneFailureCause::{Other, TimedOut};
+    let fix = task.fix;
+    let shown = args
+        .iter()
+        .map(|arg| arg.as_ref().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join(" ");
     let mut command = Command::new(program);
     confinement.apply(&mut command);
-    command
+    let child = command
         .args(args)
         .current_dir(dir)
         .env_clear()
@@ -443,41 +453,25 @@ fn spawn<S: AsRef<OsStr>>(
         .stdout(if task.capture { Stdio::piped() } else { Stdio::null() })
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|error| {
-            failure(
-                RepositoryCloneFailureCause::Other,
-                format!("starting {program} {}: {error}; {}", shown(args), task.fix),
-            )
-        })
-}
-
-fn run<S: AsRef<OsStr>>(
-    dir: &Path,
-    program: &str,
-    args: &[S],
-    task: &Task,
-    environment: &[(String, String)],
-    confinement: &Confinement,
-    limit: Duration,
-) -> Result<Vec<u8>, CloneFailure> {
-    use RepositoryCloneFailureCause::{Other, TimedOut};
-    let fix = task.fix;
-    let shown = shown(args);
-    let child = spawn(dir, program, args, task, environment, confinement)?;
-    let waited = tumpel_guest::wait_within(child, limit)
+        .map_err(|error| failure(Other, format!("starting {program} {shown}: {error}; {fix}")))?;
+    let waited = tumpel_guest::wait_or_stop(child, until.limit, until.sender, until.events)
         .map_err(|error| failure(Other, format!("waiting for {program} {shown}: {error}")))?;
-    let Some(output) = waited else {
-        return Err(failure(
-            TimedOut,
-            format!(
-                "{program} {shown} in {} did not finish within {} s, so {program} was stopped; {fix}",
-                dir.display(),
-                limit.as_secs()
-            ),
-        ));
+    let output = match waited {
+        Some(Event::Exited(output)) => output,
+        Some(Event::Stopped(stop)) => return Ok(Err(stop)),
+        None => {
+            return Err(failure(
+                TimedOut,
+                format!(
+                    "{program} {shown} in {} did not finish within {} s, so {program} was stopped; {fix}",
+                    dir.display(),
+                    until.limit.as_secs()
+                ),
+            ))
+        }
     };
     if output.status.success() {
-        return Ok(output.stdout);
+        return Ok(Ok(output.stdout));
     }
     let stderr = String::from_utf8_lossy(&output.stderr);
     Err(failure(

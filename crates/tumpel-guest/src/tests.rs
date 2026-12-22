@@ -1,3 +1,6 @@
+use std::os::unix::process::CommandExt;
+use std::time::Duration;
+
 use serde_json::{json, Value};
 use tumpel_protocol::types::GuestMessage;
 
@@ -63,4 +66,26 @@ fn an_unknown_guest_message_keeps_its_value_and_leaves_the_next_message_readable
     assert!(
         matches!(decoder.take::<GuestMessage>().expect("known message"), Some(GuestMessage::TurnLine(line)) if line.text.as_str() == "known")
     );
+}
+
+#[test]
+fn a_stop_that_arrives_after_the_limit_while_the_child_is_being_killed_is_returned() {
+    let child = std::process::Command::new("sh")
+        .args(["-c", "setsid sleep 4 & wait"])
+        .process_group(0)
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("sh runs");
+    let (sender, events) = std::sync::mpsc::channel();
+    let host = sender.clone();
+    let stopping = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(1000));
+        host.send(Ok(super::Event::Stopped("cancelled")))
+            .expect("the wait is still running");
+    });
+
+    let event = super::wait_or_stop(child, Duration::from_millis(200), sender, &events).expect("the wait ends");
+
+    assert!(matches!(event, Some(super::Event::Stopped("cancelled"))));
+    stopping.join().expect("the stop was sent");
 }

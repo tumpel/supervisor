@@ -117,11 +117,14 @@ pub fn wait_or_stop<S: Send + 'static>(
         Ok(event) => Some(event?),
         Err(_) => None,
     };
-    if !matches!(event, Some(Event::Exited(_))) {
-        unsafe { libc::kill(-group, libc::SIGKILL) };
-        let _ = events.recv_timeout(KILL_GRACE);
+    if matches!(event, Some(Event::Exited(_))) {
+        return Ok(event);
     }
-    Ok(event)
+    unsafe { libc::kill(-group, libc::SIGKILL) };
+    Ok(match events.recv_timeout(KILL_GRACE) {
+        Ok(Ok(Event::Stopped(stop))) if event.is_none() => Some(Event::Stopped(stop)),
+        _ => event,
+    })
 }
 
 #[derive(Debug, PartialEq, Eq)]

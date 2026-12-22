@@ -33,7 +33,7 @@ use crate::change::Counting;
 use crate::connectors;
 use crate::forwarder::{self, Forwarder};
 use crate::memory::Memory;
-use crate::repository::{self, Setup};
+use crate::repository::{self, Setup, Until};
 use crate::usage::{self, Spend, Tokens, Usage};
 
 const STATE_DIR: &str = "/var/lib/tumpel";
@@ -1404,9 +1404,11 @@ impl GuestState {
             &self.setup_program,
             environment,
             &self.memory.confinement,
-            self.turn_left().unwrap_or(clone),
-            sender,
-            &events,
+            Until {
+                limit: self.turn_left().unwrap_or(clone),
+                sender,
+                events: &events,
+            },
         );
         self.from_host = watch.finish()?;
         let late = events.try_iter().find_map(|event| match event {
