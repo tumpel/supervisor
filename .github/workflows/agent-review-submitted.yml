@@ -1,0 +1,15 @@
+name: agent-review-submitted
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, edited]
+  pull_request_review:
+    types: [submitted, edited, dismissed]
+
+permissions: {}
+
+jobs:
+  agent-review-submitted:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "Pull request or review changed; mark-agent-review judges it from the default branch."

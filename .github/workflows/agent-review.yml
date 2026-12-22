@@ -1,0 +1,27 @@
+name: mark-agent-review
+
+on:
+  workflow_run:
+    workflows: [agent-review-submitted]
+    types: [completed]
+
+permissions:
+  contents: read
+  pull-requests: read
+  statuses: write
+
+concurrency:
+  group: mark-agent-review-${{ github.event.workflow_run.head_sha }}
+
+jobs:
+  mark-agent-review:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: node npm-scripts/agent-review.mjs
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SHA: ${{ github.event.workflow_run.head_sha }}
