@@ -91,3 +91,63 @@ fn a_layer_snapshot_keeps_the_whiteout_and_the_opaque_directory_of_the_upper() {
     );
     std::fs::remove_dir_all(&root).expect("the scratch directory is removed");
 }
+
+fn shell(root: &Path, script: &str) -> String {
+    let output = Command::new("sh")
+        .args(["-euc", script])
+        .current_dir(root)
+        .output()
+        .expect("sh runs");
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    String::from_utf8_lossy(&output.stdout).to_string()
+}
+
+#[test]
+fn a_box_killed_right_after_its_snapshot_wakes_with_an_intact_git_index() {
+    let root = std::env::temp_dir().join(format!("tumpel-wake-{}", std::process::id()));
+    std::fs::create_dir_all(&root).expect("the scratch directory is created");
+    shell(
+        &root,
+        "mkdir -p prebuild/workspace state drive box
+        cd prebuild/workspace
+        git init --quiet
+        echo one > file
+        git add file
+        git -c user.name=box -c user.email=box@acme.test commit --quiet -m one
+        git update-ref refs/remotes/origin/HEAD HEAD
+        cd ../..
+        truncate -s 64M drive.ext4
+        mkfs.ext4 -q drive.ext4
+        mount -o loop drive.ext4 drive
+        mkdir drive/upper drive/work
+        mount -t overlay overlay -o lowerdir=prebuild,upperdir=drive/upper,workdir=drive/work box
+        touch -d yesterday box/workspace/file
+        sync",
+    );
+
+    tumpel_guest::snapshot::work(
+        &tumpel_guest::snapshot::Work {
+            workspace: &root.join("box/workspace"),
+            state: &root.join("state"),
+            home: &root,
+            state_paths: &[],
+            environment: &[("PATH".to_string(), "/usr/sbin:/usr/bin:/sbin:/bin".to_string())],
+            limit: std::time::Duration::from_mins(1),
+        },
+        &root.join("drive/snapshot/snapshot-1"),
+    )
+    .expect("the snapshot is written");
+
+    let status = shell(
+        &root,
+        "cp drive.ext4 killed.ext4
+        umount box drive
+        mount -o loop killed.ext4 drive
+        mount -t overlay overlay -o lowerdir=prebuild,upperdir=drive/upper,workdir=drive/work box
+        test -s drive/upper/workspace/.git/index
+        git -C box/workspace status --porcelain
+        umount box drive",
+    );
+    assert_eq!(status, "");
+    std::fs::remove_dir_all(&root).expect("the scratch directory is removed");
+}

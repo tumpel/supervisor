@@ -888,6 +888,52 @@ fn a_work_snapshot_restores_an_unpushed_commit_staged_and_unstaged_changes_and_a
 }
 
 #[test]
+fn a_turn_on_a_truncated_index_rebuilds_it_and_its_snapshot_holds_the_work() {
+    let root = scratch("truncated-index");
+    let environment = box_environment(&root, None);
+    let url = public_repository(&root, &environment).display().to_string();
+    let work = root.join("workspace");
+    prepare(&work, &url, &environment, LIMIT).expect("the repository clones");
+    std::fs::write(work.join("README.md"), "changed\n").expect("a file is written");
+    std::fs::write(work.join("notes.txt"), "new\n").expect("a file is written");
+    git(&work, &environment, &["add", "README.md", "notes.txt"]);
+    std::fs::write(work.join(".git/index"), "").expect("the index is truncated");
+
+    prepare(&work, &url, &environment, LIMIT).expect("the next turn prepares the repository");
+
+    assert_eq!(
+        String::from_utf8_lossy(&git(&work, &environment, &["status", "--porcelain"]).stdout),
+        " M README.md\n?? notes.txt\n"
+    );
+    let state = root.join("state");
+    std::fs::create_dir_all(&state).expect("the state directory is created");
+    let file = root.join("snapshot/snapshot-1");
+    tumpel_guest::snapshot::work(
+        &tumpel_guest::snapshot::Work {
+            workspace: &work,
+            state: &state,
+            home: &root,
+            state_paths: &[],
+            environment: &environment,
+            limit: LIMIT,
+        },
+        &file,
+    )
+    .expect("the Work tar is written");
+    let stored = root.join("stored");
+    tar::Archive::new(std::fs::File::open(&file).expect("the tar opens"))
+        .unpack(&stored)
+        .expect("the tar unpacks");
+    let stored = stored.join("var/lib/tumpel/work");
+    let unstaged = std::fs::read_to_string(stored.join("unstaged.patch")).expect("the unstaged patch");
+    assert!(unstaged.contains("-hello\n+changed\n"), "{unstaged}");
+    assert_eq!(
+        std::fs::read_to_string(stored.join("untracked/notes.txt")).expect("the untracked file"),
+        "new\n"
+    );
+}
+
+#[test]
 fn a_restore_that_fails_keeps_its_work_and_the_next_restore_applies_it_once() {
     let root = scratch("work-snapshot-retry");
     let environment = box_environment(&root, None);

@@ -114,7 +114,18 @@ pub fn prepare(
     limit: Duration,
     prebuild_commit: Option<&str>,
 ) -> Result<(), CloneFailure> {
-    if !dir.join(".git").exists() {
+    if dir.join(".git").exists() {
+        match git(dir, &["ls-files", "--unmerged"], environment, confinement, limit) {
+            Err(CloneFailure {
+                cause: RepositoryCloneFailureCause::Other,
+                detail,
+            }) => {
+                eprintln!("tumpel-guest: rebuilding the git index from HEAD: {detail}");
+                git(dir, &["read-tree", "HEAD"], environment, confinement, limit)?;
+            }
+            read => read?,
+        }
+    } else {
         clone(dir, repository, environment, confinement, limit)?;
     }
     let marker = dir.join(PREBUILT);
