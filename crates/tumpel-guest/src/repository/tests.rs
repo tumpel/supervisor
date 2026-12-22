@@ -41,10 +41,10 @@ fn prepare_at(
         score: c"/proc/self/oom_score_adj".to_owned(),
     };
     super::prepare(dir, repository, environment, &confinement, limit, prebuild_commit)?;
-    if prebuild_commit.is_some() {
+    if prebuild_commit.is_some() || !super::prebuilt(dir) {
         return Ok(None);
     }
-    super::start_prebuilt(dir, start, environment, &confinement, limit)
+    super::start_prebuilt(dir, start, environment, &confinement, limit, &|| true)
         .map(|started| started.expect("the setup commands pass"))
 }
 

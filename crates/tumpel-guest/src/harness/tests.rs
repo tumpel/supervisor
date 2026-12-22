@@ -964,6 +964,7 @@ fn a_harness_that_exits_after_an_oom_kill_of_any_process_fails_harness_out_of_me
                 &protocol,
                 &mut super::Spend::new(&protocol),
                 true,
+                None,
             )
             .expect("the turn ends");
         guest.harness.take().expect("the shell ran").stop();
@@ -1480,106 +1481,16 @@ fn host_frames(
     std::iter::from_fn(|| decoder.take().expect("a frame")).collect()
 }
 
-const ECHO: &str = r#"while IFS= read -r line; do case "$line" in "printf "*) eval "$line" ;; "") ;; *) printf '%s\n' "$line" ;; esac; done"#;
-
-fn lines_of_a_turn_after_setup(name: &str, setup: &str) -> Vec<String> {
-    let root = std::env::temp_dir().join(format!("tumpel-{name}-{}", std::process::id()));
-    std::fs::create_dir_all(&root).expect("the scratch directory is created");
-    let made = std::process::Command::new("sh")
-        .args([
-            "-euc",
-            r#"git init --quiet source
-            git -C source -c user.name=box -c user.email=box@acme.test commit --quiet --allow-empty -m start
-            git clone --quiet source workspace
-            touch workspace/.git/tumpel-prebuilt
-            printf '#!/bin/sh\n%s\n' "$1" > setup
-            chmod +x setup"#,
-            "sh",
-            setup,
-        ])
-        .current_dir(&root)
-        .status()
-        .expect("sh runs");
-    assert!(made.success());
-    let mut guest = shell_state_in(&root.join("workspace"), 2, forwarder());
-    guest.setup_program = root.join("setup");
-    guest.turn_ends = Some(std::time::Instant::now() + Duration::from_mins(1));
-    let turn = start("m", &json!([]), &json!([]));
-    let (mut host, peer) = std::os::unix::net::UnixStream::pair().expect("a host connection");
-    let Ok(setup_failure) = guest.prepare(&turn, &mut host).expect("the repository is prepared") else {
-        panic!("the turn goes on");
-    };
-    assert!(!root.join("workspace/.git/tumpel-prebuilt").exists());
-    let mut echo = std::process::Command::new("sh");
-    echo.args(["-c", ECHO]);
-    let harness = guest
-        .start_process(echo, Vec::new(), false, &turn)
-        .expect("the harness starts");
-    guest.harness = Some(harness);
-    let protocol = GuestHarnessProtocol::ShellLines;
-    let ending = guest
-        .exchange(
-            &turn,
-            &mut host,
-            &super::CredentialRedaction::new(&turn.credential, None).expect("redaction"),
-            "2026-12-20T10:50:00Z".parse().expect("a UTC time"),
-            &protocol,
-            &mut super::Spend::new(&protocol),
-            true,
-            setup_failure.as_deref(),
-        )
-        .expect("the turn ends");
-    assert!(matches!(
-        ending,
-        super::Ending::Turn {
-            reason: GuestTurnEndReason::Completed,
-            ..
-        }
-    ));
-    guest.harness.take().expect("the harness still runs").stop();
-    std::fs::remove_dir_all(&root).expect("the scratch directory is removed");
-    host_frames(host, peer)
-        .into_iter()
-        .filter_map(|frame| match frame {
-            tumpel_protocol::types::GuestMessage::TurnLine(line) => Some(line.text.as_str().to_string()),
-            _ => None,
-        })
-        .collect()
-}
-
-#[test]
-fn a_turn_after_a_failed_setup_command_runs_with_the_command_and_its_error_in_the_prompt() {
-    let lines = lines_of_a_turn_after_setup(
-        "setup-fails",
-        "echo 'onCreateCommand exited with 1: just already exists' >&2; exit 1",
-    );
-
-    let [notice, prompt] = lines.as_slice() else {
-        panic!("{lines:?}");
-    };
-    assert!(
-        notice.starts_with("The repository's setup commands failed before this turn"),
-        "{notice}"
-    );
-    assert!(
-        notice.ends_with("reported: onCreateCommand exited with 1: just already exists"),
-        "{notice}"
-    );
-    assert_eq!(prompt, "fix the build");
-}
-
-#[test]
-fn a_turn_runs_after_setup_commands_that_take_longer_than_clone_seconds() {
-    assert_eq!(lines_of_a_turn_after_setup("setup-slow", "sleep 3"), ["fix the build"]);
-}
-
 #[test]
 fn a_reused_harness_gets_each_turns_end_time_with_its_prompt() {
     let mut guest = shell_state(forwarder());
     let (mut host, peer) = std::os::unix::net::UnixStream::pair().expect("a host connection");
     let turn = start("m", &json!([]), &json!([]));
     let mut echo = std::process::Command::new("sh");
-    echo.args(["-c", ECHO]);
+    echo.args([
+        "-c",
+        r#"while IFS= read -r line; do case "$line" in "printf "*) eval "$line" ;; "") ;; *) printf '%s\n' "$line" ;; esac; done"#,
+    ]);
     let harness = guest
         .start_process(echo, Vec::new(), false, &turn)
         .expect("the harness starts");
@@ -1659,4 +1570,147 @@ fn a_layer_capture_gets_what_is_left_of_the_turn_and_a_work_capture_the_clone_li
         Ok(Duration::from_mins(10))
     );
     assert_eq!(capture_limit(&ChannelSnapshotCapture::Work, clone, left), Ok(clone));
+}
+
+fn restored_box(root: &Path, setup: &str) -> super::GuestState {
+    let made = std::process::Command::new("sh")
+        .args([
+            "-euc",
+            r#"git init --quiet source
+            git -C source -c user.name=box -c user.email=box@acme.test commit --quiet --allow-empty -m start
+            git clone --quiet source workspace
+            touch workspace/.git/tumpel-prebuilt
+            printf '#!/bin/sh\n%s\n' "$1" > setup
+            chmod +x setup"#,
+            "sh",
+            setup,
+        ])
+        .current_dir(root)
+        .status()
+        .expect("sh runs");
+    assert!(made.success());
+    let mut guest = shell_state_in(&root.join("workspace"), 2, forwarder());
+    guest.setup_program = root.join("setup");
+    guest.constraints_file = root.join("constraints.md");
+    guest.turn_ends = Some(std::time::Instant::now() + Duration::from_mins(1));
+    guest
+}
+
+fn turn_reason(
+    guest: &mut super::GuestState,
+    script: &[&str],
+    turn: &GuestTurnStart,
+    host: &mut std::os::unix::net::UnixStream,
+) -> GuestTurnEndReason {
+    let mut command = std::process::Command::new("sh");
+    command.args(script);
+    let harness = guest
+        .start_process(command, Vec::new(), false, turn)
+        .expect("the harness starts");
+    guest.harness = Some(harness);
+    let redaction = super::CredentialRedaction::new(&turn.credential, None).expect("redaction");
+    let ending = guest
+        .turn(turn, host, &redaction, chrono::Utc::now())
+        .expect("the turn ends");
+    guest.harness.take().expect("the harness ran").stop();
+    match ending {
+        super::Ending::Turn { reason, .. } => reason,
+        super::Ending::Clone(failure) => panic!("{failure:?}"),
+    }
+}
+
+fn turn_lines(host: std::os::unix::net::UnixStream, peer: std::os::unix::net::UnixStream) -> Vec<String> {
+    host_frames(host, peer)
+        .into_iter()
+        .filter_map(|frame| match frame {
+            tumpel_protocol::types::GuestMessage::TurnLine(line) => Some(line.text.as_str().to_string()),
+            _ => None,
+        })
+        .collect()
+}
+
+const CLAUDE_STAND_IN: [&str; 2] = ["-c", r#"read -r prompt; printf '%s\n' "$prompt" '{"type":"result"}'"#];
+
+fn prompt_of(line: &str) -> String {
+    let message: Value = serde_json::from_str(line).expect("a user message");
+    message["message"]["content"][0]["text"]
+        .as_str()
+        .expect("a prompt")
+        .to_string()
+}
+
+#[test]
+fn a_turn_after_a_failed_setup_command_runs_with_its_redacted_error_in_the_prompt() {
+    let root = tempfile::tempdir().expect("a scratch directory");
+    let mut guest = restored_box(
+        root.path(),
+        r#"echo "onCreateCommand exited with 1: denied for $NPM_LOGIN" >&2; exit 1"#,
+    );
+    guest.config.protocol = GuestHarnessProtocol::ClaudeStreamJson;
+    let variables = json!([{ "name": "NPM_LOGIN", "value": "swordfish-swordfish", "secret": true }]);
+    let turn = start("m", &variables, &json!([]));
+    let (mut host, peer) = std::os::unix::net::UnixStream::pair().expect("a host connection");
+
+    let reason = turn_reason(&mut guest, &CLAUDE_STAND_IN, &turn, &mut host);
+
+    assert_eq!(reason, GuestTurnEndReason::Completed);
+    let prompt = prompt_of(&turn_lines(host, peer)[0]);
+    assert!(
+        prompt.starts_with("The repository's setup commands failed before this turn"),
+        "{prompt}"
+    );
+    assert!(
+        prompt.ends_with("onCreateCommand exited with 1: denied for [redacted NPM_LOGIN]\n\nfix the build"),
+        "{prompt}"
+    );
+    assert!(!root.path().join("workspace/.git/tumpel-prebuilt").exists());
+}
+
+#[test]
+fn a_turn_runs_after_setup_commands_that_take_longer_than_clone_seconds() {
+    let root = tempfile::tempdir().expect("a scratch directory");
+    let mut guest = restored_box(root.path(), "sleep 3");
+    guest.config.protocol = GuestHarnessProtocol::ClaudeStreamJson;
+    let turn = start("m", &json!([]), &json!([]));
+    let (mut host, peer) = std::os::unix::net::UnixStream::pair().expect("a host connection");
+
+    let reason = turn_reason(&mut guest, &CLAUDE_STAND_IN, &turn, &mut host);
+
+    assert_eq!(reason, GuestTurnEndReason::Completed);
+    assert_eq!(prompt_of(&turn_lines(host, peer)[0]), "fix the build");
+}
+
+#[test]
+fn a_shell_turn_prints_the_setup_error_and_never_runs_it() {
+    let root = tempfile::tempdir().expect("a scratch directory");
+    let mut guest = restored_box(root.path(), "echo 'denied; echo injected' >&2; exit 1");
+    let mut turn = start("m", &json!([]), &json!([]));
+    turn.prompt = "echo built".to_string().try_into().expect("a prompt");
+    let (mut host, peer) = std::os::unix::net::UnixStream::pair().expect("a host connection");
+
+    let reason = turn_reason(&mut guest, &[], &turn, &mut host);
+
+    assert_eq!(reason, GuestTurnEndReason::Completed);
+    let lines = turn_lines(host, peer);
+    let [notice, built] = lines.as_slice() else {
+        panic!("{lines:?}");
+    };
+    assert!(notice.ends_with("reported: denied; echo injected"), "{notice}");
+    assert_eq!(built, "built");
+}
+
+#[test]
+fn a_cancel_stops_the_setup_commands_and_leaves_them_for_the_next_turn() {
+    let root = tempfile::tempdir().expect("a scratch directory");
+    let mut guest = restored_box(root.path(), "sleep 30");
+    let turn = start("m", &json!([]), &json!([]));
+    let (mut host, mut peer) = std::os::unix::net::UnixStream::pair().expect("a host connection");
+    peer.write_all(&cancel_frame("turn-1")).expect("the cancel is sent");
+    let began = std::time::Instant::now();
+
+    let reason = turn_reason(&mut guest, &[], &turn, &mut host);
+
+    assert_eq!(reason, GuestTurnEndReason::Cancelled);
+    assert!(began.elapsed() < Duration::from_secs(10), "{:?}", began.elapsed());
+    assert!(root.path().join("workspace/.git/tumpel-prebuilt").exists());
 }

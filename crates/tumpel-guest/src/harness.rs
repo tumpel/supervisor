@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::fs::File;
 use std::hash::{BuildHasher, RandomState};
@@ -26,7 +27,7 @@ use tumpel_protocol::types::{
     GuestMessage, GuestMetric, GuestSnapshotCapture, GuestSnapshotFailed, GuestSnapshotFailedType,
     GuestSnapshotWritten, GuestSnapshotWrittenType, GuestTurnEnd, GuestTurnEndReason, GuestTurnEndType, GuestTurnLine,
     GuestTurnLineType, GuestTurnRepositoryCloneFailed, GuestTurnRepositoryCloneFailedType, GuestTurnRepositoryReady,
-    GuestTurnRepositoryReadyType, GuestTurnStart, LongText, Sequence,
+    GuestTurnRepositoryReadyType, GuestTurnStart, LongText, Sequence, Sha256Digest,
 };
 
 use crate::change::Counting;
@@ -52,7 +53,6 @@ const GH_DIR: &str = "/var/lib/tumpel/bin";
 const GH_WRAPPER: &str = "/var/lib/tumpel/bin/gh";
 const BOX_DISK: &str = "/";
 const OVERLAY_UPPER: &str = "/rom/overlay/upper";
-const CONSTRAINTS_DIR: &str = "/etc/claude-code";
 const CONSTRAINTS_FILE: &str = "/etc/claude-code/CLAUDE.md";
 pub const STDERR_TAIL: usize = 4096;
 
@@ -389,6 +389,7 @@ pub struct GuestState {
     pi_config_mounted: bool,
     redaction: fn(&ChannelDispatchGrant, Option<&str>) -> Result<CredentialRedaction, String>,
     setup_program: PathBuf,
+    constraints_file: PathBuf,
 }
 
 fn read_line_seq() -> Result<i64, String> {
@@ -842,34 +843,31 @@ fn constraints(memory_mib: u64, disk_mib: u64, cpus: usize, turn_seconds: Option
     )
 }
 
-fn write_constraints(memory_mib: u64, turn_seconds: Option<NonZeroU32>) -> Result<(), String> {
+fn write_constraints(file: &Path, memory_mib: u64, turn_seconds: Option<NonZeroU32>) -> Result<(), String> {
     let disk = disk::space(Path::new(BOX_DISK))?;
     let cpus = std::thread::available_parallelism().map_err(|error| format!("counting the box's CPUs: {error}"))?;
     let note = constraints(memory_mib, disk.total_mib, cpus.get(), turn_seconds);
-    match std::fs::read_to_string(CONSTRAINTS_FILE) {
+    match std::fs::read_to_string(file) {
         Ok(written) if written == note => return Ok(()),
         Err(error) if error.kind() != ErrorKind::NotFound => {
-            return Err(format!("reading {CONSTRAINTS_FILE}: {error}"));
+            return Err(format!("reading {}: {error}", file.display()));
         }
         _ => {}
     }
-    std::fs::create_dir_all(CONSTRAINTS_DIR).map_err(|error| format!("creating {CONSTRAINTS_DIR}: {error}"))?;
-    std::fs::write(CONSTRAINTS_FILE, note).map_err(|error| format!("writing {CONSTRAINTS_FILE}: {error}"))
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir).map_err(|error| format!("creating {}: {error}", dir.display()))?;
+    }
+    std::fs::write(file, note).map_err(|error| format!("writing {}: {error}", file.display()))
 }
 
-fn turn_prompt(prompt: &str, ends_at: Option<DateTime<Utc>>, setup_failure: Option<&str>) -> String {
+fn turn_prompt(prompt: &str, ends_at: Option<DateTime<Utc>>, setup_notice: Option<&str>) -> String {
     let ends = ends_at.map(|ends_at| {
         format!(
             "This turn ends at {}. Run `date -u` to see how much time is left.\n\n",
             ends_at.to_rfc3339_opts(SecondsFormat::Secs, true)
         )
     });
-    let failed = setup_failure.map(|detail| {
-        format!(
-            "The repository's setup commands failed before this turn, so its dependencies may be missing or incomplete. Fix the cause or work without them. {detail}\n\n"
-        )
-    });
-    [ends, failed]
+    [ends, setup_notice.map(|notice| format!("{notice}\n\n"))]
         .into_iter()
         .flatten()
         .chain([prompt.to_string()])
@@ -1046,6 +1044,7 @@ impl GuestState {
             pi_config_mounted: false,
             redaction: CredentialRedaction::new,
             setup_program: PathBuf::from(SETUP_PROGRAM),
+            constraints_file: PathBuf::from(CONSTRAINTS_FILE),
         })
     }
 
@@ -1362,7 +1361,54 @@ impl GuestState {
         send(host, &end)
     }
 
-    fn prepare(&self, start: &GuestTurnStart, host: &mut impl Write) -> Result<Result<Option<String>, Ending>, String> {
+    fn start_prebuilt(
+        &self,
+        start: &GuestTurnStart,
+        environment: &[(String, String)],
+        host: &impl AsFd,
+    ) -> Result<Result<(Option<Sha256Digest>, Option<String>), Ending>, String> {
+        let dir = Path::new(&*self.config.working_directory);
+        if !repository::prebuilt(dir) {
+            return Ok(Ok((None, None)));
+        }
+        let clone = Duration::from_secs(u64::from(self.config.clone_seconds.get()));
+        let (sender, messages) = mpsc::channel();
+        let watch = HostWatch::watch(host.as_fd(), sender, self.markers, start.turn_id.clone())?;
+        let stopped = RefCell::new(None);
+        let wanted = || {
+            let mut stopped = stopped.borrow_mut();
+            if stopped.is_none() {
+                *stopped = messages.try_iter().next();
+            }
+            stopped.is_none()
+        };
+        let started = repository::start_prebuilt(
+            dir,
+            &self.setup_program,
+            environment,
+            &self.memory.confinement,
+            self.turn_left().unwrap_or(clone),
+            &wanted,
+        );
+        drop(watch);
+        if !wanted() {
+            if let Some(Output::HostGone(_, why)) = stopped.into_inner() {
+                return Err(format!("{why} during turn {}", *start.turn_id));
+            }
+            return Ok(Err(ended(GuestTurnEndReason::Cancelled, "the host cancelled the turn")));
+        }
+        Ok(match started {
+            Ok(Ok(digest)) => Ok((digest, None)),
+            Ok(Err(detail)) => Ok((None, Some(detail))),
+            Err(failure) => Err(Ending::Clone(failure)),
+        })
+    }
+
+    fn prepare(
+        &self,
+        start: &GuestTurnStart,
+        host: &mut (impl Write + AsFd),
+    ) -> Result<Result<Option<String>, Ending>, String> {
         let dir = Path::new(&*self.config.working_directory);
         let environment = environment(&self.config, start, &self.forwarder);
         let limit = Duration::from_secs(u64::from(self.config.clone_seconds.get()));
@@ -1385,23 +1431,13 @@ impl GuestState {
                 format!("the work of the last snapshot did not apply to the workspace: {detail}"),
             )));
         }
-        let started = if setup.is_some() {
-            Ok(None)
+        let (prebuild_input_digest, setup_failure) = if setup.is_some() {
+            (None, None)
         } else {
-            match repository::start_prebuilt(
-                dir,
-                &self.setup_program,
-                &environment,
-                &self.memory.confinement,
-                self.turn_left().unwrap_or(limit),
-            ) {
+            match self.start_prebuilt(start, &environment, host)? {
                 Ok(started) => started,
-                Err(failure) => return Ok(Err(Ending::Clone(failure))),
+                Err(ending) => return Ok(Err(ending)),
             }
-        };
-        let (prebuild_input_digest, setup_failure) = match started {
-            Ok(digest) => (digest, None),
-            Err(detail) => (None, Some(detail)),
         };
         let ready: GuestMessage = GuestTurnRepositoryReady {
             turn_id: start.turn_id.clone(),
@@ -1417,7 +1453,7 @@ impl GuestState {
         if setup {
             return self.setup_for(start);
         }
-        write_constraints(self.memory.box_mib, start.turn_seconds)?;
+        write_constraints(&self.constraints_file, self.memory.box_mib, start.turn_seconds)?;
         self.write_credential(start)?;
         if !self.caches_masked && !start.credential.connectors.is_empty() {
             let credential_file = start.credential.credential_file.as_ref().map(|file| file.path.as_str());
@@ -1446,6 +1482,20 @@ impl GuestState {
             Ok(setup_failure) => setup_failure,
             Err(ending) => return Ok(ending),
         };
+        let setup_notice = setup_failure.map(|detail| {
+            format!(
+                "The repository's setup commands failed before this turn, so its dependencies may be missing or incomplete. Fix the cause or work without them. {}",
+                redaction.apply(&detail)
+            )
+        });
+        let setup_notice = match setup_notice {
+            Some(notice) if protocol == GuestHarnessProtocol::ShellLines => {
+                self.last_line_seq += 1;
+                send_line(host, &start.turn_id, self.last_line_seq, notice)?;
+                None
+            }
+            notice => notice,
+        };
         let counting = self.counting(start, began);
         self.memory.kernel.drain()?;
         if let Err(error) = self.launched(start, setup) {
@@ -1460,7 +1510,7 @@ impl GuestState {
             &protocol,
             &mut spend,
             priced,
-            setup_failure.as_deref(),
+            setup_notice.as_deref(),
         )?;
         let ending = spent(ending, &mut spend, &protocol, priced)?;
         Ok(with_change(ending, &counting))
@@ -1476,7 +1526,7 @@ impl GuestState {
         protocol: &GuestHarnessProtocol,
         spend: &mut Spend,
         priced: bool,
-        setup_failure: Option<&str>,
+        setup_notice: Option<&str>,
     ) -> Result<Ending, String> {
         self.markers += 1;
         let turn = self.markers;
@@ -1494,7 +1544,7 @@ impl GuestState {
         let input = prompt_input(
             protocol,
             setup,
-            &turn_prompt(&start.prompt, ends_at, setup_failure),
+            &turn_prompt(&start.prompt, ends_at, setup_notice),
             &marker,
         );
         let written = harness

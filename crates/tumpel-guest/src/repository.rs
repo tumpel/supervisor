@@ -137,28 +137,31 @@ pub fn prepare(
     guard_pushes(dir)
 }
 
+pub fn prebuilt(dir: &Path) -> bool {
+    dir.join(PREBUILT).exists()
+}
+
 pub fn start_prebuilt(
     dir: &Path,
     start: &Path,
     environment: &[(String, String)],
     confinement: &Confinement,
     limit: Duration,
+    wanted: &dyn Fn() -> bool,
 ) -> Result<Result<Option<Sha256Digest>, String>, CloneFailure> {
-    let marker = dir.join(PREBUILT);
-    if !marker.exists() {
-        return Ok(Ok(None));
-    }
     let other = |detail: String| failure(RepositoryCloneFailureCause::Other, detail);
     let task = Task {
         fix: "make the setup commands and postStartCommand in devcontainer.json pass within the turn's time",
         capture: false,
+        wanted,
     };
     let program = start.display().to_string();
     let digest = match run(dir, &program, &["start"], &task, environment, confinement, limit) {
         Ok(_) => Ok(checkout_digest(&dir.join(CHECKOUT_DIGEST)).map_err(other)?),
+        Err(failed) if !wanted() => return Ok(Err(failed.detail)),
         Err(failed) => Err(failed.detail),
     };
-    remove_file(&marker).map_err(other)?;
+    remove_file(&dir.join(PREBUILT)).map_err(other)?;
     Ok(digest)
 }
 
@@ -211,6 +214,7 @@ pub fn restore(
         let task = Task {
             fix: GIT_FIX,
             capture: true,
+            wanted: &|| true,
         };
         run(dir, "git", args, &task, environment, confinement, limit).map_err(|failure| failure.detail)
     };
@@ -352,6 +356,7 @@ fn copy_tree(from: &Path, to: &Path) -> Result<(), String> {
 struct Task<'a> {
     fix: &'a str,
     capture: bool,
+    wanted: &'a dyn Fn() -> bool,
 }
 
 const GIT_FIX: &str = "check that the guest image has git on its PATH and that the repository host answers from the box within cloneSeconds of the harness";
@@ -366,6 +371,7 @@ fn git(
     let task = Task {
         fix: GIT_FIX,
         capture: false,
+        wanted: &|| true,
     };
     run(dir, "git", args, &task, environment, confinement, limit).map(drop)
 }
@@ -380,6 +386,7 @@ pub fn git_output(
     let task = Task {
         fix: GIT_FIX,
         capture: true,
+        wanted: &|| true,
     };
     let stdout = run(dir, "git", args, &task, environment, confinement, limit)?;
     String::from_utf8(stdout).map_err(|error| {
@@ -419,7 +426,7 @@ fn run<S: AsRef<OsStr>>(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|error| failure(Other, format!("starting {program} {shown}: {error}; {fix}")))?;
-    let waited = tumpel_guest::wait_within(child, limit)
+    let waited = tumpel_guest::wait_while(child, limit, task.wanted)
         .map_err(|error| failure(Other, format!("waiting for {program} {shown}: {error}")))?;
     let Some(output) = waited else {
         return Err(failure(
