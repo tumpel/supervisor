@@ -300,7 +300,8 @@ async fn a_cached_prebuild_layer_attaches_while_another_download_holds_the_fetch
         .expect("the layer is fetched");
     let _downloading = lock.lock().await;
 
-    let hit = attach(&Bucket::default(), &cache, &download, &staging, &lock, &boxes[1]);
+    let empty = Bucket::default();
+    let hit = attach(&empty, &cache, &download, &staging, &lock, &boxes[1]);
     tokio::time::timeout(Duration::from_secs(10), hit)
         .await
         .expect("a cache hit never waits for a download")
