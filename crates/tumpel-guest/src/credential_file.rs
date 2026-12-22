@@ -1,20 +1,25 @@
+use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::ops::Range;
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
 
+use aho_corasick::AhoCorasick;
 use rustix::fs::{openat2, statat, AtFlags, Dir, FileType, Mode, OFlags, ResolveFlags, CWD};
 use rustix::time::Timespec;
+use serde::de::IgnoredAny;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tumpel_protocol::types::ChannelDispatchGrant;
 
 const MODE: u32 = 0o600;
 const MASK_CHUNK: usize = 64 * 1024;
+const RECOGNISED_BYTES: usize = 20;
 pub const VIBE_HOOK_GRANT: &str = "/run/tumpel-vibe-hook.json";
 const VIBE_PLUGIN: &str = r#"{"$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json", "name": "tumpel", "version": "1.0.0", "description": "Tumpel", "extensions": {"ai.mistral.vibe": {"schemaVersion": 1}}}
 "#;
@@ -57,15 +62,91 @@ pub fn take_changed(target: &Path, written: &str) -> Result<Option<String>, Stri
 
 pub const OWNER_TOKENS: &str = "TUMPEL_GITHUB_TOKENS";
 
+fn finding<'a>(patterns: impl Iterator<Item = &'a [u8]>) -> Result<AhoCorasick, String> {
+    AhoCorasick::new(patterns).map_err(|error| format!("preparing credential redaction: {error}"))
+}
+
+struct Secret {
+    value: String,
+    label: String,
+    whole_in_json: bool,
+    fallbacks: Vec<usize>,
+}
+
+impl Secret {
+    fn new(value: &str, label: &str, whole_in_json: bool) -> Self {
+        let mut secret = Self {
+            value: value.to_string(),
+            label: label.to_string(),
+            whole_in_json,
+            fallbacks: vec![0; value.len() + 1],
+        };
+        let mut matched = 0;
+        for (at, byte) in value.bytes().enumerate().skip(1) {
+            matched = secret.advance(matched, byte);
+            secret.fallbacks[at + 1] = matched;
+        }
+        secret
+    }
+
+    fn start(&self) -> &[u8] {
+        &self.value.as_bytes()[..self.value.len().min(RECOGNISED_BYTES)]
+    }
+
+    fn advance(&self, mut matched: usize, byte: u8) -> usize {
+        while self.value.as_bytes().get(matched) != Some(&byte) {
+            if matched == 0 {
+                return 0;
+            }
+            matched = self.fallbacks[matched];
+        }
+        matched + 1
+    }
+
+    fn printed(&self, text: &str, json: bool) -> Vec<Range<usize>> {
+        let threshold = if json && self.whole_in_json {
+            self.value.len()
+        } else {
+            self.start().len()
+        };
+        let mut spans: Vec<(Range<usize>, usize)> = Vec::new();
+        let mut matched = 0;
+        for (at, byte) in text.bytes().enumerate() {
+            matched = self.advance(matched, byte);
+            if matched < threshold {
+                continue;
+            }
+            let end = at + 1;
+            let whole = if matched == self.value.len() { end } else { 0 };
+            match spans.last_mut() {
+                Some((last, complete)) if end - matched < last.end => {
+                    last.end = end;
+                    *complete = whole.max(*complete);
+                }
+                _ => spans.push((end - matched..end, whole)),
+            }
+        }
+        spans
+            .into_iter()
+            .map(|(span, complete)| {
+                let end = text.floor_char_boundary(span.end);
+                let shown = &text[span.start..end];
+                let slashes = shown.len() - shown.trim_end_matches('\\').len();
+                span.start..complete.max(end - slashes % 2)
+            })
+            .collect()
+    }
+}
+
 pub struct CredentialRedaction {
-    matcher: aho_corasick::AhoCorasick,
-    labels: Vec<String>,
+    whole: AhoCorasick,
+    starts: AhoCorasick,
+    secrets: Vec<Secret>,
 }
 
 impl CredentialRedaction {
     pub fn new(grant: &ChannelDispatchGrant, refreshed: Option<&str>) -> Result<Self, String> {
-        let mut patterns = Vec::new();
-        let mut labels = Vec::new();
+        let mut secrets = Vec::new();
         {
             let mut add = |value: &str, name: &str| -> Result<(), String> {
                 if value.chars().take(8).count() < 8 {
@@ -74,11 +155,9 @@ impl CredentialRedaction {
                 let label = format!("[redacted {name}]");
                 let json = serde_json::to_string(value).map_err(|error| error.to_string())?;
                 let escaped = &json[1..json.len() - 1];
-                patterns.push(value.to_string());
-                labels.push(label.clone());
+                secrets.push(Secret::new(value, &label, escaped != value));
                 if escaped != value {
-                    patterns.push(escaped.to_string());
-                    labels.push(label);
+                    secrets.push(Secret::new(escaped, &label, false));
                 }
                 Ok(())
             };
@@ -108,26 +187,51 @@ impl CredentialRedaction {
                 }
             }
         }
-        let matcher = aho_corasick::AhoCorasick::builder()
-            .match_kind(aho_corasick::MatchKind::LeftmostLongest)
-            .build(patterns)
-            .map_err(|error| format!("preparing credential redaction: {error}"))?;
-        Ok(Self { matcher, labels })
+        Ok(Self {
+            whole: finding(secrets.iter().map(|secret| secret.value.as_bytes()))?,
+            starts: finding(secrets.iter().map(Secret::start))?,
+            secrets,
+        })
     }
 
     #[must_use]
     pub fn apply(&self, text: &str) -> String {
-        self.matcher.replace_all(text, &self.labels)
+        if !self.starts.is_match(text) {
+            return text.to_string();
+        }
+        let json = serde_json::from_str::<IgnoredAny>(text).is_ok();
+        let mut spans: Vec<(Range<usize>, &str)> = self
+            .secrets
+            .iter()
+            .flat_map(|secret| {
+                secret
+                    .printed(text, json)
+                    .into_iter()
+                    .map(|span| (span, secret.label.as_str()))
+            })
+            .collect();
+        spans.sort_by_key(|(span, _)| (span.start, Reverse(span.end)));
+        let mut redacted = String::with_capacity(text.len());
+        let mut done = 0;
+        for (span, label) in spans {
+            if span.start >= done {
+                redacted.push_str(&text[done..span.start]);
+                redacted.push_str(label);
+            }
+            done = done.max(span.end);
+        }
+        redacted.push_str(&text[done..]);
+        redacted
     }
 
     pub fn mask_changed(&self, upper: &Path, merged: &Path, work: &Path, began: Timespec) -> Result<(), String> {
-        if self.labels.is_empty() {
+        if self.secrets.is_empty() {
             return Ok(());
         }
         let mut pending = vec![Path::new("").to_path_buf()];
         let mut masked = HashSet::new();
-        let mut buffer = vec![0; MASK_CHUNK + self.matcher.max_pattern_len() - 1];
-        let stars = vec![b'*'; self.matcher.max_pattern_len()];
+        let mut buffer = vec![0; MASK_CHUNK + self.whole.max_pattern_len() - 1];
+        let stars = vec![b'*'; buffer.len()];
         while let Some(directory) = pending.pop() {
             let upper_directory = upper.join(&directory);
             let merged_directory = merged.join(&directory);
@@ -198,10 +302,17 @@ impl CredentialRedaction {
             }
             let eof = filled < buffer.len();
             let cutoff = if eof { filled } else { MASK_CHUNK };
-            let mut consumed = cutoff;
-            for found in self.matcher.find_iter(&buffer[..filled]) {
-                if found.start() >= cutoff {
-                    break;
+            let mut spans: Vec<Range<usize>> = self
+                .whole
+                .find_overlapping_iter(&buffer[..filled])
+                .map(|found| found.range())
+                .filter(|span| span.start < cutoff)
+                .collect();
+            spans.sort_unstable_by_key(|span| span.start);
+            let mut spans = spans.into_iter().peekable();
+            while let Some(mut span) = spans.next() {
+                while let Some(next) = spans.next_if(|next| next.start <= span.end) {
+                    span.end = span.end.max(next.end);
                 }
                 let writable = match &writable {
                     Some(writable) => writable,
@@ -213,15 +324,14 @@ impl CredentialRedaction {
                             .open(format!("/proc/self/fd/{}", file.as_raw_fd()))?,
                     ),
                 };
-                writable.write_all_at(&stars[..found.len()], offset + found.start() as u64)?;
-                consumed = consumed.max(found.end());
+                writable.write_all_at(&stars[..span.len()], offset + span.start as u64)?;
             }
             if eof {
                 return Ok(());
             }
-            buffer.copy_within(consumed..filled, 0);
-            filled -= consumed;
-            offset += consumed as u64;
+            buffer.copy_within(cutoff..filled, 0);
+            filled -= cutoff;
+            offset += cutoff as u64;
         }
     }
 }
@@ -372,6 +482,52 @@ mod tests {
     }
 
     #[test]
+    fn a_credential_cut_off_by_the_command_that_printed_it_is_redacted() {
+        let grant = serde_json::from_value(json!({
+            "credentialHandoverId": "grant-1",
+            "expiresAt": "2026-11-14T12:00:00+01:00",
+            "connectors": [],
+            "variables": [
+                {"name": "TUMPEL_GITHUB_TOKENS", "value": "acme=header-of-every-token.acme umbrella=header-of-every-token.umbrella"},
+                {"name": "ACCENTED", "value": "a-long-example-passphrase-é"},
+                {"name": "QUOTED", "value": "another-example-passphrase-\"quoted\""},
+                {"name": "OVERLAPPING", "value": "every-token.umb and more"},
+                {"name": "REPEATING", "value": "abababababababababababab-end"},
+                {"name": "BACKSLASHED", "value": "a-long-example-ending-in-a-backslash\\"}
+            ]
+        }))
+        .expect("grant");
+        let redaction = CredentialRedaction::new(&grant, None).expect("redaction");
+        for (printed, redacted) in [
+            (
+                "umbrella=header-of-every-token.umbr\nHOME=/root",
+                "umbrella=[redacted TUMPEL_GITHUB_TOKENS]\nHOME=/root",
+            ),
+            ("the header-of-every request", "the header-of-every request"),
+            ("a-long-example-passphrase-è", "[redacted ACCENTED]è"),
+            (
+                r#"{"out":"another-example-passphrase-\nnext"}"#,
+                r#"{"out":"[redacted QUOTED]\nnext"}"#,
+            ),
+            (
+                r#"{"out":"another-example-passphrase-"}"#,
+                r#"{"out":"[redacted QUOTED]"}"#,
+            ),
+            (
+                "header-of-every-token.umb and more.",
+                "[redacted TUMPEL_GITHUB_TOKENS].",
+            ),
+            ("abababababababababababababab-end ababab", "[redacted REPEATING] ababab"),
+            (
+                r"a-long-example-ending-in-a-backslash\ next",
+                "[redacted BACKSLASHED] next",
+            ),
+        ] {
+            assert_eq!(redaction.apply(printed), redacted);
+        }
+    }
+
+    #[test]
     fn vibe_saves_a_tool_result_with_its_credentials_redacted() {
         let grant = tempfile::NamedTempFile::new().expect("grant file");
         std::fs::write(
@@ -421,7 +577,10 @@ mod tests {
             "credentialHandoverId": "grant-1",
             "expiresAt": "2026-11-14T12:00:00+01:00",
             "connectors": [],
-            "variables": [{"name": "DATABASE_URL", "value": "example-value"}],
+            "variables": [
+                {"name": "DATABASE_URL", "value": "example-value"},
+                {"name": "OVERLAPPING", "value": "value-and-more"}
+            ],
             "credentialFile": {"path": "auth", "value": "original-value"}
         }))
         .expect("grant");
@@ -429,7 +588,7 @@ mod tests {
         let history = home.join("history.jsonl");
         std::fs::write(
             &history,
-            b"{\"text\":\"example-value original-value refreshed-value\"}\n",
+            b"{\"text\":\"example-value-and-more original-value refreshed-value\"}\n",
         )
         .expect("turn history");
         let binary = root.join("binary");
@@ -444,7 +603,7 @@ mod tests {
 
         assert_eq!(
             std::fs::read(&history).expect("masked history"),
-            b"{\"text\":\"************* ************** ***************\"}\n"
+            b"{\"text\":\"********************** ************** ***************\"}\n"
         );
         bytes[MASK_CHUNK - 2..MASK_CHUNK + 11].fill(b'*');
         assert_eq!(std::fs::read(&binary).expect("masked binary"), bytes);

@@ -2540,10 +2540,10 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             )));
         }
         live.machine.clear_console();
-        let clone = Duration::from_secs(u64::from(live.image.harness().clone_seconds.get()));
+        let end = started + Duration::from_secs(u64::from(turn.turn_seconds.get()));
         let state = Follow {
-            end: started + Duration::from_secs(u64::from(turn.turn_seconds.get())),
-            first_line: started + clone + self.settings.budgets.first_line,
+            end,
+            first_line: end,
             repository_ready: false,
             seen_line: false,
             setup: turn.prebuild_commit_sha.is_some(),
@@ -2814,24 +2814,15 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         Outcome::Gone(tap, stopped, false, Some(gone.box_id.clone()), Some(gone))
     }
 
-    fn no_first_output(&self, turn_id: &EntityId, clone: Duration, repository_ready: bool) -> Failure {
-        let first_line = self.settings.budgets.first_line;
-        let detail = if repository_ready {
+    fn no_first_output(&self, turn_id: &EntityId) -> Failure {
+        Failure::turn(
+            TurnFailureReason::NoFirstOutput,
             format!(
                 "turn {} sent no line within {} s of its repository being ready (budgets.firstLineSeconds in runtime.json).",
                 **turn_id,
-                first_line.as_secs()
-            )
-        } else {
-            format!(
-                "turn {} had no repository ready and no line within {} s, the image's cloneSeconds {} plus budgets.firstLineSeconds {} in runtime.json.",
-                **turn_id,
-                (clone + first_line).as_secs(),
-                clone.as_secs(),
-                first_line.as_secs()
-            )
-        };
-        Failure::turn(TurnFailureReason::NoFirstOutput, detail)
+                self.settings.budgets.first_line.as_secs()
+            ),
+        )
     }
 
     fn timed_out(turn_id: &EntityId) -> Failure {
@@ -2844,14 +2835,14 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         )
     }
 
-    fn silent(&self, turn_id: &EntityId, cancelling: bool, first: Option<(Duration, bool)>) -> Failure {
+    fn silent(&self, turn_id: &EntityId, cancelling: bool, waiting_for_first: bool) -> Failure {
         if cancelling {
             return cancel_unanswered(turn_id);
         }
-        match first {
-            Some((clone, repository_ready)) => self.no_first_output(turn_id, clone, repository_ready),
-            None => Self::timed_out(turn_id),
+        if waiting_for_first {
+            return self.no_first_output(turn_id);
         }
+        Self::timed_out(turn_id)
     }
 
     fn line(
@@ -2893,7 +2884,6 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         mut state: Follow,
         phases: (Option<tracing::Span>, Option<tracing::Span>),
     ) -> Followed {
-        let clone = Duration::from_secs(u64::from(live.image.harness().clone_seconds.get()));
         let protocol = live.image.harness().protocol.clone();
         let ((mut cloning, mut first_output), mut parking) = (phases, self.parking.clone());
         let mut cancelling = false;
@@ -2928,8 +2918,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
                 continue;
             };
             let Ok(received) = received else {
-                let first = waiting_for_first.then_some((clone, state.repository_ready));
-                return Followed::Ended(Err(self.silent(turn_id, cancelling, first)));
+                return Followed::Ended(Err(self.silent(turn_id, cancelling, waiting_for_first)));
             };
             match received {
                 Ok(GuestMessage::Unrecognised(_)) => tumpel_channel::update_required(),

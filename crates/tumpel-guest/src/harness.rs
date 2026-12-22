@@ -54,7 +54,6 @@ const GH_WRAPPER: &str = "/var/lib/tumpel/bin/gh";
 const BOX_DISK: &str = "/";
 const DRIVE: &str = "/rom/overlay";
 const OVERLAY_UPPER: &str = "/rom/overlay/upper";
-const CONSTRAINTS_DIR: &str = "/etc/claude-code";
 const CONSTRAINTS_FILE: &str = "/etc/claude-code/CLAUDE.md";
 pub const STDERR_TAIL: usize = 4096;
 
@@ -68,11 +67,17 @@ enum Output {
 
 struct HostWatch {
     done: Arc<AtomicBool>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    thread: Option<std::thread::JoinHandle<Decoder>>,
 }
 
 impl HostWatch {
-    fn watch(host: BorrowedFd<'_>, sender: mpsc::Sender<Output>, turn: u64, turn_id: EntityId) -> Result<Self, String> {
+    fn watch(
+        host: BorrowedFd<'_>,
+        mut decoder: Decoder,
+        sender: mpsc::Sender<Output>,
+        turn: u64,
+        turn_id: EntityId,
+    ) -> Result<Self, String> {
         let host = File::from(
             host.try_clone_to_owned()
                 .map_err(|error| format!("watching the host connection: {error}"))?,
@@ -85,24 +90,23 @@ impl HostWatch {
                 events: libc::POLLIN | libc::POLLRDHUP,
                 revents: 0,
             };
-            let mut decoder = Decoder::default();
             let mut buffer = [0u8; 4096];
             while !watching.load(Ordering::Relaxed) {
                 if unsafe { libc::poll(&raw mut poll, 1, HOST_POLL_MILLISECONDS) } <= 0 || poll.revents == 0 {
                     continue;
                 }
                 if watching.load(Ordering::Relaxed) {
-                    return;
+                    break;
                 }
                 let read = match (&host).read(&mut buffer) {
                     Ok(0) => {
                         let _ = sender.send(Output::HostGone(turn, "the host hung up".to_string()));
-                        return;
+                        break;
                     }
                     Ok(read) => read,
                     Err(error) => {
                         let _ = sender.send(Output::HostGone(turn, format!("reading from the host failed: {error}")));
-                        return;
+                        break;
                     }
                 };
                 decoder.push(&buffer[..read]);
@@ -116,16 +120,25 @@ impl HostWatch {
                         Ok(Some(_)) => {}
                         Err(error) => {
                             let _ = sender.send(Output::HostGone(turn, format!("the host sent {error}")));
-                            return;
+                            return decoder;
                         }
                     }
                 }
             }
+            decoder
         });
         Ok(Self {
             done,
             thread: Some(thread),
         })
+    }
+
+    fn finish(mut self) -> Result<Decoder, String> {
+        self.done.store(true, Ordering::Relaxed);
+        match self.thread.take().map(std::thread::JoinHandle::join) {
+            Some(Ok(decoder)) => Ok(decoder),
+            _ => Err("watching the host connection panicked".to_string()),
+        }
     }
 }
 
@@ -385,12 +398,15 @@ pub struct GuestState {
     last_line_seq: i64,
     turn_ends: Option<Instant>,
     frozen: Option<File>,
+    from_host: Decoder,
     markers: u64,
     memory: Memory,
     forwarder: Forwarder,
     caches_masked: bool,
     pi_config_mounted: bool,
     redaction: fn(&ChannelDispatchGrant, Option<&str>) -> Result<CredentialRedaction, String>,
+    setup_program: PathBuf,
+    constraints_file: PathBuf,
 }
 
 fn read_line_seq() -> Result<i64, String> {
@@ -844,31 +860,35 @@ fn constraints(memory_mib: u64, disk_mib: u64, cpus: usize, turn_seconds: Option
     )
 }
 
-fn write_constraints(memory_mib: u64, turn_seconds: Option<NonZeroU32>) -> Result<(), String> {
+fn write_constraints(file: &Path, memory_mib: u64, turn_seconds: Option<NonZeroU32>) -> Result<(), String> {
     let disk = disk::space(Path::new(BOX_DISK))?;
     let cpus = std::thread::available_parallelism().map_err(|error| format!("counting the box's CPUs: {error}"))?;
     let note = constraints(memory_mib, disk.total_mib, cpus.get(), turn_seconds);
-    match std::fs::read_to_string(CONSTRAINTS_FILE) {
+    match std::fs::read_to_string(file) {
         Ok(written) if written == note => return Ok(()),
         Err(error) if error.kind() != ErrorKind::NotFound => {
-            return Err(format!("reading {CONSTRAINTS_FILE}: {error}"));
+            return Err(format!("reading {}: {error}", file.display()));
         }
         _ => {}
     }
-    std::fs::create_dir_all(CONSTRAINTS_DIR).map_err(|error| format!("creating {CONSTRAINTS_DIR}: {error}"))?;
-    std::fs::write(CONSTRAINTS_FILE, note).map_err(|error| format!("writing {CONSTRAINTS_FILE}: {error}"))
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir).map_err(|error| format!("creating {}: {error}", dir.display()))?;
+    }
+    std::fs::write(file, note).map_err(|error| format!("writing {}: {error}", file.display()))
 }
 
-fn turn_prompt(prompt: &str, ends_at: Option<DateTime<Utc>>) -> String {
-    ends_at.map_or_else(
-        || prompt.to_string(),
-        |ends_at| {
-            format!(
-                "This turn ends at {}. Run `date -u` to see how much time is left.\n\n{prompt}",
-                ends_at.to_rfc3339_opts(SecondsFormat::Secs, true)
-            )
-        },
-    )
+fn turn_prompt(prompt: &str, ends_at: Option<DateTime<Utc>>, setup_notice: Option<&str>) -> String {
+    let ends = ends_at.map(|ends_at| {
+        format!(
+            "This turn ends at {}. Run `date -u` to see how much time is left.\n\n",
+            ends_at.to_rfc3339_opts(SecondsFormat::Secs, true)
+        )
+    });
+    [ends, setup_notice.map(|notice| format!("{notice}\n\n"))]
+        .into_iter()
+        .flatten()
+        .chain([prompt.to_string()])
+        .collect()
 }
 
 fn end_frame(
@@ -1035,12 +1055,15 @@ impl GuestState {
             last_line_seq: read_line_seq()?,
             turn_ends: None,
             frozen: None,
+            from_host: Decoder::default(),
             markers: 0,
             memory,
             forwarder,
             caches_masked: false,
             pi_config_mounted: false,
             redaction: CredentialRedaction::new,
+            setup_program: PathBuf::from(SETUP_PROGRAM),
+            constraints_file: PathBuf::from(CONSTRAINTS_FILE),
         })
     }
 
@@ -1207,7 +1230,7 @@ impl GuestState {
     }
 
     fn spawn_setup(&self, start: &GuestTurnStart) -> Result<Harness, String> {
-        let mut command = Command::new(SETUP_PROGRAM);
+        let mut command = Command::new(&self.setup_program);
         command.arg("run");
         self.start_process(command, setup_environment(&self.config, start), true, start)
     }
@@ -1290,6 +1313,7 @@ impl GuestState {
         self.turn_ends = start
             .turn_seconds
             .map(|seconds| Instant::now() + Duration::from_secs(u64::from(seconds.get())));
+        self.from_host = Decoder::default();
         self.last_line_seq = start.last_line_seq.0;
         let first = self.last_line_seq;
         let redaction = match (self.redaction)(&start.credential, None) {
@@ -1368,11 +1392,67 @@ impl GuestState {
         send(host, &end)
     }
 
-    fn prepare(&self, start: &GuestTurnStart, host: &mut impl Write) -> Result<Result<(), Ending>, String> {
-        let dir = Path::new(&*self.config.working_directory);
+    fn install(
+        &mut self,
+        start: &GuestTurnStart,
+        environment: Vec<(String, String)>,
+        host: &impl AsFd,
+    ) -> Result<Result<Option<String>, Ending>, String> {
+        let mut command = Command::new(&self.setup_program);
+        command.arg("start");
+        let mut install = match self.start_process(command, environment, true, start) {
+            Ok(install) => install,
+            Err(error) => return Ok(Ok(Some(error))),
+        };
+        install.stdin = Box::new(std::io::sink());
+        let watch = HostWatch::watch(
+            host.as_fd(),
+            Decoder::default(),
+            install.sender.clone(),
+            self.markers,
+            start.turn_id.clone(),
+        )?;
+        let stops = |output: &Output| matches!(output, Output::HostGone(..) | Output::Cancelled(_));
+        let ended_by = install
+            .output
+            .iter()
+            .find(|output| stops(output) || matches!(output, Output::Exited(_)));
+        self.from_host = watch.finish()?;
+        match ended_by.filter(stops).or_else(|| install.output.try_iter().find(stops)) {
+            Some(Output::HostGone(_, why)) => {
+                install.stop();
+                return Err(format!("{why} during turn {}", *start.turn_id));
+            }
+            Some(_) => {
+                install.stop();
+                return Ok(Err(ended(GuestTurnEndReason::Cancelled, "the host cancelled the turn")));
+            }
+            None => {}
+        }
+        let waited = install.child.wait();
+        let failure = if matches!(&waited, Ok(status) if status.success()) {
+            None
+        } else {
+            Some(format!(
+                "{} start failed ({}) and reported: {}",
+                self.setup_program.display(),
+                waited.map_or_else(|error| error.to_string(), |status| status.to_string()),
+                install.stderr_tail()
+            ))
+        };
+        let output = install.output;
+        std::thread::spawn(move || output.iter().for_each(drop));
+        Ok(Ok(failure))
+    }
+
+    fn prepare(
+        &mut self,
+        start: &GuestTurnStart,
+        host: &mut (impl Write + AsFd),
+    ) -> Result<Result<Option<String>, Ending>, String> {
+        let dir = &PathBuf::from(&*self.config.working_directory);
         let environment = environment(&self.config, start, &self.forwarder);
         let limit = Duration::from_secs(u64::from(self.config.clone_seconds.get()));
-        let began = Instant::now();
         let setup = start.prebuild_commit_sha.as_deref().map(String::as_str);
         if let Err(failure) = repository::prepare(
             dir,
@@ -1392,17 +1472,15 @@ impl GuestState {
                 format!("the work of the last snapshot did not apply to the workspace: {detail}"),
             )));
         }
-        let prebuild_input_digest = if setup.is_some() {
-            None
+        let (prebuild_input_digest, setup_failure) = if setup.is_some() || !repository::prebuilt(dir) {
+            (None, None)
         } else {
-            match repository::start_prebuilt(
-                dir,
-                Path::new(SETUP_PROGRAM),
-                &environment,
-                &self.memory.confinement,
-                limit.saturating_sub(began.elapsed()),
-            ) {
-                Ok(digest) => digest,
+            let setup_failure = match self.install(start, environment, host)? {
+                Ok(setup_failure) => setup_failure,
+                Err(ending) => return Ok(Err(ending)),
+            };
+            match repository::finish_start(dir) {
+                Ok(digest) => (digest, setup_failure),
                 Err(failure) => return Ok(Err(Ending::Clone(failure))),
             }
         };
@@ -1413,14 +1491,14 @@ impl GuestState {
         }
         .into();
         send(host, &ready)?;
-        Ok(Ok(()))
+        Ok(Ok(setup_failure))
     }
 
     fn launched(&mut self, start: &GuestTurnStart, setup: bool) -> Result<&mut Harness, String> {
         if setup {
             return self.setup_for(start);
         }
-        write_constraints(self.memory.box_mib, start.turn_seconds)?;
+        write_constraints(&self.constraints_file, self.memory.box_mib, start.turn_seconds)?;
         self.write_credential(start)?;
         if !self.caches_masked && !start.credential.connectors.is_empty() {
             let credential_file = start.credential.credential_file.as_ref().map(|file| file.path.as_str());
@@ -1445,16 +1523,40 @@ impl GuestState {
             self.config.protocol.clone()
         };
         let priced = protocol != GuestHarnessProtocol::ClaudeStreamJson || priced_by_anthropic(start);
-        if let Err(ending) = self.prepare(start, host)? {
-            return Ok(ending);
-        }
+        let setup_failure = match self.prepare(start, host)? {
+            Ok(setup_failure) => setup_failure,
+            Err(ending) => return Ok(ending),
+        };
+        let setup_notice = setup_failure.map(|detail| {
+            format!(
+                "The repository's setup commands failed before this turn, so its dependencies may be missing or incomplete. Fix the cause or work without them. {}",
+                redaction.apply(&detail)
+            )
+        });
+        let setup_notice = match setup_notice {
+            Some(notice) if protocol == GuestHarnessProtocol::ShellLines => {
+                self.last_line_seq += 1;
+                send_line(host, &start.turn_id, self.last_line_seq, notice)?;
+                None
+            }
+            notice => notice,
+        };
         let counting = self.counting(start, began);
         self.memory.kernel.drain()?;
         if let Err(error) = self.launched(start, setup) {
             return Ok(ended(GuestTurnEndReason::HarnessStartFailed, error));
         }
         let mut spend = Spend::new(&protocol);
-        let ending = self.exchange(start, host, redaction, began_at, &protocol, &mut spend, priced)?;
+        let ending = self.exchange(
+            start,
+            host,
+            redaction,
+            began_at,
+            &protocol,
+            &mut spend,
+            priced,
+            setup_notice.as_deref(),
+        )?;
         let ending = spent(ending, &mut spend, &protocol, priced)?;
         Ok(with_change(ending, &counting))
     }
@@ -1469,6 +1571,7 @@ impl GuestState {
         protocol: &GuestHarnessProtocol,
         spend: &mut Spend,
         priced: bool,
+        setup_notice: Option<&str>,
     ) -> Result<Ending, String> {
         self.markers += 1;
         let turn = self.markers;
@@ -1479,11 +1582,22 @@ impl GuestState {
         if !setup {
             harness.discard_leftovers(&start.turn_id);
         }
-        let _host = HostWatch::watch(host.as_fd(), harness.sender.clone(), turn, start.turn_id.clone())?;
+        let _host = HostWatch::watch(
+            host.as_fd(),
+            std::mem::take(&mut self.from_host),
+            harness.sender.clone(),
+            turn,
+            start.turn_id.clone(),
+        )?;
         let ends_at = start
             .turn_seconds
             .map(|seconds| began_at + TimeDelta::seconds(i64::from(seconds.get())));
-        let input = prompt_input(protocol, setup, &turn_prompt(&start.prompt, ends_at), &marker);
+        let input = prompt_input(
+            protocol,
+            setup,
+            &turn_prompt(&start.prompt, ends_at, setup_notice),
+            &marker,
+        );
         let written = harness
             .stdin
             .write_all(input.as_bytes())
