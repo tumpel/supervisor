@@ -325,7 +325,7 @@ fn beat(
     channel: &mut Channel,
     usage: &Usage,
     from_box: &mut UnboundedReceiver<Outgoing>,
-    health: Health,
+    limited: HostReportedHealth,
     outbox: &mut Outbox,
     commands: &UnboundedSender<BoxCommand>,
 ) -> Result<(), Failure> {
@@ -334,13 +334,19 @@ fn beat(
         claude_setup_ids: usage.claude_setups.borrow().clone(),
         turn_ids: usage.turns.borrow().clone(),
     };
+    let refused = usage.kvm_refused.borrow().clone();
+    let deteriorated = *usage.deteriorated.borrow() || refused.is_some();
+    let reported = channel.health(deteriorated, limited);
+    let detail = refused
+        .filter(|_| reported == HostReportedHealth::Deteriorated)
+        .map(|refused| bounded::reported("the missing KVM access", &refused));
     drain(channel, from_box, outbox, commands)?;
     channel
         .heartbeat(
             chrono::Utc::now().fixed_offset(),
             usage.sample()?,
             held,
-            health,
+            Health { reported, detail },
             || usage.telemetry.heartbeat_batch(),
             outbox,
         )
@@ -1517,14 +1523,7 @@ async fn session(
                     Some(Ok(dropped(channel.progressed(), format!("nothing arrived for {} seconds", HEARTBEAT_DEADLINE.as_secs()))))
                 } else if channel.phase() == Phase::Open && last_beat.elapsed() >= heartbeat {
                     last_beat = Instant::now();
-                    let refused = usage.kvm_refused.borrow().clone();
-                    let deteriorated = *usage.deteriorated.borrow() || refused.is_some();
-                    let reported = channel.health(deteriorated, limit.health(now));
-                    let detail = refused
-                        .filter(|_| reported == HostReportedHealth::Deteriorated)
-                        .map(|refused| bounded::reported("the missing KVM access", &refused));
-                    let health = Health { reported, detail };
-                    beat(channel, usage, from_box, health, &mut outbox, commands).err().map(Err)
+                    beat(channel, usage, from_box, limit.health(now), &mut outbox, commands).err().map(Err)
                 } else if channel.phase() == Phase::Open && channel.withholding() && !limit.paused(now) {
                     channel.release(limit.release_budget(TICK), &mut outbox).err().map(|error| Err(store_lost(&error)))
                 } else if channel.phase() == Phase::Open {
