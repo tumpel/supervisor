@@ -1220,10 +1220,17 @@ impl GuestState {
             Ok(Some(refreshed)) => refreshed,
             _ => &redaction,
         };
+        let stores = self
+            .config
+            .state_paths
+            .iter()
+            .map(|path| self.home.join(path.as_str()))
+            .collect::<Vec<_>>();
         let masked = disk_redaction.mask_changed(
             Path::new(OVERLAY_UPPER),
             Path::new("/"),
             Path::new(&*self.config.working_directory),
+            &stores,
             began,
         );
         unsafe { libc::sync() };

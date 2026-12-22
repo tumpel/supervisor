@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
@@ -9,7 +10,6 @@ use std::path::{Path, PathBuf};
 use aho_corasick::{AhoCorasick, Match};
 use ring::digest::{Context, SHA256};
 use rustix::fs::{openat2, statat, AtFlags, Dir, FileType, Mode, OFlags, ResolveFlags, CWD};
-use rustix::io::Errno;
 use rustix::time::Timespec;
 use serde_json::Value;
 use tumpel_protocol::types::ChannelDispatchGrant;
@@ -112,29 +112,74 @@ impl CredentialRedaction {
         self.matcher.replace_all(text, &self.labels)
     }
 
-    pub fn mask_changed(&self, upper: &Path, merged: &Path, work: &Path, began: Timespec) -> Result<(), String> {
+    pub fn mask_changed(
+        &self,
+        upper: &Path,
+        merged: &Path,
+        work: &Path,
+        stores: &[PathBuf],
+        began: Timespec,
+    ) -> Result<(), String> {
         if self.labels.is_empty() {
             return Ok(());
         }
-        let mut files = changed_files(upper, merged, work, began)?;
         let stars = vec![b'*'; self.matcher.max_pattern_len()];
-        let mut digests = overwrite(&files, &self.matcher, |found| &stars[..found.len()])?;
+        let mut buffer = vec![0; MASK_CHUNK + self.matcher.max_pattern_len() - 1];
+        let mut digests = Vec::new();
+        visit_files(
+            upper,
+            merged,
+            began,
+            |path| !path.starts_with(work),
+            |path| {
+                let changed = overwrite(path, &self.matcher, |found| &stars[..found.len()], &mut buffer)?;
+                if stores.iter().any(|store| path.starts_with(store)) {
+                    rename_to_digest(path, &changed)?;
+                    digests.extend(changed);
+                }
+                Ok(())
+            },
+        )?;
         while !digests.is_empty() {
-            let (old, new): (Vec<String>, Vec<String>) = digests.into_iter().unzip();
+            let (old, new): (Vec<String>, Vec<String>) = digests.drain(..).unzip();
             let matcher =
                 AhoCorasick::new(old).map_err(|error| format!("preparing the digests of masked files: {error}"))?;
-            for file in &mut files {
-                rename_digest(file, &matcher, &new)?;
-            }
-            digests = overwrite(&files, &matcher, |found| new[found.pattern().as_usize()].as_bytes())?;
+            let mut buffer = vec![0; MASK_CHUNK + matcher.max_pattern_len() - 1];
+            visit_files(
+                upper,
+                merged,
+                Timespec { tv_sec: 0, tv_nsec: 0 },
+                |path| {
+                    stores
+                        .iter()
+                        .any(|store| path.starts_with(store) || store.starts_with(path))
+                },
+                |path| {
+                    let changed = overwrite(
+                        path,
+                        &matcher,
+                        |found| new[found.pattern().as_usize()].as_bytes(),
+                        &mut buffer,
+                    )?;
+                    rename_to_digest(path, &changed)?;
+                    digests.extend(changed);
+                    Ok(())
+                },
+            )?;
         }
         Ok(())
     }
 }
 
-fn changed_files(upper: &Path, merged: &Path, work: &Path, began: Timespec) -> Result<Vec<PathBuf>, String> {
-    let mut files = Vec::new();
+fn visit_files(
+    upper: &Path,
+    merged: &Path,
+    began: Timespec,
+    selects: impl Fn(&Path) -> bool,
+    mut visit: impl FnMut(&Path) -> Result<(), String>,
+) -> Result<(), String> {
     let mut pending = vec![PathBuf::new()];
+    let mut visited = HashSet::new();
     while let Some(directory) = pending.pop() {
         let upper_directory = upper.join(&directory);
         let merged_directory = merged.join(&directory);
@@ -161,7 +206,7 @@ fn changed_files(upper: &Path, merged: &Path, work: &Path, began: Timespec) -> R
             }
             let relative = directory.join(OsStr::from_bytes(name.to_bytes()));
             let path = merged.join(&relative);
-            if path.starts_with(work) {
+            if !selects(&path) {
                 continue;
             }
             let metadata = statat(&fd, name, AtFlags::SYMLINK_NOFOLLOW)
@@ -170,41 +215,34 @@ fn changed_files(upper: &Path, merged: &Path, work: &Path, began: Timespec) -> R
                 FileType::Directory => pending.push(relative),
                 FileType::RegularFile
                     if (i128::from(metadata.st_ctime), i128::from(metadata.st_ctime_nsec))
-                        >= (i128::from(began.tv_sec), i128::from(began.tv_nsec)) =>
+                        >= (i128::from(began.tv_sec), i128::from(began.tv_nsec))
+                        && (metadata.st_nlink == 1 || visited.insert((metadata.st_dev, metadata.st_ino))) =>
                 {
-                    files.push(path);
+                    visit(&path)?;
                 }
                 _ => {}
             }
         }
     }
-    Ok(files)
+    Ok(())
 }
 
 fn overwrite<'a>(
-    files: &[PathBuf],
+    path: &Path,
     matcher: &AhoCorasick,
     replacement: impl Fn(&Match) -> &'a [u8],
+    buffer: &mut [u8],
 ) -> Result<Vec<(String, String)>, String> {
-    let mut digests = Vec::new();
-    let mut buffer = vec![0; MASK_CHUNK + matcher.max_pattern_len() - 1];
-    for path in files {
-        let file = match openat2(
-            CWD,
-            path,
-            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
-            Mode::empty(),
-            ResolveFlags::NO_SYMLINKS,
-        ) {
-            Ok(file) => File::from(file),
-            Err(Errno::NOENT) => continue,
-            Err(error) => return Err(format!("opening changed credential file {}: {error}", path.display())),
-        };
-        let changed = overwrite_file(&file, matcher, &replacement, &mut buffer)
-            .map_err(|error| format!("masking credentials in {}: {error}", path.display()))?;
-        digests.extend(changed.into_iter().flatten());
-    }
-    Ok(digests)
+    let file = openat2(
+        CWD,
+        path,
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::empty(),
+        ResolveFlags::NO_SYMLINKS,
+    )
+    .map_err(|error| format!("opening changed credential file {}: {error}", path.display()))?;
+    overwrite_file(&File::from(file), matcher, replacement, buffer)
+        .map_err(|error| format!("masking credentials in {}: {error}", path.display()))
 }
 
 fn overwrite_file<'a>(
@@ -212,7 +250,7 @@ fn overwrite_file<'a>(
     matcher: &AhoCorasick,
     replacement: impl Fn(&Match) -> &'a [u8],
     buffer: &mut [u8],
-) -> io::Result<Option<[(String, String); 2]>> {
+) -> io::Result<Vec<(String, String)>> {
     let mut changing = None;
     let mut offset = 0;
     let mut filled = 0;
@@ -246,11 +284,14 @@ fn overwrite_file<'a>(
             consumed = consumed.max(found.end());
         }
         if eof {
-            let Some((_, [old_body, old])) = changing else {
-                return Ok(None);
+            let Some((_, old)) = changing else {
+                return Ok(Vec::new());
             };
-            let [new_body, new] = digests(file)?;
-            return Ok(Some([(old_body, new_body), (old, new)]));
+            return Ok(old
+                .into_iter()
+                .zip(digests(file)?)
+                .filter(|(old, new)| old != new)
+                .collect());
         }
         buffer.copy_within(consumed..filled, 0);
         filled -= consumed;
@@ -258,7 +299,7 @@ fn overwrite_file<'a>(
     }
 }
 
-fn digests(file: &File) -> io::Result<[String; 2]> {
+fn digests(file: &File) -> io::Result<Vec<String>> {
     let mut context = Context::new(&SHA256);
     let mut buffer = vec![0; MASK_CHUNK];
     let mut last = None;
@@ -274,25 +315,24 @@ fn digests(file: &File) -> io::Result<[String; 2]> {
         context.update(start);
         offset += read as u64;
     }
-    let without_final_byte = context.clone().finish();
+    let without_newline = (last == Some(b'\n')).then(|| context.clone().finish());
     context.update(last.as_slice());
-    Ok([
-        crate::hex(without_final_byte.as_ref()),
-        crate::hex(context.finish().as_ref()),
-    ])
+    Ok([Some(context.finish()), without_newline]
+        .into_iter()
+        .flatten()
+        .map(|digest| crate::hex(digest.as_ref()))
+        .collect())
 }
 
-fn rename_digest(file: &mut PathBuf, matcher: &AhoCorasick, new: &[String]) -> Result<(), String> {
-    let Some(name) = file.file_name().and_then(OsStr::to_str) else {
+fn rename_to_digest(path: &Path, changed: &[(String, String)]) -> Result<(), String> {
+    let Some(name) = path.file_name().and_then(OsStr::to_str) else {
         return Ok(());
     };
-    if !matcher.is_match(name) {
+    let Some((old, new)) = changed.iter().find(|(old, _)| name.contains(old.as_str())) else {
         return Ok(());
-    }
-    let renamed = file.with_file_name(matcher.replace_all(name, new));
-    std::fs::rename(&*file, &renamed).map_err(|error| format!("renaming masked file {}: {error}", file.display()))?;
-    *file = renamed;
-    Ok(())
+    };
+    std::fs::rename(path, path.with_file_name(name.replace(old.as_str(), new)))
+        .map_err(|error| format!("renaming masked file {}: {error}", path.display()))
 }
 
 fn collect_strings(
@@ -393,24 +433,28 @@ mod tests {
     }
 
     #[test]
-    fn a_masked_store_keeps_every_digest_it_records() {
+    fn a_masked_store_still_matches_the_digests_an_earlier_turn_recorded() {
         let overlay = tempfile::tempdir().expect("overlay");
         let root = overlay.path();
+        let store = root.join("store");
+        std::fs::create_dir(&store).expect("store");
         let sha256 = |body: &str| crate::hex(ring::digest::digest(&SHA256, body.as_bytes()).as_ref());
-        let store = |chunk: &str| {
-            let manifest = format!(r#"{{"chunks":["{}"]}}"#, sha256(chunk));
-            [
-                (format!("{}.json", sha256(chunk)), format!("{chunk}\n")),
-                (
-                    "CURRENT".to_string(),
-                    format!("{{\"manifest\":\"{}\"}}\n", sha256(&manifest)),
-                ),
-                ("manifest.json".to_string(), format!("{manifest}\n")),
-            ]
+        let chunk = r#"["tok=example-value"]"#;
+        let manifest = format!(r#"{{"chunks":["{}"]}}"#, sha256(chunk));
+        let current = store.join("CURRENT");
+        std::fs::write(store.join("manifest.json"), format!("{manifest}\n")).expect("manifest");
+        std::fs::write(&current, sha256(&manifest)).expect("current");
+        let earlier = std::fs::metadata(&current).expect("earlier turn");
+        let began = loop {
+            std::fs::write(store.join(format!("{}.json", sha256(chunk))), format!("{chunk}\n")).expect("chunk");
+            let written = std::fs::metadata(store.join(format!("{}.json", sha256(chunk)))).expect("this turn");
+            if (written.ctime(), written.ctime_nsec()) > (earlier.ctime(), earlier.ctime_nsec()) {
+                break Timespec {
+                    tv_sec: written.ctime(),
+                    tv_nsec: written.ctime_nsec(),
+                };
+            }
         };
-        for (name, contents) in store(r#"["tok=example-value"]"#) {
-            std::fs::write(root.join(name), contents).expect("stored file");
-        }
         let grant = serde_json::from_value(json!({
             "credentialHandoverId": "grant-1",
             "expiresAt": "2026-11-14T12:00:00+01:00",
@@ -418,17 +462,23 @@ mod tests {
             "variables": [{"name": "DATABASE_URL", "value": "example-value"}]
         }))
         .expect("grant");
-        let began = Timespec { tv_sec: 0, tv_nsec: 0 };
 
         CredentialRedaction::new(&grant, None)
             .expect("redaction")
-            .mask_changed(root, root, &root.join("workspace"), began)
+            .mask_changed(root, root, &root.join("workspace"), std::slice::from_ref(&store), began)
             .expect("mask files");
 
-        assert_eq!(std::fs::read_dir(root).expect("store").count(), 3);
-        for (name, contents) in store(r#"["tok=*************"]"#) {
-            assert_eq!(std::fs::read_to_string(root.join(name)).ok(), Some(contents));
-        }
+        let chunk = r#"["tok=*************"]"#;
+        let manifest = format!(r#"{{"chunks":["{}"]}}"#, sha256(chunk));
+        assert_eq!(
+            std::fs::read_to_string(store.join(format!("{}.json", sha256(chunk)))).ok(),
+            Some(format!("{chunk}\n"))
+        );
+        assert_eq!(
+            std::fs::read_to_string(store.join("manifest.json")).ok(),
+            Some(format!("{manifest}\n"))
+        );
+        assert_eq!(std::fs::read_to_string(&current).ok(), Some(sha256(&manifest)));
     }
 
     #[test]
@@ -474,7 +524,9 @@ mod tests {
         std::fs::write(work.join("file"), b"example-value").expect("working file");
         std::os::unix::fs::symlink(work.join("file"), home.join("link")).expect("link to the working file");
 
-        redaction.mask_changed(root, root, &work, began).expect("mask files");
+        redaction
+            .mask_changed(root, root, &work, &[], began)
+            .expect("mask files");
 
         assert_eq!(
             std::fs::read(&history).expect("masked history"),
