@@ -12,7 +12,7 @@ use tumpel_protocol::types::{
     ChannelHello, ChannelHelloType, ChannelHostHeartbeat, ChannelHostHeartbeatType, ChannelHostMessage,
     ChannelProtocol, ChannelSnapshotDone, ChannelSnapshotDoneType, ChannelSnapshotFailed, ChannelSnapshotFailedType,
     ChannelStoredHostFrame, ChannelStoredHostFrameType, ChannelTurnFailed, ChannelTurnFailedType, ChannelTurnLines,
-    ChannelWelcome, EntityId, GuestProtocol, GuestProtocolRange, HostDiskRoom, HostReportedHealth, HostUsage,
+    ChannelWelcome, Detail, EntityId, GuestProtocol, GuestProtocolRange, HostDiskRoom, HostReportedHealth, HostUsage,
     MetricBatch, Sequence, SupervisorChannelState, TurnFailureReason,
 };
 
@@ -47,6 +47,18 @@ pub struct HeldIds {
     pub session_ids: Vec<EntityId>,
     pub claude_setup_ids: Vec<EntityId>,
     pub turn_ids: Vec<EntityId>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Health {
+    pub reported: HostReportedHealth,
+    pub detail: Option<Detail>,
+}
+
+impl From<HostReportedHealth> for Health {
+    fn from(reported: HostReportedHealth) -> Self {
+        Self { reported, detail: None }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -745,16 +757,18 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
         now: DateTime<FixedOffset>,
         usage: Usage,
         held: HeldIds,
-        health: HostReportedHealth,
+        health: impl Into<Health>,
         telemetry: impl FnOnce() -> MetricBatch,
         port: &mut impl Port,
     ) -> Result<(), ChannelError> {
         let telemetry: MetricBatch = telemetry();
+        let Health { reported, detail } = health.into();
         let heartbeat = ChannelHostHeartbeat {
             ack: Sequence(self.state.received.0),
             disk_available_mib: usage.disk.disk_available_mib,
             disk_floor_mib: usage.disk.disk_floor_mib,
-            health: Some(health),
+            health: Some(reported),
+            health_detail: detail,
             held_claude_setup_ids: held.claude_setup_ids,
             held_session_ids: held.session_ids,
             held_turn_ids: self.held_turns(held.turn_ids),
