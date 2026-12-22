@@ -1,13 +1,15 @@
-use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use aho_corasick::{AhoCorasick, Match};
+use ring::digest::{Context, SHA256};
 use rustix::fs::{openat2, statat, AtFlags, Dir, FileType, Mode, OFlags, ResolveFlags, CWD};
+use rustix::io::Errno;
 use rustix::time::Timespec;
 use serde_json::Value;
 use tumpel_protocol::types::ChannelDispatchGrant;
@@ -48,7 +50,7 @@ pub fn take_changed(target: &Path, written: &str) -> Result<Option<String>, Stri
 pub const OWNER_TOKENS: &str = "TUMPEL_GITHUB_TOKENS";
 
 pub struct CredentialRedaction {
-    matcher: aho_corasick::AhoCorasick,
+    matcher: AhoCorasick,
     labels: Vec<String>,
 }
 
@@ -98,7 +100,7 @@ impl CredentialRedaction {
                 }
             }
         }
-        let matcher = aho_corasick::AhoCorasick::builder()
+        let matcher = AhoCorasick::builder()
             .match_kind(aho_corasick::MatchKind::LeftmostLongest)
             .build(patterns)
             .map_err(|error| format!("preparing credential redaction: {error}"))?;
@@ -114,106 +116,183 @@ impl CredentialRedaction {
         if self.labels.is_empty() {
             return Ok(());
         }
-        let mut pending = vec![Path::new("").to_path_buf()];
-        let mut masked = HashSet::new();
-        let mut buffer = vec![0; MASK_CHUNK + self.matcher.max_pattern_len() - 1];
+        let mut files = changed_files(upper, merged, work, began)?;
         let stars = vec![b'*'; self.matcher.max_pattern_len()];
-        while let Some(directory) = pending.pop() {
-            let upper_directory = upper.join(&directory);
-            let merged_directory = merged.join(&directory);
-            let scan_error = |error| {
-                format!(
-                    "listing changed credential files in {}: {error}",
-                    merged_directory.display()
-                )
-            };
-            let fd = openat2(
-                CWD,
-                &upper_directory,
-                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-                Mode::empty(),
-                ResolveFlags::NO_SYMLINKS,
-            )
-            .map_err(scan_error)?;
-            let mut entries = Dir::read_from(&fd).map_err(scan_error)?;
-            for entry in &mut entries {
-                let entry = entry.map_err(scan_error)?;
-                let name = entry.file_name();
-                if matches!(name.to_bytes(), b"." | b"..") {
-                    continue;
-                }
-                let relative = directory.join(OsStr::from_bytes(name.to_bytes()));
-                let path = merged.join(&relative);
-                if path.starts_with(work) {
-                    continue;
-                }
-                let metadata = statat(&fd, name, AtFlags::SYMLINK_NOFOLLOW)
-                    .map_err(|error| format!("checking changed credential file {}: {error}", path.display()))?;
-                match FileType::from_raw_mode(metadata.st_mode) {
-                    FileType::Directory => pending.push(relative),
-                    FileType::RegularFile
-                        if (i128::from(metadata.st_ctime), i128::from(metadata.st_ctime_nsec))
-                            >= (i128::from(began.tv_sec), i128::from(began.tv_nsec))
-                            && (metadata.st_nlink == 1 || masked.insert((metadata.st_dev, metadata.st_ino))) =>
-                    {
-                        let file = openat2(
-                            CWD,
-                            &path,
-                            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
-                            Mode::empty(),
-                            ResolveFlags::NO_SYMLINKS,
-                        )
-                        .map_err(|error| format!("opening changed credential file {}: {error}", path.display()))?;
-                        self.mask_file(&File::from(file), &mut buffer, &stars)
-                            .map_err(|error| format!("masking credentials in {}: {error}", path.display()))?;
-                    }
-                    _ => {}
-                }
+        let mut digests = overwrite(&files, &self.matcher, |found| &stars[..found.len()])?;
+        while !digests.is_empty() {
+            let (old, new): (Vec<String>, Vec<String>) = digests.into_iter().unzip();
+            let matcher =
+                AhoCorasick::new(old).map_err(|error| format!("preparing the digests of masked files: {error}"))?;
+            for file in &mut files {
+                rename_digest(file, &matcher, &new)?;
             }
+            digests = overwrite(&files, &matcher, |found| new[found.pattern().as_usize()].as_bytes())?;
         }
         Ok(())
     }
+}
 
-    fn mask_file(&self, file: &File, buffer: &mut [u8], stars: &[u8]) -> io::Result<()> {
-        let mut writable = None;
-        let mut offset = 0;
-        let mut filled = 0;
-        loop {
-            while filled < buffer.len() {
-                let read = file.read_at(&mut buffer[filled..], offset + filled as u64)?;
-                if read == 0 {
-                    break;
+fn changed_files(upper: &Path, merged: &Path, work: &Path, began: Timespec) -> Result<Vec<PathBuf>, String> {
+    let mut files = Vec::new();
+    let mut pending = vec![PathBuf::new()];
+    while let Some(directory) = pending.pop() {
+        let upper_directory = upper.join(&directory);
+        let merged_directory = merged.join(&directory);
+        let scan_error = |error| {
+            format!(
+                "listing changed credential files in {}: {error}",
+                merged_directory.display()
+            )
+        };
+        let fd = openat2(
+            CWD,
+            &upper_directory,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::NO_SYMLINKS,
+        )
+        .map_err(scan_error)?;
+        let mut entries = Dir::read_from(&fd).map_err(scan_error)?;
+        for entry in &mut entries {
+            let entry = entry.map_err(scan_error)?;
+            let name = entry.file_name();
+            if matches!(name.to_bytes(), b"." | b"..") {
+                continue;
+            }
+            let relative = directory.join(OsStr::from_bytes(name.to_bytes()));
+            let path = merged.join(&relative);
+            if path.starts_with(work) {
+                continue;
+            }
+            let metadata = statat(&fd, name, AtFlags::SYMLINK_NOFOLLOW)
+                .map_err(|error| format!("checking changed credential file {}: {error}", path.display()))?;
+            match FileType::from_raw_mode(metadata.st_mode) {
+                FileType::Directory => pending.push(relative),
+                FileType::RegularFile
+                    if (i128::from(metadata.st_ctime), i128::from(metadata.st_ctime_nsec))
+                        >= (i128::from(began.tv_sec), i128::from(began.tv_nsec)) =>
+                {
+                    files.push(path);
                 }
-                filled += read;
+                _ => {}
             }
-            let eof = filled < buffer.len();
-            let cutoff = if eof { filled } else { MASK_CHUNK };
-            let mut consumed = cutoff;
-            for found in self.matcher.find_iter(&buffer[..filled]) {
-                if found.start() >= cutoff {
-                    break;
-                }
-                let writable = match &writable {
-                    Some(writable) => writable,
-                    None => writable.insert(
-                        OpenOptions::new()
-                            .read(true)
-                            .write(true)
-                            .custom_flags(libc::O_NONBLOCK)
-                            .open(format!("/proc/self/fd/{}", file.as_raw_fd()))?,
-                    ),
-                };
-                writable.write_all_at(&stars[..found.len()], offset + found.start() as u64)?;
-                consumed = consumed.max(found.end());
-            }
-            if eof {
-                return Ok(());
-            }
-            buffer.copy_within(consumed..filled, 0);
-            filled -= consumed;
-            offset += consumed as u64;
         }
     }
+    Ok(files)
+}
+
+fn overwrite<'a>(
+    files: &[PathBuf],
+    matcher: &AhoCorasick,
+    replacement: impl Fn(&Match) -> &'a [u8],
+) -> Result<Vec<(String, String)>, String> {
+    let mut digests = Vec::new();
+    let mut buffer = vec![0; MASK_CHUNK + matcher.max_pattern_len() - 1];
+    for path in files {
+        let file = match openat2(
+            CWD,
+            path,
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
+            Mode::empty(),
+            ResolveFlags::NO_SYMLINKS,
+        ) {
+            Ok(file) => File::from(file),
+            Err(Errno::NOENT) => continue,
+            Err(error) => return Err(format!("opening changed credential file {}: {error}", path.display())),
+        };
+        let changed = overwrite_file(&file, matcher, &replacement, &mut buffer)
+            .map_err(|error| format!("masking credentials in {}: {error}", path.display()))?;
+        digests.extend(changed.into_iter().flatten());
+    }
+    Ok(digests)
+}
+
+fn overwrite_file<'a>(
+    file: &File,
+    matcher: &AhoCorasick,
+    replacement: impl Fn(&Match) -> &'a [u8],
+    buffer: &mut [u8],
+) -> io::Result<Option<[(String, String); 2]>> {
+    let mut changing = None;
+    let mut offset = 0;
+    let mut filled = 0;
+    loop {
+        while filled < buffer.len() {
+            let read = file.read_at(&mut buffer[filled..], offset + filled as u64)?;
+            if read == 0 {
+                break;
+            }
+            filled += read;
+        }
+        let eof = filled < buffer.len();
+        let cutoff = if eof { filled } else { MASK_CHUNK };
+        let mut consumed = cutoff;
+        for found in matcher.find_iter(&buffer[..filled]) {
+            if found.start() >= cutoff {
+                break;
+            }
+            let (writable, _) = match &changing {
+                Some(changing) => changing,
+                None => changing.insert((
+                    OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .custom_flags(libc::O_NONBLOCK)
+                        .open(format!("/proc/self/fd/{}", file.as_raw_fd()))?,
+                    digests(file)?,
+                )),
+            };
+            writable.write_all_at(replacement(&found), offset + found.start() as u64)?;
+            consumed = consumed.max(found.end());
+        }
+        if eof {
+            let Some((_, [old_body, old])) = changing else {
+                return Ok(None);
+            };
+            let [new_body, new] = digests(file)?;
+            return Ok(Some([(old_body, new_body), (old, new)]));
+        }
+        buffer.copy_within(consumed..filled, 0);
+        filled -= consumed;
+        offset += consumed as u64;
+    }
+}
+
+fn digests(file: &File) -> io::Result<[String; 2]> {
+    let mut context = Context::new(&SHA256);
+    let mut buffer = vec![0; MASK_CHUNK];
+    let mut last = None;
+    let mut offset = 0;
+    loop {
+        let read = file.read_at(&mut buffer, offset)?;
+        let Some((end, start)) = buffer[..read].split_last() else {
+            break;
+        };
+        if let Some(last) = last.replace(*end) {
+            context.update(&[last]);
+        }
+        context.update(start);
+        offset += read as u64;
+    }
+    let without_final_byte = context.clone().finish();
+    context.update(last.as_slice());
+    Ok([
+        crate::hex(without_final_byte.as_ref()),
+        crate::hex(context.finish().as_ref()),
+    ])
+}
+
+fn rename_digest(file: &mut PathBuf, matcher: &AhoCorasick, new: &[String]) -> Result<(), String> {
+    let Some(name) = file.file_name().and_then(OsStr::to_str) else {
+        return Ok(());
+    };
+    if !matcher.is_match(name) {
+        return Ok(());
+    }
+    let renamed = file.with_file_name(matcher.replace_all(name, new));
+    std::fs::rename(&*file, &renamed).map_err(|error| format!("renaming masked file {}: {error}", file.display()))?;
+    *file = renamed;
+    Ok(())
 }
 
 fn collect_strings(
@@ -243,7 +322,6 @@ fn collect_strings(
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    use std::path::PathBuf;
     use std::time::{Duration, Instant};
 
     use super::*;
@@ -312,6 +390,45 @@ mod tests {
             redaction.apply("url=example-value session=session-id-123"),
             "url=[redacted DATABASE_URL] session=session-id-123"
         );
+    }
+
+    #[test]
+    fn a_masked_store_keeps_every_digest_it_records() {
+        let overlay = tempfile::tempdir().expect("overlay");
+        let root = overlay.path();
+        let sha256 = |body: &str| crate::hex(ring::digest::digest(&SHA256, body.as_bytes()).as_ref());
+        let store = |chunk: &str| {
+            let manifest = format!(r#"{{"chunks":["{}"]}}"#, sha256(chunk));
+            [
+                (format!("{}.json", sha256(chunk)), format!("{chunk}\n")),
+                (
+                    "CURRENT".to_string(),
+                    format!("{{\"manifest\":\"{}\"}}\n", sha256(&manifest)),
+                ),
+                ("manifest.json".to_string(), format!("{manifest}\n")),
+            ]
+        };
+        for (name, contents) in store(r#"["tok=example-value"]"#) {
+            std::fs::write(root.join(name), contents).expect("stored file");
+        }
+        let grant = serde_json::from_value(json!({
+            "credentialHandoverId": "grant-1",
+            "expiresAt": "2026-11-14T12:00:00+01:00",
+            "connectors": [],
+            "variables": [{"name": "DATABASE_URL", "value": "example-value"}]
+        }))
+        .expect("grant");
+        let began = Timespec { tv_sec: 0, tv_nsec: 0 };
+
+        CredentialRedaction::new(&grant, None)
+            .expect("redaction")
+            .mask_changed(root, root, &root.join("workspace"), began)
+            .expect("mask files");
+
+        assert_eq!(std::fs::read_dir(root).expect("store").count(), 3);
+        for (name, contents) in store(r#"["tok=*************"]"#) {
+            assert_eq!(std::fs::read_to_string(root.join(name)).ok(), Some(contents));
+        }
     }
 
     #[test]
