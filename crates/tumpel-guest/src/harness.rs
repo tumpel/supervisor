@@ -376,6 +376,7 @@ pub struct GuestState {
     harness: Option<Harness>,
     credential: Option<(PathBuf, String)>,
     last_line_seq: i64,
+    turn_ends: Option<Instant>,
     markers: u64,
     memory: Memory,
     forwarder: Forwarder,
@@ -1008,6 +1009,7 @@ impl GuestState {
             harness: None,
             credential: None,
             last_line_seq: read_line_seq()?,
+            turn_ends: None,
             markers: 0,
             memory,
             forwarder,
@@ -1029,10 +1031,17 @@ impl GuestState {
         self.last_line_seq
     }
 
+    fn layer_limit(&self) -> Result<Duration, String> {
+        self.turn_ends
+            .map(|ends| ends.saturating_duration_since(Instant::now()))
+            .ok_or_else(|| {
+                "a Layer capture needs a turn with turnSeconds before it; run the prebuild again".to_string()
+            })
+    }
+
     pub fn snapshot(&self, capture: &GuestSnapshotCapture) -> Result<Option<GuestMessage>, String> {
         let file = Path::new(SNAPSHOT_DIR).join(capture.snapshot_id.as_str());
         let environment = image_environment(&self.config);
-        let limit = Duration::from_secs(u64::from(self.config.clone_seconds.get()));
         let written = match capture.capture {
             ChannelSnapshotCapture::Work => snapshot::work(
                 &snapshot::Work {
@@ -1041,11 +1050,13 @@ impl GuestState {
                     home: &self.home,
                     state_paths: &self.config.state_paths,
                     environment: &environment,
-                    limit,
+                    limit: Duration::from_secs(u64::from(self.config.clone_seconds.get())),
                 },
                 &file,
             ),
-            ChannelSnapshotCapture::Layer => snapshot::layer(Path::new(OVERLAY_UPPER), &file, &environment, limit),
+            ChannelSnapshotCapture::Layer => {
+                snapshot::layer(Path::new(OVERLAY_UPPER), &file, &environment, self.layer_limit()?)
+            }
             ChannelSnapshotCapture::Unrecognised(_) => {
                 tumpel_guest::update_required();
                 return Ok(None);
@@ -1235,6 +1246,9 @@ impl GuestState {
     pub fn run(&mut self, start: &GuestTurnStart, host: &mut (impl Write + AsFd)) -> Result<(), String> {
         let began = clock_gettime(ClockId::RealtimeCoarse);
         let began_at = Utc::now();
+        self.turn_ends = start
+            .turn_seconds
+            .map(|seconds| Instant::now() + Duration::from_secs(u64::from(seconds.get())));
         self.last_line_seq = start.last_line_seq.0;
         let first = self.last_line_seq;
         let redaction = match (self.redaction)(&start.credential, None) {

@@ -1528,3 +1528,19 @@ fn a_failed_redaction_setup_still_ends_the_turn_harness_start_failed() {
     assert_eq!(end.turn_id.as_str(), "turn-1");
     assert_eq!(end.detail.as_str(), "preparing credential redaction: too big");
 }
+
+#[test]
+fn a_layer_capture_has_what_is_left_of_the_turn_not_the_clone_limit() {
+    let mut guest = shell_state(forwarder());
+    let mut turn = start("m", &json!([]), &json!([]));
+    turn.turn_seconds = std::num::NonZeroU32::new(14400);
+    let (mut host, _peer) = std::os::unix::net::UnixStream::pair().expect("a host connection");
+    guest.redaction = |_, _| Err("the turn ends at once".to_string());
+    guest.run(&turn, &mut host).expect("the turn end is sent");
+
+    let limit = guest.layer_limit().expect("the turn sets the limit");
+
+    assert_eq!(guest.config.clone_seconds.get(), 120);
+    assert!(limit > Duration::from_secs(14000), "{limit:?}");
+    assert!(limit <= Duration::from_secs(14400), "{limit:?}");
+}
