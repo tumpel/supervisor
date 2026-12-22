@@ -46,6 +46,7 @@ const API_WAIT_STEP: Duration = Duration::from_millis(5);
 const API_ANSWER: Duration = Duration::from_secs(5);
 const MEMORY_RECORD: &str = "memory";
 pub(crate) const KVM: &str = "/dev/kvm";
+const KVM_DENIED: &str = "Error creating KVM object: Permission denied";
 
 struct Layout {
     rootfs: PathBuf,
@@ -459,6 +460,25 @@ pub(crate) fn open_kvm() -> std::io::Result<()> {
     std::fs::OpenOptions::new().read(true).write(true).open(KVM).map(drop)
 }
 
+#[derive(Clone)]
+struct KvmAccess(tokio::sync::watch::Sender<Option<String>>);
+
+impl KvmAccess {
+    fn refuse(&self, error: &str) -> String {
+        let refused = format!("cannot open {KVM} ({error}; to fix it, run tumpel-supervisor install on the host)");
+        eprintln!("tumpel-supervisor: this host {refused}, so it takes no boxes");
+        self.0.send_replace(Some(refused.clone()));
+        refused
+    }
+
+    fn start_failure(&self, error: String) -> String {
+        if !error.contains(KVM_DENIED) {
+            return error;
+        }
+        format!("{error}; this host {}", self.refuse("Permission denied"))
+    }
+}
+
 pub fn memory_delegated(uid: u32) -> Result<&'static str, String> {
     let path = format!("/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/cgroup.controllers");
     let controllers = std::fs::read_to_string(&path).map_err(|error| {
@@ -789,12 +809,18 @@ pub struct Firecracker {
     images: PathBuf,
     data: PathBuf,
     vcpus: u32,
+    kvm: KvmAccess,
 }
 
 impl Firecracker {
     #[must_use]
     pub fn new(runtime: &SupervisorRuntime) -> Self {
+        let kvm = KvmAccess(tokio::sync::watch::Sender::new(None));
+        if let Err(error) = open_kvm() {
+            kvm.refuse(&error.to_string());
+        }
         Self {
+            kvm,
             binary: PathBuf::from(&*runtime.firecracker_path),
             images: PathBuf::from(&*runtime.image_cache_dir),
             data: PathBuf::from(&*runtime.data_dir),
@@ -878,7 +904,7 @@ fn scopes(listing: &str) -> Vec<(u8, String)> {
         .collect()
 }
 
-fn box_scopes(command: &[&str]) -> Result<String, String> {
+pub(crate) fn box_scopes(command: &[&str]) -> Result<String, String> {
     let listed = std::process::Command::new("systemctl")
         .arg("--user")
         .args(command)
@@ -1030,6 +1056,7 @@ impl Vmm for Firecracker {
             memory_mib: tap.memory_mib(),
             overlay_bytes: u64::from(tap.disk_mib().get()) * 1024 * 1024,
             process: None,
+            kvm: self.kvm.clone(),
             exit: tokio::sync::watch::Sender::new(None),
             stdout: None,
             stderr: None,
@@ -1154,10 +1181,8 @@ impl Vmm for Firecracker {
         self.images.clone()
     }
 
-    fn kvm(&self) -> Result<(), String> {
-        open_kvm().map_err(|error| {
-            format!("cannot open {KVM} ({error}; to fix it, run tumpel-supervisor install on the host)")
-        })
+    fn kvm_refused(&self) -> tokio::sync::watch::Receiver<Option<String>> {
+        self.kvm.0.subscribe()
     }
 
     fn data_dir(&self) -> PathBuf {
@@ -1178,6 +1203,7 @@ pub struct FirecrackerBox {
     memory_mib: NonZeroU32,
     overlay_bytes: u64,
     process: Option<Process>,
+    kvm: KvmAccess,
     exit: tokio::sync::watch::Sender<Option<Arc<AsyncFd<OwnedFd>>>>,
     stdout: Option<OwnedFd>,
     stderr: Option<OwnedFd>,
@@ -1485,7 +1511,8 @@ impl Machine for FirecrackerBox {
         )
         .await?;
         self.call("PUT", "/actions", &json!({ "action_type": "InstanceStart" }))
-            .await?;
+            .await
+            .map_err(|error| self.kvm.start_failure(error))?;
         self.instance_started = Some(Instant::now());
         let Some(Process::Spawned(process)) = self.process.as_mut() else {
             return Err("the box is not running".to_string());

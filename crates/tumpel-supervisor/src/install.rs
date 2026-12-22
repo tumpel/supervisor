@@ -280,7 +280,22 @@ fn service_opens_kvm(manager: &str) -> Result<bool> {
     let status =
         std::fs::read_to_string(&path).with_context(|| format!("reading {path} for the groups of {manager}"))?;
     let groups = group_ids(&status).with_context(|| format!("reading the groups of {manager}"))?;
-    Ok(opens_without_login(device.mode(), device.gid(), &groups))
+    if !opens_without_login(device.mode(), device.gid(), &groups) {
+        return Ok(false);
+    }
+    let opened = Command::new("systemd-run")
+        .args([
+            "--user",
+            "--wait",
+            "--quiet",
+            "--collect",
+            "/bin/sh",
+            "-c",
+            &format!("exec 3<>{KVM}"),
+        ])
+        .status()
+        .with_context(|| format!("starting systemd-run to open {KVM} as a service"))?;
+    Ok(opened.success())
 }
 
 fn check_kvm(account: &Account) -> Result<()> {
@@ -305,6 +320,13 @@ fn check_kvm(account: &Account) -> Result<()> {
     if own_cgroup.contains(&format!("/{manager}/")) {
         bail!(
             "{} is in group kvm, and {manager} gets the group only when it restarts, which would end this terminal; reboot this machine and rerun install",
+            account.name
+        );
+    }
+    let boxes = firecracker::box_scopes(&["list-units", "--plain", "--no-legend"]).map_err(|error| anyhow!(error))?;
+    if !boxes.trim().is_empty() {
+        bail!(
+            "{} is in group kvm, and {manager} gets the group only when it restarts, which would end the boxes that run on this host; drain the host, stop its boxes with systemctl --user stop 'tumpel-box*.scope' and rerun install",
             account.name
         );
     }

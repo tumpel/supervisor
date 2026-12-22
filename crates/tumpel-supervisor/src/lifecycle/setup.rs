@@ -215,7 +215,6 @@ impl<V: Vmm, S: Store> Runner<V, S> {
                 *order.box_id
             ),
         };
-        let failed = self.boot_failure(failed);
         let tail = machine.console_tail();
         let stopped = end_box(
             machine,
