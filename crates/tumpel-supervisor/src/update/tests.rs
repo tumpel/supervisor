@@ -610,17 +610,8 @@ async fn an_update_goes_only_to_a_newer_supervisor_version() {
     };
     let run = updater(&layout, source, &idle, limits());
     assert_eq!(run.updater.announced(Duration::ZERO).await, Outcome::Refused);
-    assert_eq!(
-        text(&layout.binary),
-        OLD_BINARY,
-        "an announced downgrade leaves the running binary"
-    );
-    assert_eq!(
-        run.updater.now().await,
-        Outcome::Restart,
-        "a downgrade the control plane demands installs"
-    );
-    assert_eq!(text(&layout.binary), good_script());
+    assert_eq!(run.updater.now().await, Outcome::Refused);
+    assert_eq!(text(&layout.binary), OLD_BINARY);
 }
 
 #[tokio::test]
