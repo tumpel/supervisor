@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
-import { agentVerdict, docsOnly, humanVerdict, keeps, latestVerdict } from "./agent-review.mjs";
+import { agentVerdict, docsOnly, humanVerdict, keeps, latestVerdict, touchedFiles } from "./agent-review.mjs";
 
 const reviewer = { login: "tumpel-dev[bot]", type: "Bot" };
 const human = { login: "someone", type: "User" };
@@ -60,4 +64,47 @@ test("takes only a maintainer's own approval as the human review", () => {
   assert.equal(humanVerdict({ user: human, author_association: "MEMBER", state: "COMMENTED" }), undefined);
   assert.equal(humanVerdict({ user: human, author_association: "NONE", state: "APPROVED" }), undefined);
   assert.equal(humanVerdict({ user: reviewer, author_association: "OWNER", state: "APPROVED" }), undefined);
+});
+
+test("counts every commit main lacks, so main moving never turns a docs-only head into a code change", (t) => {
+  const cwd = mkdtempSync(join(tmpdir(), "agent-review-"));
+  t.after(() => rmSync(cwd, { recursive: true }));
+  const git = (...args) =>
+    execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", ...args], { cwd });
+  const commit = (file, text) => {
+    writeFileSync(join(cwd, file), text);
+    git("add", ".");
+    git("commit", "-qm", file);
+  };
+  git("init", "-qb", "main");
+  commit("a.ts", "old");
+  git("checkout", "-qb", "parent");
+  commit("a.ts", "new");
+  git("checkout", "-qb", "stacked");
+  commit("stacked.md", "docs");
+  assert.deepEqual(touchedFiles("main..stacked", cwd), ["stacked.md", "a.ts"]);
+  commit("a.ts", "old");
+  assert.deepEqual(touchedFiles("main..stacked", cwd), ["a.ts", "stacked.md", "a.ts"]);
+  assert.deepEqual(touchedFiles("parent..stacked", cwd), ["a.ts", "stacked.md"]);
+
+  git("checkout", "-qb", "docs", "main");
+  commit("docs.md", "docs");
+  git("checkout", "-q", "main");
+  commit("b.ts", "main");
+  git("checkout", "-q", "docs");
+  git("merge", "-q", "--no-edit", "main");
+  assert.deepEqual(touchedFiles("main..docs", cwd), ["docs.md"]);
+  git("checkout", "-qb", "dropping", "docs~1");
+  git("merge", "-q", "--no-edit", "-s", "ours", "main");
+  assert.deepEqual(touchedFiles("main..dropping", cwd), ["b.ts", "docs.md"]);
+
+  git("branch", "one", "docs");
+  git("checkout", "-qb", "two", "main");
+  commit("two.md", "docs");
+  git("checkout", "-qb", "three", "main");
+  commit("three.md", "docs");
+  git("merge", "-q", "--no-commit", "one", "two");
+  commit("b.ts", "hidden");
+  assert.equal(git("log", "-1", "--format=%p").toString().trim().split(" ").length, 3);
+  assert.ok(touchedFiles("main..three", cwd).includes("b.ts"));
 });

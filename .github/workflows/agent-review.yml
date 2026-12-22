@@ -1,8 +1,6 @@
 name: mark-agent-review
 
 on:
-  pull_request_target:
-    types: [opened, synchronize, reopened, ready_for_review, edited]
   workflow_run:
     workflows: [agent-review-submitted]
     types: [completed]
@@ -13,7 +11,7 @@ permissions:
   statuses: write
 
 concurrency:
-  group: mark-agent-review-${{ github.event.pull_request.head.sha || github.event.workflow_run.head_sha }}
+  group: mark-agent-review-${{ github.event.workflow_run.head_sha }}
 
 jobs:
   mark-agent-review:
@@ -26,4 +24,4 @@ jobs:
       - run: node npm-scripts/agent-review.mjs
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          SHA: ${{ github.event.pull_request.head.sha || github.event.workflow_run.head_sha }}
+          SHA: ${{ github.event.workflow_run.head_sha }}
