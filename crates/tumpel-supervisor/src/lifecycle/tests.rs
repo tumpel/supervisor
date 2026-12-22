@@ -168,6 +168,12 @@ fn work_tar(session: &str) -> Vec<u8> {
 
 impl MemoryGuest {
     fn capture(&mut self, snapshot_id: &EntityId) {
+        if self.harness == Harness::RefusesSnapshot {
+            self.pending.push_back(message(json!({
+                "type": "SnapshotFailed", "snapshotId": **snapshot_id, "reason": "SnapshotUnwritable", "detail": "the drive did not freeze"
+            })));
+            return;
+        }
         note(&self.log, format!("capture {}", **snapshot_id));
         let text = work_tar(&self.session);
         let digest = crate::snapshot::hex(ring::digest::digest(&ring::digest::SHA256, &text).as_ref());
@@ -194,12 +200,6 @@ impl MemoryGuest {
 
     fn send_now(&mut self, input: &GuestInput) {
         if let GuestInput::SnapshotCapture(capture) = input {
-            if self.harness == Harness::RefusesSnapshot {
-                self.pending.push_back(message(json!({
-                    "type": "SnapshotFailed", "snapshotId": *capture.snapshot_id, "reason": "SnapshotUnwritable", "detail": "the drive did not freeze"
-                })));
-                return;
-            }
             self.capture(&capture.snapshot_id);
             return;
         }
@@ -288,15 +288,7 @@ impl MemoryGuest {
                 "type": "TurnEnd", "turnId": *start.turn_id, "reason": end_reason, "lastLineSeq": self.lines,
                 "detail": "", "planLimitResetsAt": resets_at
             })));
-        } else if matches!(
-            self.harness,
-            Harness::Echo
-                | Harness::Reader
-                | Harness::SlowClone
-                | Harness::SlowLine
-                | Harness::RefusesSnapshot
-                | Harness::Gated
-        ) {
+        } else if !matches!(self.harness, Harness::Silent | Harness::StallsAfterFirstLine) {
             self.pending.push_back(message(json!({
                 "type": "TurnEnd", "turnId": *start.turn_id, "reason": "Completed", "lastLineSeq": self.lines, "detail": ""
             })));
