@@ -19,8 +19,8 @@ use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::Message;
 use tumpel_channel::{
-    Backoff, ChannelError, Event, HeldIds, HostChannel, Key, Phase, Port, RateBackoff, RateLimit, Signer, Store,
-    HEARTBEAT_DEADLINE,
+    Backoff, ChannelError, Event, Health, HeldIds, HostChannel, Key, Phase, Port, RateBackoff, RateLimit, Signer,
+    Store, HEARTBEAT_DEADLINE,
 };
 use tumpel_protocol::types::{
     BoxDiskLimit, BoxMemoryLimit, BoxRetention, ChannelBoxDiscard, ChannelBoxHold, ChannelBoxSuspend,
@@ -31,6 +31,7 @@ use tumpel_protocol::types::{
 };
 
 use crate::boot::BootOrder;
+use crate::bounded;
 use crate::dir::{self, ChannelFile, CHANNEL_FILE, CONFIG_FILE, KEY_FILE, RUNTIME_FILE};
 use crate::exchange::{v56, Answer, Answers, Cancels};
 use crate::fd_store;
@@ -324,7 +325,7 @@ fn beat(
     channel: &mut Channel,
     usage: &Usage,
     from_box: &mut UnboundedReceiver<Outgoing>,
-    health: HostReportedHealth,
+    limited: HostReportedHealth,
     outbox: &mut Outbox,
     commands: &UnboundedSender<BoxCommand>,
 ) -> Result<(), Failure> {
@@ -333,13 +334,19 @@ fn beat(
         claude_setup_ids: usage.claude_setups.borrow().clone(),
         turn_ids: usage.turns.borrow().clone(),
     };
+    let refused = usage.kvm_refused.borrow().clone();
+    let deteriorated = *usage.deteriorated.borrow() || refused.is_some();
+    let reported = channel.health(deteriorated, limited);
+    let detail = refused
+        .filter(|_| reported == HostReportedHealth::Deteriorated)
+        .map(|refused| bounded::reported("the missing KVM access", &refused));
     drain(channel, from_box, outbox, commands)?;
     channel
         .heartbeat(
             chrono::Utc::now().fixed_offset(),
             usage.sample()?,
             held,
-            health,
+            Health { reported, detail },
             || usage.telemetry.heartbeat_batch(),
             outbox,
         )
@@ -1516,9 +1523,7 @@ async fn session(
                     Some(Ok(dropped(channel.progressed(), format!("nothing arrived for {} seconds", HEARTBEAT_DEADLINE.as_secs()))))
                 } else if channel.phase() == Phase::Open && last_beat.elapsed() >= heartbeat {
                     last_beat = Instant::now();
-                    let deteriorated = *usage.deteriorated.borrow() || usage.kvm_refused.borrow().is_some();
-                    let health = channel.health(deteriorated, limit.health(now));
-                    beat(channel, usage, from_box, health, &mut outbox, commands).err().map(Err)
+                    beat(channel, usage, from_box, limit.health(now), &mut outbox, commands).err().map(Err)
                 } else if channel.phase() == Phase::Open && channel.withholding() && !limit.paused(now) {
                     channel.release(limit.release_budget(TICK), &mut outbox).err().map(|error| Err(store_lost(&error)))
                 } else if channel.phase() == Phase::Open {
@@ -2031,6 +2036,7 @@ mod tests {
             heartbeat = control_plane => heartbeat,
         };
         assert_eq!(heartbeat["health"], "Deteriorated");
+        assert_eq!(heartbeat["healthDetail"], "cannot open /dev/kvm");
     }
 
     #[tokio::test]

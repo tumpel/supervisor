@@ -11,8 +11,8 @@ use tumpel_protocol::types::{
 };
 
 use super::{
-    empty_state, hello_bytes, resend_from, Ask, Backoff, ChannelError, Event, HeldIds, HostChannel, Key, Phase, Port,
-    RateBackoff, RateLimit, Signer, SnapshotAnswer, Store, Usage, STORE_FAILED_CLOSES, TURN_LINES_WAIT,
+    empty_state, hello_bytes, resend_from, Ask, Backoff, ChannelError, Event, Health, HeldIds, HostChannel, Key, Phase,
+    Port, RateBackoff, RateLimit, Signer, SnapshotAnswer, Store, Usage, STORE_FAILED_CLOSES, TURN_LINES_WAIT,
 };
 
 #[derive(Default)]
@@ -843,7 +843,10 @@ fn a_heartbeat_names_every_held_session_and_setup_and_an_empty_list_when_none() 
             sent_at,
             usage(),
             held,
-            HostReportedHealth::Healthy,
+            Health {
+                reported: HostReportedHealth::Healthy,
+                detail: None,
+            },
             no_points,
             &mut wire,
         )
@@ -853,7 +856,10 @@ fn a_heartbeat_names_every_held_session_and_setup_and_an_empty_list_when_none() 
             sent_at,
             usage(),
             HeldIds::default(),
-            HostReportedHealth::RateLimited,
+            Health {
+                reported: HostReportedHealth::RateLimited,
+                detail: None,
+            },
             no_points,
             &mut wire,
         )
@@ -880,7 +886,17 @@ fn a_deteriorated_host_reports_deteriorated_on_channel_50_and_its_rate_health_on
         wire.sent();
         let health = channel.health(deteriorated, limited);
         channel
-            .heartbeat(sent_at, usage(), HeldIds::default(), health, no_points, &mut wire)
+            .heartbeat(
+                sent_at,
+                usage(),
+                HeldIds::default(),
+                Health {
+                    reported: health,
+                    detail: None,
+                },
+                no_points,
+                &mut wire,
+            )
             .expect("heartbeat");
         wire.sent()[0]["health"].clone()
     };
@@ -915,7 +931,10 @@ fn a_channel_that_negotiates_down_to_43_sends_its_hello_and_heartbeat_without_th
             sent_at,
             usage(),
             HeldIds::default(),
-            HostReportedHealth::Healthy,
+            Health {
+                reported: HostReportedHealth::Healthy,
+                detail: None,
+            },
             no_points,
             &mut wire,
         )
@@ -981,7 +1000,10 @@ fn a_heartbeat_names_the_turn_of_every_unacked_frame_besides_the_held_turns_once
             sent_at,
             usage(),
             held,
-            HostReportedHealth::Healthy,
+            Health {
+                reported: HostReportedHealth::Healthy,
+                detail: None,
+            },
             no_points,
             &mut wire,
         )
@@ -1325,7 +1347,17 @@ fn an_offer_is_held_from_its_receipt_until_the_box_or_a_frame_names_its_turn() {
             ..HeldIds::default()
         };
         channel
-            .heartbeat(sent_at, usage(), held, HostReportedHealth::Healthy, no_points, wire)
+            .heartbeat(
+                sent_at,
+                usage(),
+                held,
+                Health {
+                    reported: HostReportedHealth::Healthy,
+                    detail: None,
+                },
+                no_points,
+                wire,
+            )
             .expect("heartbeat");
         let [heartbeat] = wire.sent().try_into().expect("one heartbeat");
         heartbeat["heldTurnIds"].clone()
@@ -1429,7 +1461,10 @@ fn twenty_failed_reconnects_wait_thirty_seconds_apart_and_keep_every_unacked_fra
             sent_at,
             usage(),
             HeldIds::default(),
-            HostReportedHealth::Healthy,
+            Health {
+                reported: HostReportedHealth::Healthy,
+                detail: None,
+            },
             no_points,
             &mut wire,
         )
@@ -1474,7 +1509,17 @@ fn a_host_rate_limited_for_five_windows_holds_its_output_until_each_retry_after_
             ..HeldIds::default()
         };
         channel
-            .heartbeat(sent_at, usage(), held, limit.health(at(now + 30)), no_points, &mut wire)
+            .heartbeat(
+                sent_at,
+                usage(),
+                held,
+                Health {
+                    reported: limit.health(at(now + 30)),
+                    detail: None,
+                },
+                no_points,
+                &mut wire,
+            )
             .expect("heartbeat");
         let [heartbeat] = wire.sent().try_into().expect("only the heartbeat while paused");
         assert_eq!(heartbeat["health"], "RateLimited");
@@ -1505,7 +1550,10 @@ fn held_in_heartbeat(channel: &mut HostChannel<Disk, Recorder>, wire: &mut Wire)
             sent_at,
             usage(),
             HeldIds::default(),
-            HostReportedHealth::Healthy,
+            Health {
+                reported: HostReportedHealth::Healthy,
+                detail: None,
+            },
             no_points,
             wire,
         )
@@ -1666,7 +1714,10 @@ fn a_cumulative_ack_drops_every_frame_up_to_its_seq_and_a_welcome_on_the_oldest_
             sent_at,
             usage(),
             HeldIds::default(),
-            HostReportedHealth::Healthy,
+            Health {
+                reported: HostReportedHealth::Healthy,
+                detail: None,
+            },
             no_points,
             &mut wire,
         )
@@ -2228,7 +2279,10 @@ fn suspended_disk_mib_is_sent_on_channel_52_and_left_out_below_it() {
                 sent_at,
                 usage_with(suspended),
                 HeldIds::default(),
-                HostReportedHealth::Healthy,
+                Health {
+                    reported: HostReportedHealth::Healthy,
+                    detail: None,
+                },
                 no_points,
                 &mut wire,
             )
@@ -2280,7 +2334,10 @@ fn suspended_disk_mib_is_sent_on_channel_52_and_left_out_below_it() {
             sent_at,
             usage_with(4096),
             HeldIds::default(),
-            HostReportedHealth::Healthy,
+            Health {
+                reported: HostReportedHealth::Healthy,
+                detail: None,
+            },
             no_points,
             &mut wire,
         )
