@@ -101,7 +101,7 @@ impl Secret {
     }
 
     fn printed(&self, text: &str) -> Vec<Range<usize>> {
-        let mut spans: Vec<Range<usize>> = Vec::new();
+        let mut spans: Vec<(Range<usize>, usize)> = Vec::new();
         let mut matched = 0;
         for (at, byte) in text.bytes().enumerate() {
             matched = self.advance(matched, byte);
@@ -109,18 +109,24 @@ impl Secret {
                 continue;
             }
             let end = at + 1;
+            let whole = if matched == self.value.len() { end } else { 0 };
             match spans.last_mut() {
-                Some(last) if end - matched < last.end => last.end = end,
-                _ => spans.push(end - matched..end),
+                Some((last, complete)) if end - matched < last.end => {
+                    last.end = end;
+                    *complete = whole.max(*complete);
+                }
+                _ => spans.push((end - matched..end, whole)),
             }
         }
-        for span in &mut spans {
-            span.end = text.floor_char_boundary(span.end);
-            let shown = &text[span.clone()];
-            let slashes = shown.len() - shown.trim_end_matches('\\').len();
-            span.end -= slashes % 2;
-        }
         spans
+            .into_iter()
+            .map(|(span, complete)| {
+                let end = text.floor_char_boundary(span.end);
+                let shown = &text[span.start..end];
+                let slashes = shown.len() - shown.trim_end_matches('\\').len();
+                span.start..complete.max(end - slashes % 2)
+            })
+            .collect()
     }
 }
 
@@ -216,7 +222,7 @@ impl CredentialRedaction {
         let mut pending = vec![Path::new("").to_path_buf()];
         let mut masked = HashSet::new();
         let mut buffer = vec![0; MASK_CHUNK + self.whole.max_pattern_len() - 1];
-        let stars = vec![b'*'; self.whole.max_pattern_len()];
+        let stars = vec![b'*'; buffer.len()];
         while let Some(directory) = pending.pop() {
             let upper_directory = upper.join(&directory);
             let merged_directory = merged.join(&directory);
@@ -287,9 +293,17 @@ impl CredentialRedaction {
             }
             let eof = filled < buffer.len();
             let cutoff = if eof { filled } else { MASK_CHUNK };
-            for found in self.whole.find_overlapping_iter(&buffer[..filled]) {
-                if found.start() >= cutoff {
-                    continue;
+            let mut spans: Vec<Range<usize>> = self
+                .whole
+                .find_overlapping_iter(&buffer[..filled])
+                .map(|found| found.range())
+                .filter(|span| span.start < cutoff)
+                .collect();
+            spans.sort_unstable_by_key(|span| span.start);
+            let mut spans = spans.into_iter().peekable();
+            while let Some(mut span) = spans.next() {
+                while let Some(next) = spans.next_if(|next| next.start <= span.end) {
+                    span.end = span.end.max(next.end);
                 }
                 let writable = match &writable {
                     Some(writable) => writable,
@@ -301,7 +315,7 @@ impl CredentialRedaction {
                             .open(format!("/proc/self/fd/{}", file.as_raw_fd()))?,
                     ),
                 };
-                writable.write_all_at(&stars[..found.len()], offset + found.start() as u64)?;
+                writable.write_all_at(&stars[..span.len()], offset + span.start as u64)?;
             }
             if eof {
                 return Ok(());
@@ -469,7 +483,8 @@ mod tests {
                 {"name": "ACCENTED", "value": "a-long-example-passphrase-é"},
                 {"name": "QUOTED", "value": "another-example-passphrase-\"quoted\""},
                 {"name": "OVERLAPPING", "value": "every-token.umb and more"},
-                {"name": "REPEATING", "value": "abababababababababababab-end"}
+                {"name": "REPEATING", "value": "abababababababababababab-end"},
+                {"name": "BACKSLASHED", "value": "a-long-example-ending-in-a-backslash\\"}
             ]
         }))
         .expect("grant");
@@ -490,6 +505,10 @@ mod tests {
                 "[redacted TUMPEL_GITHUB_TOKENS].",
             ),
             ("abababababababababababababab-end ababab", "[redacted REPEATING] ababab"),
+            (
+                r"a-long-example-ending-in-a-backslash\ next",
+                "[redacted BACKSLASHED] next",
+            ),
         ] {
             assert_eq!(redaction.apply(printed), redacted);
         }
