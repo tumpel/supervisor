@@ -10,6 +10,7 @@ use ext4_view::Ext4Read;
 const EXT4_MAGIC: u16 = 0xEF53;
 const ROOT_INODE: u32 = 2;
 const COMPAT_HAS_JOURNAL: u32 = 0x4;
+const INCOMPAT_RECOVER: u32 = 0x4;
 const INCOMPAT_META_BG: u32 = 0x10;
 const INCOMPAT_64BIT: u32 = 0x80;
 const EXTENTS_FL: u32 = 0x8_0000;
@@ -89,6 +90,22 @@ fn journal_seed(superblock: &[u8]) -> Result<u32, String> {
     Ok(crc32c(!0, &[&superblock[0x30..0x40]]))
 }
 
+fn open_superblock(path: &Path) -> Result<(File, Vec<u8>), String> {
+    let file = File::open(path).map_err(|error| format!("opening {}: {error}", path.display()))?;
+    let mut superblock = vec![0; 1024];
+    file.read_exact_at(&mut superblock, 1024)
+        .map_err(|error| format!("reading the superblock of {}: {error}", path.display()))?;
+    if le16(&superblock, 0x38) != EXT4_MAGIC {
+        return Err(format!("{} has no ext4 superblock", path.display()));
+    }
+    Ok((file, superblock))
+}
+
+pub fn frozen(drive: &Path) -> Result<bool, String> {
+    let (_, superblock) = open_superblock(drive)?;
+    Ok(le32(&superblock, 0x60) & INCOMPAT_RECOVER == 0)
+}
+
 struct Drive {
     file: File,
     block_size: u64,
@@ -101,13 +118,7 @@ struct Drive {
 
 impl Drive {
     fn open(path: &Path) -> Result<Self, String> {
-        let file = File::open(path).map_err(|error| format!("opening {}: {error}", path.display()))?;
-        let mut superblock = vec![0; 1024];
-        file.read_exact_at(&mut superblock, 1024)
-            .map_err(|error| format!("reading the superblock of {}: {error}", path.display()))?;
-        if le16(&superblock, 0x38) != EXT4_MAGIC {
-            return Err(format!("{} has no ext4 superblock", path.display()));
-        }
+        let (file, superblock) = open_superblock(path)?;
         let incompat = le32(&superblock, 0x60);
         if incompat & INCOMPAT_META_BG != 0 {
             return Err(format!(

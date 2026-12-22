@@ -5,15 +5,15 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use serde_json::json;
-use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tumpel_protocol::types::{
-    BoxRetention, ChannelBoxHold, ChannelHostMessage, ChannelTurnClaimed, ChannelTurnClaimedType, EntityId,
+    BoxRetention, ChannelHostMessage, ChannelSnapshotCapture, ChannelTurnClaimed, ChannelTurnClaimedType, EntityId,
     GuestImageManifest, Sequence, SupervisorHandover, SupervisorRuntime, TurnFailureReason,
 };
 use tumpel_supervisor::{
     restored_descriptors, sha256_file, take_notify_socket, Answer, Answers, BootOrder, BoxTurn, Budgets, Command,
-    Ext4Upper, Firecracker, HttpStore, ImageOrder, Input, Lifecycle, Outgoing, Settings, Size, Startup, Store, Taken,
-    TapPool, TeardownOrder, TransferError, Upper,
+    Ext4Upper, Firecracker, HttpStore, ImageOrder, Input, Lifecycle, Outgoing, Settings, Size, SnapshotOrder, Startup,
+    Store, Taken, TapPool, TeardownOrder, TransferError, Upper,
 };
 
 const BOX: Size = Size {
@@ -434,6 +434,9 @@ async fn a_supervisor_started_after_a_crash_takes_over_a_box_mid_turn_and_runs_i
 }
 
 #[cfg(test)]
+const SNAPSHOT_URL: &str = "https://r2.example.test/snapshot";
+
+#[cfg(test)]
 struct Bucket(std::collections::BTreeMap<String, PathBuf>);
 
 impl Store for Bucket {
@@ -451,7 +454,11 @@ impl Store for Bucket {
         _: &std::path::Path,
         _: &str,
     ) -> impl std::future::Future<Output = Result<(), TransferError>> + Send {
-        std::future::ready(Err(TransferError::Refused(format!("PUT {url} is not served"))))
+        std::future::ready(if url == SNAPSHOT_URL {
+            Ok(())
+        } else {
+            Err(TransferError::Refused(format!("PUT {url} is not served")))
+        })
     }
 
     fn download_bounded(
@@ -604,16 +611,35 @@ fn with_idle(input: Input, idle_seconds: u32) -> Input {
 }
 
 #[cfg(test)]
-fn clean_hold(session: &str, idle_seconds: u32) -> Input {
-    let hold: ChannelBoxHold = serde_json::from_value(json!({
-        "sessionId": session,
-        "boxId": format!("{session}-box"),
-        "boxRetention": "Auto",
-        "idleSeconds": idle_seconds,
-        "snapshotCurrent": true
-    }))
-    .expect("box hold");
-    Input::Welcomed(52, Some(vec![hold]))
+async fn store_snapshot(
+    commands: &UnboundedSender<Input>,
+    received: &mut UnboundedReceiver<Outgoing>,
+    session: &str,
+    seq: i64,
+) {
+    commands
+        .send(Input::Command(Command::Snapshot(SnapshotOrder {
+            capture: Some(ChannelSnapshotCapture::Work),
+            snapshot_id: format!("host-test-snapshot-{seq}").try_into().expect("snapshot id"),
+            session_id: session.try_into().expect("session id"),
+            box_id: format!("{session}-box").try_into().expect("box id"),
+            snapshot_seq: Sequence(seq),
+            upload_url: SNAPSHOT_URL.to_string(),
+            upload_expires_at: (chrono::Utc::now() + chrono::Duration::minutes(5)).fixed_offset(),
+            answered: None,
+        })))
+        .expect("send the snapshot request");
+    let answered = tokio::time::timeout(Duration::from_mins(1), received.recv())
+        .await
+        .expect("the snapshot is answered within 60 s")
+        .expect("the channel stays open")
+        .message;
+    let ChannelHostMessage::SnapshotDone(done) = answered else {
+        panic!("the snapshot is stored: {answered:?}");
+    };
+    commands
+        .send(Input::SnapshotAccepted(done.snapshot_id))
+        .expect("accept the snapshot");
 }
 
 #[cfg(test)]
@@ -1145,7 +1171,8 @@ async fn a_layered_box_reads_its_retained_file_and_prebuild_layer_on_wake_and_st
     let identity = std::fs::metadata(&drive).expect("the first box writes its overlay");
     let identity = (identity.dev(), identity.ino());
 
-    commands.send(clean_hold(session, 1)).expect("welcome clean hold");
+    commands.send(Input::Welcomed(57, None)).expect("welcome on channel 57");
+    store_snapshot(&commands, &mut received, session, 1).await;
     let reported_bytes = until_suspended(&mut received, session).await;
     stored(&systemd, &mut descriptors);
     assert!(reported_bytes > 0, "BoxSuspended reports written overlay bytes");
@@ -1164,7 +1191,7 @@ async fn a_layered_box_reads_its_retained_file_and_prebuild_layer_on_wake_and_st
             session,
             &base_manifest,
             &source_layer,
-            "cat /root/probe /opt/prebuilt",
+            "cat /root/probe /opt/prebuilt\necho staged > staged && git add staged",
             1,
         ))
         .expect("send the retained wake");
@@ -1195,7 +1222,7 @@ async fn a_layered_box_reads_its_retained_file_and_prebuild_layer_on_wake_and_st
         "the wake reuses the retained overlay file"
     );
 
-    commands.send(clean_hold(session, 900)).expect("welcome clean hold");
+    store_snapshot(&commands, &mut received, session, 2).await;
     commands.send(suspend(session)).expect("send BoxSuspend");
     let reported_bytes = until_suspended(&mut received, session).await;
     stored(&systemd, &mut descriptors);
@@ -1208,6 +1235,31 @@ async fn a_layered_box_reads_its_retained_file_and_prebuild_layer_on_wake_and_st
     assert_eq!(recorded_boxes().boxes, [], "BoxSuspend clears boxes.json");
     let kept = std::fs::metadata(&drive).expect("BoxSuspend keeps overlay.ext4");
     assert_eq!((kept.dev(), kept.ino()), identity);
+
+    commands
+        .send(layered_turn(
+            "wake-after-snapshot",
+            session,
+            &base_manifest,
+            &source_layer,
+            "git status --porcelain",
+            3,
+        ))
+        .expect("send the wake after the snapshot");
+    assert_eq!(
+        until_complete(&mut received, &answers).await,
+        [
+            "claim wake-after-snapshot",
+            "ready wake-after-snapshot",
+            "line 4 A  staged",
+            "complete 4"
+        ]
+    );
+    tokio::time::timeout(Duration::from_secs(10), warm.wait_for(|count| *count == 1))
+        .await
+        .expect("the box woken after its snapshot pauses within 10 s")
+        .expect("the lifecycle stays open");
+    stored(&systemd, &mut descriptors);
 
     commands.send(discard(session)).expect("remove the retained overlay");
     until_gone(&mut received, session).await;

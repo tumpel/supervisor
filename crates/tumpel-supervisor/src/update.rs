@@ -425,15 +425,6 @@ impl<S: Source, I: Idle> Updater<S, I> {
             Ok(release) => release,
             Err(outcome) => return outcome,
         };
-        if let Some(refusal) = version_refusal(&self.version, &release.supervisor_version, release.rollback) {
-            eprintln!(
-                "tumpel-supervisor: refusing supervisor update to {}: {refusal}; supervisor {} ({}) keeps running",
-                named(&release),
-                *self.version,
-                short(&self.running)
-            );
-            return Outcome::Refused;
-        }
         if self.idle.busy() > 0 {
             eprintln!(
                 "tumpel-supervisor: supervisor {} is out and {} boxes run a turn; updating once they finish or in {} s, whichever comes first",
@@ -478,13 +469,23 @@ impl<S: Source, I: Idle> Updater<S, I> {
             return Err(Outcome::Current);
         }
         match read::<SupervisorUpdateRefusal>(&self.layout.refusal(), "SupervisorUpdateRefusal") {
-            Ok(Some(refusal)) if refusal.to_sha256 == release.sha256 => Err(Outcome::Refused),
-            Ok(_) => Ok(release),
+            Ok(Some(refusal)) if refusal.to_sha256 == release.sha256 => return Err(Outcome::Refused),
+            Ok(_) => {}
             Err(error) => {
                 self.fail(&release.sha256, stop(Reason::SupervisorUpdateStateUnreadable, error));
-                Err(Outcome::Failed(Reason::SupervisorUpdateStateUnreadable))
+                return Err(Outcome::Failed(Reason::SupervisorUpdateStateUnreadable));
             }
         }
+        if let Some(refusal) = version_refusal(&self.version, &release.supervisor_version, release.rollback) {
+            eprintln!(
+                "tumpel-supervisor: refusing supervisor update to {}: {refusal}; supervisor {} ({}) keeps running",
+                named(&release),
+                *self.version,
+                short(&self.running)
+            );
+            return Err(Outcome::Refused);
+        }
+        Ok(release)
     }
 
     async fn apply(&self, release: &Release) -> Outcome {

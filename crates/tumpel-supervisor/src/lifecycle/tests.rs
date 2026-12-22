@@ -588,6 +588,7 @@ struct MemoryVmm {
     bounded_disk_mib: Arc<Mutex<Option<u64>>>,
     sizes: Sizes,
     fails_reattach: Arc<Mutex<BTreeSet<String>>>,
+    thawed: Arc<AtomicBool>,
     ext4: Arc<Mutex<Option<PathBuf>>>,
     upper_gate: Arc<Mutex<Option<UpperGate>>>,
     line_gate: Arc<tokio::sync::Semaphore>,
@@ -808,6 +809,10 @@ impl Vmm for MemoryVmm {
         }
         std::fs::write(to, &text).map_err(|error| format!("writing {}: {error}", to.display()))?;
         Ok(text.len() as u64)
+    }
+
+    fn frozen(&self, _: &Path) -> Result<bool, String> {
+        Ok(!self.thawed.load(Ordering::SeqCst))
     }
 
     fn staging(&self, session_id: &EntityId) -> Result<PathBuf, String> {
@@ -1436,6 +1441,7 @@ fn memory_vmm(staging: PathBuf, harness: Harness, boot: Boot) -> MemoryVmm {
         line_gate: Arc::new(tokio::sync::Semaphore::new(0)),
         sizes: Arc::default(),
         fails_reattach: Arc::default(),
+        thawed: Arc::default(),
     }
 }
 
@@ -5491,6 +5497,27 @@ async fn a_snapshotted_box_idle_for_the_offered_idle_time_is_stopped_and_answers
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_clean_box_whose_drive_is_not_frozen_is_gone_with_its_drive_when_suspended() {
+    let mut host = host("suspend-thawed", 1, Harness::Echo, Boot::Works);
+    host.welcome(57);
+    let overlay = host.overlay("session-1");
+    std::fs::create_dir_all(overlay.parent().expect("session dir")).expect("session dir");
+    std::fs::write(&overlay, vec![7u8; 4096]).expect("overlay");
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    host.settle_until("complete 1").await;
+    host.snapshot("session-1");
+    host.settle_until("snapshot done").await;
+    host.settle(SETTLE).await;
+    assert!(!host.standing().boxes[0].dirty);
+
+    host.vmm.thawed.store(true, Ordering::SeqCst);
+    host.suspend("session-1");
+
+    assert_eq!(host.settle(SETTLE).await, ["box gone session-1 box-session-1"]);
+    assert!(!overlay.exists());
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_auto_box_idle_at_channel_52_suspends_keeps_its_overlay_and_wakes_from_it() {
     let mut host = host("idle-suspend", 1, Harness::Echo, Boot::Works);
     host.welcome(52);
@@ -7279,6 +7306,7 @@ fn host_in_slice(name: &str, boot: Boot, slice: &Path) -> Host {
         line_gate: Arc::new(tokio::sync::Semaphore::new(0)),
         sizes: Arc::default(),
         fails_reattach: Arc::default(),
+        thawed: Arc::default(),
     };
     start_host(
         vmm,

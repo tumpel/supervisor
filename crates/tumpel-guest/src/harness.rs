@@ -24,9 +24,10 @@ use tumpel_guest::{credential_file, encode, snapshot, Decoder};
 use tumpel_protocol::types::{
     ChannelDispatchGrant, ChannelSnapshotCapture, EntityId, GuestHarness, GuestHarnessProtocol, GuestInput,
     GuestMessage, GuestMetric, GuestSnapshotCapture, GuestSnapshotFailed, GuestSnapshotFailedType,
-    GuestSnapshotWritten, GuestSnapshotWrittenType, GuestTurnEnd, GuestTurnEndReason, GuestTurnEndType, GuestTurnLine,
-    GuestTurnLineType, GuestTurnRepositoryCloneFailed, GuestTurnRepositoryCloneFailedType, GuestTurnRepositoryReady,
-    GuestTurnRepositoryReadyType, GuestTurnStart, LongText, Sequence,
+    GuestSnapshotFailureReason, GuestSnapshotWritten, GuestSnapshotWrittenType, GuestTurnEnd, GuestTurnEndReason,
+    GuestTurnEndType, GuestTurnLine, GuestTurnLineType, GuestTurnRepositoryCloneFailed,
+    GuestTurnRepositoryCloneFailedType, GuestTurnRepositoryReady, GuestTurnRepositoryReadyType, GuestTurnStart,
+    LongText, Sequence,
 };
 
 use crate::change::Counting;
@@ -51,6 +52,7 @@ const SETUP_PROGRAM: &str = "/opt/tumpel/prebuild.mjs";
 const GH_DIR: &str = "/var/lib/tumpel/bin";
 const GH_WRAPPER: &str = "/var/lib/tumpel/bin/gh";
 const BOX_DISK: &str = "/";
+const DRIVE: &str = "/rom/overlay";
 const OVERLAY_UPPER: &str = "/rom/overlay/upper";
 const CONSTRAINTS_FILE: &str = "/etc/claude-code/CLAUDE.md";
 pub const STDERR_TAIL: usize = 4096;
@@ -395,6 +397,7 @@ pub struct GuestState {
     credential: Option<(PathBuf, String)>,
     last_line_seq: i64,
     turn_ends: Option<Instant>,
+    frozen: Option<File>,
     from_host: Decoder,
     markers: u64,
     memory: Memory,
@@ -1051,6 +1054,7 @@ impl GuestState {
             credential: None,
             last_line_seq: read_line_seq()?,
             turn_ends: None,
+            frozen: None,
             from_host: Decoder::default(),
             markers: 0,
             memory,
@@ -1075,7 +1079,12 @@ impl GuestState {
         self.last_line_seq
     }
 
-    pub fn snapshot(&self, capture: &GuestSnapshotCapture) -> Result<Option<GuestMessage>, String> {
+    fn thaw(&mut self) -> Result<(), String> {
+        self.frozen.take().map_or(Ok(()), |drive| disk::thaw(&drive))
+    }
+
+    pub fn snapshot(&mut self, capture: &GuestSnapshotCapture) -> Result<Option<GuestMessage>, String> {
+        self.thaw()?;
         let file = Path::new(SNAPSHOT_DIR).join(capture.snapshot_id.as_str());
         let environment = image_environment(&self.config);
         let limit = capture_limit(
@@ -1102,6 +1111,15 @@ impl GuestState {
                 return Ok(None);
             }
         };
+        let written = disk::freeze(Path::new(DRIVE))
+            .map_err(|detail| snapshot::Failure {
+                reason: GuestSnapshotFailureReason::SnapshotUnwritable,
+                detail,
+            })
+            .and_then(|drive| {
+                self.frozen = Some(drive);
+                written
+            });
         let message = match written {
             Ok(written) => GuestSnapshotWritten {
                 digest: written
@@ -1289,6 +1307,7 @@ impl GuestState {
     }
 
     pub fn run(&mut self, start: &GuestTurnStart, host: &mut (impl Write + AsFd)) -> Result<(), String> {
+        self.thaw()?;
         let began = clock_gettime(ClockId::RealtimeCoarse);
         let began_at = Utc::now();
         self.turn_ends = start
