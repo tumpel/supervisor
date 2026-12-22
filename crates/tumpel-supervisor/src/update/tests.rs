@@ -19,6 +19,7 @@ use crate::install::supervisor_unit_text;
 
 const OLD_BINARY: &str = "#!/bin/sh\necho old supervisor\n";
 const RELEASE_VERSION: &str = "v0.3.0";
+const DOWNLOAD_URL: &str = "https://releases.example/supervisor";
 
 struct FakeIdle(watch::Sender<u32>);
 
@@ -72,13 +73,14 @@ impl Source for FakeSource {
         std::future::ready(Ok(Release {
             version: RELEASE_VERSION.parse().expect("a release version"),
             sha256: digest(&self.sha256),
+            download_url: DOWNLOAD_URL.parse().expect("a download URL"),
             supervisor_version: self.supervisor_version.parse().expect("a supervisor version"),
             channel_protocol_version: self.channel_protocol_version,
             rollback: self.rollback,
         }))
     }
 
-    fn binary(&self) -> impl Future<Output = Result<Vec<u8>, String>> + Send {
+    fn binary(&self, _url: &str) -> impl Future<Output = Result<Vec<u8>, String>> + Send {
         self.downloads.fetch_add(1, Ordering::SeqCst);
         std::future::ready(Ok(self.bytes.clone()))
     }
@@ -529,27 +531,27 @@ struct MovingSource {
     reads: AtomicU32,
 }
 
-impl MovingSource {
-    fn current(&self) -> &str {
-        &self.scripts[self.reads.load(Ordering::SeqCst) as usize]
-    }
-}
-
 impl Source for MovingSource {
     fn release(&self) -> impl Future<Output = Result<Release, String>> + Send {
-        let sha256 = digest(&sha256_hex(self.current().as_bytes()));
-        self.reads.fetch_add(1, Ordering::SeqCst);
+        let current = self.reads.fetch_add(1, Ordering::SeqCst);
         std::future::ready(Ok(Release {
             version: RELEASE_VERSION.parse().expect("a release version"),
-            sha256,
+            sha256: digest(&sha256_hex(self.scripts[current as usize].as_bytes())),
+            download_url: format!("https://releases.example/{current}")
+                .parse()
+                .expect("a download URL"),
             supervisor_version: "0.4.0".parse().expect("a supervisor version"),
             channel_protocol_version: u32::from(tumpel_channel::CHANNEL_VERSION),
             rollback: false,
         }))
     }
 
-    fn binary(&self) -> impl Future<Output = Result<Vec<u8>, String>> + Send {
-        std::future::ready(Ok(self.current().as_bytes().to_vec()))
+    fn binary(&self, url: &str) -> impl Future<Output = Result<Vec<u8>, String>> + Send {
+        let named = (0..)
+            .zip(&self.scripts)
+            .find(|(release, _)| url == format!("https://releases.example/{release}"));
+        let (_, script) = named.expect("a URL that a release names");
+        std::future::ready(Ok(script.as_bytes().to_vec()))
     }
 }
 
@@ -587,19 +589,21 @@ fn a_release_manifest_with_unknown_architectures_and_extra_fields_keeps_the_know
     use tracing_subscriber::layer::SubscriberExt;
     let logs = crate::test_logs::UpdateLogs::default();
     let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(logs.clone()));
-    let body = br#"{
+    let body = r#"{
         "releaseVersion": "v1.4.0",
         "channelProtocolVersion": 20,
         "supervisors": [
             {
                 "architecture": "FutureArchitecture",
                 "sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+                "downloadUrl": "https://releases.example/future",
                 "supervisorVersion": "0.4.0",
                 "signature": "a field a newer control plane adds"
             },
             {
                 "architecture": "Amd64",
                 "sha256": "3333333333333333333333333333333333333333333333333333333333333333",
+                "downloadUrl": "https://releases.example/amd64",
                 "supervisorVersion": "0.4.0"
             }
         ],
@@ -607,7 +611,7 @@ fn a_release_manifest_with_unknown_architectures_and_extra_fields_keeps_the_know
     }"#;
 
     let release = announced_release(
-        body,
+        body.as_bytes(),
         "https://api.example/v1/releases/current",
         &HostArchitecture::Amd64,
     )
@@ -618,11 +622,12 @@ fn a_release_manifest_with_unknown_architectures_and_extra_fields_keeps_the_know
         release.sha256.as_str(),
         "3333333333333333333333333333333333333333333333333333333333333333"
     );
+    assert_eq!(release.download_url.as_str(), "https://releases.example/amd64");
     assert_eq!(release.channel_protocol_version, 20);
     assert_eq!(named(&release), "0.4.0 (333333333333)");
     assert!(!release.rollback);
 
-    let rollback = String::from_utf8(body.to_vec()).expect("a utf-8 manifest").replacen(
+    let rollback = body.replacen(
         "\"releaseVersion\"",
         "\"rollback\": true,\n        \"releaseVersion\"",
         1,
