@@ -66,6 +66,7 @@ pub(crate) enum Boot {
     Hangs,
     OldImage,
     NewImage,
+    GuestWithoutOptionalModel,
     RefusesHandover,
     RefusesHandoverAndStop,
     DiesAtPause,
@@ -79,6 +80,18 @@ pub(crate) enum Boot {
     HangsBeforeInstanceStart,
     FailsStop,
     ConsoleDuringTurn,
+}
+
+impl Boot {
+    fn guest_protocol(self) -> u32 {
+        let current = u32::from(tumpel_channel::GUEST_PROTOCOL_VERSION);
+        match self {
+            Self::OldImage => 1,
+            Self::GuestWithoutOptionalModel => 22,
+            Self::NewImage => current + 1,
+            _ => current,
+        }
+    }
 }
 
 type Files = BTreeMap<Vec<u8>, (Entry, Vec<u8>)>;
@@ -393,7 +406,7 @@ impl Machine for MemoryMachine {
     type Exit = std::pin::Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
 
     fn guest_protocol_version(&self) -> Option<NonZeroU32> {
-        NonZeroU32::new(u32::from(tumpel_channel::GUEST_PROTOCOL_VERSION))
+        NonZeroU32::new(self.boot.guest_protocol())
     }
 
     async fn start(
@@ -460,7 +473,7 @@ impl Machine for MemoryMachine {
         }
         self.drives.lock().expect("drives").insert(self.drive.clone(), files);
         let hello = serde_json::from_value(json!({
-            "type": "GuestHello", "protocolVersion": match self.boot { Boot::OldImage => 1, Boot::NewImage => tumpel_channel::GUEST_PROTOCOL_VERSION + 1, _ => tumpel_channel::GUEST_PROTOCOL_VERSION }, "harness": if self.harness == Harness::Quota { "ClaudeCode" } else { "Shell" }, "harnessVersion": "1", "lastLineSeq": 0
+            "type": "GuestHello", "protocolVersion": self.boot.guest_protocol(), "harness": if self.harness == Harness::Quota { "ClaudeCode" } else { "Shell" }, "harnessVersion": "1", "lastLineSeq": 0
         }))
         .expect("hello");
         Ok((self.guest(), hello))
@@ -1822,7 +1835,7 @@ impl Host {
             session_id: session_id.try_into().expect("session id"),
             box_id: format!("box-{session_id}").try_into().expect("box id"),
             image: BootOrder::Full(self.cached_image(&GuestHarnessProtocol::ShellLines)),
-            model: "default".try_into().expect("model"),
+            model: Some("default".try_into().expect("model")),
             prompt: prompt.to_string().try_into().expect("prompt"),
             credential: serde_json::from_value(json!({
                 "credentialHandoverId": "credential-1",
@@ -5099,6 +5112,36 @@ async fn an_upload_past_its_url_expiry_fails_upload_expired_and_keeps_the_box_di
     assert_eq!(host.settle(SETTLE).await, ["claim turn-2", "line 1 two", "complete 1"]);
     let log = host.log();
     assert!(!log.iter().any(|line| line.starts_with("boot")), "{log:?}");
+}
+
+#[tokio::test]
+async fn a_turn_without_a_model_fails_naming_both_versions_and_leaves_the_warm_box_of_an_older_guest_running() {
+    let mut host = host("optional-model", 1, Harness::Echo, Boot::GuestWithoutOptionalModel);
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    assert_eq!(host.settle(SETTLE).await, ["claim turn-1", "line 1 one", "complete 1"]);
+    host.log();
+
+    let mut turn = host.box_turn("turn-2", "session-1", "two", Vec::new(), 300);
+    turn.model = None;
+    host.send(Command::Turn(Box::new(turn)));
+    let seen = host.settle(SETTLE).await;
+    let [failed] = seen.as_slice() else {
+        panic!("only a failure: {seen:?}");
+    };
+    assert!(failed.starts_with("failed BoxBootFailed"), "{failed}");
+    assert!(failed.contains("takes guest protocol 23"), "{failed}");
+    assert!(failed.contains("speaks guest protocol 22"), "{failed}");
+    assert_eq!(host.log(), Vec::<String>::new());
+
+    host.turn("turn-3", "session-1", "three", Vec::new());
+    assert_eq!(
+        host.settle(SETTLE).await,
+        ["claim turn-3", "line 1 three", "complete 1"]
+    );
+    assert_eq!(
+        host.log(),
+        ["resume session-1", "reconnect session-1", "pause session-1"]
+    );
 }
 
 #[tokio::test]

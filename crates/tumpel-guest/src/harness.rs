@@ -147,7 +147,7 @@ struct Harness {
 
 #[derive(Debug, PartialEq, Eq)]
 struct Launch {
-    model: String,
+    model: Option<String>,
     variables: u64,
     files: u64,
     tools: u64,
@@ -170,7 +170,7 @@ fn launch(keys: &RandomState, start: &GuestTurnStart) -> Launch {
         .collect();
     files.sort_unstable();
     Launch {
-        model: start.model.to_string(),
+        model: start.model.as_ref().map(ToString::to_string),
         variables: keys.hash_one(&variables),
         files: keys.hash_one(&files),
         tools: keys.hash_one(
@@ -572,6 +572,65 @@ fn codex_turn_usage(total: Usage) -> Result<Usage, String> {
     })
 }
 
+fn effort_setting(protocol: &GuestHarnessProtocol) -> Option<(&'static str, &'static str)> {
+    match protocol {
+        GuestHarnessProtocol::ClaudeStreamJson => Some((".claude/settings.json", "/env/CLAUDE_CODE_EFFORT_LEVEL")),
+        GuestHarnessProtocol::PiRpc => Some((".pi/agent/settings.json", "/defaultThinkingLevel")),
+        GuestHarnessProtocol::PromptOnStdin => Some((".config/opencode/opencode.json", "/agent/build/variant")),
+        GuestHarnessProtocol::CodexExecJson
+        | GuestHarnessProtocol::VibeStreaming
+        | GuestHarnessProtocol::GeminiStreamJson
+        | GuestHarnessProtocol::AntigravityStreamJson
+        | GuestHarnessProtocol::ShellLines
+        | GuestHarnessProtocol::Unrecognised(_) => None,
+    }
+}
+
+fn persona_effort(
+    protocol: &GuestHarnessProtocol,
+    home: &Path,
+    persona_files: &[&str],
+) -> Result<Option<String>, String> {
+    let Some((path, key)) = effort_setting(protocol).filter(|(path, _)| persona_files.contains(path)) else {
+        return Ok(None);
+    };
+    let target = home.join(path);
+    let text = std::fs::read(&target).map_err(|error| format!("reading {}: {error}", target.display()))?;
+    let Ok(settings) = serde_json::from_slice::<Value>(&text) else {
+        return Ok(None);
+    };
+    Ok(settings.pointer(key).and_then(Value::as_str).map(ToString::to_string))
+}
+
+fn with_effort(
+    protocol: &GuestHarnessProtocol,
+    mut arguments: Vec<String>,
+    effort: Option<String>,
+) -> Result<Vec<String>, String> {
+    let Some(effort) = effort else {
+        return Ok(arguments);
+    };
+    match protocol {
+        GuestHarnessProtocol::ClaudeStreamJson => {
+            let settings = arguments
+                .iter_mut()
+                .skip_while(|argument| argument.as_str() != "--settings")
+                .nth(1)
+                .ok_or(
+                    "the harness command in guest.json passes no --settings value for the persona's effort to join",
+                )?;
+            let mut merged: Value = serde_json::from_str(settings)
+                .map_err(|error| format!("the --settings value in guest.json is not JSON: {error}"))?;
+            merged["env"]["CLAUDE_CODE_EFFORT_LEVEL"] = Value::String(effort);
+            *settings = merged.to_string();
+        }
+        GuestHarnessProtocol::PiRpc => arguments.extend(["--thinking".to_string(), effort]),
+        GuestHarnessProtocol::PromptOnStdin => arguments.push(format!("--variant={effort}")),
+        _ => {}
+    }
+    Ok(arguments)
+}
+
 fn turn_arguments(
     protocol: &GuestHarnessProtocol,
     start: &GuestTurnStart,
@@ -579,7 +638,11 @@ fn turn_arguments(
     session: Option<&str>,
     forwarder: &Forwarder,
 ) -> Result<Vec<String>, String> {
-    let model = start.model.to_string();
+    let model: Vec<String> = start
+        .model
+        .iter()
+        .flat_map(|model| ["--model".to_string(), model.to_string()])
+        .collect();
     let connectors = connectors::arguments(protocol, &start.credential.connectors, forwarder);
     Ok(match protocol {
         GuestHarnessProtocol::Unrecognised(_) => {
@@ -591,7 +654,7 @@ fn turn_arguments(
             if start.credential.arguments.is_empty() {
                 return Err("the turn's credential names no Codex model provider; grant the persona's secret set a credential the Codex catalog entry lists".to_string());
             }
-            let mut arguments = vec!["--model".to_string(), model];
+            let mut arguments = model;
             arguments.extend(start.credential.arguments.iter().map(ToString::to_string));
             arguments.extend(connectors);
             if let Some(thread) = session {
@@ -600,7 +663,7 @@ fn turn_arguments(
             arguments
         }
         GuestHarnessProtocol::AntigravityStreamJson => {
-            let mut arguments = vec!["--model".to_string(), model];
+            let mut arguments = model;
             arguments.extend(start.credential.arguments.iter().map(ToString::to_string));
             if let Some(conversation) = session {
                 arguments.extend(["--conversation".to_string(), conversation.to_string()]);
@@ -608,7 +671,7 @@ fn turn_arguments(
             arguments
         }
         GuestHarnessProtocol::GeminiStreamJson => {
-            let mut arguments = vec!["--model".to_string(), model];
+            let mut arguments = model;
             if started {
                 arguments.extend(["--resume".to_string(), "latest".to_string()]);
             }
@@ -625,7 +688,7 @@ fn turn_arguments(
             };
             let mut arguments = Vec::new();
             if !continues || *protocol != GuestHarnessProtocol::VibeStreaming {
-                arguments.extend(["--model".to_string(), model]);
+                arguments.extend(model);
             }
             if *protocol == GuestHarnessProtocol::VibeStreaming {
                 arguments.extend(["--output-dir".to_string(), usage::VIBE_EXPORT_DIR.to_string()]);
@@ -1056,7 +1119,11 @@ impl GuestState {
             .ok_or("guest.json names an empty command")?;
         let per_turn = per_turn(&self.config.protocol);
         let mut command = Command::new(program);
-        command.args(arguments);
+        command.args(with_effort(
+            &self.config.protocol,
+            arguments.iter().map(ToString::to_string).collect(),
+            persona_effort(&self.config.protocol, &self.home, &persona_files)?,
+        )?);
         command.args(turn_arguments(
             &self.config.protocol,
             start,

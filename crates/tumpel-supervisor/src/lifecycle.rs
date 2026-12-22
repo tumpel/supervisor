@@ -85,6 +85,7 @@ const SNAPSHOT_OBJECT_PROTOCOL: u16 = 57;
 const CONTROL_PLANE_LIFECYCLE_PROTOCOL: u16 = 58;
 const PREBUILD_DIGEST_PROTOCOL: u16 = 59;
 const SNAPSHOT_CAPTURE_GUEST_PROTOCOL: u32 = 20;
+const OPTIONAL_MODEL_GUEST_PROTOCOL: u32 = 23;
 const SNAPSHOT_OBJECT: &str = "snapshot";
 const HANDOVER_SUSPEND_KIND: &str = "Suspend";
 const SUSPENDED_FILE: &str = "suspended.json";
@@ -285,7 +286,7 @@ pub struct BoxTurn {
     pub session_id: EntityId,
     pub box_id: EntityId,
     pub image: BootOrder,
-    pub model: ModelName,
+    pub model: Option<ModelName>,
     pub prompt: Prompt,
     pub credential: ChannelDispatchGrant,
     pub last_line_seq: Sequence,
@@ -1748,6 +1749,10 @@ impl<V: Vmm, S: Store> Runner<V, S> {
     }
 
     async fn warm_turn(&self, mut live: LiveBox<V::Machine>, turn: &BoxTurn) -> Outcome<V::Machine> {
+        if let Some(detail) = needs_model(turn, live.machine.guest_protocol_version()) {
+            turn_failed(&self.out, &turn.turn_id, TurnFailureReason::BoxBootFailed, detail);
+            return Outcome::Unused(live);
+        }
         let mut claiming = self.claim(turn);
         let files = match claiming.during(self.attachments(turn)).await {
             Ok(Some(files)) => files,
@@ -1933,13 +1938,15 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             return Outcome::Gone(tap, stopped.and(cleaned), retained, Some(turn.box_id.clone()), None);
         };
         let failed = match (started, cleaned) {
-            (Ok(Booted::Started(Ok((guest, hello)))), Ok(())) => match mismatch(&hello, &image) {
-                None => {
-                    let live = LiveBox::booted(turn, (machine, guest, tap), base, image, hold, oom_kills);
-                    return self.first_turn(live, turn, files, claiming, retained).await;
+            (Ok(Booted::Started(Ok((guest, hello)))), Ok(())) => {
+                match mismatch(&hello, &image).or_else(|| needs_model(turn, Some(hello.protocol_version))) {
+                    None => {
+                        let live = LiveBox::booted(turn, (machine, guest, tap), base, image, hold, oom_kills);
+                        return self.first_turn(live, turn, files, claiming, retained).await;
+                    }
+                    Some(mismatch) => mismatch,
                 }
-                Some(mismatch) => mismatch,
-            },
+            }
             (Ok(Booted::Started(Ok(_))), Err(error)) => format!("box {} booted, then {error}", *turn.box_id),
             (Ok(Booted::Started(Err(error))), _) => format!("booting box {} failed: {error}", *turn.box_id),
             (Ok(Booted::Exited), _) => format!(
@@ -3676,6 +3683,16 @@ pub(crate) fn remove_dir(path: &Path) -> Result<(), String> {
     }
 }
 
+fn needs_model(turn: &BoxTurn, guest_protocol: Option<NonZeroU32>) -> Option<String> {
+    let spoken = guest_protocol.map_or(0, NonZeroU32::get);
+    (turn.model.is_none() && spoken < OPTIONAL_MODEL_GUEST_PROTOCOL).then(|| {
+        format!(
+            "turn {} names no model, which takes guest protocol {OPTIONAL_MODEL_GUEST_PROTOCOL}, and the box of session {} speaks guest protocol {spoken}; stop the session and send the turn again to boot a current box, or name a model",
+            *turn.turn_id, *turn.session_id
+        )
+    })
+}
+
 fn mismatch(hello: &GuestHello, boot: &Boot) -> Option<String> {
     let spoken = hello.protocol_version.get();
     let oldest = u32::from(GuestProtocol::OLDEST);
@@ -5380,7 +5397,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             &turn.session_id,
             harness,
             harness_version,
-            &turn.model,
+            turn.model.as_ref().map(ModelName::as_str),
             turn.credential.secret_set_id.as_ref().map(EntityId::as_str),
             &turn.persona_id,
             &turn.persona_name,

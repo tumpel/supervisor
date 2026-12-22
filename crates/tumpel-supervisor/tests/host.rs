@@ -49,7 +49,7 @@ fn turn(image: &GuestImageManifest, turn_id: &str, prompt: &str, last_line_seq: 
             harness: image.harness.harness.to_string(),
             harness_version: image.harness.harness_version.to_string(),
         }),
-        model: "none".try_into().expect("model"),
+        model: Some("none".try_into().expect("model")),
         prompt: prompt.to_string().try_into().expect("prompt"),
         credential: serde_json::from_value(json!({
             "credentialHandoverId": "host-test-credential",
@@ -544,7 +544,7 @@ fn layered_turn(
                 .to_string(),
         )
         .expect("a known image"),
-        model: "none".try_into().expect("model"),
+        model: Some("none".try_into().expect("model")),
         prompt: prompt.to_string().try_into().expect("prompt"),
         credential: serde_json::from_value(json!({
             "credentialHandoverId": "host-test-credential",

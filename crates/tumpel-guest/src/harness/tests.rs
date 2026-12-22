@@ -12,9 +12,9 @@ use tumpel_protocol::types::{GuestHarnessProtocol, GuestTurnEndReason};
 use crate::forwarder::Forwarder;
 
 use super::{
-    answers_no_prompt, ends_turn, environment, exit_reason, harness_session, home_path, launch, priced_by_anthropic,
-    prompt_input, reuses, setup_environment, skips, turn_arguments, turn_environment, without_list_price, HostWatch,
-    Output,
+    answers_no_prompt, ends_turn, environment, exit_reason, harness_session, home_path, launch, persona_effort,
+    priced_by_anthropic, prompt_input, reuses, setup_environment, skips, turn_arguments, turn_environment, with_effort,
+    without_list_price, HostWatch, Output,
 };
 
 fn start(model: &str, variables: &Value, files: &Value) -> GuestTurnStart {
@@ -387,6 +387,48 @@ fn a_result_for_a_background_task_notification_does_not_end_the_turn_and_the_rea
     ));
 }
 
+#[test]
+fn the_effort_in_the_persona_settings_file_joins_the_harness_command() {
+    let home = tempfile::tempdir().expect("a home directory");
+    for (protocol, path, settings, command, expected) in [
+        (
+            GuestHarnessProtocol::ClaudeStreamJson,
+            ".claude/settings.json",
+            r#"{"env":{"CLAUDE_CODE_EFFORT_LEVEL":"high"}}"#,
+            vec!["-p", "--settings", r#"{"permissions":{"deny":["Agent"]}}"#],
+            vec![
+                "-p",
+                "--settings",
+                r#"{"env":{"CLAUDE_CODE_EFFORT_LEVEL":"high"},"permissions":{"deny":["Agent"]}}"#,
+            ],
+        ),
+        (
+            GuestHarnessProtocol::PiRpc,
+            ".pi/agent/settings.json",
+            r#"{"defaultThinkingLevel":"low"}"#,
+            vec!["--mode", "rpc"],
+            vec!["--mode", "rpc", "--thinking", "low"],
+        ),
+        (
+            GuestHarnessProtocol::PromptOnStdin,
+            ".config/opencode/opencode.json",
+            r#"{"agent":{"build":{"model":"anthropic/claude-opus-5-5","variant":"--help"}}}"#,
+            vec!["run"],
+            vec!["run", "--variant=--help"],
+        ),
+    ] {
+        let target = home.path().join(path);
+        std::fs::create_dir_all(target.parent().expect("a settings directory")).expect("create the directory");
+        std::fs::write(&target, settings).expect("write the settings file");
+        let effort = persona_effort(&protocol, home.path(), &[path]).expect("a readable settings file");
+        let command = command.into_iter().map(String::from).collect();
+        assert_eq!(
+            with_effort(&protocol, command, effort).expect("a harness command"),
+            expected
+        );
+    }
+}
+
 const CODEX: GuestHarnessProtocol = GuestHarnessProtocol::CodexExecJson;
 
 fn codex_turn(arguments: &Value) -> GuestTurnStart {
@@ -465,6 +507,36 @@ fn a_gemini_exit_41_ends_the_turn_credential_refused_and_other_failures_harness_
     assert_eq!(exit_reason(&GEMINI, &exit("41")), GuestTurnEndReason::CredentialRefused);
     assert_eq!(exit_reason(&GEMINI, &exit("1")), GuestTurnEndReason::HarnessExited);
     assert_eq!(exit_reason(&CODEX, &exit("41")), GuestTurnEndReason::HarnessExited);
+}
+
+#[test]
+fn a_turn_without_a_model_starts_each_harness_with_its_other_arguments_only() {
+    let forwarder = forwarder();
+    let mut turn = codex_turn(&json!(["-c", "model_provider=openrouter"]));
+    turn.model = None;
+    for (protocol, session, expected) in [
+        (GuestHarnessProtocol::ClaudeStreamJson, None, vec!["--continue"]),
+        (GuestHarnessProtocol::PiRpc, None, vec!["--continue"]),
+        (GuestHarnessProtocol::PromptOnStdin, None, vec!["--continue"]),
+        (
+            CODEX,
+            Some("thread-1"),
+            vec!["-c", "model_provider=openrouter", "resume", "thread-1"],
+        ),
+        (GEMINI, None, vec!["--resume", "latest"]),
+        (
+            GuestHarnessProtocol::AntigravityStreamJson,
+            Some("conversation-1"),
+            vec!["-c", "model_provider=openrouter", "--conversation", "conversation-1"],
+        ),
+        (VIBE, None, vec!["--output-dir", "/var/lib/tumpel/vibe-export"]),
+    ] {
+        assert_eq!(
+            turn_arguments(&protocol, &turn, true, session, &forwarder).expect("the harness arguments"),
+            expected,
+            "{protocol}"
+        );
+    }
 }
 
 const VIBE: GuestHarnessProtocol = GuestHarnessProtocol::VibeStreaming;

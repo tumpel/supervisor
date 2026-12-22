@@ -447,7 +447,7 @@ async fn a_live_pre_slice_box_adopted_at_start_keeps_the_memory_budget() {
                 harness: "Shell".to_string(),
                 harness_version: "1".to_string(),
             }),
-            model: "none".try_into().expect("model"),
+            model: Some("none".try_into().expect("model")),
             prompt: "echo one".to_string().try_into().expect("prompt"),
             credential: serde_json::from_value(json!({
                 "credentialHandoverId": "host-test-credential",
