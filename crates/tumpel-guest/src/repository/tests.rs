@@ -41,10 +41,18 @@ fn prepare_at(
         score: c"/proc/self/oom_score_adj".to_owned(),
     };
     super::prepare(dir, repository, environment, &confinement, limit, prebuild_commit)?;
-    if prebuild_commit.is_some() {
+    if prebuild_commit.is_some() || !super::prebuilt(dir) {
         return Ok(None);
     }
-    super::start_prebuilt(dir, start, environment, &confinement, limit)
+    let started = Command::new(start)
+        .arg("start")
+        .current_dir(dir)
+        .env_clear()
+        .envs(environment.iter().map(|(name, value)| (name, value)))
+        .status()
+        .expect("the start runs");
+    assert!(started.success(), "{started}");
+    super::finish_start(dir)
 }
 
 fn scratch(name: &str) -> PathBuf {
@@ -738,39 +746,6 @@ fn after_a_failed_setup_command_the_next_turn_in_the_same_box_pulls_the_head_and
         "run hello\nstart head\n"
     );
     assert!(!work.join(".git/tumpel-prebuilt").exists());
-}
-
-#[test]
-fn a_failing_start_keeps_the_prebuild_marker_so_the_next_turn_starts_again() {
-    let root = scratch("prebuild-start-fails");
-    let environment = box_environment(&root, None);
-    let source = public_repository(&root, &environment);
-    git(&source, &environment, &["switch", "--quiet", "trunk"]);
-    let recorded = text(&git(&source, &environment, &["rev-parse", "HEAD"]));
-    let work = root.join("workspace");
-    let url = source.display().to_string();
-    let start = root.join("prebuild.mjs");
-    std::fs::write(
-        &start,
-        "#!/bin/sh\necho \"$1\" >> ../started\ntest -f ../passes || { echo broken >&2; exit 4; }\n",
-    )
-    .expect("the start script is written");
-    std::fs::set_permissions(&start, std::os::unix::fs::PermissionsExt::from_mode(0o755))
-        .expect("the start script is executable");
-    prepare_at(&work, &url, &environment, LIMIT, Some(&recorded), &start).expect("the prebuild clones at its commit");
-    let error = prepare_at(&work, &url, &environment, LIMIT, None, &start).expect_err("the start fails");
-    assert_eq!(error.cause, RepositoryCloneFailureCause::Other);
-    assert!(error.detail.starts_with("PostStartFailed: "), "{}", error.detail);
-    assert!(error.detail.contains("reported: broken"), "{}", error.detail);
-    assert!(work.join(".git/tumpel-prebuilt").exists());
-    std::fs::write(root.join("passes"), "").expect("a file is written");
-    prepare_at(&work, &url, &environment, LIMIT, None, &start).expect("the next turn starts again");
-    assert!(!work.join(".git/tumpel-prebuilt").exists());
-    prepare_at(&work, &url, &environment, LIMIT, None, &start).expect("a later turn does not start");
-    assert_eq!(
-        std::fs::read_to_string(root.join("started")).expect("the start ran"),
-        "start\nstart\n"
-    );
 }
 
 fn archived(file: &Path) -> Vec<String> {

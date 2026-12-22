@@ -24,7 +24,6 @@ const BLOB_FILTER: &str = "--filter=blob:none";
 const PREBUILT: &str = ".git/tumpel-prebuilt";
 const CHECKOUT_DIGEST: &str = ".git/tumpel-prebuild-digest";
 const SET_ASIDE: &str = ".git/tumpel-setup";
-const START_BUDGET: &str = "TUMPEL_PREBUILD_SECONDS";
 
 #[derive(Debug)]
 pub struct CloneFailure {
@@ -138,21 +137,14 @@ pub fn prepare(
     guard_pushes(dir)
 }
 
-pub fn start_prebuilt(
-    dir: &Path,
-    start: &Path,
-    environment: &[(String, String)],
-    confinement: &Confinement,
-    limit: Duration,
-) -> Result<Option<Sha256Digest>, CloneFailure> {
-    let marker = dir.join(PREBUILT);
-    if !marker.exists() {
-        return Ok(None);
-    }
+pub fn prebuilt(dir: &Path) -> bool {
+    dir.join(PREBUILT).exists()
+}
+
+pub fn finish_start(dir: &Path) -> Result<Option<Sha256Digest>, CloneFailure> {
     let other = |detail: String| failure(RepositoryCloneFailureCause::Other, detail);
-    run_start(dir, start, environment, confinement, limit)?;
     let digest = checkout_digest(&dir.join(CHECKOUT_DIGEST)).map_err(other)?;
-    remove_file(&marker).map_err(other)?;
+    remove_file(&dir.join(PREBUILT)).map_err(other)?;
     Ok(digest)
 }
 
@@ -382,29 +374,6 @@ pub fn git_output(
             format!("git {} printed invalid UTF-8: {error}", args.join(" ")),
         )
     })
-}
-
-fn run_start(
-    dir: &Path,
-    start: &Path,
-    environment: &[(String, String)],
-    confinement: &Confinement,
-    limit: Duration,
-) -> Result<(), CloneFailure> {
-    let program = start.display().to_string();
-    let task = Task {
-        fix: "make postStartCommand in devcontainer.json pass within cloneSeconds; the next turn runs it again",
-        capture: false,
-    };
-    let budget = limit.as_secs().saturating_sub(1).max(1).to_string();
-    let mut started = environment.to_vec();
-    started.push((START_BUDGET.to_string(), budget));
-    run(dir, &program, &["start"], &task, &started, confinement, limit)
-        .map(drop)
-        .map_err(|failed| match failed.cause {
-            RepositoryCloneFailureCause::Other => failure(failed.cause, format!("PostStartFailed: {}", failed.detail)),
-            _ => failed,
-        })
 }
 
 fn run<S: AsRef<OsStr>>(
