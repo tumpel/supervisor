@@ -1,7 +1,9 @@
+use std::collections::HashMap;
 use std::future::Future;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
@@ -12,10 +14,11 @@ use tumpel_protocol::types::{
 };
 
 use super::{
-    announced_release, named, refresh_unit, sha256_hex, version_refusal, Idle, Layout, Limits, Outcome, Release,
-    Source, Updater, REFUSAL_FILE,
+    announced_release, named, refresh_unit, sha256_hex, version_refusal, HttpSource, Idle, Layout, Limits, Outcome,
+    Release, Source, Updater, REFUSAL_FILE,
 };
 use crate::install::supervisor_unit_text;
+use crate::test_http::{ObjectServer, BUCKET};
 
 const OLD_BINARY: &str = "#!/bin/sh\necho old supervisor\n";
 const RELEASE_VERSION: &str = "v0.3.0";
@@ -526,46 +529,38 @@ async fn a_release_notice_to_a_busy_host_updates_once_its_turns_finish_inside_th
     assert_eq!(text(&layout.binary), good_script());
 }
 
-struct MovingSource {
-    scripts: [String; 3],
-    reads: AtomicU32,
-}
-
-impl Source for MovingSource {
-    fn release(&self) -> impl Future<Output = Result<Release, String>> + Send {
-        let current = self.reads.fetch_add(1, Ordering::SeqCst);
-        std::future::ready(Ok(Release {
-            version: RELEASE_VERSION.parse().expect("a release version"),
-            sha256: digest(&sha256_hex(self.scripts[current as usize].as_bytes())),
-            download_url: format!("https://releases.example/{current}")
-                .parse()
-                .expect("a download URL"),
-            supervisor_version: "0.4.0".parse().expect("a supervisor version"),
-            channel_protocol_version: u32::from(tumpel_channel::CHANNEL_VERSION),
-            rollback: false,
-        }))
-    }
-
-    fn binary(&self, url: &str) -> impl Future<Output = Result<Vec<u8>, String>> + Send {
-        let named = (0..)
-            .zip(&self.scripts)
-            .find(|(release, _)| url == format!("https://releases.example/{release}"));
-        let (_, script) = named.expect("a URL that a release names");
-        std::future::ready(Ok(script.as_bytes().to_vec()))
-    }
-}
-
 #[tokio::test]
-async fn a_busy_host_installs_the_release_current_after_its_wait_while_newer_ones_keep_coming_out() {
+async fn a_busy_host_installs_a_newer_release_that_comes_out_during_its_wait() {
     let layout = layout("newer-release");
     let busy = FakeIdle(watch::Sender::new(1));
-    let scripts = ["first", "second", "third"].map(|name| format!("{}# {name}\n", good_script()));
-    let (out, _events) = unbounded_channel();
+    let objects = Arc::new(Mutex::new(HashMap::new()));
+    let server = ObjectServer::start(Arc::clone(&objects)).await;
+    let source = HttpSource::new(&server.base).expect("a client");
+    let architecture = source.architecture.clone();
+    let script = |name: &str| format!("{}# {name}\n", good_script());
+    let publish = |name: &str| {
+        let manifest = serde_json::json!({
+            "releaseVersion": RELEASE_VERSION,
+            "channelProtocolVersion": tumpel_channel::CHANNEL_VERSION,
+            "supervisors": [{
+                "architecture": architecture,
+                "sha256": sha256_hex(script(name).as_bytes()),
+                "downloadUrl": format!("{}/{name}", server.base),
+                "supervisorVersion": "0.4.0"
+            }]
+        });
+        objects.lock().expect("objects").extend([
+            (
+                format!("{BUCKET}/v1/releases/current"),
+                manifest.to_string().into_bytes(),
+            ),
+            (format!("{BUCKET}/{name}"), script(name).into_bytes()),
+        ]);
+    };
+    publish("first");
+    let (out, mut events) = unbounded_channel();
     let updater = Updater::new(
-        MovingSource {
-            scripts: scripts.clone(),
-            reads: AtomicU32::new(0),
-        },
+        source,
         layout.clone(),
         limits(),
         digest(&sha256_hex(OLD_BINARY.as_bytes())),
@@ -577,11 +572,14 @@ async fn a_busy_host_installs_the_release_current_after_its_wait_while_newer_one
     tokio::pin!(notice);
     tokio::select! {
         outcome = &mut notice => panic!("the busy host updated while its turns ran: {outcome:?}"),
-        () = tokio::task::yield_now() => {}
+        _ = events.recv() => {}
     }
+    publish("second");
     busy.0.send_replace(0);
     assert_eq!(notice.await, Outcome::Restart);
-    assert_eq!(text(&layout.binary), scripts[1]);
+    assert_eq!(text(&layout.binary), script("second"));
+    let requested: Vec<String> = server.seen().into_iter().map(|seen| seen.target).collect();
+    assert_eq!(requested, ["/v1/releases/current", "/v1/releases/current", "/second"]);
 }
 
 #[test]
