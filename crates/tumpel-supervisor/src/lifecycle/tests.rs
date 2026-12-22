@@ -6744,15 +6744,17 @@ async fn a_restore_without_host_disk_for_its_staging_fails_box_disk_full_and_rel
 }
 
 #[tokio::test]
-async fn a_prebuild_layer_reclaims_unused_layers_for_disk_but_never_one_a_box_links() {
+async fn a_prebuild_layer_reclaims_an_unused_layer_for_the_last_mib_but_never_one_a_box_links() {
     let mut host = host("prebuild-disk", 1, Harness::Echo, Boot::Works);
-    let cache = host.vmm.staging.join("layers");
+    let cache = host.vmm.staging.join("prebuild-layers");
     std::fs::create_dir_all(&cache).expect("the prebuild cache");
     let older = cache.join(format!("{}.squashfs", "a".repeat(64)));
     std::fs::write(&older, vec![1u8; 8 * 1024 * 1024]).expect("an older layer");
-    let linked = host.vmm.staging.join("linked-by-a-box");
+    let other_box = staging("prebuild-disk-box");
+    std::fs::create_dir_all(&other_box).expect("another box's directory");
+    let linked = other_box.join(PREBUILD_LAYER);
     std::fs::hard_link(&older, &linked).expect("a box links the older layer");
-    *host.vmm.bounded_disk_mib.lock().expect("bounded disk") = Some(8200);
+    *host.vmm.bounded_disk_mib.lock().expect("bounded disk") = Some(8201);
     let layer = b"installed dependencies".to_vec();
     let digest = crate::snapshot::hex(ring::digest::digest(&ring::digest::SHA256, &layer).as_ref());
     let url = "https://r2.example.test/prebuild/layer";
@@ -6781,7 +6783,7 @@ async fn a_prebuild_layer_reclaims_unused_layers_for_disk_but_never_one_a_box_li
     assert!(
         refused.iter().any(
             |line| line.starts_with(&format!("failed {}", TurnFailureReason::BoxDiskFull))
-                && line.contains("its boxes keep 1 MiB to grow into")
+                && line.contains("the host has 8193 MiB free, keeps 8192 MiB free, its boxes keep 1 MiB to grow into and other restores hold 0 MiB")
         ),
         "{refused:?}"
     );

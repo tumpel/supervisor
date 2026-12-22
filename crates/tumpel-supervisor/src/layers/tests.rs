@@ -235,24 +235,26 @@ async fn attach(
     cache: &LayerCache,
     download: &ChannelPrebuildLayerDownload,
     staging: &Tally,
+    lock: &Arc<Mutex<()>>,
     to: &Path,
 ) -> Result<(), Refusal> {
     let holds = Holds::default();
-    let lock = Arc::new(Mutex::new(()));
     let caches = Caches {
         store: bucket,
         images: &cache.images,
         layers: cache,
         holds: &holds,
-        lock: &lock,
+        lock,
     };
+    let staging = staging.clone();
     let budget = NonZeroU32::new(60).expect("a non-zero budget");
-    attach_prebuild(&caches, download, budget, deadline(), || Ok(staging.charge(1)), to).await
+    attach_prebuild(&caches, download, budget, deadline(), move || Ok(staging.charge(1)), to).await
 }
 
 #[tokio::test]
 async fn a_prebuild_layer_counts_against_the_cache_until_the_last_box_on_it_is_gone() {
     let cache = cache("prebuild-evict", 1);
+    let lock = Arc::new(Mutex::new(()));
     let staging = Tally::default();
     let layers = [1, 2, 3].map(|fill| prebuild(fill, 700 * 1024));
     let bucket = Bucket(
@@ -269,7 +271,7 @@ async fn a_prebuild_layer_counts_against_the_cache_until_the_last_box_on_it_is_g
     };
 
     for index in [0, 1] {
-        attach(&bucket, &cache, &layers[index].1, &staging, &boxes[index])
+        attach(&bucket, &cache, &layers[index].1, &staging, &lock, &boxes[index])
             .await
             .expect("the layer is fetched");
     }
@@ -277,7 +279,7 @@ async fn a_prebuild_layer_counts_against_the_cache_until_the_last_box_on_it_is_g
     assert_eq!(staging.mib(), 0, "a landed layer returns its staging charge");
 
     std::fs::remove_file(&boxes[0]).expect("the first box goes");
-    attach(&bucket, &cache, &layers[2].1, &staging, &boxes[2])
+    attach(&bucket, &cache, &layers[2].1, &staging, &lock, &boxes[2])
         .await
         .expect("the third layer is fetched");
 
@@ -286,8 +288,31 @@ async fn a_prebuild_layer_counts_against_the_cache_until_the_last_box_on_it_is_g
 }
 
 #[tokio::test]
+async fn a_cached_prebuild_layer_attaches_while_another_download_holds_the_fetch_lock() {
+    let cache = cache("prebuild-hit", 1);
+    let lock = Arc::new(Mutex::new(()));
+    let staging = Tally::default();
+    let (bytes, download) = prebuild(1, 1024);
+    let bucket = Bucket(HashMap::from([(download.download_url.to_string(), bytes.clone())]));
+    let boxes = ["first", "second"].map(|name| cache.images.join(name));
+    attach(&bucket, &cache, &download, &staging, &lock, &boxes[0])
+        .await
+        .expect("the layer is fetched");
+    let _downloading = lock.lock().await;
+
+    let hit = attach(&Bucket::default(), &cache, &download, &staging, &lock, &boxes[1]);
+    tokio::time::timeout(Duration::from_secs(10), hit)
+        .await
+        .expect("a cache hit never waits for a download")
+        .expect("the cached layer is attached");
+
+    assert_eq!(std::fs::read(&boxes[1]).expect("the second box's layer"), bytes);
+}
+
+#[tokio::test]
 async fn a_damaged_or_oversized_prebuild_layer_is_neither_cached_nor_attached() {
     let cache = cache("prebuild-refused", 1);
+    let lock = Arc::new(Mutex::new(()));
     let staging = Tally::default();
     let attached = cache.images.join("box");
     let (_, damaged) = prebuild(1, 1024);
@@ -301,7 +326,7 @@ async fn a_damaged_or_oversized_prebuild_layer_is_neither_cached_nor_attached() 
         (damaged, "the stored layer is damaged"),
         (over_limit, "layerCacheMib 1 MiB"),
     ] {
-        let refusal = attach(&bucket, &cache, &download, &staging, &attached)
+        let refusal = attach(&bucket, &cache, &download, &staging, &lock, &attached)
             .await
             .expect_err("the layer is refused");
         assert_eq!(refusal.reason, TurnFailureReason::ImageFetchFailed);

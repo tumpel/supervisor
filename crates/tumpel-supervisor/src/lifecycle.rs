@@ -1592,15 +1592,24 @@ impl<V: Vmm, S: Store> Runner<V, S> {
 
     fn charge_prebuild(&self) -> Result<Charge, images::Refusal> {
         let charge_mib = u64::from(self.prebuilds.limit_mib.get());
-        let disk = self.vmm.disk(&[]).map_err(|error| images::Refusal {
-            reason: TurnFailureReason::BoxBootFailed,
-            detail: format!("reading the host's free disk before fetching a prebuild layer failed: {error}; check the disk under the supervisor's data directory"),
-        })?;
-        disk.stages(self.reserves.mib(), self.staging.mib(), charge_mib)
-            .map_err(|detail| images::Refusal {
-                reason: TurnFailureReason::BoxDiskFull,
-                detail: format!("fetching a prebuild layer of at most {charge_mib} MiB: {detail}"),
-            })?;
+        let refused = |reason: TurnFailureReason, detail: String| images::Refusal {
+            reason,
+            detail: format!("reserving {charge_mib} MiB of host disk for a prebuild layer: {detail}"),
+        };
+        let broken = |detail: String| refused(TurnFailureReason::BoxBootFailed, detail);
+        let short_mib =
+            self.vmm
+                .disk(&[])
+                .map_err(broken)?
+                .short_mib(self.reserves.mib(), self.staging.mib(), charge_mib);
+        if short_mib > 0 {
+            self.prebuilds.reclaim(short_mib * 1024 * 1024).map_err(broken)?;
+        }
+        self.vmm
+            .disk(&[])
+            .map_err(broken)?
+            .stages(self.reserves.mib(), self.staging.mib(), charge_mib)
+            .map_err(|detail| refused(TurnFailureReason::BoxDiskFull, detail))?;
         Ok(self.staging.charge(charge_mib))
     }
 
@@ -1617,12 +1626,13 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         };
         std::fs::create_dir_all(&dir).map_err(|error| refused(format!("creating {}: {error}", dir.display())))?;
         let caches = self.caches(&self.prebuilds.images, &self.prebuilds);
+        let runner = self.clone();
         layers::attach_prebuild(
             &caches,
             layer,
             turn.image.fetch_seconds(),
             deadline,
-            || self.charge_prebuild(),
+            move || runner.charge_prebuild(),
             &attached,
         )
         .await
@@ -3829,7 +3839,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
     pub fn new(vmm: V, store: S, settings: Settings, pool: TapPool, out: Out, standing: PathBuf) -> Self {
         let (events, finished) = unbounded_channel();
         let layers = LayerCache::new(&vmm.image_cache(), settings.layer_cache_mib);
-        let prebuilds = LayerCache::new(&vmm.data_dir(), settings.layer_cache_mib);
+        let prebuilds = LayerCache::prebuilds(&vmm.data_dir(), settings.layer_cache_mib);
         let (parking, parked) = watch::channel(false);
         let (session_protocol, channel_protocol) = watch::channel(None);
         let holdings = watch::Sender::new(Held {

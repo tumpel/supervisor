@@ -4,7 +4,7 @@ use std::io::ErrorKind;
 use std::num::NonZeroU32;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 use std::time::SystemTime;
 
 use tokio::sync::{Mutex, OwnedMutexGuard};
@@ -75,6 +75,7 @@ pub struct LayerCache {
     pub images: PathBuf,
     pub dir: PathBuf,
     pub limit_mib: NonZeroU32,
+    linking: Arc<std::sync::Mutex<()>>,
 }
 
 impl LayerCache {
@@ -84,7 +85,46 @@ impl LayerCache {
             images: image_cache.to_path_buf(),
             dir: image_cache.join("layers"),
             limit_mib,
+            linking: Arc::default(),
         }
+    }
+
+    #[must_use]
+    pub fn prebuilds(data: &Path, limit_mib: NonZeroU32) -> Self {
+        Self {
+            dir: data.join("prebuild-layers"),
+            ..Self::new(data, limit_mib)
+        }
+    }
+
+    pub(crate) fn reclaim(&self, mut short: u64) -> Result<(), String> {
+        let _linking = self.linking.lock().unwrap_or_else(PoisonError::into_inner);
+        let layers = unused(listed(self)?, &BTreeSet::new());
+        if layers.iter().map(|layer| layer.bytes).sum::<u64>() < short {
+            return Ok(());
+        }
+        for layer in layers {
+            if short == 0 {
+                break;
+            }
+            discard(self, &layer)?;
+            short = short.saturating_sub(layer.bytes);
+        }
+        Ok(())
+    }
+
+    fn link(&self, digest: &str, to: &Path) -> Result<bool, String> {
+        let _linking = self.linking.lock().unwrap_or_else(PoisonError::into_inner);
+        let layer = self.layer(digest);
+        match std::fs::hard_link(&layer, to) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(format!("linking {} to {}: {error}", layer.display(), to.display())),
+        }
+        std::fs::File::open(&layer)
+            .and_then(|file| file.set_modified(SystemTime::now()))
+            .map_err(|error| format!("marking {} attached: {error}", layer.display()))?;
+        Ok(true)
     }
 
     fn layer(&self, digest: &str) -> PathBuf {
@@ -248,6 +288,7 @@ fn discard(cache: &LayerCache, layer: &Cached) -> Result<(), String> {
 }
 
 fn evict(cache: &LayerCache, landed: &str, held: &BTreeSet<String>) -> Result<(), String> {
+    let _linking = cache.linking.lock().unwrap_or_else(PoisonError::into_inner);
     let layers = listed(cache)?;
     let mut total: u64 = layers.iter().map(|layer| layer.bytes).sum();
     for layer in unused(layers, held) {
@@ -260,23 +301,6 @@ fn evict(cache: &LayerCache, landed: &str, held: &BTreeSet<String>) -> Result<()
         }
     }
     Ok(())
-}
-
-fn admitted(
-    cache: &LayerCache,
-    source: &Source,
-    admit: impl Fn() -> Result<Charge, Refusal>,
-) -> Result<Charge, Refusal> {
-    let layers = listed(cache).map_err(|detail| source.failed(detail))?;
-    for layer in unused(layers, &BTreeSet::new()) {
-        match admit() {
-            Err(refusal) if refusal.reason == TurnFailureReason::BoxDiskFull => {
-                discard(cache, &layer).map_err(|detail| source.failed(detail))?;
-            }
-            answer => return answer,
-        }
-    }
-    admit()
 }
 
 fn place(
@@ -376,12 +400,20 @@ fn place_prebuild(cache: &LayerCache, digest: &str, layer: &Part) -> Result<(), 
     evict(cache, digest, &BTreeSet::new())
 }
 
+async fn linked(source: &Source, cache: &LayerCache, digest: &str, to: &Path) -> Result<bool, Refusal> {
+    let (cache, digest, to) = (cache.clone(), digest.to_string(), to.to_path_buf());
+    tokio::task::spawn_blocking(move || cache.link(&digest, &to))
+        .await
+        .map_err(|error| source.failed(format!("linking it stopped: {error}; restart the supervisor")))?
+        .map_err(|detail| source.failed(detail))
+}
+
 pub(crate) async fn attach_prebuild<S: Store>(
     caches: &Caches<'_, S>,
     offered: &ChannelPrebuildLayerDownload,
     fetch_seconds: NonZeroU32,
     deadline: Instant,
-    admit: impl Fn() -> Result<Charge, Refusal>,
+    admit: impl FnOnce() -> Result<Charge, Refusal> + Send + 'static,
     to: &Path,
 ) -> Result<(), Refusal> {
     let cache = caches.layers;
@@ -390,13 +422,17 @@ pub(crate) async fn attach_prebuild<S: Store>(
         named: format!("prebuild layer {digest}"),
         fetch_seconds,
     };
-    let layer = cache.layer(&digest);
+    if linked(&source, cache, &digest, to).await? {
+        return Ok(());
+    }
     let fetching = locked(&source, caches.lock, deadline).await?;
-    let cached = layer
-        .try_exists()
-        .map_err(|error| source.failed(format!("looking up {}: {error}", layer.display())))?;
+    if linked(&source, cache, &digest, to).await? {
+        return Ok(());
+    }
     let download = async {
-        let charge = admitted(cache, &source, &admit)?;
+        let charge = tokio::task::spawn_blocking(admit)
+            .await
+            .map_err(|error| source.failed(format!("reserving disk stopped: {error}; restart the supervisor")))??;
         let staged = Part(cache.staged(&format!("{digest}.squashfs")));
         caches
             .store
@@ -411,20 +447,15 @@ pub(crate) async fn attach_prebuild<S: Store>(
         Ok::<_, Refusal>((staged, charge))
     };
     let placing = (cache.clone(), digest.clone());
-    let _fetching = if cached {
-        fetching
-    } else {
-        let place = move |(staged, _charge): (Part, Charge)| {
-            let (cache, digest) = placing;
-            place_prebuild(&cache, &digest, &staged)
-        };
-        fetched(&source, &cache.dir, deadline, fetching, download, place)
-            .await?
-            .1
+    let place = move |(staged, _charge): (Part, Charge)| {
+        let (cache, digest) = placing;
+        place_prebuild(&cache, &digest, &staged)
     };
-    std::fs::hard_link(&layer, to)
-        .and_then(|()| std::fs::File::open(&layer)?.set_modified(SystemTime::now()))
-        .map_err(|error| source.failed(format!("attaching {} as {}: {error}", layer.display(), to.display())))
+    let ((), _fetching) = fetched(&source, &cache.dir, deadline, fetching, download, place).await?;
+    if linked(&source, cache, &digest, to).await? {
+        return Ok(());
+    }
+    Err(source.failed("it left the layer cache before the box linked it; send the turn again"))
 }
 
 #[cfg(test)]
