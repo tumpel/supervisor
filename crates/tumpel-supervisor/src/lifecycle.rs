@@ -83,6 +83,7 @@ const STAGING_BLOCK: u64 = 4096;
 const SUSPEND_PROTOCOL: u16 = 52;
 const SNAPSHOT_OBJECT_PROTOCOL: u16 = 57;
 const CONTROL_PLANE_LIFECYCLE_PROTOCOL: u16 = 58;
+const PREBUILD_DIGEST_PROTOCOL: u16 = 59;
 const SNAPSHOT_CAPTURE_GUEST_PROTOCOL: u32 = 20;
 const SNAPSHOT_OBJECT: &str = "snapshot";
 const HANDOVER_SUSPEND_KIND: &str = "Suspend";
@@ -2848,11 +2849,16 @@ impl<V: Vmm, S: Store> Runner<V, S> {
                         telemetry::reached(&phase);
                     }
                     state.first_line = Instant::now() + self.settings.budgets.first_line;
+                    let digest_protocol = self
+                        .channel_protocol
+                        .borrow()
+                        .is_some_and(|version| version >= PREBUILD_DIGEST_PROTOCOL);
                     emit(
                         &self.out,
                         ChannelTurnRepositoryReady {
                             turn_id: ready.turn_id,
                             type_: ChannelTurnRepositoryReadyType::TurnRepositoryReady,
+                            prebuild_input_digest: ready.prebuild_input_digest.filter(|_| digest_protocol),
                         },
                     );
                 }
