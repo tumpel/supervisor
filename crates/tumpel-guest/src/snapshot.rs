@@ -52,6 +52,7 @@ fn run(
     dir: &Path,
     environment: &[(String, String)],
     deadline: Instant,
+    budget: &str,
 ) -> Result<Vec<u8>, String> {
     let shown = args
         .iter()
@@ -73,7 +74,7 @@ fn run(
         .map_err(|error| format!("waiting for {program} {shown}: {error}"))?
         .ok_or_else(|| {
             format!(
-                "{program} {shown} in {} did not finish before the capture's deadline (cloneSeconds of the harness), so {program} was stopped",
+                "{program} {shown} in {} did not finish before the capture's deadline ({budget}), so {program} was stopped",
                 dir.display()
             )
         })?;
@@ -159,7 +160,15 @@ fn words<'a>(text: &[&'a str]) -> Vec<&'a OsStr> {
 
 fn append_work(tar: &mut tar::Builder<File>, work: &Work, bundle: &Path, deadline: Instant) -> Result<(), Failure> {
     let git = |args: &[&OsStr]| {
-        run("git", args, work.workspace, work.environment, deadline).map_err(|detail| Failure {
+        run(
+            "git",
+            args,
+            work.workspace,
+            work.environment,
+            deadline,
+            "cloneSeconds of the harness",
+        )
+        .map_err(|detail| Failure {
             reason: GuestSnapshotFailureReason::WorkUnreadable,
             detail,
         })
@@ -219,6 +228,7 @@ pub fn layer(upper: &Path, file: &Path, environment: &[(String, String)], limit:
         &dir,
         environment,
         deadline,
+        "turnSeconds of the prebuild's turn",
     )
     .map_err(|detail| Failure {
         reason: GuestSnapshotFailureReason::UpperDirectoryUnreadable,

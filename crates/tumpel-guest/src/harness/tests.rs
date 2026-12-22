@@ -5,16 +5,16 @@ use std::path::Path;
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use tumpel_protocol::types::{GuestHarness, GuestTurnStart};
+use tumpel_protocol::types::{ChannelSnapshotCapture, GuestHarness, GuestTurnStart};
 
 use tumpel_protocol::types::{GuestHarnessProtocol, GuestTurnEndReason};
 
 use crate::forwarder::Forwarder;
 
 use super::{
-    answers_no_prompt, ends_turn, environment, exit_reason, harness_session, home_path, launch, persona_effort,
-    priced_by_anthropic, prompt_input, reuses, setup_environment, skips, turn_arguments, turn_environment, with_effort,
-    without_list_price, HostWatch, Output,
+    answers_no_prompt, capture_limit, ends_turn, environment, exit_reason, harness_session, home_path, launch,
+    persona_effort, priced_by_anthropic, prompt_input, reuses, setup_environment, skips, turn_arguments,
+    turn_environment, with_effort, without_list_price, HostWatch, Output,
 };
 
 fn start(model: &str, variables: &Value, files: &Value) -> GuestTurnStart {
@@ -1552,4 +1552,16 @@ fn a_failed_redaction_setup_still_ends_the_turn_harness_start_failed() {
     assert_eq!(end.last_line_seq.0, 41);
     assert_eq!(end.turn_id.as_str(), "turn-1");
     assert_eq!(end.detail.as_str(), "preparing credential redaction: too big");
+}
+
+#[test]
+fn a_layer_capture_gets_what_is_left_of_the_turn_and_a_work_capture_the_clone_limit() {
+    let clone = Duration::from_secs(1);
+    let left = Some(Duration::from_mins(10));
+
+    assert_eq!(
+        capture_limit(&ChannelSnapshotCapture::Layer, clone, left),
+        Ok(Duration::from_mins(10))
+    );
+    assert_eq!(capture_limit(&ChannelSnapshotCapture::Work, clone, left), Ok(clone));
 }

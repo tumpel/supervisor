@@ -24,7 +24,13 @@ fn a_capture_that_outlives_its_limit_is_stopped_and_fails() {
 
     assert!(began.elapsed() < Duration::from_secs(30), "{:?}", began.elapsed());
     assert_eq!(failure.reason, GuestSnapshotFailureReason::UpperDirectoryUnreadable);
-    assert!(failure.detail.contains("did not finish"), "{}", failure.detail);
+    assert!(
+        failure
+            .detail
+            .contains("did not finish before the capture's deadline (turnSeconds of the prebuild's turn)"),
+        "{}",
+        failure.detail
+    );
 }
 
 #[test]

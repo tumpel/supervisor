@@ -381,6 +381,7 @@ pub struct GuestState {
     harness: Option<Harness>,
     credential: Option<(PathBuf, String)>,
     last_line_seq: i64,
+    turn_ends: Option<Instant>,
     markers: u64,
     memory: Memory,
     forwarder: Forwarder,
@@ -1007,6 +1008,18 @@ fn spent(ending: Ending, spend: &mut Spend, protocol: &GuestHarnessProtocol, pri
     with_spend(ending, spend, protocol, priced, Path::new(usage::CODEX_LIMITS_FILE))
 }
 
+fn capture_limit(
+    capture: &ChannelSnapshotCapture,
+    clone: Duration,
+    turn_left: Option<Duration>,
+) -> Result<Duration, String> {
+    if !matches!(capture, ChannelSnapshotCapture::Layer) {
+        return Ok(clone);
+    }
+    turn_left
+        .ok_or_else(|| "a Layer capture needs a turn with turnSeconds before it; run the prebuild again".to_string())
+}
+
 impl GuestState {
     pub fn new(config: GuestHarness, memory: Memory, forwarder: Forwarder) -> Result<Self, String> {
         let home = PathBuf::from(&*config.environment.home);
@@ -1017,6 +1030,7 @@ impl GuestState {
             harness: None,
             credential: None,
             last_line_seq: read_line_seq()?,
+            turn_ends: None,
             markers: 0,
             memory,
             forwarder,
@@ -1041,7 +1055,12 @@ impl GuestState {
     pub fn snapshot(&self, capture: &GuestSnapshotCapture) -> Result<Option<GuestMessage>, String> {
         let file = Path::new(SNAPSHOT_DIR).join(capture.snapshot_id.as_str());
         let environment = image_environment(&self.config);
-        let limit = Duration::from_secs(u64::from(self.config.clone_seconds.get()));
+        let limit = capture_limit(
+            &capture.capture,
+            Duration::from_secs(u64::from(self.config.clone_seconds.get())),
+            self.turn_ends
+                .map(|ends| ends.saturating_duration_since(Instant::now())),
+        )?;
         let written = match capture.capture {
             ChannelSnapshotCapture::Work => snapshot::work(
                 &snapshot::Work {
@@ -1249,6 +1268,9 @@ impl GuestState {
     pub fn run(&mut self, start: &GuestTurnStart, host: &mut (impl Write + AsFd)) -> Result<(), String> {
         let began = clock_gettime(ClockId::RealtimeCoarse);
         let began_at = Utc::now();
+        self.turn_ends = start
+            .turn_seconds
+            .map(|seconds| Instant::now() + Duration::from_secs(u64::from(seconds.get())));
         self.last_line_seq = start.last_line_seq.0;
         let first = self.last_line_seq;
         let redaction = match (self.redaction)(&start.credential, None) {
