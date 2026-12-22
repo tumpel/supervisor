@@ -143,6 +143,7 @@ struct Harness {
     sender: mpsc::Sender<Output>,
     stderr: Arc<Mutex<VecDeque<u8>>>,
     launch: Launch,
+    stop_signal: libc::c_int,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -327,9 +328,13 @@ fn reuses(running: Option<&Launch>, wanted: &Launch) -> bool {
 }
 
 impl Harness {
-    fn kill_group(&self) -> Result<(), String> {
+    fn stop_group(&self) -> Result<(), String> {
         let pid = libc::pid_t::try_from(self.child.id())
             .map_err(|error| format!("the harness runs as process {} beyond pid_t: {error}", self.child.id()))?;
+        if self.stop_signal != libc::SIGKILL {
+            unsafe { libc::kill(-pid, self.stop_signal) };
+            exited(pid);
+        }
         unsafe { libc::kill(-pid, libc::SIGKILL) };
         Ok(())
     }
@@ -364,7 +369,7 @@ impl Harness {
     }
 
     fn stop(mut self) {
-        let _ = self.kill_group();
+        let _ = self.stop_group();
         let _ = self.child.wait();
     }
 }
@@ -407,18 +412,22 @@ fn spawn_reader(stream: impl Read + Send + 'static, sender: mpsc::Sender<Output>
     });
 }
 
+fn exited(pid: libc::pid_t) -> bool {
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let waited = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid.unsigned_abs(),
+            &raw mut info,
+            libc::WEXITED | libc::WNOWAIT,
+        )
+    };
+    waited == 0
+}
+
 fn spawn_waiter(pid: libc::pid_t, sender: mpsc::Sender<Output>) {
     std::thread::spawn(move || {
-        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-        let exited = unsafe {
-            libc::waitid(
-                libc::P_PID,
-                pid.unsigned_abs(),
-                &raw mut info,
-                libc::WEXITED | libc::WNOWAIT,
-            )
-        };
-        if exited == 0 {
+        if exited(pid) {
             let _ = sender.send(Output::Exited(pid));
         }
     });
@@ -1084,7 +1093,10 @@ impl GuestState {
         if let Some((_, path)) = variables.iter_mut().rev().find(|(name, _)| name == "PATH") {
             *path = crate::tools::path(Path::new(STATE_DIR), path, &start.tools);
         }
-        let harness = self.start_process(command, variables, per_turn, start)?;
+        let mut harness = self.start_process(command, variables, per_turn, start)?;
+        if self.config.protocol == GuestHarnessProtocol::VibeStreaming {
+            harness.stop_signal = libc::SIGTERM;
+        }
         std::fs::create_dir_all(STATE_DIR).map_err(|error| format!("creating {STATE_DIR}: {error}"))?;
         std::fs::write(STARTED_FILE, b"").map_err(|error| format!("writing {STARTED_FILE}: {error}"))?;
         Ok(harness)
@@ -1134,6 +1146,7 @@ impl GuestState {
             sender,
             stderr: tail,
             launch: launch(&self.keys, start),
+            stop_signal: libc::SIGKILL,
         })
     }
 
@@ -1202,7 +1215,12 @@ impl GuestState {
             }
         }
         let credential_file = self.take_credential();
-        let recorded = if forwarded.is_ok() && credential_file.is_ok() && ending.is_ok() && self.last_line_seq != first
+        let hook_grant = credential_file::remove_vibe_hook_grant();
+        let recorded = if forwarded.is_ok()
+            && credential_file.is_ok()
+            && hook_grant.is_ok()
+            && ending.is_ok()
+            && self.last_line_seq != first
         {
             std::fs::create_dir_all(STATE_DIR)
                 .map_err(|error| format!("creating {STATE_DIR}: {error}"))
@@ -1233,6 +1251,7 @@ impl GuestState {
         refreshed.as_ref().map_err(|error| disk_redaction.apply(error))?;
         forwarded.map_err(redact_error)?;
         let credential_file = credential_file.map_err(redact_error)?;
+        hook_grant.map_err(redact_error)?;
         let ending = ending.map_err(redact_error)?;
         recorded.map_err(redact_error)?;
         let end = end_frame(start, self.last_line_seq, credential_file, ending, |text| {
@@ -1383,7 +1402,7 @@ impl GuestState {
                     return Err(format!("{why} during turn {}", *start.turn_id));
                 }
                 Ok(Output::Cancelled(_)) => {
-                    harness.kill_group()?;
+                    harness.stop_group()?;
                     break ended(GuestTurnEndReason::Cancelled, "the host cancelled the turn");
                 }
                 Ok(Output::Closed) | Err(_) => {

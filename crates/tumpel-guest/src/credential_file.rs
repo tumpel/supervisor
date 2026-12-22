@@ -16,6 +16,8 @@ use tumpel_protocol::types::ChannelDispatchGrant;
 const MODE: u32 = 0o600;
 const MASK_CHUNK: usize = 64 * 1024;
 pub const VIBE_HOOK_GRANT: &str = "/run/tumpel-vibe-hook.json";
+const VIBE_PLUGIN: &str = r#"{"$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json", "name": "tumpel", "version": "1.0.0", "description": "Tumpel", "extensions": {"ai.mistral.vibe": {"schemaVersion": 1}}}
+"#;
 const VIBE_HOOKS: &str = r#"[[hooks]]
 name = "tumpel-redact"
 type = "post_tool"
@@ -237,7 +239,25 @@ pub fn install_vibe_hook(home: &Path, grant: &ChannelDispatchGrant) -> Result<()
     };
     let grant = serde_json::to_string(&grant).map_err(|error| format!("encoding the Vibe hook's grant: {error}"))?;
     write(Path::new(VIBE_HOOK_GRANT), &grant)?;
-    write(&home.join(".vibe/hooks.toml"), VIBE_HOOKS)
+    let plugin = home.join(".vibe/plugins/tumpel");
+    let extension = plugin.join("ai.mistral.vibe");
+    std::fs::create_dir_all(&extension).map_err(|error| format!("creating {}: {error}", extension.display()))?;
+    for (path, text) in [
+        (plugin.join("plugin.json"), VIBE_PLUGIN),
+        (extension.join("hooks.toml"), VIBE_HOOKS),
+    ] {
+        std::fs::write(&path, text).map_err(|error| format!("writing {}: {error}", path.display()))?;
+    }
+    Ok(())
+}
+
+pub fn remove_vibe_hook_grant() -> Result<(), String> {
+    match std::fs::remove_file(VIBE_HOOK_GRANT) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => {
+            Err(format!("deleting the Vibe hook's grant {VIBE_HOOK_GRANT}: {error}"))
+        }
+        _ => Ok(()),
+    }
 }
 
 pub fn vibe_post_tool(input: impl Read, grant: &Path) -> Result<Option<Value>, String> {
