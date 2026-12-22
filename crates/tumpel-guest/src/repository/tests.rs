@@ -44,17 +44,15 @@ fn prepare_at(
     if prebuild_commit.is_some() || !super::prebuilt(dir) {
         return Ok(None);
     }
-    let (sender, events) = std::sync::mpsc::channel();
-    let until = super::Until {
-        limit,
-        sender,
-        events: &events,
-    };
-    match super::start_prebuilt::<()>(dir, start, environment, &confinement, until)? {
-        super::Setup::Passed(digest) => Ok(digest),
-        super::Setup::Failed(detail) => panic!("{detail}"),
-        super::Setup::Stopped(()) => panic!("nothing stops the setup commands"),
-    }
+    let started = Command::new(start)
+        .arg("start")
+        .current_dir(dir)
+        .env_clear()
+        .envs(environment.iter().map(|(name, value)| (name, value)))
+        .status()
+        .expect("the start runs");
+    assert!(started.success(), "{started}");
+    super::finish_start(dir)
 }
 
 fn scratch(name: &str) -> PathBuf {

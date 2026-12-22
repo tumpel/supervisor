@@ -20,7 +20,7 @@ use rustix::time::{clock_gettime, ClockId};
 use serde_json::{json, Value};
 use tumpel_guest::credential_file::{CredentialRedaction, OWNER_TOKENS};
 use tumpel_guest::disk::{self, Space};
-use tumpel_guest::{credential_file, encode, snapshot, Decoder, Event};
+use tumpel_guest::{credential_file, encode, snapshot, Decoder};
 use tumpel_protocol::types::{
     ChannelDispatchGrant, ChannelSnapshotCapture, EntityId, GuestHarness, GuestHarnessProtocol, GuestInput,
     GuestMessage, GuestMetric, GuestSnapshotCapture, GuestSnapshotFailed, GuestSnapshotFailedType,
@@ -33,7 +33,7 @@ use crate::change::Counting;
 use crate::connectors;
 use crate::forwarder::{self, Forwarder};
 use crate::memory::Memory;
-use crate::repository::{self, Setup, Until};
+use crate::repository;
 use crate::usage::{self, Spend, Tokens, Usage};
 
 const STATE_DIR: &str = "/var/lib/tumpel";
@@ -72,7 +72,7 @@ impl HostWatch {
     fn watch(
         host: BorrowedFd<'_>,
         mut decoder: Decoder,
-        notify: impl Fn(Output) + Send + 'static,
+        sender: mpsc::Sender<Output>,
         turn: u64,
         turn_id: EntityId,
     ) -> Result<Self, String> {
@@ -98,12 +98,12 @@ impl HostWatch {
                 }
                 let read = match (&host).read(&mut buffer) {
                     Ok(0) => {
-                        notify(Output::HostGone(turn, "the host hung up".to_string()));
+                        let _ = sender.send(Output::HostGone(turn, "the host hung up".to_string()));
                         break;
                     }
                     Ok(read) => read,
                     Err(error) => {
-                        notify(Output::HostGone(turn, format!("reading from the host failed: {error}")));
+                        let _ = sender.send(Output::HostGone(turn, format!("reading from the host failed: {error}")));
                         break;
                     }
                 };
@@ -112,12 +112,12 @@ impl HostWatch {
                     match decoder.take::<GuestInput>() {
                         Ok(None) => break,
                         Ok(Some(GuestInput::TurnCancel(cancel))) if cancel.turn_id == turn_id => {
-                            notify(Output::Cancelled(turn));
+                            let _ = sender.send(Output::Cancelled(turn));
                         }
                         Ok(Some(GuestInput::Unrecognised(_))) => tumpel_guest::update_required(),
                         Ok(Some(_)) => {}
                         Err(error) => {
-                            notify(Output::HostGone(turn, format!("the host sent {error}")));
+                            let _ = sender.send(Output::HostGone(turn, format!("the host sent {error}")));
                             return decoder;
                         }
                     }
@@ -1075,18 +1075,14 @@ impl GuestState {
         self.last_line_seq
     }
 
-    fn turn_left(&self) -> Option<Duration> {
-        self.turn_ends
-            .map(|ends| ends.saturating_duration_since(Instant::now()))
-    }
-
     pub fn snapshot(&self, capture: &GuestSnapshotCapture) -> Result<Option<GuestMessage>, String> {
         let file = Path::new(SNAPSHOT_DIR).join(capture.snapshot_id.as_str());
         let environment = image_environment(&self.config);
         let limit = capture_limit(
             &capture.capture,
             Duration::from_secs(u64::from(self.config.clone_seconds.get())),
-            self.turn_left(),
+            self.turn_ends
+                .map(|ends| ends.saturating_duration_since(Instant::now())),
         )?;
         let written = match capture.capture {
             ChannelSnapshotCapture::Work => snapshot::work(
@@ -1377,48 +1373,57 @@ impl GuestState {
         send(host, &end)
     }
 
-    fn start_prebuilt(
+    fn install(
         &mut self,
         start: &GuestTurnStart,
-        environment: &[(String, String)],
+        environment: Vec<(String, String)>,
         host: &impl AsFd,
-    ) -> Result<Result<Setup<Output>, repository::CloneFailure>, String> {
-        let dir = Path::new(&*self.config.working_directory);
-        if !repository::prebuilt(dir) {
-            return Ok(Ok(Setup::Passed(None)));
-        }
-        let clone = Duration::from_secs(u64::from(self.config.clone_seconds.get()));
-        let (sender, events) = mpsc::channel();
-        let stop = sender.clone();
+    ) -> Result<Result<Option<String>, Ending>, String> {
+        let mut command = Command::new(&self.setup_program);
+        command.arg("start");
+        let mut install = match self.start_process(command, environment, true, start) {
+            Ok(install) => install,
+            Err(error) => return Ok(Ok(Some(error))),
+        };
+        install.stdin = Box::new(std::io::sink());
         let watch = HostWatch::watch(
             host.as_fd(),
             Decoder::default(),
-            move |output| {
-                let _ = stop.send(Ok(Event::Stopped(output)));
-            },
+            install.sender.clone(),
             self.markers,
             start.turn_id.clone(),
         )?;
-        let setup = repository::start_prebuilt(
-            dir,
-            &self.setup_program,
-            environment,
-            &self.memory.confinement,
-            Until {
-                limit: self.turn_left().unwrap_or(clone),
-                sender,
-                events: &events,
-            },
-        );
+        let stops = |output: &Output| matches!(output, Output::HostGone(..) | Output::Cancelled(_));
+        let ended_by = install
+            .output
+            .iter()
+            .find(|output| stops(output) || matches!(output, Output::Exited(_)));
         self.from_host = watch.finish()?;
-        let late = events.try_iter().find_map(|event| match event {
-            Ok(Event::Stopped(output)) => Some(output),
-            _ => None,
-        });
-        Ok(match late {
-            Some(output) => Ok(Setup::Stopped(output)),
-            None => setup,
-        })
+        match ended_by.filter(stops).or_else(|| install.output.try_iter().find(stops)) {
+            Some(Output::HostGone(_, why)) => {
+                install.stop();
+                return Err(format!("{why} during turn {}", *start.turn_id));
+            }
+            Some(_) => {
+                install.stop();
+                return Ok(Err(ended(GuestTurnEndReason::Cancelled, "the host cancelled the turn")));
+            }
+            None => {}
+        }
+        let waited = install.child.wait();
+        let failure = if matches!(&waited, Ok(status) if status.success()) {
+            None
+        } else {
+            Some(format!(
+                "{} start failed ({}) and reported: {}",
+                self.setup_program.display(),
+                waited.map_or_else(|error| error.to_string(), |status| status.to_string()),
+                install.stderr_tail()
+            ))
+        };
+        let output = install.output;
+        std::thread::spawn(move || output.iter().for_each(drop));
+        Ok(Ok(failure))
     }
 
     fn prepare(
@@ -1426,7 +1431,7 @@ impl GuestState {
         start: &GuestTurnStart,
         host: &mut (impl Write + AsFd),
     ) -> Result<Result<Option<String>, Ending>, String> {
-        let dir = Path::new(&*self.config.working_directory);
+        let dir = &PathBuf::from(&*self.config.working_directory);
         let environment = environment(&self.config, start, &self.forwarder);
         let limit = Duration::from_secs(u64::from(self.config.clone_seconds.get()));
         let setup = start.prebuild_commit_sha.as_deref().map(String::as_str);
@@ -1448,18 +1453,15 @@ impl GuestState {
                 format!("the work of the last snapshot did not apply to the workspace: {detail}"),
             )));
         }
-        let (prebuild_input_digest, setup_failure) = if setup.is_some() {
+        let (prebuild_input_digest, setup_failure) = if setup.is_some() || !repository::prebuilt(dir) {
             (None, None)
         } else {
-            match self.start_prebuilt(start, &environment, host)? {
-                Ok(Setup::Passed(digest)) => (digest, None),
-                Ok(Setup::Failed(detail)) => (None, Some(detail)),
-                Ok(Setup::Stopped(Output::HostGone(_, why))) => {
-                    return Err(format!("{why} during turn {}", *start.turn_id));
-                }
-                Ok(Setup::Stopped(_)) => {
-                    return Ok(Err(ended(GuestTurnEndReason::Cancelled, "the host cancelled the turn")));
-                }
+            let setup_failure = match self.install(start, environment, host)? {
+                Ok(setup_failure) => setup_failure,
+                Err(ending) => return Ok(Err(ending)),
+            };
+            match repository::finish_start(dir) {
+                Ok(digest) => (digest, setup_failure),
                 Err(failure) => return Ok(Err(Ending::Clone(failure))),
             }
         };
@@ -1561,13 +1563,10 @@ impl GuestState {
         if !setup {
             harness.discard_leftovers(&start.turn_id);
         }
-        let sender = harness.sender.clone();
         let _host = HostWatch::watch(
             host.as_fd(),
             std::mem::take(&mut self.from_host),
-            move |output| {
-                let _ = sender.send(output);
-            },
+            harness.sender.clone(),
             turn,
             start.turn_id.clone(),
         )?;

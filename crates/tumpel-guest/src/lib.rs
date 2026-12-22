@@ -86,45 +86,17 @@ pub fn sha256_file(path: &Path) -> Result<String, String> {
 /// # Errors
 /// Fails when the child's process id is not a `pid_t` or waiting for it fails.
 pub fn wait_within(child: Child, limit: Duration) -> Result<Option<Output>, String> {
-    let (sender, events) = mpsc::channel();
-    Ok(match wait_or_stop::<()>(child, limit, sender, &events)? {
-        Some(Event::Exited(output)) => Some(output),
-        _ => None,
-    })
-}
-
-pub enum Event<S> {
-    Exited(Output),
-    Stopped(S),
-}
-
-/// Waits like `wait_within`, and also kills the group once another holder of `sender` sends `Stopped`.
-///
-/// # Errors
-/// Fails when the child's process id is not a `pid_t` or waiting for it fails.
-pub fn wait_or_stop<S: Send + 'static>(
-    child: Child,
-    limit: Duration,
-    sender: mpsc::Sender<Result<Event<S>, String>>,
-    events: &mpsc::Receiver<Result<Event<S>, String>>,
-) -> Result<Option<Event<S>>, String> {
     let group = libc::pid_t::try_from(child.id()).map_err(|error| format!("the process id: {error}"))?;
+    let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || {
-        let exited = child.wait_with_output();
-        let _ = sender.send(exited.map(Event::Exited).map_err(|error| error.to_string()));
+        let _ = sender.send(child.wait_with_output());
     });
-    let event = match events.recv_timeout(limit) {
-        Ok(event) => Some(event?),
-        Err(_) => None,
+    let Ok(output) = receiver.recv_timeout(limit) else {
+        unsafe { libc::kill(-group, libc::SIGKILL) };
+        let _ = receiver.recv_timeout(KILL_GRACE);
+        return Ok(None);
     };
-    if matches!(event, Some(Event::Exited(_))) {
-        return Ok(event);
-    }
-    unsafe { libc::kill(-group, libc::SIGKILL) };
-    Ok(match events.recv_timeout(KILL_GRACE) {
-        Ok(Ok(Event::Stopped(stop))) if event.is_none() => Some(Event::Stopped(stop)),
-        _ => event,
-    })
+    output.map(Some).map_err(|error| error.to_string())
 }
 
 #[derive(Debug, PartialEq, Eq)]

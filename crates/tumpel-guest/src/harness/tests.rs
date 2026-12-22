@@ -633,7 +633,7 @@ fn a_host_that_hangs_up_mid_turn_wakes_that_turn() {
     let _watching = HostWatch::watch(
         host.as_fd(),
         tumpel_guest::Decoder::default(),
-        move |output| sender.send(output).expect("the test reads the output"),
+        sender,
         7,
         "turn-1".try_into().expect("turn id"),
     )
@@ -663,7 +663,7 @@ fn a_cancel_of_the_running_turn_wakes_that_turn_and_a_cancel_of_another_does_not
     let _watching = HostWatch::watch(
         host.as_fd(),
         tumpel_guest::Decoder::default(),
-        move |output| sender.send(output).expect("the test reads the output"),
+        sender,
         7,
         "turn-1".try_into().expect("turn id"),
     )
@@ -1641,7 +1641,6 @@ fn a_turn_after_a_failed_setup_command_runs_with_its_redacted_error_in_the_promp
     let mut guest = shell_state_in(&root.path().join("workspace"), 2, forwarder());
     guest.setup_program = root.path().join("setup");
     guest.constraints_file = root.path().join("constraints.md");
-    guest.turn_ends = Some(std::time::Instant::now() + Duration::from_mins(1));
     guest.config.protocol = GuestHarnessProtocol::ClaudeStreamJson;
     let stdin = root.path().join("stdin");
     let harness = format!(
@@ -1683,7 +1682,6 @@ fn a_turn_runs_after_setup_commands_that_take_longer_than_clone_seconds() {
     let mut guest = shell_state_in(&root.path().join("workspace"), 2, forwarder());
     guest.setup_program = root.path().join("setup");
     guest.constraints_file = root.path().join("constraints.md");
-    guest.turn_ends = Some(std::time::Instant::now() + Duration::from_mins(1));
     guest.config.protocol = GuestHarnessProtocol::ClaudeStreamJson;
     let stdin = root.path().join("stdin");
     let harness = format!(
@@ -1715,7 +1713,6 @@ fn a_shell_turn_prints_the_setup_error_and_never_runs_it() {
     let mut guest = shell_state_in(&root.path().join("workspace"), 2, forwarder());
     guest.setup_program = root.path().join("setup");
     guest.constraints_file = root.path().join("constraints.md");
-    guest.turn_ends = Some(std::time::Instant::now() + Duration::from_mins(1));
     let mut turn = start("m", &json!([]), &json!([]));
     turn.prompt = "echo built".to_string().try_into().expect("a prompt");
     let (mut host, peer) = std::os::unix::net::UnixStream::pair().expect("a host connection");
@@ -1753,7 +1750,6 @@ fn a_cancel_stops_the_setup_commands_and_leaves_them_for_the_next_turn() {
     let mut guest = shell_state_in(&root.path().join("workspace"), 2, forwarder());
     guest.setup_program = root.path().join("setup");
     guest.constraints_file = root.path().join("constraints.md");
-    guest.turn_ends = Some(std::time::Instant::now() + Duration::from_mins(1));
     let turn = start("m", &json!([]), &json!([]));
     let (mut host, mut peer) = std::os::unix::net::UnixStream::pair().expect("a host connection");
     peer.write_all(&cancel_frame("turn-1")).expect("the cancel is sent");
@@ -1782,7 +1778,6 @@ fn a_cancel_that_arrives_half_during_the_setup_commands_and_half_after_them_canc
     let mut guest = shell_state_in(&root.path().join("workspace"), 2, forwarder());
     guest.setup_program = root.path().join("setup");
     guest.constraints_file = root.path().join("constraints.md");
-    guest.turn_ends = Some(std::time::Instant::now() + Duration::from_mins(1));
     let turn = start("m", &json!([]), &json!([]));
     let (mut host, mut peer) = std::os::unix::net::UnixStream::pair().expect("a host connection");
     let cancel = cancel_frame("turn-1");
@@ -1799,4 +1794,33 @@ fn a_cancel_that_arrives_half_during_the_setup_commands_and_half_after_them_canc
 
     assert_eq!(reason, GuestTurnEndReason::Cancelled);
     sending.join().expect("the cancel was sent");
+}
+
+#[test]
+fn a_host_that_hangs_up_during_the_setup_commands_leaves_them_for_the_next_turn() {
+    let root = tempfile::tempdir().expect("a scratch directory");
+    shell(
+        root.path(),
+        r"git init --quiet source
+        git -C source -c user.name=box -c user.email=box@acme.test commit --quiet --allow-empty -m start
+        git clone --quiet source workspace
+        touch workspace/.git/tumpel-prebuilt
+        echo '#!/bin/sh' > setup
+        echo 'sleep 30' >> setup
+        chmod +x setup",
+    );
+    let mut guest = shell_state_in(&root.path().join("workspace"), 2, forwarder());
+    guest.setup_program = root.path().join("setup");
+    let turn = start("m", &json!([]), &json!([]));
+    let redaction = super::CredentialRedaction::new(&turn.credential, None).expect("redaction");
+    let (mut host, peer) = std::os::unix::net::UnixStream::pair().expect("a host connection");
+    drop(peer);
+
+    let error = guest
+        .turn(&turn, &mut host, &redaction, chrono::Utc::now())
+        .map(drop)
+        .expect_err("the turn fails");
+
+    assert_eq!(error, "the host hung up during turn turn-1");
+    assert!(root.path().join("workspace/.git/tumpel-prebuilt").exists());
 }
