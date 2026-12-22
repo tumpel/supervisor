@@ -1626,7 +1626,11 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         let runner = self.clone();
         tokio::task::spawn_blocking(move || runner.reclaim_prebuilds())
             .await
-            .map_err(|error| broken(format!("dropping unused layers stopped: {error}; restart the supervisor")))?
+            .map_err(|error| {
+                broken(format!(
+                    "dropping unused layers stopped: {error}; restart the supervisor"
+                ))
+            })?
             .map_err(broken)?;
         self.charge_prebuild()
     }
