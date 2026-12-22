@@ -24,7 +24,7 @@ fmt:
     cargo fmt --all
 
 test:
-    node --test npm-scripts/release.test.mjs
+    node --test npm-scripts/*.test.mjs
 
 guest-build:
     RUSTFLAGS="-C target-feature=+crt-static" cargo build --release -p tumpel-guest --target {{TUMPEL_TARGET}}
