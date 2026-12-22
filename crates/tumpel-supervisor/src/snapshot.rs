@@ -14,6 +14,7 @@ use tumpel_protocol::types::{ChannelChunkPlacement, SnapshotEntry, SnapshotManif
 
 use cache::sha256;
 pub use cache::{hex, ChunkCache};
+pub use opaque::frozen;
 use opaque::open_drive;
 
 pub const MIN_CHUNK_BYTES: usize = 16 * 1024;

@@ -262,6 +262,7 @@ pub trait Vmm: Send + Sync + 'static {
     fn remove_leftovers(&self, boxes: &[u8], sessions: &[EntityId]) -> Result<(), String>;
     fn open_upper(&self, drive: &Path) -> Result<Self::Upper, String>;
     fn copy_snapshot(&self, drive: &Path, snapshot_id: &EntityId, to: &Path, size: u64) -> Result<u64, String>;
+    fn frozen(&self, drive: &Path) -> Result<bool, String>;
     fn staging(&self, session_id: &EntityId) -> Result<PathBuf, String>;
     fn image_cache(&self) -> PathBuf;
     fn kvm_refused(&self) -> watch::Receiver<Option<String>>;
@@ -5912,10 +5913,16 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             return Ok(());
         };
         self.prune(session);
-        let kept = match stopped {
+        let mut kept = match stopped {
             Ok(()) => disk_bytes(&drive)?,
             Err(_) => None,
         };
+        if kept.is_some() && !self.runner.vmm.frozen(&drive)? {
+            eprintln!(
+                "tumpel-supervisor: the box of session {session} stopped before its drive was frozen, so its disk is freed and the session wakes from its stored snapshot"
+            );
+            kept = None;
+        }
         match kept {
             Some(disk_bytes) => {
                 self.record_suspended(&order, last_used_at)?;

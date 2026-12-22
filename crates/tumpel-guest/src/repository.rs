@@ -116,6 +116,11 @@ pub fn prepare(
     if !dir.join(".git").exists() {
         clone(dir, repository, environment, confinement, limit)?;
     }
+    let index = dir.join(".git/index");
+    if index.metadata().is_ok_and(|index| index.len() == 0) {
+        eprintln!("tumpel-guest: {} is empty; rebuilding it from HEAD", index.display());
+        git(dir, &["read-tree", "HEAD"], environment, confinement, limit)?;
+    }
     let marker = dir.join(PREBUILT);
     if let Some(commit) = prebuild_commit {
         git(
