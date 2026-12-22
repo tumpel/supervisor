@@ -32,7 +32,7 @@ use tumpel_protocol::types::{
     ChannelTurnRepositoryReadyType, CredentialText, DisplayName, EmailAddress, EntityId, GuestHarnessProtocol,
     GuestHello, GuestInput, GuestMessage, GuestProtocol, GuestSnapshotCapture, GuestSnapshotCaptureType,
     GuestSnapshotFailureReason, GuestSnapshotWritten, GuestTurnCancel, GuestTurnCancelType, GuestTurnLine,
-    GuestTurnStart, GuestTurnStartPrebuildCommitSha, GuestTurnStartType, ModelName, Prompt,
+    GuestTurnRepositoryReady, GuestTurnStart, GuestTurnStartPrebuildCommitSha, GuestTurnStartType, ModelName, Prompt,
     RepositoryCloneFailureCause, RepositoryUrl, Sequence, Sha256Digest, SupervisorChannelState, SupervisorHandover,
     SupervisorHandoverBox, SupervisorHandoverBoxState, SupervisorHandoverCommand, SupervisorHandoverDiscard,
     SupervisorHandoverDiscardKind, SupervisorHandoverMachine, SupervisorHandoverSnapshot,
@@ -2849,18 +2849,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
                         telemetry::reached(&phase);
                     }
                     state.first_line = Instant::now() + self.settings.budgets.first_line;
-                    let digest_protocol = self
-                        .channel_protocol
-                        .borrow()
-                        .is_some_and(|version| version >= PREBUILD_DIGEST_PROTOCOL);
-                    emit(
-                        &self.out,
-                        ChannelTurnRepositoryReady {
-                            turn_id: ready.turn_id,
-                            type_: ChannelTurnRepositoryReadyType::TurnRepositoryReady,
-                            prebuild_input_digest: ready.prebuild_input_digest.filter(|_| digest_protocol),
-                        },
-                    );
+                    emit(&self.out, self.repository_ready(ready));
                 }
                 Ok(GuestMessage::TurnLine(output)) if output.turn_id == *turn_id => {
                     if let Err(failure) = self.line(&mut state, &protocol, &mut first_output, output) {
@@ -2894,6 +2883,18 @@ impl<V: Vmm, S: Store> Runner<V, S> {
                     )))
                 }
             }
+        }
+    }
+
+    fn repository_ready(&self, ready: GuestTurnRepositoryReady) -> ChannelTurnRepositoryReady {
+        let digest_protocol = self
+            .channel_protocol
+            .borrow()
+            .is_some_and(|version| version >= PREBUILD_DIGEST_PROTOCOL);
+        ChannelTurnRepositoryReady {
+            turn_id: ready.turn_id,
+            type_: ChannelTurnRepositoryReadyType::TurnRepositoryReady,
+            prebuild_input_digest: ready.prebuild_input_digest.filter(|_| digest_protocol),
         }
     }
 

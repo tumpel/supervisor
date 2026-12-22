@@ -981,10 +981,7 @@ fn describe(message: ChannelHostMessage) -> Option<String> {
             v56::ChannelHostMessage::SnapshotDone(_) => "snapshot done".to_string(),
             _ => return None,
         },
-        ChannelHostMessage::TurnRepositoryReady(ready) => match ready.prebuild_input_digest {
-            Some(digest) => format!("ready {}", *digest),
-            None => return None,
-        },
+        ChannelHostMessage::TurnRepositoryReady(ready) => format!("ready {}", *ready.prebuild_input_digest?),
         ChannelHostMessage::RestoreChunks(_)
         | ChannelHostMessage::SupervisorUpdateStep(_)
         | ChannelHostMessage::SupervisorUpdateFailed(_) => return None,
