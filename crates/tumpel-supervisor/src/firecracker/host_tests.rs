@@ -458,6 +458,7 @@ async fn a_live_pre_slice_box_adopted_at_start_keeps_the_memory_budget() {
             .expect("grant"),
             last_line_seq: Sequence(0),
             snapshots: Vec::new(),
+            prebuild_layers: Vec::new(),
             persona_files: Vec::new(),
             tools: Vec::new(),
             repository: "https://github.com/octocat/Hello-World.git"

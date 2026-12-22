@@ -169,7 +169,9 @@ async fn a_layered_boot_fetches_base_kernel_and_layer_and_holds_them_while_its_b
         fetched.set(seen);
     };
 
-    let (boot, running) = resolve(&caches, &first.order, note).await.expect("the first box boots");
+    let (boot, running) = resolve(&caches, &first.order, first.order.deadline(), note)
+        .await
+        .expect("the first box boots");
     let Boot::Layered(layered) = boot else {
         panic!("a layered offer boots layered");
     };
@@ -179,14 +181,16 @@ async fn a_layered_boot_fetches_base_kernel_and_layer_and_holds_them_while_its_b
         images.join(format!("layers/{}.squashfs", first.layer))
     );
     assert_eq!(fetched.take(), vec![first.base.clone()]);
-    let (_, again) = resolve(&caches, &first.order, note).await.expect("a cached boot");
+    let (_, again) = resolve(&caches, &first.order, first.order.deadline(), note)
+        .await
+        .expect("a cached boot");
     assert!(
         fetched.take().is_empty(),
         "a cached base and layer send no TurnImageFetching"
     );
     drop(again);
 
-    let (_, stopped) = resolve(&caches, &second.order, note)
+    let (_, stopped) = resolve(&caches, &second.order, second.order.deadline(), note)
         .await
         .expect("the second box boots");
     drop(stopped);
@@ -197,7 +201,9 @@ async fn a_layered_boot_fetches_base_kernel_and_layer_and_holds_them_while_its_b
     assert!(layered.contains(&format!("{}.squashfs", first.layer)), "{layered:?}");
 
     drop(running);
-    let (_, last) = resolve(&caches, &third.order, note).await.expect("the third box boots");
+    let (_, last) = resolve(&caches, &third.order, third.order.deadline(), note)
+        .await
+        .expect("the third box boots");
     let on_disk = names(&images);
     assert!(!on_disk.contains(&format!("{}.ext4", first.base)), "{on_disk:?}");
     assert!(!on_disk.contains(&format!("{}.ext4", second.base)), "{on_disk:?}");
@@ -248,8 +254,10 @@ async fn a_squashfs_base_is_cached_by_its_magic_and_a_base_fetch_drops_each_old_
     };
 
     let full_box = holds.hold(vec![full.clone()]);
-    let (_, ext4_box) = resolve(&caches, &ext4.order, |_| {}).await.expect("the ext4 box boots");
-    let (_, squashfs_box) = resolve(&caches, &squashfs.order, |_| {})
+    let (_, ext4_box) = resolve(&caches, &ext4.order, ext4.order.deadline(), |_| {})
+        .await
+        .expect("the ext4 box boots");
+    let (_, squashfs_box) = resolve(&caches, &squashfs.order, squashfs.order.deadline(), |_| {})
         .await
         .expect("the squashfs box boots");
     assert_eq!(
@@ -273,7 +281,7 @@ async fn a_squashfs_base_is_cached_by_its_magic_and_a_base_fetch_drops_each_old_
 
     drop(ext4_box);
     drop(full_box);
-    let (_, last) = resolve(&caches, &later.order, |_| {})
+    let (_, last) = resolve(&caches, &later.order, later.order.deadline(), |_| {})
         .await
         .expect("the later box boots");
     let on_disk = names(&images);
@@ -294,9 +302,11 @@ async fn a_squashfs_base_is_cached_by_its_magic_and_a_base_fetch_drops_each_old_
         &bucket.0[&format!("https://r2.example.test/{}.json", ext4.base)],
     )
     .expect("an interrupted cleanup leaves the ext4 base manifest");
-    let (_, rollback) = resolve(&caches, &ext4.order, |digest| assert_eq!(*digest, ext4.base))
-        .await
-        .expect("the rollback fetches the old ext4 base");
+    let (_, rollback) = resolve(&caches, &ext4.order, ext4.order.deadline(), |digest| {
+        assert_eq!(*digest, ext4.base);
+    })
+    .await
+    .expect("the rollback fetches the old ext4 base");
     assert!(images.join(format!("{}.ext4", ext4.base)).is_file());
     drop(rollback);
 }

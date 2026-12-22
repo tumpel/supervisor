@@ -189,7 +189,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
     ) -> Result<(V::Machine, <V::Machine as Machine>::Guest, Hold), (Stop, Result<(), String>)> {
         let missing = |detail: String| stop(ClaudeSetupFailureReason::SetupUrlMissing, detail);
         let (image, hold) = self
-            .boot(&order.image, |_| {})
+            .boot(&order.image, order.image.deadline(), |_| {})
             .await
             .map_err(|refusal| (missing(refusal.detail), Ok(())))?;
         let mut machine = self.vmm.machine(&order.claude_setup_id, tap).map_err(|error| {

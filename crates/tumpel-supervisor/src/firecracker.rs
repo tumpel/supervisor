@@ -40,6 +40,7 @@ use crate::snapshot::Ext4Upper;
 const BOOT_ARGS: &str = "console=ttyS0 reboot=k panic=1 pci=off init=/usr/local/sbin/tumpel-init";
 const CONSOLE_TAIL: usize = 4096;
 pub const OVERLAY_DRIVE: &str = "overlay.ext4";
+pub(crate) const PREBUILD_LAYER: &str = "prebuild.squashfs";
 pub(crate) const BOX_SLICE: &str = "tumpel-boxes.slice";
 const API_WAIT_STEP: Duration = Duration::from_millis(5);
 const API_ANSWER: Duration = Duration::from_secs(5);
@@ -51,6 +52,15 @@ struct Layout {
     drives: Vec<(&'static str, PathBuf)>,
     args: String,
     restore_arg: &'static str,
+}
+
+impl Layout {
+    fn on_prebuild(mut self, prebuild: PathBuf) -> Self {
+        self.drives.push(("prebuild", prebuild));
+        self.args.push_str(" tumpel.prebuild=vde");
+        self.restore_arg = " tumpel.restore=vdf";
+        self
+    }
 }
 
 fn present(path: PathBuf, fix: &str) -> Result<PathBuf, String> {
@@ -1138,6 +1148,10 @@ impl Vmm for Firecracker {
     fn image_cache(&self) -> PathBuf {
         self.images.clone()
     }
+
+    fn data_dir(&self) -> PathBuf {
+        self.data.clone()
+    }
 }
 
 pub struct FirecrackerBox {
@@ -1318,7 +1332,15 @@ impl FirecrackerBox {
     }
 
     fn layout(&self, boot: &Boot) -> Result<Layout, String> {
+        let prebuild = self.session.join(PREBUILD_LAYER);
+        let layered_disk = prebuild
+            .try_exists()
+            .map_err(|error| format!("looking up {}: {error}", prebuild.display()))?;
         match boot {
+            Boot::Full(image) if layered_disk => Err(format!(
+                "the box sits on a prebuild layer, which full image {} cannot mount; send the turn once the release carries a harness layer for {}",
+                *image.image_digest, *image.harness.harness
+            )),
             Boot::Full(image) => {
                 let fix = format!("build it with npm run guest:image -- {}", *image.harness.harness);
                 Ok(Layout {
@@ -1336,7 +1358,7 @@ impl FirecrackerBox {
                     *base.image_digest
                 );
                 let harness = &layered.layer.manifest.harness;
-                Ok(Layout {
+                let layout = Layout {
                     rootfs: present(images::base_path(&self.images, &base.image_digest)?, &fix)?,
                     kernel: present(self.images.join(format!("{}.vmlinux", *base.kernel_digest)), &fix)?,
                     drives: vec![
@@ -1361,7 +1383,8 @@ impl FirecrackerBox {
                         boot_word(&harness.harness_version, "harness version")?
                     ),
                     restore_arg: " tumpel.restore=vde",
-                })
+                };
+                Ok(if layered_disk { layout.on_prebuild(prebuild) } else { layout })
             }
         }
     }
