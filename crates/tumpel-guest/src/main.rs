@@ -8,6 +8,7 @@ mod setup;
 mod tools;
 mod usage;
 
+use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::{FromRawFd, OwnedFd};
@@ -15,7 +16,7 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 
-use tumpel_guest::{encode, Decoder, GUEST_PORT, READY_PORT};
+use tumpel_guest::{credential_file, encode, Decoder, GUEST_PORT, READY_PORT};
 use tumpel_protocol::types::{GuestHarness, GuestHello, GuestHelloType, GuestInput, GuestMessage, Sequence};
 
 use crate::harness::GuestState;
@@ -216,10 +217,21 @@ fn serve() -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
-    let result = if std::env::args_os().nth(1).is_some_and(|arg| arg == "codex-session-end") {
-        usage::codex_session_end(std::io::stdin().lock(), Path::new(usage::CODEX_LIMITS_FILE))
-    } else {
-        serve()
+    let command = std::env::args_os().nth(1);
+    let result = match command.as_deref().and_then(OsStr::to_str) {
+        Some("codex-session-end") => {
+            usage::codex_session_end(std::io::stdin().lock(), Path::new(usage::CODEX_LIMITS_FILE))
+        }
+        Some("vibe-post-tool") => {
+            credential_file::vibe_post_tool(std::io::stdin().lock(), Path::new(credential_file::VIBE_HOOK_GRANT)).map(
+                |reply| {
+                    if let Some(reply) = reply {
+                        println!("{reply}");
+                    }
+                },
+            )
+        }
+        _ => serve(),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

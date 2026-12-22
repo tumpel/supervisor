@@ -832,7 +832,7 @@ fn a_cancel_kills_a_persistent_harness_and_every_process_it_started() {
         "the tool runs before the cancel"
     );
 
-    harness.kill_group().expect("the cancel kills the harness");
+    harness.stop_group().expect("the cancel kills the harness");
 
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     let running = |pid: libc::pid_t| {
@@ -850,6 +850,31 @@ fn a_cancel_kills_a_persistent_harness_and_every_process_it_started() {
         std::os::unix::process::ExitStatusExt::signal(&status),
         Some(libc::SIGKILL)
     );
+}
+
+#[test]
+fn a_vibe_process_saves_its_session_before_it_is_killed() {
+    let state = shell_state(forwarder());
+    let turn = start("m", &json!([]), &json!([]));
+    let session = tempfile::NamedTempFile::new().expect("session file");
+    let mut command = std::process::Command::new("sh");
+    command
+        .args([
+            "-c",
+            r#"trap 'echo saved > "$0"; exit' TERM; echo ready; tail -f /dev/null & wait"#,
+        ])
+        .arg(session.path());
+    let mut harness = state
+        .start_process(command, Vec::new(), false, &turn)
+        .expect("the harness starts");
+    harness.stop_signal = libc::SIGTERM;
+    let Ok(Output::Line(_)) = harness.output.recv_timeout(Duration::from_secs(5)) else {
+        panic!("the harness sets its trap");
+    };
+
+    harness.stop();
+
+    assert_eq!(std::fs::read_to_string(session.path()).ok().as_deref(), Some("saved\n"));
 }
 
 #[test]

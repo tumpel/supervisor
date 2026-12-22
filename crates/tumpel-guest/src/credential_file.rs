@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
@@ -9,11 +9,21 @@ use std::path::Path;
 
 use rustix::fs::{openat2, statat, AtFlags, Dir, FileType, Mode, OFlags, ResolveFlags, CWD};
 use rustix::time::Timespec;
-use serde_json::Value;
+use serde::Deserialize;
+use serde_json::{json, Value};
 use tumpel_protocol::types::ChannelDispatchGrant;
 
 const MODE: u32 = 0o600;
 const MASK_CHUNK: usize = 64 * 1024;
+pub const VIBE_HOOK_GRANT: &str = "/run/tumpel-vibe-hook.json";
+const VIBE_PLUGIN: &str = r#"{"$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json", "name": "tumpel", "version": "1.0.0", "description": "Tumpel", "extensions": {"ai.mistral.vibe": {"schemaVersion": 1}}}
+"#;
+const VIBE_HOOKS: &str = r#"[[hooks]]
+name = "tumpel-redact"
+type = "post_tool"
+strict = true
+command = "/opt/tumpel/guest/tumpel-guest vibe-post-tool"
+"#;
 
 pub fn write(target: &Path, contents: &str) -> Result<(), String> {
     if let Some(parent) = target.parent() {
@@ -216,6 +226,54 @@ impl CredentialRedaction {
     }
 }
 
+#[derive(Deserialize)]
+struct VibeToolResult {
+    tool_output: Value,
+    tool_output_text: String,
+}
+
+pub fn install_vibe_hook(home: &Path, grant: &ChannelDispatchGrant) -> Result<(), String> {
+    let grant = ChannelDispatchGrant {
+        connectors: Vec::new(),
+        ..grant.clone()
+    };
+    let grant = serde_json::to_string(&grant).map_err(|error| format!("encoding the Vibe hook's grant: {error}"))?;
+    write(Path::new(VIBE_HOOK_GRANT), &grant)?;
+    let plugin = home.join(".vibe/plugins/tumpel");
+    let extension = plugin.join("ai.mistral.vibe");
+    std::fs::create_dir_all(&extension).map_err(|error| format!("creating {}: {error}", extension.display()))?;
+    for (path, text) in [
+        (plugin.join("plugin.json"), VIBE_PLUGIN),
+        (extension.join("hooks.toml"), VIBE_HOOKS),
+    ] {
+        std::fs::write(&path, text).map_err(|error| format!("writing {}: {error}", path.display()))?;
+    }
+    Ok(())
+}
+
+pub fn remove_vibe_hook_grant() -> Result<(), String> {
+    match std::fs::remove_file(VIBE_HOOK_GRANT) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => {
+            Err(format!("deleting the Vibe hook's grant {VIBE_HOOK_GRANT}: {error}"))
+        }
+        _ => Ok(()),
+    }
+}
+
+pub fn vibe_post_tool(input: impl Read, grant: &Path) -> Result<Option<Value>, String> {
+    let result: VibeToolResult =
+        serde_json::from_reader(input).map_err(|error| format!("reading the Vibe tool result: {error}"))?;
+    let grant = std::fs::read_to_string(grant).map_err(|error| format!("reading the Vibe hook's grant: {error}"))?;
+    let grant = serde_json::from_str(&grant).map_err(|error| format!("decoding the Vibe hook's grant: {error}"))?;
+    let redaction = CredentialRedaction::new(&grant, None)?;
+    let text = redaction.apply(&result.tool_output_text);
+    let output = result.tool_output.to_string();
+    if text == result.tool_output_text && redaction.apply(&output) == output {
+        return Ok(None);
+    }
+    Ok(Some(json!({"decision": "deny", "reason": text})))
+}
+
 fn collect_strings(
     value: &Value,
     secret: bool,
@@ -248,7 +306,6 @@ mod tests {
 
     use super::*;
     use rustix::time::{clock_gettime, ClockId};
-    use serde_json::json;
 
     fn scratch(name: &str) -> PathBuf {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -312,6 +369,32 @@ mod tests {
             redaction.apply("url=example-value session=session-id-123"),
             "url=[redacted DATABASE_URL] session=session-id-123"
         );
+    }
+
+    #[test]
+    fn vibe_saves_a_tool_result_with_its_credentials_redacted() {
+        let grant = tempfile::NamedTempFile::new().expect("grant file");
+        std::fs::write(
+            grant.path(),
+            json!({
+                "credentialHandoverId": "grant-1",
+                "expiresAt": "2026-11-14T12:00:00+01:00",
+                "connectors": [],
+                "variables": [{"name": "DATABASE_URL", "value": "example-value"}]
+            })
+            .to_string(),
+        )
+        .expect("grant");
+        let printed =
+            r#"{"tool_output": {"stdout": "url=example-value"}, "tool_output_text": "stdout: url=example-value"}"#;
+        assert_eq!(
+            vibe_post_tool(printed.as_bytes(), grant.path()),
+            Ok(Some(
+                json!({"decision": "deny", "reason": "stdout: url=[redacted DATABASE_URL]"})
+            ))
+        );
+        let failed = r#"{"tool_output": null, "tool_output_text": "no such file"}"#;
+        assert_eq!(vibe_post_tool(failed.as_bytes(), grant.path()), Ok(None));
     }
 
     #[test]
