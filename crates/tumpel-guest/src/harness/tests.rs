@@ -12,9 +12,9 @@ use tumpel_protocol::types::{GuestHarnessProtocol, GuestTurnEndReason};
 use crate::forwarder::Forwarder;
 
 use super::{
-    answers_no_prompt, ends_turn, environment, exit_reason, harness_session, home_path, launch, priced_by_anthropic,
-    prompt_input, reuses, setup_environment, skips, turn_arguments, turn_environment, without_list_price, HostWatch,
-    Output,
+    answers_no_prompt, ends_turn, environment, exit_reason, harness_session, home_path, launch, persona_effort,
+    priced_by_anthropic, prompt_input, reuses, setup_environment, skips, turn_arguments, turn_environment, with_effort,
+    without_list_price, HostWatch, Output,
 };
 
 fn start(model: &str, variables: &Value, files: &Value) -> GuestTurnStart {
@@ -385,6 +385,48 @@ fn a_result_for_a_background_task_notification_does_not_end_the_turn_and_the_rea
         &GuestHarnessProtocol::PiRpc,
         r#"{"type":"result","num_turns":0}"#
     ));
+}
+
+#[test]
+fn the_effort_in_the_persona_settings_file_joins_the_harness_command() {
+    let home = tempfile::tempdir().expect("a home directory");
+    for (protocol, path, settings, command, expected) in [
+        (
+            GuestHarnessProtocol::ClaudeStreamJson,
+            ".claude/settings.json",
+            r#"{"env":{"CLAUDE_CODE_EFFORT_LEVEL":"high"}}"#,
+            vec!["-p", "--settings", r#"{"permissions":{"deny":["Agent"]}}"#],
+            vec![
+                "-p",
+                "--settings",
+                r#"{"env":{"CLAUDE_CODE_EFFORT_LEVEL":"high"},"permissions":{"deny":["Agent"]}}"#,
+            ],
+        ),
+        (
+            GuestHarnessProtocol::PiRpc,
+            ".pi/agent/settings.json",
+            r#"{"defaultThinkingLevel":"low"}"#,
+            vec!["--mode", "rpc"],
+            vec!["--mode", "rpc", "--thinking", "low"],
+        ),
+        (
+            GuestHarnessProtocol::PromptOnStdin,
+            ".config/opencode/opencode.json",
+            r#"{"agent":{"build":{"model":"anthropic/claude-opus-5-5","variant":"max"}}}"#,
+            vec!["run"],
+            vec!["run", "--variant", "max"],
+        ),
+    ] {
+        let target = home.path().join(path);
+        std::fs::create_dir_all(target.parent().expect("a settings directory")).expect("create the directory");
+        std::fs::write(&target, settings).expect("write the settings file");
+        let effort = persona_effort(&protocol, home.path(), &[path]).expect("a readable settings file");
+        let command = command.into_iter().map(String::from).collect();
+        assert_eq!(
+            with_effort(&protocol, command, effort).expect("a harness command"),
+            expected
+        );
+    }
 }
 
 const CODEX: GuestHarnessProtocol = GuestHarnessProtocol::CodexExecJson;
