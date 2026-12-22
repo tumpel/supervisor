@@ -12,6 +12,7 @@ use std::path::Path;
 use aho_corasick::AhoCorasick;
 use rustix::fs::{openat2, statat, AtFlags, Dir, FileType, Mode, OFlags, ResolveFlags, CWD};
 use rustix::time::Timespec;
+use serde::de::IgnoredAny;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tumpel_protocol::types::ChannelDispatchGrant;
@@ -68,14 +69,16 @@ fn finding<'a>(patterns: impl Iterator<Item = &'a [u8]>) -> Result<AhoCorasick, 
 struct Secret {
     value: String,
     label: String,
+    whole_in_json: bool,
     fallbacks: Vec<usize>,
 }
 
 impl Secret {
-    fn new(value: &str, label: &str) -> Self {
+    fn new(value: &str, label: &str, whole_in_json: bool) -> Self {
         let mut secret = Self {
             value: value.to_string(),
             label: label.to_string(),
+            whole_in_json,
             fallbacks: vec![0; value.len() + 1],
         };
         let mut matched = 0;
@@ -100,12 +103,17 @@ impl Secret {
         matched + 1
     }
 
-    fn printed(&self, text: &str) -> Vec<Range<usize>> {
+    fn printed(&self, text: &str, json: bool) -> Vec<Range<usize>> {
+        let least = if json && self.whole_in_json {
+            self.value.len()
+        } else {
+            self.start().len()
+        };
         let mut spans: Vec<(Range<usize>, usize)> = Vec::new();
         let mut matched = 0;
         for (at, byte) in text.bytes().enumerate() {
             matched = self.advance(matched, byte);
-            if matched < self.start().len() {
+            if matched < least {
                 continue;
             }
             let end = at + 1;
@@ -147,9 +155,9 @@ impl CredentialRedaction {
                 let label = format!("[redacted {name}]");
                 let json = serde_json::to_string(value).map_err(|error| error.to_string())?;
                 let escaped = &json[1..json.len() - 1];
-                secrets.push(Secret::new(value, &label));
+                secrets.push(Secret::new(value, &label, escaped != value));
                 if escaped != value {
-                    secrets.push(Secret::new(escaped, &label));
+                    secrets.push(Secret::new(escaped, &label, false));
                 }
                 Ok(())
             };
@@ -191,12 +199,13 @@ impl CredentialRedaction {
         if !self.starts.is_match(text) {
             return text.to_string();
         }
+        let json = serde_json::from_str::<IgnoredAny>(text).is_ok();
         let mut spans: Vec<(Range<usize>, &str)> = self
             .secrets
             .iter()
             .flat_map(|secret| {
                 secret
-                    .printed(text)
+                    .printed(text, json)
                     .into_iter()
                     .map(|span| (span, secret.label.as_str()))
             })
@@ -499,6 +508,10 @@ mod tests {
             (
                 r#"{"out":"another-example-passphrase-\nnext"}"#,
                 r#"{"out":"[redacted QUOTED]\nnext"}"#,
+            ),
+            (
+                r#"{"out":"another-example-passphrase-"}"#,
+                r#"{"out":"[redacted QUOTED]"}"#,
             ),
             (
                 "header-of-every-token.umb and more.",
