@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU32;
 use std::path::Path;
 use std::sync::{Arc, PoisonError};
 use std::time::Duration;
@@ -36,6 +37,14 @@ impl BootOrder {
         match self {
             Self::Full(order) => (&order.harness, &order.harness_version),
             Self::Layered(order) => (&order.harness, &order.harness_version),
+        }
+    }
+
+    #[must_use]
+    pub fn fetch_seconds(&self) -> NonZeroU32 {
+        match self {
+            Self::Full(order) => order.download.fetch_seconds,
+            Self::Layered(order) => order.base.fetch_seconds,
         }
     }
 

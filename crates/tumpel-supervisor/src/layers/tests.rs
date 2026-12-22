@@ -9,9 +9,9 @@ use ring::digest::{digest, SHA256};
 use serde_json::json;
 use tokio::sync::Mutex;
 use tokio::time::Instant;
-use tumpel_protocol::types::TurnFailureReason;
+use tumpel_protocol::types::{ChannelPrebuildLayerDownload, TurnFailureReason};
 
-use super::{resolve, LayerCache, LayerOrder};
+use super::{attach_prebuild, resolve, LayerCache, LayerOrder};
 use crate::boot::Holds;
 use crate::snapshot::hex;
 use crate::store::{Store, TransferError};
@@ -209,6 +209,85 @@ async fn a_landed_layer_evicts_the_least_recently_attached_layers_no_box_holds_u
     assert_eq!(std::fs::read(&landed.path).expect("the layer reads"), newest.layer);
     let kept: BTreeSet<String> = [&held, &reattached, &newest].into_iter().flat_map(files).collect();
     assert_eq!(names(&cache.dir), kept);
+}
+
+fn prebuild(fill: u8, bytes: usize) -> (Vec<u8>, ChannelPrebuildLayerDownload) {
+    let layer = vec![fill; bytes];
+    let digest = sha256(&layer);
+    let download = serde_json::from_value(json!({
+        "snapshotId": "prebuild-1",
+        "snapshotSeq": 1,
+        "storageKey": format!("prebuilds/{digest}"),
+        "downloadUrl": format!("https://r2.example.test/prebuilds/{digest}"),
+        "downloadExpiresAt": "2030-01-01T00:00:00Z",
+        "digest": digest
+    }))
+    .expect("a prebuild layer");
+    (layer, download)
+}
+
+#[tokio::test]
+async fn a_box_keeps_its_prebuild_layer_after_a_newer_one_evicts_it_from_the_cache() {
+    let cache = cache("prebuild-evict", 1);
+    let lock = Arc::new(Mutex::new(()));
+    let budget = NonZeroU32::new(60).expect("a non-zero budget");
+    let (older, older_download) = prebuild(1, 700 * 1024);
+    let (newer, newer_download) = prebuild(2, 700 * 1024);
+    let bucket = Bucket(HashMap::from([
+        (older_download.download_url.to_string(), older.clone()),
+        (newer_download.download_url.to_string(), newer.clone()),
+    ]));
+    let boxes = ["first", "second", "third"].map(|name| cache.images.join(name));
+
+    attach_prebuild(&bucket, &cache, &older_download, budget, &lock, &boxes[0])
+        .await
+        .expect("the older layer is fetched");
+    attach_prebuild(&Bucket::default(), &cache, &older_download, budget, &lock, &boxes[1])
+        .await
+        .expect("a cached layer is attached without a download");
+    attach_prebuild(&bucket, &cache, &newer_download, budget, &lock, &boxes[2])
+        .await
+        .expect("the newer layer is fetched");
+
+    assert_eq!(
+        names(&cache.dir),
+        BTreeSet::from([format!("{}.squashfs", *newer_download.digest)])
+    );
+    assert_eq!(
+        boxes.map(|path| std::fs::read(path).expect("the box's layer")),
+        [older.clone(), older, newer]
+    );
+}
+
+#[tokio::test]
+async fn a_prebuild_layer_whose_bytes_miss_the_offered_digest_is_neither_cached_nor_attached() {
+    let cache = cache("prebuild-wrong-digest", 64);
+    let (_, download) = prebuild(1, 1024);
+    let bucket = Bucket(HashMap::from([(
+        download.download_url.to_string(),
+        b"tampered layer".to_vec(),
+    )]));
+    let attached = cache.images.join("box");
+
+    let refusal = attach_prebuild(
+        &bucket,
+        &cache,
+        &download,
+        NonZeroU32::new(60).expect("a non-zero budget"),
+        &Arc::new(Mutex::new(())),
+        &attached,
+    )
+    .await
+    .expect_err("a wrong digest is refused");
+
+    assert_eq!(refusal.reason, TurnFailureReason::ImageFetchFailed);
+    assert!(
+        refusal.detail.contains("the stored layer is damaged"),
+        "{}",
+        refusal.detail
+    );
+    assert_eq!(names(&cache.dir), BTreeSet::new());
+    assert!(!attached.exists());
 }
 
 #[tokio::test(start_paused = true)]

@@ -405,6 +405,7 @@ fn command(files_dir: &Path, offer: ChannelTurnOffer, image: BootOrder) -> Comma
         credential: offer.credential,
         last_line_seq: offer.last_line_seq,
         snapshots: offer.snapshots,
+        prebuild_layers: offer.prebuild_layers,
         persona_files: offer.persona_files,
         tools: offer.tools,
         repository: offer.repository,

@@ -3,14 +3,16 @@ use std::io::ErrorKind;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio::time::{timeout_at, Instant};
-use tumpel_protocol::types::{HarnessLayerManifest, ReleaseHarnessLayer, TurnFailureReason};
+use tumpel_protocol::types::{
+    ChannelPrebuildLayerDownload, HarnessLayerManifest, ReleaseHarnessLayer, TurnFailureReason,
+};
 
 use crate::boot::Holds;
-use crate::images::{is_digest, remove, supersede, verify, Refusal};
+use crate::images::{is_digest, remove, sha256_file, supersede, verify, Refusal};
 use crate::store::Store;
 
 #[derive(Clone, Debug)]
@@ -335,6 +337,98 @@ pub async fn resolve(
         return Ok(layer);
     }
     fetch(store, cache, order, holds, deadline, fetching).await
+}
+
+struct Part(PathBuf);
+
+impl Drop for Part {
+    fn drop(&mut self) {
+        if let Err(error) = remove(&self.0) {
+            eprintln!("tumpel-supervisor: {error}");
+        }
+    }
+}
+
+fn link(cache: &LayerCache, digest: &str, to: &Path) -> Result<bool, String> {
+    let layer = cache.layer(digest);
+    match std::fs::hard_link(&layer, to) {
+        Ok(()) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(format!("linking {} to {}: {error}", layer.display(), to.display())),
+    }
+    std::fs::File::open(to)
+        .and_then(|file| file.set_modified(SystemTime::now()))
+        .map_err(|error| format!("marking {} attached: {error}", to.display()))?;
+    Ok(true)
+}
+
+fn place_prebuild(cache: &LayerCache, digest: &str, part: &Part) -> Result<(), String> {
+    let actual = sha256_file(&part.0)?;
+    if actual != digest {
+        return Err(format!(
+            "the downloaded layer has sha256 {actual}, the offer names {digest}; the stored layer is damaged, set the prebuild configuration Active to build it again"
+        ));
+    }
+    std::fs::rename(&part.0, cache.layer(digest))
+        .map_err(|error| format!("moving {} into place: {error}", part.0.display()))?;
+    evict(cache, digest, &BTreeSet::new())
+}
+
+pub(crate) async fn attach_prebuild(
+    store: &impl Store,
+    cache: &LayerCache,
+    download: &ChannelPrebuildLayerDownload,
+    fetch_seconds: NonZeroU32,
+    lock: &Arc<Mutex<()>>,
+    to: &Path,
+) -> Result<(), Refusal> {
+    let digest = download.digest.to_string();
+    let refusal = |reason: TurnFailureReason, detail: String| Refusal {
+        reason,
+        detail: format!("fetching prebuild layer {digest}: {detail}"),
+    };
+    let failed = |detail: String| refusal(TurnFailureReason::ImageFetchFailed, detail);
+    let timed_out = || {
+        let detail = format!(
+            "it took longer than the offer's fetchSeconds {} s, counting the wait for another fetch on this host; check the host's bandwidth to the snapshot bucket or raise turnImageFetchBudgetSeconds in the control plane settings",
+            fetch_seconds.get()
+        );
+        refusal(TurnFailureReason::ImageFetchTimedOut, detail)
+    };
+    let deadline = Instant::now() + Duration::from_secs(u64::from(fetch_seconds.get()));
+    if link(cache, &digest, to).map_err(failed)? {
+        return Ok(());
+    }
+    let Ok(fetching) = timeout_at(deadline, Arc::clone(lock).lock_owned()).await else {
+        return Err(timed_out());
+    };
+    if link(cache, &digest, to).map_err(failed)? {
+        return Ok(());
+    }
+    std::fs::create_dir_all(&cache.dir)
+        .map_err(|error| failed(format!("creating the layer cache {}: {error}", cache.dir.display())))?;
+    let part = Part(cache.staged(&format!("{digest}.squashfs")));
+    match timeout_at(deadline, store.download(&download.download_url, &part.0)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => return Err(failed(format!("downloading it failed: {error}"))),
+        Err(_) => return Err(timed_out()),
+    }
+    let placing = (cache.clone(), digest.clone());
+    let placed = tokio::task::spawn_blocking(move || {
+        let (cache, digest) = placing;
+        place_prebuild(&cache, &digest, &part).map(|()| fetching)
+    });
+    let _fetching = match timeout_at(deadline, placed).await {
+        Ok(Ok(placed)) => placed.map_err(failed)?,
+        Ok(Err(error)) => return Err(failed(format!("verifying it stopped: {error}; restart the supervisor"))),
+        Err(_) => return Err(timed_out()),
+    };
+    if link(cache, &digest, to).map_err(failed)? {
+        return Ok(());
+    }
+    Err(failed(
+        "it left the layer cache before the box attached it; send the turn again".to_string(),
+    ))
 }
 
 #[cfg(test)]

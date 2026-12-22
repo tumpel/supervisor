@@ -21,21 +21,21 @@ use tumpel_channel::{Ask, Key, SnapshotAnswer};
 use tumpel_protocol::types::{
     BoxBudgets, BoxRetention, ChannelBoxGone, ChannelBoxGoneType, ChannelBoxHold, ChannelBoxSuspended,
     ChannelBoxSuspendedType, ChannelBoxTeardownFailed, ChannelBoxTeardownFailedType, ChannelBoxTeardownFailureReason,
-    ChannelChunkPlacement, ChannelDispatchGrant, ChannelHostMessage, ChannelPersonaFileDownload, ChannelRestoreChunks,
-    ChannelRestoreChunksType, ChannelRestoreDownloads, ChannelSnapshotCapture, ChannelSnapshotDone,
-    ChannelSnapshotDoneType, ChannelSnapshotDownload, ChannelSnapshotFailed, ChannelSnapshotFailedType,
-    ChannelSnapshotFailureReason, ChannelSnapshotFormat, ChannelSnapshotRequest, ChannelSuspendedDiskEvicted,
-    ChannelSuspendedDiskEvictedType, ChannelToolDownload, ChannelTurnClaim, ChannelTurnClaimType, ChannelTurnComplete,
-    ChannelTurnCompleteType, ChannelTurnCompleteWarning, ChannelTurnFailed, ChannelTurnFailedType,
-    ChannelTurnImageFetching, ChannelTurnImageFetchingType, ChannelTurnLines, ChannelTurnLinesType,
-    ChannelTurnRepositoryCloneFailed, ChannelTurnRepositoryCloneFailedType, ChannelTurnRepositoryReady,
-    ChannelTurnRepositoryReadyType, CredentialText, DisplayName, EmailAddress, EntityId, GuestHarnessProtocol,
-    GuestHello, GuestInput, GuestMessage, GuestProtocol, GuestSnapshotCapture, GuestSnapshotCaptureType,
-    GuestSnapshotFailureReason, GuestSnapshotWritten, GuestTurnCancel, GuestTurnCancelType, GuestTurnLine,
-    GuestTurnRepositoryReady, GuestTurnStart, GuestTurnStartPrebuildCommitSha, GuestTurnStartType, ModelName, Prompt,
-    RepositoryCloneFailureCause, RepositoryUrl, Sequence, Sha256Digest, SupervisorChannelState, SupervisorHandover,
-    SupervisorHandoverBox, SupervisorHandoverBoxState, SupervisorHandoverCommand, SupervisorHandoverDiscard,
-    SupervisorHandoverDiscardKind, SupervisorHandoverMachine, SupervisorHandoverSnapshot,
+    ChannelChunkPlacement, ChannelDispatchGrant, ChannelHostMessage, ChannelPersonaFileDownload,
+    ChannelPrebuildLayerDownload, ChannelRestoreChunks, ChannelRestoreChunksType, ChannelRestoreDownloads,
+    ChannelSnapshotCapture, ChannelSnapshotDone, ChannelSnapshotDoneType, ChannelSnapshotDownload,
+    ChannelSnapshotFailed, ChannelSnapshotFailedType, ChannelSnapshotFailureReason, ChannelSnapshotFormat,
+    ChannelSnapshotRequest, ChannelSuspendedDiskEvicted, ChannelSuspendedDiskEvictedType, ChannelToolDownload,
+    ChannelTurnClaim, ChannelTurnClaimType, ChannelTurnComplete, ChannelTurnCompleteType, ChannelTurnCompleteWarning,
+    ChannelTurnFailed, ChannelTurnFailedType, ChannelTurnImageFetching, ChannelTurnImageFetchingType, ChannelTurnLines,
+    ChannelTurnLinesType, ChannelTurnRepositoryCloneFailed, ChannelTurnRepositoryCloneFailedType,
+    ChannelTurnRepositoryReady, ChannelTurnRepositoryReadyType, CredentialText, DisplayName, EmailAddress, EntityId,
+    GuestHarnessProtocol, GuestHello, GuestInput, GuestMessage, GuestProtocol, GuestSnapshotCapture,
+    GuestSnapshotCaptureType, GuestSnapshotFailureReason, GuestSnapshotWritten, GuestTurnCancel, GuestTurnCancelType,
+    GuestTurnLine, GuestTurnRepositoryReady, GuestTurnStart, GuestTurnStartPrebuildCommitSha, GuestTurnStartType,
+    ModelName, Prompt, RepositoryCloneFailureCause, RepositoryUrl, Sequence, Sha256Digest, SupervisorChannelState,
+    SupervisorHandover, SupervisorHandoverBox, SupervisorHandoverBoxState, SupervisorHandoverCommand,
+    SupervisorHandoverDiscard, SupervisorHandoverDiscardKind, SupervisorHandoverMachine, SupervisorHandoverSnapshot,
     SupervisorHandoverSnapshotKind, SupervisorHandoverTeardown, SupervisorHandoverTeardownKind, SupervisorHandoverTurn,
     SupervisorHandoverTurnError, SupervisorHandoverTurnKind, SupervisorHandoverTurnTelemetry, SupervisorHandoverWarm,
     SupervisorHandoverWarmKind, TurnFailureReason,
@@ -48,10 +48,10 @@ use crate::exchange::{
     legacy, legacy_id, part_number, rewire, v56, Answer, Answers, Cancels, Stop, Waiting, DIGESTS_PER_CHECK,
     DIGESTS_PER_PART,
 };
-use crate::firecracker::{scope_of, BOX_SLICE, OVERLAY_DRIVE};
+use crate::firecracker::{scope_of, BOX_SLICE, OVERLAY_DRIVE, PREBUILD_LAYER};
 use crate::harness_result::{error_result, exit_result, responds, turn_end};
 use crate::images;
-use crate::layers::LayerCache;
+use crate::layers::{self, LayerCache};
 use crate::persona_files::Attachments;
 use crate::pool::{mib, reserve_mib, restore_charge_mib, Charge, Disk, Held, PoolExhausted, Size, Tally, Tap, TapPool};
 use crate::pressure::{disk_low, Health, Reading, Signal, CALM, HOLD};
@@ -263,6 +263,7 @@ pub trait Vmm: Send + Sync + 'static {
     fn copy_snapshot(&self, drive: &Path, snapshot_id: &EntityId, to: &Path, size: u64) -> Result<u64, String>;
     fn staging(&self, session_id: &EntityId) -> Result<PathBuf, String>;
     fn image_cache(&self) -> PathBuf;
+    fn data_dir(&self) -> PathBuf;
 }
 
 pub struct Unstopped {
@@ -289,6 +290,7 @@ pub struct BoxTurn {
     pub credential: ChannelDispatchGrant,
     pub last_line_seq: Sequence,
     pub snapshots: Vec<ChannelSnapshotDownload>,
+    pub prebuild_layers: Vec<ChannelPrebuildLayerDownload>,
     pub persona_files: Vec<ChannelPersonaFileDownload>,
     pub tools: Vec<ChannelToolDownload>,
     pub repository: RepositoryUrl,
@@ -1508,6 +1510,7 @@ struct Runner<V: Vmm, S: Store> {
     answers: Answers,
     fetching: Arc<Mutex<()>>,
     layers: LayerCache,
+    prebuilds: LayerCache,
     holds: Holds,
     parking: watch::Receiver<bool>,
     channel_protocol: watch::Receiver<Option<u16>>,
@@ -1528,6 +1531,7 @@ impl<V: Vmm, S: Store> Clone for Runner<V, S> {
             answers: self.answers.clone(),
             fetching: Arc::clone(&self.fetching),
             layers: self.layers.clone(),
+            prebuilds: self.prebuilds.clone(),
             holds: self.holds.clone(),
             parking: self.parking.clone(),
             channel_protocol: self.channel_protocol.clone(),
@@ -1581,7 +1585,30 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         boot::resolve(&caches, order, fetching).await
     }
 
-    async fn image(&self, turn: &BoxTurn) -> Result<(Boot, Hold), images::Refusal> {
+    async fn attach_prebuild(&self, turn: &BoxTurn) -> Result<(), images::Refusal> {
+        let refused = |detail: String| images::Refusal {
+            reason: TurnFailureReason::BoxBootFailed,
+            detail,
+        };
+        let dir = self.vmm.staging(&turn.session_id).map_err(refused)?;
+        let attached = dir.join(PREBUILD_LAYER);
+        remove_file(&attached).map_err(refused)?;
+        let Some(layer) = turn.prebuild_layers.first() else {
+            return Ok(());
+        };
+        std::fs::create_dir_all(&dir).map_err(|error| refused(format!("creating {}: {error}", dir.display())))?;
+        layers::attach_prebuild(
+            &*self.store,
+            &self.prebuilds,
+            layer,
+            turn.image.fetch_seconds(),
+            &self.fetching,
+            &attached,
+        )
+        .await
+    }
+
+    async fn image(&self, turn: &BoxTurn, retained: bool) -> Result<(Boot, Hold), images::Refusal> {
         let fetching = |image_digest| {
             emit(
                 &self.out,
@@ -1593,6 +1620,9 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             );
         };
         let booted = telemetry::timed(Phase::ImageFetch, self.boot(&turn.image, fetching), Result::is_ok).await?;
+        if !retained {
+            self.attach_prebuild(turn).await?;
+        }
         expired(&turn.credential, "after its guest image was fetched").map_or(Ok(booted), |detail| {
             Err(images::Refusal {
                 reason: TurnFailureReason::DispatchCredentialExpired,
@@ -1802,7 +1832,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
                 }
             }
         };
-        let (image, hold) = match claiming.during(self.image(turn)).await {
+        let (image, hold) = match claiming.during(self.image(turn, retained)).await {
             Ok(Ok(booted)) => booted,
             Ok(Err(refusal)) => {
                 let detail = match restored.as_ref().map(|(path, _, _, _, _)| remove_file(path)) {
@@ -3774,6 +3804,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
     pub fn new(vmm: V, store: S, settings: Settings, pool: TapPool, out: Out, standing: PathBuf) -> Self {
         let (events, finished) = unbounded_channel();
         let layers = LayerCache::new(&vmm.image_cache(), settings.layer_cache_mib);
+        let prebuilds = LayerCache::new(&vmm.data_dir(), settings.layer_cache_mib);
         let (parking, parked) = watch::channel(false);
         let (session_protocol, channel_protocol) = watch::channel(None);
         let holdings = watch::Sender::new(Held {
@@ -3784,6 +3815,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         Self {
             runner: Runner {
                 layers,
+                prebuilds,
                 holds: Holds::default(),
                 vmm: Arc::new(vmm),
                 store: Arc::new(store),

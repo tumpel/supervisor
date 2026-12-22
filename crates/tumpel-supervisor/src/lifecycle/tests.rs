@@ -30,7 +30,7 @@ use super::{
 use crate::boot::{BootOrder, Holds};
 use crate::dir;
 use crate::exchange::{current_id, rewire, v56, Answer, Answers, Cancels};
-use crate::firecracker::OVERLAY_DRIVE;
+use crate::firecracker::{OVERLAY_DRIVE, PREBUILD_LAYER};
 use crate::images::ImageOrder;
 use crate::pool::{Disk, Held, Size, Tally, Tap, TapPool};
 use crate::pressure::Reading;
@@ -798,6 +798,10 @@ impl Vmm for MemoryVmm {
 
     fn image_cache(&self) -> PathBuf {
         self.staging.join("images")
+    }
+
+    fn data_dir(&self) -> PathBuf {
+        self.staging.clone()
     }
 }
 
@@ -1829,6 +1833,7 @@ impl Host {
             .expect("grant"),
             last_line_seq: Sequence(0),
             snapshots,
+            prebuild_layers: Vec::new(),
             persona_files: Vec::new(),
             tools: Vec::new(),
             repository: "https://github.com/acme/app.git".try_into().expect("repository"),
@@ -5455,6 +5460,55 @@ async fn an_auto_box_idle_at_channel_52_suspends_keeps_its_overlay_and_wakes_fro
         host.log(),
         ["boot session-1 on tumpel0", "reconnect session-1", "pause session-1"]
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_box_keeps_the_prebuild_layer_it_booted_on_through_a_suspend_and_a_fresh_box_takes_the_layer_of_its_own_offer(
+) {
+    let mut host = host("prebuild-layer", 1, Harness::Echo, Boot::Works);
+    host.welcome(52);
+    let overlay = host.overlay("session-1");
+    let attached = overlay.with_file_name(PREBUILD_LAYER);
+    let layer = b"installed dependencies".to_vec();
+    let digest = crate::snapshot::hex(ring::digest::digest(&ring::digest::SHA256, &layer).as_ref());
+    let url = "https://r2.example.test/prebuild/layer";
+    host.store
+        .0
+        .lock()
+        .expect("store")
+        .insert(url.to_string(), layer.clone());
+    let mut turn = host.box_turn("turn-1", "session-1", "one", Vec::new(), 300);
+    turn.prebuild_layers = vec![serde_json::from_value(json!({
+        "snapshotId": "prebuild-1",
+        "snapshotSeq": 1,
+        "storageKey": "prebuild/layer",
+        "downloadUrl": url,
+        "downloadExpiresAt": in_seconds(300).to_rfc3339(),
+        "digest": digest
+    }))
+    .expect("a prebuild layer")];
+
+    host.send(Command::Turn(Box::new(turn)));
+    assert_eq!(host.settle(SETTLE).await, ["claim turn-1", "line 1 one", "complete 1"]);
+    assert_eq!(std::fs::read(&attached).expect("the attached layer"), layer);
+
+    std::fs::write(&overlay, vec![7u8; 4096]).expect("overlay");
+    let first = host.snapshot("session-1");
+    assert_eq!(host.settle_until("snapshot done").await, ["snapshot done"]);
+    host.suspend("session-1");
+    host.settle(SETTLE).await;
+    host.turn("turn-2", "session-1", "two", vec![first]);
+    assert_eq!(host.settle(SETTLE).await, ["claim turn-2", "line 1 two", "complete 1"]);
+    assert_eq!(std::fs::read(&attached).expect("the layer under the kept disk"), layer);
+
+    host.teardown("session-1");
+    host.settle(SETTLE).await;
+    host.turn("turn-3", "session-1", "three", Vec::new());
+    assert_eq!(
+        host.settle(SETTLE).await,
+        ["claim turn-3", "line 1 three", "complete 1"]
+    );
+    assert!(!attached.exists(), "a box whose offer names no layer boots without one");
 }
 
 #[tokio::test(start_paused = true)]
