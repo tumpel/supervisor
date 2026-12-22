@@ -26,19 +26,19 @@ use tumpel_protocol::types::{
     ChannelSnapshotCapture, ChannelSnapshotDone, ChannelSnapshotDoneType, ChannelSnapshotDownload,
     ChannelSnapshotFailed, ChannelSnapshotFailedType, ChannelSnapshotFailureReason, ChannelSnapshotFormat,
     ChannelSnapshotRequest, ChannelSuspendedDiskEvicted, ChannelSuspendedDiskEvictedType, ChannelToolDownload,
-    ChannelTurnClaim, ChannelTurnClaimRetainedDisk, ChannelTurnClaimType, ChannelTurnComplete, ChannelTurnCompleteType,
-    ChannelTurnCompleteWarning, ChannelTurnFailed, ChannelTurnFailedType, ChannelTurnImageFetching,
-    ChannelTurnImageFetchingType, ChannelTurnLines, ChannelTurnLinesType, ChannelTurnRepositoryCloneFailed,
-    ChannelTurnRepositoryCloneFailedType, ChannelTurnRepositoryReady, ChannelTurnRepositoryReadyType, CredentialText,
-    DisplayName, EmailAddress, EntityId, GuestHarnessProtocol, GuestHello, GuestInput, GuestMessage, GuestProtocol,
-    GuestSnapshotCapture, GuestSnapshotCaptureType, GuestSnapshotFailureReason, GuestSnapshotWritten, GuestTurnCancel,
-    GuestTurnCancelType, GuestTurnLine, GuestTurnRepositoryReady, GuestTurnStart, GuestTurnStartPrebuildCommitSha,
-    GuestTurnStartType, ModelName, Prompt, RepositoryCloneFailureCause, RepositoryUrl, Sequence, Sha256Digest,
-    SupervisorChannelState, SupervisorHandover, SupervisorHandoverBox, SupervisorHandoverBoxState,
-    SupervisorHandoverCommand, SupervisorHandoverDiscard, SupervisorHandoverDiscardKind, SupervisorHandoverMachine,
-    SupervisorHandoverSnapshot, SupervisorHandoverSnapshotKind, SupervisorHandoverTeardown,
-    SupervisorHandoverTeardownKind, SupervisorHandoverTurn, SupervisorHandoverTurnError, SupervisorHandoverTurnKind,
-    SupervisorHandoverTurnTelemetry, SupervisorHandoverWarm, SupervisorHandoverWarmKind, TurnFailureReason,
+    ChannelTurnClaim, ChannelTurnClaimType, ChannelTurnComplete, ChannelTurnCompleteType, ChannelTurnCompleteWarning,
+    ChannelTurnFailed, ChannelTurnFailedType, ChannelTurnImageFetching, ChannelTurnImageFetchingType, ChannelTurnLines,
+    ChannelTurnLinesType, ChannelTurnRepositoryCloneFailed, ChannelTurnRepositoryCloneFailedType,
+    ChannelTurnRepositoryReady, ChannelTurnRepositoryReadyType, CredentialText, DisplayName, EmailAddress, EntityId,
+    GuestHarnessProtocol, GuestHello, GuestInput, GuestMessage, GuestProtocol, GuestSnapshotCapture,
+    GuestSnapshotCaptureType, GuestSnapshotFailureReason, GuestSnapshotWritten, GuestTurnCancel, GuestTurnCancelType,
+    GuestTurnLine, GuestTurnRepositoryReady, GuestTurnStart, GuestTurnStartPrebuildCommitSha, GuestTurnStartType,
+    ModelName, Prompt, RepositoryCloneFailureCause, RepositoryUrl, Sequence, Sha256Digest, SupervisorChannelState,
+    SupervisorHandover, SupervisorHandoverBox, SupervisorHandoverBoxState, SupervisorHandoverCommand,
+    SupervisorHandoverDiscard, SupervisorHandoverDiscardKind, SupervisorHandoverMachine, SupervisorHandoverSnapshot,
+    SupervisorHandoverSnapshotKind, SupervisorHandoverTeardown, SupervisorHandoverTeardownKind, SupervisorHandoverTurn,
+    SupervisorHandoverTurnError, SupervisorHandoverTurnKind, SupervisorHandoverTurnTelemetry, SupervisorHandoverWarm,
+    SupervisorHandoverWarmKind, TurnFailureReason,
 };
 
 use crate::boot::{self, Boot, BootOrder, Caches, Hold, Holds};
@@ -1710,18 +1710,13 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         }
     }
 
-    #[expect(
-        clippy::expect_used,
-        reason = "true is the one value the contract gives retainedDisk"
-    )]
     fn claim(&self, turn: &BoxTurn, retained: bool) -> Claiming {
         let phase = telemetry::phase(Phase::Claim);
         let asking = self.send(
             Key::claim(&turn.turn_id),
             ChannelTurnClaim {
                 box_id: turn.box_id.clone(),
-                retained_disk: retained
-                    .then(|| ChannelTurnClaimRetainedDisk::try_from(true).expect("retainedDisk takes true")),
+                retained_disk: retained.then_some(true),
                 turn_id: turn.turn_id.clone(),
                 type_: ChannelTurnClaimType::TurnClaim,
             },

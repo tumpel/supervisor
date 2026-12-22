@@ -3270,7 +3270,7 @@ async fn a_retained_overlay_wakes_without_downloading_an_offered_snapshot() {
     host.turn("turn-1", "session-1", "one", vec![snapshot]);
 
     let claim = host.received.recv().await.expect("claim").message;
-    assert!(matches!(claim, ChannelHostMessage::TurnClaim(claim) if claim.retained_disk.is_some()));
+    assert!(matches!(claim, ChannelHostMessage::TurnClaim(claim) if claim.retained_disk == Some(true)));
     assert_eq!(host.settle_until("complete 1").await, ["line 1 one", "complete 1"]);
     assert_eq!(
         host.log(),
