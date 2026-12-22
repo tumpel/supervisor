@@ -1172,7 +1172,7 @@ async fn a_layered_box_reads_its_retained_file_and_prebuild_layer_on_wake_and_st
             session,
             &base_manifest,
             &source_layer,
-            "setsid sh -c 'until [ -e /rom/overlay/snapshot/host-test-snapshot ]; do :; done; echo late > /root/late' > /dev/null 2>&1 &\ncat /root/probe /opt/prebuilt",
+            "cat /root/probe /opt/prebuilt\necho staged > staged && git add staged",
             1,
         ))
         .expect("send the retained wake");
@@ -1246,7 +1246,7 @@ async fn a_layered_box_reads_its_retained_file_and_prebuild_layer_on_wake_and_st
             session,
             &base_manifest,
             &source_layer,
-            "cat /root/late\ngit status --porcelain && echo clean",
+            "git status --porcelain",
             3,
         ))
         .expect("send the wake after the snapshot");
@@ -1255,9 +1255,8 @@ async fn a_layered_box_reads_its_retained_file_and_prebuild_layer_on_wake_and_st
         [
             "claim wake-after-snapshot",
             "ready wake-after-snapshot",
-            "line 4 late",
-            "line 5 clean",
-            "complete 5"
+            "line 4 A  staged",
+            "complete 4"
         ]
     );
     tokio::time::timeout(Duration::from_secs(10), warm.wait_for(|count| *count == 1))

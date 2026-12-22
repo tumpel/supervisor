@@ -429,6 +429,7 @@ struct LiveBox<M: Machine> {
     image: Box<Boot>,
     _hold: Hold,
     dirty: bool,
+    unflushed: bool,
     credential_file: Option<String>,
     box_retention: BoxRetention,
     idle: Option<Duration>,
@@ -455,6 +456,7 @@ impl<M: Machine> LiveBox<M> {
             image: Box::new(image),
             _hold: hold,
             dirty: false,
+            unflushed: false,
             credential_file: None,
             box_retention: turn.box_retention.clone(),
             idle: idle_limit(turn),
@@ -3048,6 +3050,16 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             self.answer_snapshot(order, Err((ChannelSnapshotFailureReason::SnapshotUnwritable, detail)));
             return Outcome::SnapshotFailed(live);
         }
+        live.dirty = true;
+        live.unflushed = true;
+        if let Err(error) = self.standing.put(&live, None) {
+            let detail = format!(
+                "recording the box of session {} for a supervisor restart before snapshot {} failed: {error}",
+                *order.session_id, *order.snapshot_id
+            );
+            self.answer_snapshot(order, Err((ChannelSnapshotFailureReason::SnapshotUnwritable, detail)));
+            return Outcome::SnapshotFailed(live);
+        }
         if let Some(failed) = self.resume_for_snapshot(&mut live, order).await {
             let gone = gone_order(&live);
             let (tap, tail, stopped) = stop_box(live, BoxEnd::ResumeFailed).await;
@@ -3055,8 +3067,8 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             self.answer_snapshot(order, Err((ChannelSnapshotFailureReason::SnapshotUnwritable, detail)));
             return Outcome::Gone(tap, stopped, false, Some(gone.box_id.clone()), Some(gone));
         }
-        live.dirty = true;
         let captured = self.write_snapshot(&mut live, order).await;
+        live.unflushed = !matches!(captured, Captured::Written(_));
         let kept = match captured {
             Captured::Lost(..) => self.recover(live).await,
             Captured::Written(_) | Captured::Refused(..) => self.pause(live, Outcome::Kept).await,
@@ -5069,6 +5081,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             image: Box::new(image),
             _hold: hold,
             dirty: handed.dirty,
+            unflushed: false,
             credential_file: handed.credential_file.map(String::from),
             box_retention: handed.box_retention,
             idle,
@@ -5563,7 +5576,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 .and_then(|slot| slot.live.as_mut())
                 .filter(|live| live.box_id == hold.box_id);
             if let (None, Some(live)) = (hold.turn, warm) {
-                let dirty = !hold.snapshot_current;
+                let dirty = !hold.snapshot_current || live.unflushed;
                 if live.dirty != dirty {
                     live.dirty = dirty;
                     self.runner.standing.put(live, None)?;

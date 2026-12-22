@@ -13,13 +13,13 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::sync::{oneshot, Notify};
 use tumpel_channel::{Ask, Key};
 use tumpel_protocol::types::{
-    BoxRetention, ChannelBoxTeardownFailureReason, ChannelChunkPlacement, ChannelHostMessage, ChannelPackUrl,
-    ChannelRestoreChunks, ChannelRestoreDownloads, ChannelRestoreDownloadsType, ChannelSnapshotDownload,
-    ChannelSnapshotFailureReason, ChannelTurnClaimed, ChannelTurnClaimedType, ChannelTurnWithdrawn,
-    ChannelTurnWithdrawnType, EntityId, GuestHarnessProtocol, GuestHello, GuestInput, GuestMessage, Sequence,
-    SupervisorChannelState, SupervisorHandover, SupervisorHandoverBox, SupervisorHandoverBoxState,
-    SupervisorHandoverCommand, SupervisorHandoverMachine, SupervisorHandoverSnapshot, SupervisorHandoverSnapshotKind,
-    SupervisorHandoverTeardown, SupervisorHandoverTeardownKind, TurnFailureReason,
+    BoxRetention, ChannelBoxHold, ChannelBoxTeardownFailureReason, ChannelChunkPlacement, ChannelHostMessage,
+    ChannelPackUrl, ChannelRestoreChunks, ChannelRestoreDownloads, ChannelRestoreDownloadsType,
+    ChannelSnapshotDownload, ChannelSnapshotFailureReason, ChannelTurnClaimed, ChannelTurnClaimedType,
+    ChannelTurnWithdrawn, ChannelTurnWithdrawnType, EntityId, GuestHarnessProtocol, GuestHello, GuestInput,
+    GuestMessage, Sequence, SupervisorChannelState, SupervisorHandover, SupervisorHandoverBox,
+    SupervisorHandoverBoxState, SupervisorHandoverCommand, SupervisorHandoverMachine, SupervisorHandoverSnapshot,
+    SupervisorHandoverSnapshotKind, SupervisorHandoverTeardown, SupervisorHandoverTeardownKind, TurnFailureReason,
 };
 
 use super::{
@@ -57,6 +57,7 @@ pub(crate) enum Harness {
     HangsCloning,
     Gated,
     RefusesClone,
+    RefusesSnapshot,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -193,6 +194,12 @@ impl MemoryGuest {
 
     fn send_now(&mut self, input: &GuestInput) {
         if let GuestInput::SnapshotCapture(capture) = input {
+            if self.harness == Harness::RefusesSnapshot {
+                self.pending.push_back(message(json!({
+                    "type": "SnapshotFailed", "snapshotId": *capture.snapshot_id, "reason": "SnapshotUnwritable", "detail": "the drive did not freeze"
+                })));
+                return;
+            }
             self.capture(&capture.snapshot_id);
             return;
         }
@@ -237,6 +244,7 @@ impl MemoryGuest {
             | Harness::Reader
             | Harness::SlowClone
             | Harness::SlowLine
+            | Harness::RefusesSnapshot
             | Harness::Gated => start.prompt.lines().collect(),
             Harness::StallsAfterFirstLine => start.prompt.lines().take(1).collect(),
             Harness::HangsCloning | Harness::Quota | Harness::RefusesClone | Harness::Silent => Vec::new(),
@@ -282,7 +290,12 @@ impl MemoryGuest {
             })));
         } else if matches!(
             self.harness,
-            Harness::Echo | Harness::Reader | Harness::SlowClone | Harness::SlowLine | Harness::Gated
+            Harness::Echo
+                | Harness::Reader
+                | Harness::SlowClone
+                | Harness::SlowLine
+                | Harness::RefusesSnapshot
+                | Harness::Gated
         ) {
             self.pending.push_back(message(json!({
                 "type": "TurnEnd", "turnId": *start.turn_id, "reason": "Completed", "lastLineSeq": self.lines, "detail": ""
@@ -2115,18 +2128,26 @@ async fn a_snapshot_on_channel_57_stores_the_guest_file_as_one_object_at_the_upl
 }
 
 #[tokio::test]
-async fn a_clean_box_whose_next_snapshot_fails_is_not_suspended() {
-    let mut host = host("failed-next-snapshot", 1, Harness::Echo, Boot::Works);
-    host.welcome(57);
+async fn a_clean_box_whose_next_snapshot_fails_is_not_suspended_even_when_a_hold_names_a_current_snapshot() {
+    let mut host = host("failed-next-snapshot", 1, Harness::RefusesSnapshot, Boot::Works);
+    let current: Vec<ChannelBoxHold> = serde_json::from_value(json!([
+        {"sessionId": "session-1", "boxId": "box-session-1", "boxRetention": "Auto", "idleSeconds": 300, "snapshotCurrent": true}
+    ]))
+    .expect("box holds");
     host.turn("turn-1", "session-1", "one", Vec::new());
     host.settle_until("complete 1").await;
-    host.snapshot("session-1");
-    host.settle_until("snapshot done").await;
+    host.commands
+        .send(Input::Welcomed(57, Some(current.clone())))
+        .expect("welcome");
     host.settle(SETTLE).await;
     assert!(!host.standing().boxes[0].dirty);
 
-    host.snapshot_expiring("session-1", -1);
+    host.snapshot("session-1");
     host.settle_until_starts("snapshot failed").await;
+    host.settle(SETTLE).await;
+    host.commands
+        .send(Input::Welcomed(57, Some(current)))
+        .expect("welcome again");
     host.suspend("session-1");
 
     let seen = host.settle(SETTLE).await;
@@ -7688,6 +7709,7 @@ fn idle_box(
             image: Box::new(crate::boot::Boot::Full(manifest)),
             _hold: Holds::default().hold(Vec::new()),
             dirty: false,
+            unflushed: false,
             credential_file: None,
             box_retention,
             idle: Some(Duration::from_secs(idle_seconds)),
