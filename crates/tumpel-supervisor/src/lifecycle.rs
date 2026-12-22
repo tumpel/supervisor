@@ -835,6 +835,7 @@ struct Follow {
     first_line: Instant,
     repository_ready: bool,
     seen_line: bool,
+    setup: bool,
     error: Option<(TurnFailureReason, String)>,
 }
 
@@ -872,6 +873,7 @@ impl Left {
             first_line: now + self.first_line,
             repository_ready: self.repository_ready,
             seen_line: self.seen_line,
+            setup: false,
             error: self.error,
         }
     }
@@ -2448,7 +2450,8 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             end: started + Duration::from_secs(u64::from(turn.turn_seconds.get())),
             first_line: started + clone + self.settings.budgets.first_line,
             repository_ready: false,
-            seen_line: turn.prebuild_commit_sha.is_some(),
+            seen_line: false,
+            setup: turn.prebuild_commit_sha.is_some(),
             error: None,
         };
         let phases = (
@@ -2845,6 +2848,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
                     if ready.turn_id == *turn_id && !state.repository_ready =>
                 {
                     state.repository_ready = true;
+                    state.seen_line |= state.setup;
                     if let Some(phase) = cloning.take() {
                         telemetry::reached(&phase);
                     }

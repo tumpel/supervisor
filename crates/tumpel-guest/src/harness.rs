@@ -1244,6 +1244,7 @@ impl GuestState {
         let dir = Path::new(&*self.config.working_directory);
         let environment = environment(&self.config, start, &self.forwarder);
         let limit = Duration::from_secs(u64::from(self.config.clone_seconds.get()));
+        let began = Instant::now();
         let setup = start.prebuild_commit_sha.as_deref().map(String::as_str);
         if let Err(failure) = repository::prepare(
             dir,
@@ -1271,7 +1272,7 @@ impl GuestState {
                 Path::new(SETUP_PROGRAM),
                 &environment,
                 &self.memory.confinement,
-                limit,
+                limit.saturating_sub(began.elapsed()),
             ) {
                 Ok(digest) => digest,
                 Err(failure) => return Ok(Err(Ending::Clone(failure))),
