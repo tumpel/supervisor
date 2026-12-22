@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
-use tumpel_protocol::types::RepositoryCloneFailureCause;
+use tumpel_protocol::types::{RepositoryCloneFailureCause, Sha256Digest};
 
 use super::{git_environment, CloneFailure, GH_WRAPPER};
 use crate::memory::Confinement;
@@ -18,7 +18,7 @@ fn prepare(
     repository: &str,
     environment: &[(String, String)],
     limit: Duration,
-) -> Result<(), CloneFailure> {
+) -> Result<Option<Sha256Digest>, CloneFailure> {
     prepare_at(
         dir,
         repository,
@@ -36,7 +36,7 @@ fn prepare_at(
     limit: Duration,
     prebuild_commit: Option<&str>,
     start: &Path,
-) -> Result<(), CloneFailure> {
+) -> Result<Option<Sha256Digest>, CloneFailure> {
     let confinement = Confinement::Score {
         score: c"/proc/self/oom_score_adj".to_owned(),
     };
@@ -647,7 +647,7 @@ fn a_prebuild_pins_its_commit_and_the_first_turn_restored_from_it_pulls_the_bran
 }
 
 #[test]
-fn a_setup_turn_resets_behind_the_branch_head_and_the_next_turn_in_the_same_box_pulls_the_head_and_starts() {
+fn a_setup_turn_resets_behind_the_branch_head_and_the_next_turn_pulls_the_head_starts_and_reads_the_checkout_digest() {
     let root = scratch("setup-then-prompt");
     let environment = box_environment(&root, None);
     let source = public_repository(&root, &environment);
@@ -662,7 +662,7 @@ fn a_setup_turn_resets_behind_the_branch_head_and_the_next_turn_in_the_same_box_
     let program = root.join("prebuild.mjs");
     std::fs::write(
         &program,
-        "#!/bin/sh\necho \"$1 $(cat README.md)\" >> ../calls\ntest \"$1\" = run && mkdir -p node_modules && echo installed > node_modules/marker\nexit 0\n",
+        "#!/bin/sh\necho \"$1 $(cat README.md)\" >> ../calls\ntest \"$1\" = run && mkdir -p node_modules && echo installed > node_modules/marker\ntest \"$1\" = start && echo 0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0 > .git/tumpel-prebuild-digest\nexit 0\n",
     )
     .expect("the setup program is written");
     std::fs::set_permissions(&program, std::os::unix::fs::PermissionsExt::from_mode(0o755))
@@ -681,7 +681,13 @@ fn a_setup_turn_resets_behind_the_branch_head_and_the_next_turn_in_the_same_box_
         .status()
         .expect("the setup command runs");
     assert!(setup.success());
-    prepare_at(&work, &url, &environment, LIMIT, None, &program).expect("the prompt turn pulls the branch head");
+    let digest =
+        prepare_at(&work, &url, &environment, LIMIT, None, &program).expect("the prompt turn pulls the branch head");
+    assert_eq!(
+        digest.as_deref().map(String::as_str),
+        Some("0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0")
+    );
+    assert!(!work.join(".git/tumpel-prebuild-digest").exists());
     assert_eq!(text(&git(&work, &environment, &["rev-parse", "HEAD"])), head);
     assert_eq!(
         std::fs::read_to_string(root.join("calls")).expect("the setup and start ran"),
@@ -727,7 +733,9 @@ fn after_a_failed_setup_command_the_next_turn_in_the_same_box_pulls_the_head_and
         .expect("the setup command runs");
     assert_eq!(setup.code(), Some(1));
     assert!(work.join(".git/tumpel-prebuilt").exists());
-    prepare_at(&work, &url, &environment, LIMIT, None, &program).expect("the prompt turn pulls the branch head");
+    let digest =
+        prepare_at(&work, &url, &environment, LIMIT, None, &program).expect("the prompt turn pulls the branch head");
+    assert_eq!(digest, None);
     assert_eq!(text(&git(&work, &environment, &["rev-parse", "HEAD"])), head);
     assert_eq!(
         std::fs::read_to_string(root.join("calls")).expect("the setup and start ran"),

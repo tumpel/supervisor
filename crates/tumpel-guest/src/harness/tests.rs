@@ -220,7 +220,7 @@ fn a_changed_git_identity_restarts_the_harness() {
 }
 
 #[test]
-fn prebuild_setup_gets_the_session_id_and_no_other_grant_variable() {
+fn prebuild_setup_gets_the_image_environment_and_the_credential_variables_only() {
     let turn = start(
         "claude-sonnet",
         &json!([
@@ -244,6 +244,8 @@ fn prebuild_setup_gets_the_session_id_and_no_other_grant_variable() {
             ("HOME", "/root"),
             ("LANG", "C.UTF-8"),
             ("TUMPEL_SESSION_ID", "S1"),
+            ("GITHUB_TOKEN", "ghp"),
+            ("NPM_TOKEN", "npm"),
         ]
         .map(|(name, value)| (name.to_string(), value.to_string()))
     );

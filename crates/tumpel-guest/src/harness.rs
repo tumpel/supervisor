@@ -48,7 +48,6 @@ const VIBE_SESSION_FILE: &str = "/var/lib/tumpel/vibe-session";
 const CODEX_USAGE_FILE: &str = "/var/lib/tumpel/codex-usage.json";
 const WRITTEN_FILE: &str = "/var/lib/tumpel/persona-files.json";
 const SETUP_PROGRAM: &str = "/opt/tumpel/prebuild.mjs";
-const SESSION_ID: &str = "TUMPEL_SESSION_ID";
 const GH_DIR: &str = "/var/lib/tumpel/bin";
 const GH_WRAPPER: &str = "/var/lib/tumpel/bin/gh";
 const BOX_DISK: &str = "/";
@@ -194,13 +193,12 @@ fn image_environment(config: &GuestHarness) -> Vec<(String, String)> {
 }
 
 fn setup_environment(config: &GuestHarness, start: &GuestTurnStart) -> Vec<(String, String)> {
-    let session = start
+    let credential = start
         .credential
         .variables
         .iter()
-        .filter(|variable| variable.name.as_str() == SESSION_ID)
         .map(|variable| (variable.name.to_string(), variable.value.to_string()));
-    image_environment(config).into_iter().chain(session).collect()
+    image_environment(config).into_iter().chain(credential).collect()
 }
 
 fn owner_tokens(start: &GuestTurnStart) -> bool {
@@ -1246,7 +1244,7 @@ impl GuestState {
         let dir = Path::new(&*self.config.working_directory);
         let environment = environment(&self.config, start, &self.forwarder);
         let limit = Duration::from_secs(u64::from(self.config.clone_seconds.get()));
-        if let Err(failure) = repository::prepare(
+        let prebuild_input_digest = match repository::prepare(
             dir,
             &start.repository,
             &environment,
@@ -1255,8 +1253,9 @@ impl GuestState {
             start.prebuild_commit_sha.as_deref().map(String::as_str),
             Path::new(SETUP_PROGRAM),
         ) {
-            return Ok(Err(Ending::Clone(failure)));
-        }
+            Ok(digest) => digest,
+            Err(failure) => return Ok(Err(Ending::Clone(failure))),
+        };
         if let Err(detail) =
             repository::restore(dir, Path::new(WORK_DIR), &environment, &self.memory.confinement, limit)
         {
@@ -1268,6 +1267,7 @@ impl GuestState {
         let ready: GuestMessage = GuestTurnRepositoryReady {
             turn_id: start.turn_id.clone(),
             type_: GuestTurnRepositoryReadyType::TurnRepositoryReady,
+            prebuild_input_digest,
         }
         .into();
         send(host, &ready)?;

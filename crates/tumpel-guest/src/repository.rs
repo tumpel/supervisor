@@ -6,7 +6,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use tumpel_protocol::types::RepositoryCloneFailureCause;
+use tumpel_protocol::types::{RepositoryCloneFailureCause, Sha256Digest};
 
 use crate::harness::STDERR_TAIL;
 use crate::memory::Confinement;
@@ -22,6 +22,7 @@ const ASKED: &str = "TUMPEL_CLONE_CREDENTIAL_LOG";
 const RECORDER: &str = "credential.helper=!f() { printf '%s\\n' \"$1\" >> \"$TUMPEL_CLONE_CREDENTIAL_LOG\"; }; f";
 const BLOB_FILTER: &str = "--filter=blob:none";
 const PREBUILT: &str = ".git/tumpel-prebuilt";
+const CHECKOUT_DIGEST: &str = ".git/tumpel-prebuild-digest";
 const SET_ASIDE: &str = ".git/tumpel-setup";
 const START_BUDGET: &str = "TUMPEL_PREBUILD_SECONDS";
 
@@ -113,13 +114,14 @@ pub fn prepare(
     limit: Duration,
     prebuild_commit: Option<&str>,
     start: &Path,
-) -> Result<(), CloneFailure> {
+) -> Result<Option<Sha256Digest>, CloneFailure> {
     let began = Instant::now();
     if !dir.join(".git").exists() {
         clone(dir, repository, environment, confinement, limit)?;
     }
     let marker = dir.join(PREBUILT);
     let other = |detail: String| failure(RepositoryCloneFailureCause::Other, detail);
+    let mut digest = None;
     if let Some(commit) = prebuild_commit {
         git(
             dir,
@@ -138,9 +140,26 @@ pub fn prepare(
             confinement,
             limit.saturating_sub(began.elapsed()),
         )?;
+        digest = checkout_digest(&dir.join(CHECKOUT_DIGEST)).map_err(other)?;
         remove_file(&marker).map_err(other)?;
     }
-    guard_pushes(dir)
+    guard_pushes(dir)?;
+    Ok(digest)
+}
+
+fn checkout_digest(path: &Path) -> Result<Option<Sha256Digest>, String> {
+    let text = match std::fs::read_to_string(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        read => read.map_err(|error| format!("reading {}: {error}", path.display()))?,
+    };
+    let digest = text.trim().parse().map_err(|error| {
+        format!(
+            "{} holds no checkout digest ({error}); /opt/tumpel/prebuild.mjs start writes 64 lower-case hex characters there",
+            path.display()
+        )
+    })?;
+    remove_file(path)?;
+    Ok(Some(digest))
 }
 
 pub fn restore(

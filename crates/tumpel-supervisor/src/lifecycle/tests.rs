@@ -212,9 +212,12 @@ impl MemoryGuest {
             })));
             return;
         }
-        self.pending.push_back(message(
-            json!({ "type": "TurnRepositoryReady", "turnId": *start.turn_id }),
-        ));
+        let ready = if start.prompt.starts_with("prebuilt") {
+            json!({ "type": "TurnRepositoryReady", "turnId": *start.turn_id, "prebuildInputDigest": CHECKOUT_DIGEST })
+        } else {
+            json!({ "type": "TurnRepositoryReady", "turnId": *start.turn_id })
+        };
+        self.pending.push_back(message(ready));
         let texts: Vec<&str> = match self.harness {
             Harness::Echo
             | Harness::PlanRefusal { .. }
@@ -969,6 +972,8 @@ fn settings() -> Settings {
     }
 }
 
+const CHECKOUT_DIGEST: &str = "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0";
+
 fn describe(message: ChannelHostMessage) -> Option<String> {
     Some(match message {
         ChannelHostMessage::TurnClaim(claim) => format!("claim {}", *claim.turn_id),
@@ -976,8 +981,11 @@ fn describe(message: ChannelHostMessage) -> Option<String> {
             v56::ChannelHostMessage::SnapshotDone(_) => "snapshot done".to_string(),
             _ => return None,
         },
-        ChannelHostMessage::TurnRepositoryReady(_)
-        | ChannelHostMessage::RestoreChunks(_)
+        ChannelHostMessage::TurnRepositoryReady(ready) => match ready.prebuild_input_digest {
+            Some(digest) => format!("ready {}", *digest),
+            None => return None,
+        },
+        ChannelHostMessage::RestoreChunks(_)
         | ChannelHostMessage::SupervisorUpdateStep(_)
         | ChannelHostMessage::SupervisorUpdateFailed(_) => return None,
         ChannelHostMessage::TurnImageFetching(fetching) => format!("fetching {}", *fetching.image_digest),
@@ -2089,6 +2097,33 @@ async fn a_snapshot_on_channel_57_stores_the_guest_file_as_one_object_at_the_upl
     );
     assert_eq!(host.store.uploads(), [stored.download_url.to_string()]);
     assert_eq!(host.store.get(stored.download_url.as_str()), Ok(work_tar("session-1")));
+}
+
+#[tokio::test]
+async fn the_guest_checkout_digest_reaches_the_channel_frame_on_channel_59() {
+    let mut host = host("checkout-digest-59", 1, Harness::Echo, Boot::Works);
+    host.welcome(59);
+    host.turn("turn-1", "session-1", "prebuilt", Vec::new());
+    assert_eq!(
+        host.settle(SETTLE).await,
+        [
+            "claim turn-1",
+            "ready 0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0",
+            "line 1 prebuilt",
+            "complete 1"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn the_guest_checkout_digest_stays_off_the_channel_frame_on_channel_58() {
+    let mut host = host("checkout-digest-58", 1, Harness::Echo, Boot::Works);
+    host.welcome(58);
+    host.turn("turn-1", "session-1", "prebuilt", Vec::new());
+    assert_eq!(
+        host.settle(SETTLE).await,
+        ["claim turn-1", "line 1 prebuilt", "complete 1"]
+    );
 }
 
 #[tokio::test]
