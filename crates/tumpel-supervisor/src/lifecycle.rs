@@ -1749,6 +1749,10 @@ impl<V: Vmm, S: Store> Runner<V, S> {
     }
 
     async fn warm_turn(&self, mut live: LiveBox<V::Machine>, turn: &BoxTurn) -> Outcome<V::Machine> {
+        if let Some(detail) = needs_model(turn, live.machine.guest_protocol_version()) {
+            turn_failed(&self.out, &turn.turn_id, TurnFailureReason::BoxBootFailed, detail);
+            return Outcome::Unused(live);
+        }
         let mut claiming = self.claim(turn);
         let files = match claiming.during(self.attachments(turn)).await {
             Ok(Some(files)) => files,
@@ -1934,13 +1938,15 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             return Outcome::Gone(tap, stopped.and(cleaned), retained, Some(turn.box_id.clone()), None);
         };
         let failed = match (started, cleaned) {
-            (Ok(Booted::Started(Ok((guest, hello)))), Ok(())) => match mismatch(&hello, &image) {
-                None => {
-                    let live = LiveBox::booted(turn, (machine, guest, tap), base, image, hold, oom_kills);
-                    return self.first_turn(live, turn, files, claiming, retained).await;
+            (Ok(Booted::Started(Ok((guest, hello)))), Ok(())) => {
+                match mismatch(&hello, &image).or_else(|| needs_model(turn, Some(hello.protocol_version))) {
+                    None => {
+                        let live = LiveBox::booted(turn, (machine, guest, tap), base, image, hold, oom_kills);
+                        return self.first_turn(live, turn, files, claiming, retained).await;
+                    }
+                    Some(mismatch) => mismatch,
                 }
-                Some(mismatch) => mismatch,
-            },
+            }
             (Ok(Booted::Started(Ok(_))), Err(error)) => format!("box {} booted, then {error}", *turn.box_id),
             (Ok(Booted::Started(Err(error))), _) => format!("booting box {} failed: {error}", *turn.box_id),
             (Ok(Booted::Exited), _) => format!(
@@ -2570,7 +2576,44 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         attachments: Attachments,
         mut claiming: Claiming,
     ) -> Outcome<V::Machine> {
-        let start = turn_start(turn, attachments, live.machine.guest_protocol_version());
+        let typed_files = live
+            .machine
+            .guest_protocol_version()
+            .is_some_and(|version| version.get() >= tumpel_guest::PERSONA_FILE_MEDIA_PROTOCOL);
+        let start = turn
+            .prebuild_commit_sha
+            .as_deref()
+            .map(GuestTurnStartPrebuildCommitSha::try_from)
+            .transpose()
+            .map(|prebuild_commit_sha| GuestTurnStart {
+                credential: turn.credential.clone(),
+                files: if typed_files { Vec::new() } else { attachments.files },
+                files_with_media_type: if typed_files {
+                    attachments.files_with_media_type
+                } else {
+                    Vec::new()
+                },
+                tools: attachments.tools,
+                git_author_email: turn.git_author_email.clone(),
+                git_author_name: turn.git_author_name.clone(),
+                last_line_seq: turn.last_line_seq.clone(),
+                model: turn.model.clone(),
+                prompt: turn.prompt.clone(),
+                repository: turn.repository.clone(),
+                turn_id: turn.turn_id.clone(),
+                type_: GuestTurnStartType::TurnStart,
+                prebuild_commit_sha,
+                turn_seconds: Some(turn.turn_seconds),
+            })
+            .map_err(|error| {
+                Failure::turn(
+                    TurnFailureReason::BoxBootFailed,
+                    format!(
+                        "turn {} names a prebuild commit the guest does not take: {error}",
+                        *turn.turn_id
+                    ),
+                )
+            });
         let mut parking = self.parking.clone();
         let answered = tokio::select! {
             biased;
@@ -3640,55 +3683,13 @@ pub(crate) fn remove_dir(path: &Path) -> Result<(), String> {
     }
 }
 
-fn turn_start(
-    turn: &BoxTurn,
-    attachments: Attachments,
-    guest_protocol: Option<NonZeroU32>,
-) -> Result<GuestTurnStart, Failure> {
+fn needs_model(turn: &BoxTurn, guest_protocol: Option<NonZeroU32>) -> Option<String> {
     let spoken = guest_protocol.map_or(0, NonZeroU32::get);
-    if turn.model.is_none() && spoken < OPTIONAL_MODEL_GUEST_PROTOCOL {
-        return Err(Failure::turn(
-            TurnFailureReason::BoxBootFailed,
-            format!(
-                "turn {} names no model, which takes guest protocol {OPTIONAL_MODEL_GUEST_PROTOCOL}, and the box of session {} speaks guest protocol {spoken}; stop the session and send the turn again to boot a current box, or name a model",
-                *turn.turn_id, *turn.session_id
-            ),
-        ));
-    }
-    let typed_files = spoken >= tumpel_guest::PERSONA_FILE_MEDIA_PROTOCOL;
-    let prebuild_commit_sha = turn
-        .prebuild_commit_sha
-        .as_deref()
-        .map(GuestTurnStartPrebuildCommitSha::try_from)
-        .transpose()
-        .map_err(|error| {
-            Failure::turn(
-                TurnFailureReason::BoxBootFailed,
-                format!(
-                    "turn {} names a prebuild commit the guest does not take: {error}",
-                    *turn.turn_id
-                ),
-            )
-        })?;
-    Ok(GuestTurnStart {
-        credential: turn.credential.clone(),
-        files: if typed_files { Vec::new() } else { attachments.files },
-        files_with_media_type: if typed_files {
-            attachments.files_with_media_type
-        } else {
-            Vec::new()
-        },
-        tools: attachments.tools,
-        git_author_email: turn.git_author_email.clone(),
-        git_author_name: turn.git_author_name.clone(),
-        last_line_seq: turn.last_line_seq.clone(),
-        model: turn.model.clone(),
-        prompt: turn.prompt.clone(),
-        repository: turn.repository.clone(),
-        turn_id: turn.turn_id.clone(),
-        type_: GuestTurnStartType::TurnStart,
-        prebuild_commit_sha,
-        turn_seconds: Some(turn.turn_seconds),
+    (turn.model.is_none() && spoken < OPTIONAL_MODEL_GUEST_PROTOCOL).then(|| {
+        format!(
+            "turn {} names no model, which takes guest protocol {OPTIONAL_MODEL_GUEST_PROTOCOL}, and the box of session {} speaks guest protocol {spoken}; stop the session and send the turn again to boot a current box, or name a model",
+            *turn.turn_id, *turn.session_id
+        )
     })
 }
 
