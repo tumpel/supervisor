@@ -888,8 +888,8 @@ fn a_work_snapshot_restores_an_unpushed_commit_staged_and_unstaged_changes_and_a
 }
 
 #[test]
-fn a_turn_on_a_truncated_index_rebuilds_it_and_its_snapshot_holds_the_work() {
-    let root = scratch("truncated-index");
+fn a_turn_on_an_emptied_index_rebuilds_it_and_its_snapshot_holds_the_work() {
+    let root = scratch("emptied-index");
     let environment = box_environment(&root, None);
     let url = public_repository(&root, &environment).display().to_string();
     let work = root.join("workspace");
@@ -897,7 +897,7 @@ fn a_turn_on_a_truncated_index_rebuilds_it_and_its_snapshot_holds_the_work() {
     std::fs::write(work.join("README.md"), "changed\n").expect("a file is written");
     std::fs::write(work.join("notes.txt"), "new\n").expect("a file is written");
     git(&work, &environment, &["add", "README.md", "notes.txt"]);
-    std::fs::write(work.join(".git/index"), "").expect("the index is truncated");
+    std::fs::write(work.join(".git/index"), "").expect("the index is emptied");
 
     prepare(&work, &url, &environment, LIMIT).expect("the next turn prepares the repository");
 

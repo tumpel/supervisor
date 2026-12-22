@@ -92,6 +92,7 @@ fn a_layer_snapshot_keeps_the_whiteout_and_the_opaque_directory_of_the_upper() {
     std::fs::remove_dir_all(&root).expect("the scratch directory is removed");
 }
 
+#[cfg(test)]
 fn shell(root: &Path, script: &str) -> String {
     let output = Command::new("sh")
         .args(["-euc", script])
@@ -137,17 +138,22 @@ fn a_box_killed_right_after_its_snapshot_wakes_with_an_intact_git_index() {
         &root.join("drive/snapshot/snapshot-1"),
     )
     .expect("the snapshot is written");
+    std::fs::write(root.join("box/workspace/late"), "written after the snapshot").expect("a late write");
+    let frozen = tumpel_guest::disk::freeze(&root.join("drive")).expect("the drive freezes");
+    std::fs::copy(root.join("drive.ext4"), root.join("killed.ext4")).expect("the killed box leaves its drive");
+    tumpel_guest::disk::thaw(&frozen).expect("the drive thaws");
+    drop(frozen);
 
     let status = shell(
         &root,
-        "cp drive.ext4 killed.ext4
-        umount box drive
+        "umount box drive
         mount -o loop killed.ext4 drive
         mount -t overlay overlay -o lowerdir=prebuild,upperdir=drive/upper,workdir=drive/work box
         test -s drive/upper/workspace/.git/index
         git -C box/workspace status --porcelain
+        cat box/workspace/late
         umount box drive",
     );
-    assert_eq!(status, "");
+    assert_eq!(status, "?? late\nwritten after the snapshot");
     std::fs::remove_dir_all(&root).expect("the scratch directory is removed");
 }

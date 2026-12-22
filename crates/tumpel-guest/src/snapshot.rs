@@ -103,9 +103,12 @@ fn fresh(file: &Path) -> Result<PathBuf, Failure> {
     Ok(dir.to_path_buf())
 }
 
-fn synced(file: &File, path: &Path) -> Result<Written, Failure> {
-    rustix::fs::syncfs(file)
-        .map_err(|error| unwritable(format!("flushing the box's drive after {}: {error}", path.display())))?;
+fn synced(file: &File, path: &Path, dir: &Path) -> Result<Written, Failure> {
+    file.sync_all()
+        .map_err(|error| unwritable(format!("syncing {}: {error}", path.display())))?;
+    File::open(dir)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|error| unwritable(format!("syncing {}: {error}", dir.display())))?;
     let size_bytes = file
         .metadata()
         .map_err(|error| unwritable(format!("reading {}: {error}", path.display())))?
@@ -148,7 +151,7 @@ pub fn work(work: &Work, file: &Path) -> Result<Written, Failure> {
         }
     }
     let written = tar.into_inner().map_err(tar_failed)?;
-    synced(&written, file)
+    synced(&written, file, &dir)
 }
 
 fn words<'a>(text: &[&'a str]) -> Vec<&'a OsStr> {
@@ -232,7 +235,7 @@ pub fn layer(upper: &Path, file: &Path, environment: &[(String, String)], limit:
         detail,
     })?;
     let written = File::open(file).map_err(|error| unwritable(format!("opening {}: {error}", file.display())))?;
-    synced(&written, file)
+    synced(&written, file, &dir)
 }
 
 #[cfg(test)]
