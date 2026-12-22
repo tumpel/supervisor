@@ -1,6 +1,5 @@
 use std::ffi::OsStr;
 use std::fs::File;
-use std::os::fd::{AsRawFd, BorrowedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -37,32 +36,7 @@ pub struct Work<'a> {
     pub home: &'a Path,
     pub state_paths: &'a [PathText],
     pub environment: &'a [(String, String)],
-    pub bound: Bound<'a>,
-}
-
-pub struct Bound<'a> {
-    pub ends: Instant,
-    pub budget: &'static str,
-    pub host: BorrowedFd<'a>,
-    pub now: &'a dyn Fn() -> Instant,
-}
-
-impl Bound<'_> {
-    fn remaining(&self) -> Duration {
-        if self.host_gone() {
-            return Duration::ZERO;
-        }
-        self.ends.saturating_duration_since((self.now)())
-    }
-
-    fn host_gone(&self) -> bool {
-        let mut poll = libc::pollfd {
-            fd: self.host.as_raw_fd(),
-            events: libc::POLLRDHUP,
-            revents: 0,
-        };
-        unsafe { libc::poll(&raw mut poll, 1, 0) > 0 }
-    }
+    pub limit: Duration,
 }
 
 fn unwritable(detail: String) -> Failure {
@@ -77,7 +51,8 @@ fn run(
     args: &[&OsStr],
     dir: &Path,
     environment: &[(String, String)],
-    bound: &Bound,
+    deadline: Instant,
+    budget: &str,
 ) -> Result<Vec<u8>, String> {
     let shown = args
         .iter()
@@ -95,13 +70,12 @@ fn run(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|error| format!("starting {program} {shown}: {error}"))?;
-    let output = crate::wait_while(child, || bound.remaining())
+    let output = crate::wait_within(child, deadline.saturating_duration_since(Instant::now()))
         .map_err(|error| format!("waiting for {program} {shown}: {error}"))?
         .ok_or_else(|| {
             format!(
-                "{program} {shown} in {} did not finish before the capture's deadline ({}), so {program} was stopped",
-                dir.display(),
-                bound.budget
+                "{program} {shown} in {} did not finish before the capture's deadline ({budget}), so {program} was stopped",
+                dir.display()
             )
         })?;
     if output.status.success() {
@@ -146,6 +120,7 @@ fn synced(file: &File, path: &Path, dir: &Path) -> Result<Written, Failure> {
 }
 
 pub fn work(work: &Work, file: &Path) -> Result<Written, Failure> {
+    let deadline = Instant::now() + work.limit;
     let dir = fresh(file)?;
     let unrestored = work.state.join(WORK).exists();
     let bundle = if unrestored {
@@ -161,7 +136,7 @@ pub fn work(work: &Work, file: &Path) -> Result<Written, Failure> {
     );
     tar.follow_symlinks(false);
     if let Some(bundle) = &bundle {
-        append_work(&mut tar, work, bundle.path())?;
+        append_work(&mut tar, work, bundle.path(), deadline)?;
     }
     let tar_failed = |error: std::io::Error| unwritable(format!("writing {}: {error}", file.display()));
     tar.append_dir_all(STATE, work.state).map_err(tar_failed)?;
@@ -183,9 +158,17 @@ fn words<'a>(text: &[&'a str]) -> Vec<&'a OsStr> {
     text.iter().map(|word| OsStr::new(*word)).collect()
 }
 
-fn append_work(tar: &mut tar::Builder<File>, work: &Work, bundle: &Path) -> Result<(), Failure> {
+fn append_work(tar: &mut tar::Builder<File>, work: &Work, bundle: &Path, deadline: Instant) -> Result<(), Failure> {
     let git = |args: &[&OsStr]| {
-        run("git", args, work.workspace, work.environment, &work.bound).map_err(|detail| Failure {
+        run(
+            "git",
+            args,
+            work.workspace,
+            work.environment,
+            deadline,
+            "cloneSeconds of the harness",
+        )
+        .map_err(|detail| Failure {
             reason: GuestSnapshotFailureReason::WorkUnreadable,
             detail,
         })
@@ -227,7 +210,8 @@ fn append_work(tar: &mut tar::Builder<File>, work: &Work, bundle: &Path) -> Resu
     Ok(())
 }
 
-pub fn layer(upper: &Path, file: &Path, environment: &[(String, String)], bound: &Bound) -> Result<Written, Failure> {
+pub fn layer(upper: &Path, file: &Path, environment: &[(String, String)], limit: Duration) -> Result<Written, Failure> {
+    let deadline = Instant::now() + limit;
     let dir = fresh(file)?;
     run(
         "mksquashfs",
@@ -243,22 +227,15 @@ pub fn layer(upper: &Path, file: &Path, environment: &[(String, String)], bound:
         ],
         &dir,
         environment,
-        bound,
+        deadline,
+        "turnSeconds of the prebuild's turn",
     )
     .map_err(|detail| Failure {
         reason: GuestSnapshotFailureReason::UpperDirectoryUnreadable,
         detail,
     })?;
     let written = File::open(file).map_err(|error| unwritable(format!("opening {}: {error}", file.display())))?;
-    let written = synced(&written, file, &dir)?;
-    if bound.remaining().is_zero() {
-        return Err(unwritable(format!(
-            "syncing and hashing {} did not finish before the capture's deadline ({})",
-            file.display(),
-            bound.budget
-        )));
-    }
-    Ok(written)
+    synced(&written, file, &dir)
 }
 
 #[cfg(test)]

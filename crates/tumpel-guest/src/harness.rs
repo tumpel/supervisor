@@ -38,6 +38,7 @@ use crate::usage::{self, Spend, Tokens, Usage};
 
 const STATE_DIR: &str = "/var/lib/tumpel";
 const WORK_DIR: &str = "/var/lib/tumpel/work";
+const SNAPSHOT_DIR: &str = "/rom/overlay/snapshot";
 const HOST_POLL_MILLISECONDS: i32 = 200;
 const LINE_SEQ_FILE: &str = "/var/lib/tumpel/line-seq";
 const STARTED_FILE: &str = "/var/lib/tumpel/harness-started";
@@ -50,8 +51,7 @@ const SETUP_PROGRAM: &str = "/opt/tumpel/prebuild.mjs";
 const GH_DIR: &str = "/var/lib/tumpel/bin";
 const GH_WRAPPER: &str = "/var/lib/tumpel/bin/gh";
 const BOX_DISK: &str = "/";
-pub const OVERLAY: &str = "/rom/overlay";
-const UPPER: &str = "upper";
+const OVERLAY_UPPER: &str = "/rom/overlay/upper";
 const CONSTRAINTS_DIR: &str = "/etc/claude-code";
 const CONSTRAINTS_FILE: &str = "/etc/claude-code/CLAUDE.md";
 pub const STDERR_TAIL: usize = 4096;
@@ -999,70 +999,16 @@ fn spent(ending: Ending, spend: &mut Spend, protocol: &GuestHarnessProtocol, pri
     with_spend(ending, spend, protocol, priced, Path::new(usage::CODEX_LIMITS_FILE))
 }
 
-pub fn snapshot(
-    config: &GuestHarness,
-    turn_ends: Option<Instant>,
-    capture: &GuestSnapshotCapture,
-    overlay: &Path,
-    host: BorrowedFd<'_>,
-) -> Result<Option<GuestMessage>, String> {
-    let file = overlay.join("snapshot").join(capture.snapshot_id.as_str());
-    let environment = image_environment(config);
-    let written = match capture.capture {
-        ChannelSnapshotCapture::Work => snapshot::work(
-            &snapshot::Work {
-                workspace: Path::new(&*config.working_directory),
-                state: Path::new(STATE_DIR),
-                home: Path::new(&*config.environment.home),
-                state_paths: &config.state_paths,
-                environment: &environment,
-                bound: snapshot::Bound {
-                    ends: Instant::now() + Duration::from_secs(u64::from(config.clone_seconds.get())),
-                    budget: "cloneSeconds of the harness",
-                    host,
-                    now: &Instant::now,
-                },
-            },
-            &file,
-        ),
-        ChannelSnapshotCapture::Layer => {
-            let bound = snapshot::Bound {
-                ends: turn_ends
-                    .ok_or("a Layer capture needs a turn with turnSeconds before it; run the prebuild again")?,
-                budget: "turnSeconds of the prebuild's turn",
-                host,
-                now: &Instant::now,
-            };
-            snapshot::layer(&overlay.join(UPPER), &file, &environment, &bound)
-        }
-        ChannelSnapshotCapture::Unrecognised(_) => {
-            tumpel_guest::update_required();
-            return Ok(None);
-        }
-    };
-    let message = match written {
-        Ok(written) => GuestSnapshotWritten {
-            digest: written
-                .digest
-                .try_into()
-                .map_err(|error| format!("the snapshot digest: {error}"))?,
-            size_bytes: std::num::NonZeroU64::new(written.size_bytes)
-                .ok_or_else(|| format!("the snapshot file {} is empty", file.display()))?,
-            snapshot_id: capture.snapshot_id.clone(),
-            type_: GuestSnapshotWrittenType::SnapshotWritten,
-        }
-        .into(),
-        Err(failure) => GuestSnapshotFailed {
-            detail: tumpel_guest::tail(&failure.detail, 16384)
-                .try_into()
-                .map_err(|error| format!("the snapshot failure detail: {error}"))?,
-            reason: failure.reason,
-            snapshot_id: capture.snapshot_id.clone(),
-            type_: GuestSnapshotFailedType::SnapshotFailed,
-        }
-        .into(),
-    };
-    Ok(Some(message))
+fn capture_limit(
+    capture: &ChannelSnapshotCapture,
+    clone: Duration,
+    turn_left: Option<Duration>,
+) -> Result<Duration, String> {
+    if !matches!(capture, ChannelSnapshotCapture::Layer) {
+        return Ok(clone);
+    }
+    turn_left
+        .ok_or_else(|| "a Layer capture needs a turn with turnSeconds before it; run the prebuild again".to_string())
 }
 
 impl GuestState {
@@ -1097,8 +1043,56 @@ impl GuestState {
         self.last_line_seq
     }
 
-    pub fn turn_ends(&self) -> Option<Instant> {
-        self.turn_ends
+    pub fn snapshot(&self, capture: &GuestSnapshotCapture) -> Result<Option<GuestMessage>, String> {
+        let file = Path::new(SNAPSHOT_DIR).join(capture.snapshot_id.as_str());
+        let environment = image_environment(&self.config);
+        let limit = capture_limit(
+            &capture.capture,
+            Duration::from_secs(u64::from(self.config.clone_seconds.get())),
+            self.turn_ends
+                .map(|ends| ends.saturating_duration_since(Instant::now())),
+        )?;
+        let written = match capture.capture {
+            ChannelSnapshotCapture::Work => snapshot::work(
+                &snapshot::Work {
+                    workspace: Path::new(&*self.config.working_directory),
+                    state: Path::new(STATE_DIR),
+                    home: &self.home,
+                    state_paths: &self.config.state_paths,
+                    environment: &environment,
+                    limit,
+                },
+                &file,
+            ),
+            ChannelSnapshotCapture::Layer => snapshot::layer(Path::new(OVERLAY_UPPER), &file, &environment, limit),
+            ChannelSnapshotCapture::Unrecognised(_) => {
+                tumpel_guest::update_required();
+                return Ok(None);
+            }
+        };
+        let message = match written {
+            Ok(written) => GuestSnapshotWritten {
+                digest: written
+                    .digest
+                    .try_into()
+                    .map_err(|error| format!("the snapshot digest: {error}"))?,
+                size_bytes: std::num::NonZeroU64::new(written.size_bytes)
+                    .ok_or_else(|| format!("the snapshot file {} is empty", file.display()))?,
+                snapshot_id: capture.snapshot_id.clone(),
+                type_: GuestSnapshotWrittenType::SnapshotWritten,
+            }
+            .into(),
+            Err(failure) => GuestSnapshotFailed {
+                detail: tumpel_guest::tail(&failure.detail, 16384)
+                    .try_into()
+                    .map_err(|error| format!("the snapshot failure detail: {error}"))?,
+                reason: failure.reason,
+                snapshot_id: capture.snapshot_id.clone(),
+                type_: GuestSnapshotFailedType::SnapshotFailed,
+            }
+            .into(),
+        };
+        Ok(Some(message))
     }
 
     fn write_credential(&mut self, start: &GuestTurnStart) -> Result<(), String> {
@@ -1316,7 +1310,7 @@ impl GuestState {
             _ => &redaction,
         };
         let masked = disk_redaction.mask_changed(
-            &Path::new(OVERLAY).join(UPPER),
+            Path::new(OVERLAY_UPPER),
             Path::new("/"),
             Path::new(&*self.config.working_directory),
             began,

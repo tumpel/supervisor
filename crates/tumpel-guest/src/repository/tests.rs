@@ -821,7 +821,6 @@ fn a_work_snapshot_restores_an_unpushed_commit_staged_and_unstaged_changes_and_a
     std::fs::create_dir_all(home.join(".claude/projects/acme")).expect("the harness state is created");
     std::fs::write(home.join(".claude/projects/acme/session.jsonl"), "{}\n").expect("a file is written");
     let file = root.join("snapshot/snapshot-1");
-    let (host, _peer) = std::os::unix::net::UnixStream::pair().expect("a host connection");
 
     let written = tumpel_guest::snapshot::work(
         &tumpel_guest::snapshot::Work {
@@ -830,12 +829,7 @@ fn a_work_snapshot_restores_an_unpushed_commit_staged_and_unstaged_changes_and_a
             home: &home,
             state_paths: &[".claude/projects".try_into().expect("a state path")],
             environment: &environment,
-            bound: tumpel_guest::snapshot::Bound {
-                ends: Instant::now() + LIMIT,
-                budget: "the test's limit",
-                host: std::os::fd::AsFd::as_fd(&host),
-                now: &Instant::now,
-            },
+            limit: LIMIT,
         },
         &file,
     )
@@ -914,7 +908,6 @@ fn a_restore_that_fails_keeps_its_work_and_the_next_restore_applies_it_once() {
     let state = root.join("state");
     std::fs::create_dir_all(&state).expect("the state directory is created");
     let file = root.join("snapshot/snapshot-1");
-    let (host, _peer) = std::os::unix::net::UnixStream::pair().expect("a host connection");
     tumpel_guest::snapshot::work(
         &tumpel_guest::snapshot::Work {
             workspace: &work,
@@ -922,12 +915,7 @@ fn a_restore_that_fails_keeps_its_work_and_the_next_restore_applies_it_once() {
             home: &root,
             state_paths: &[],
             environment: &environment,
-            bound: tumpel_guest::snapshot::Bound {
-                ends: Instant::now() + LIMIT,
-                budget: "the test's limit",
-                host: std::os::fd::AsFd::as_fd(&host),
-                now: &Instant::now,
-            },
+            limit: LIMIT,
         },
         &file,
     )

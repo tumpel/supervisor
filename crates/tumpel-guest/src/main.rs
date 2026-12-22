@@ -10,7 +10,7 @@ mod usage;
 
 use std::fs::File;
 use std::io::{Read, Write};
-use std::os::fd::{AsFd, FromRawFd, OwnedFd};
+use std::os::fd::{FromRawFd, OwnedFd};
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
@@ -120,7 +120,7 @@ fn hello(config: &GuestHarness, last_line_seq: i64) -> Result<Vec<u8>, String> {
     encode(&message).map_err(|error| error.to_string())
 }
 
-fn connection(mut stream: File, guest: &Mutex<GuestState>, overlay: &Path) -> Result<(), String> {
+fn connection(mut stream: File, guest: &Mutex<GuestState>) -> Result<(), String> {
     let greeting = {
         let guest = guest.lock().map_err(|_| "the box state was poisoned by a panic")?;
         hello(guest.config(), guest.last_line_seq())?
@@ -146,11 +146,10 @@ fn connection(mut stream: File, guest: &Mutex<GuestState>, overlay: &Path) -> Re
                     setup::run(&start, &config, &confinement, &mut stream, &mut decoder)?;
                 }
                 GuestInput::SnapshotCapture(capture) => {
-                    let (config, turn_ends) = {
-                        let guest = guest.lock().map_err(|_| "the box state was poisoned by a panic")?;
-                        (guest.config().clone(), guest.turn_ends())
-                    };
-                    let answer = harness::snapshot(&config, turn_ends, &capture, overlay, stream.as_fd())?;
+                    let answer = guest
+                        .lock()
+                        .map_err(|_| "the box state was poisoned by a panic")?
+                        .snapshot(&capture)?;
                     if let Some(answer) = answer {
                         let frame = encode(&answer).map_err(|error| error.to_string())?;
                         stream
@@ -209,7 +208,7 @@ fn serve() -> Result<(), String> {
         let stream = accept(&listener)?;
         let guest = Arc::clone(&guest);
         std::thread::spawn(move || {
-            if let Err(error) = connection(stream, &guest, Path::new(harness::OVERLAY)) {
+            if let Err(error) = connection(stream, &guest) {
                 eprintln!("tumpel-guest: {error}");
             }
         });
