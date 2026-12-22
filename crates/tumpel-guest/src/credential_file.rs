@@ -104,7 +104,7 @@ impl Secret {
     }
 
     fn printed(&self, text: &str, json: bool) -> Vec<Range<usize>> {
-        let least = if json && self.whole_in_json {
+        let threshold = if json && self.whole_in_json {
             self.value.len()
         } else {
             self.start().len()
@@ -113,7 +113,7 @@ impl Secret {
         let mut matched = 0;
         for (at, byte) in text.bytes().enumerate() {
             matched = self.advance(matched, byte);
-            if matched < least {
+            if matched < threshold {
                 continue;
             }
             let end = at + 1;
