@@ -5,12 +5,19 @@
     "NPM_CONFIG_FUND": "false",
     "NPM_CONFIG_UPDATE_NOTIFIER": "false"
   },
-  "onCreateCommand": "installer=$(mktemp) && trap 'rm -f \"$installer\"' EXIT && curl -sSf -o \"$installer\" https://just.systems/install.sh && bash \"$installer\" --tag 1.59.0 --to \"$HOME/.cargo/bin\" && just install && cargo fetch --locked",
+  "onCreateCommand": "archive=$(mktemp) && trap 'rm -f \"$archive\"' EXIT && curl -sSfL -o \"$archive\" https://github.com/casey/just/releases/download/1.59.0/just-1.59.0-x86_64-unknown-linux-musl.tar.gz && echo \"409044617b6f06517c1035e55ca38c8c856ff8b650e41bc2aa1ef82d5903a23e  $archive\" | sha256sum -c - && tar -xzf \"$archive\" -C \"$HOME/.cargo/bin\" --no-same-owner just && just install && cargo fetch --locked",
   "customizations": {
     "tumpel": {
       "prebuild": {
         "cacheKey": {
-          "files": ["Cargo.lock", "rust-toolchain.toml", "justfile", "package.json", "package-lock.json"]
+          "files": [
+            ".devcontainer/devcontainer.json",
+            "Cargo.lock",
+            "rust-toolchain.toml",
+            "justfile",
+            "package.json",
+            "package-lock.json"
+          ]
         }
       }
     }
