@@ -265,20 +265,25 @@ async fn startup_io_failures_exit_for_systemd_restart_before_consuming_a_handove
         }
         let handover = host.root.join("state/handover.json");
         let before = fs::read(&handover).expect("handover record");
-        let mut command = tokio::process::Command::from(host.command(&binary));
-        command
-            .args(["run", "--handover"])
-            .env("PATH", &host.root)
-            .env("XDG_RUNTIME_DIR", &host.root)
-            .kill_on_drop(true);
-        let output = tokio::time::timeout(Duration::from_secs(5), command.output())
-            .await
-            .expect("startup exits")
-            .expect("supervisor output");
-        let log = String::from_utf8(output.stderr).expect("supervisor log");
-        assert_eq!(output.status.code(), Some(1), "{case}: {log}");
-        assert!(log.contains(detail), "{case}: {log}");
-        assert!(log.contains("systemd restarts the supervisor"), "{case}: {log}");
-        assert_eq!(fs::read(handover).expect("handover remains for restart"), before);
+        for start in ["first", "second"] {
+            let mut command = tokio::process::Command::from(host.command(&binary));
+            command
+                .args(["run", "--handover"])
+                .env("PATH", &host.root)
+                .env("XDG_RUNTIME_DIR", &host.root)
+                .kill_on_drop(true);
+            let output = tokio::time::timeout(Duration::from_secs(5), command.output())
+                .await
+                .expect("startup exits")
+                .expect("supervisor output");
+            let log = String::from_utf8(output.stderr).expect("supervisor log");
+            assert_eq!(output.status.code(), Some(1), "{case}, {start} start: {log}");
+            assert!(log.contains(detail), "{case}, {start} start: {log}");
+            assert!(
+                log.contains("systemd restarts the supervisor"),
+                "{case}, {start} start: {log}"
+            );
+            assert_eq!(fs::read(&handover).expect("handover remains for restart"), before);
+        }
     }
 }

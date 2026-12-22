@@ -792,7 +792,7 @@ pub fn refresh_unit(layout: &Layout, memory_cap_mib: u64) -> Result<bool, String
     let unit = refresh_file(&layout.unit, &supervisor_unit_text(&layout.binary))?;
     let slice = refresh_file(
         &layout.unit.with_file_name(BOX_SLICE),
-        &format!("[Slice]\nMemoryMax={memory_cap_mib}M\nMemorySwapMax=0\n"),
+        &format!("[Slice]\nMemoryMax={memory_cap_mib}M\n"),
     )?;
     Ok(unit || slice)
 }

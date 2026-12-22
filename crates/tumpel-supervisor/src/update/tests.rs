@@ -377,18 +377,18 @@ fn refresh_unit_replaces_an_installed_unit_with_a_rollback_line() {
 }
 
 #[test]
-fn refresh_unit_caps_boxes_at_all_but_4096_mib_without_swap_and_writes_it_once() {
+fn refresh_unit_caps_boxes_at_all_but_4096_mib_and_writes_it_once() {
     let layout = layout("box-slice");
     let slice = layout.unit.with_file_name("tumpel-boxes.slice");
 
     assert_eq!(refresh_unit(&layout, memory_cap_mib(48_173)), Ok(true));
-    assert_eq!(text(&slice), "[Slice]\nMemoryMax=44077M\nMemorySwapMax=0\n");
+    assert_eq!(text(&slice), "[Slice]\nMemoryMax=44077M\n");
     let written = std::fs::metadata(&slice)
         .and_then(|metadata| metadata.modified())
         .expect("the slice is written");
 
     assert_eq!(refresh_unit(&layout, memory_cap_mib(48_173)), Ok(false));
-    assert_eq!(text(&slice), "[Slice]\nMemoryMax=44077M\nMemorySwapMax=0\n");
+    assert_eq!(text(&slice), "[Slice]\nMemoryMax=44077M\n");
     assert_eq!(
         std::fs::metadata(&slice)
             .and_then(|metadata| metadata.modified())

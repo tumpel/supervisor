@@ -14,8 +14,8 @@ use tumpel_guest::encode;
 use tumpel_protocol::types::{EntityId, GuestMessage, SupervisorHandoverBox, SupervisorHandoverMachine};
 
 use super::{
-    adopt, alive, booted_memory, end_child, keep_tail, memory_controller, own_uid, pin, record_memory, take,
-    Firecracker, KvmAccess, Owner, Process, Records, Taken, API_ANSWER, KVM,
+    adopt, alive, booted_memory, end_child, keep_tail, memory_controller, own_uid, pin, record_memory, scope_args,
+    take, Firecracker, KvmAccess, Owner, Process, Records, Taken, API_ANSWER, KVM,
 };
 use crate::lifecycle::{Guest, Machine, Vmm};
 use crate::pool::{Disk, Size, TapPool};
@@ -92,6 +92,15 @@ fn own_cgroup() -> String {
         .and_then(|path| path.rsplit('/').next())
         .expect("a unified cgroup")
         .to_string()
+}
+
+#[test]
+fn a_new_box_scope_joins_the_box_slice_and_keeps_its_memory_out_of_swap() {
+    let args = scope_args("tumpel-box0.scope").join(" ");
+    assert!(
+        args.contains("--slice tumpel-boxes.slice --property=MemorySwapMax=0"),
+        "{args}"
+    );
 }
 
 #[test]

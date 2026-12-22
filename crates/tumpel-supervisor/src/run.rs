@@ -146,13 +146,12 @@ impl Updates {
 
 pub(crate) async fn refresh_unit(layout: &Layout, memory_cap_mib: u64) -> Result<(), String> {
     let failed = |detail: String| format!("Refreshing {} failed. {detail}", layout.unit.display());
-    if !update::refresh_unit(layout, memory_cap_mib).map_err(failed)? {
-        return Ok(());
+    if update::refresh_unit(layout, memory_cap_mib).map_err(failed)? {
+        eprintln!(
+            "rewrote {} or {BOX_SLICE} to the units this binary installs",
+            layout.unit.display()
+        );
     }
-    eprintln!(
-        "rewrote {} or {BOX_SLICE} to the units this binary installs; reloading systemd",
-        layout.unit.display()
-    );
     systemctl(&["daemon-reload"]).await.map_err(failed)
 }
 

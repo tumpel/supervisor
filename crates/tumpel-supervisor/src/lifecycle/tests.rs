@@ -8088,6 +8088,38 @@ async fn a_deteriorated_host_ends_the_running_turn_host_degraded_and_stops_its_b
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_deteriorated_host_leaves_out_a_low_disk_that_the_fresh_read_finds_free() {
+    let mut host = host("evict-stale-disk", 1, Harness::StallsAfterFirstLine, Boot::Works);
+    host.welcome(57);
+    host.turn("turn-1", "session-1", "one\ntwo", Vec::new());
+    host.settle_until("line 1 one").await;
+    let start = tokio::time::Instant::now();
+    for second in 0..=10 {
+        host.commands
+            .send(Input::Reading(Reading {
+                at: start + Duration::from_secs(second),
+                memory_available_mib: 5000,
+                memory_total_mib: 10_000,
+                swap_in_pages_per_second: 0,
+                memory_full_avg10: 12.0,
+                disk: Disk {
+                    total_mib: 100_000,
+                    free_mib: 5000,
+                    written_mib: 0,
+                    suspended_mib: 0,
+                },
+            }))
+            .expect("the lifecycle reads");
+    }
+
+    let seen = host.settle_until("box gone session-1 box-session-1").await;
+    assert!(
+        seen[0].contains("this host deteriorated (memory PSI full avg10 at 12), so"),
+        "{seen:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_victim_whose_claim_is_withdrawn_is_stopped_at_once() {
     let mut host = host("evict-withdrawn", 1, Harness::Echo, Boot::Works);
     host.turn("refused-claim", "session-1", "one", Vec::new());
