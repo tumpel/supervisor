@@ -1,21 +1,27 @@
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use aho_corasick::{AhoCorasick, Match};
-use ring::digest::{Context, SHA256};
 use rustix::fs::{openat2, statat, AtFlags, Dir, FileType, Mode, OFlags, ResolveFlags, CWD};
 use rustix::time::Timespec;
-use serde_json::Value;
+use serde::Deserialize;
+use serde_json::{json, Value};
 use tumpel_protocol::types::ChannelDispatchGrant;
 
 const MODE: u32 = 0o600;
 const MASK_CHUNK: usize = 64 * 1024;
+pub const VIBE_HOOK_GRANT: &str = "/run/tumpel-vibe-hook.json";
+const VIBE_HOOKS: &str = r#"[[hooks]]
+name = "tumpel-redact"
+type = "post_tool"
+strict = true
+command = "/opt/tumpel/guest/tumpel-guest vibe-post-tool"
+"#;
 
 pub fn write(target: &Path, contents: &str) -> Result<(), String> {
     if let Some(parent) = target.parent() {
@@ -50,7 +56,7 @@ pub fn take_changed(target: &Path, written: &str) -> Result<Option<String>, Stri
 pub const OWNER_TOKENS: &str = "TUMPEL_GITHUB_TOKENS";
 
 pub struct CredentialRedaction {
-    matcher: AhoCorasick,
+    matcher: aho_corasick::AhoCorasick,
     labels: Vec<String>,
 }
 
@@ -100,7 +106,7 @@ impl CredentialRedaction {
                 }
             }
         }
-        let matcher = AhoCorasick::builder()
+        let matcher = aho_corasick::AhoCorasick::builder()
             .match_kind(aho_corasick::MatchKind::LeftmostLongest)
             .build(patterns)
             .map_err(|error| format!("preparing credential redaction: {error}"))?;
@@ -112,227 +118,140 @@ impl CredentialRedaction {
         self.matcher.replace_all(text, &self.labels)
     }
 
-    pub fn mask_changed(
-        &self,
-        upper: &Path,
-        merged: &Path,
-        work: &Path,
-        stores: &[PathBuf],
-        began: Timespec,
-    ) -> Result<(), String> {
+    pub fn mask_changed(&self, upper: &Path, merged: &Path, work: &Path, began: Timespec) -> Result<(), String> {
         if self.labels.is_empty() {
             return Ok(());
         }
-        let stars = vec![b'*'; self.matcher.max_pattern_len()];
+        let mut pending = vec![Path::new("").to_path_buf()];
+        let mut masked = HashSet::new();
         let mut buffer = vec![0; MASK_CHUNK + self.matcher.max_pattern_len() - 1];
-        let mut digests = Vec::new();
-        visit_files(
-            upper,
-            merged,
-            began,
-            |path| !path.starts_with(work),
-            |path| {
-                let changed = overwrite(path, &self.matcher, |found| &stars[..found.len()], &mut buffer)?;
-                if stores.iter().any(|store| path.starts_with(store)) {
-                    rename_to_digest(path, &changed)?;
-                    digests.extend(changed);
+        let stars = vec![b'*'; self.matcher.max_pattern_len()];
+        while let Some(directory) = pending.pop() {
+            let upper_directory = upper.join(&directory);
+            let merged_directory = merged.join(&directory);
+            let scan_error = |error| {
+                format!(
+                    "listing changed credential files in {}: {error}",
+                    merged_directory.display()
+                )
+            };
+            let fd = openat2(
+                CWD,
+                &upper_directory,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+                ResolveFlags::NO_SYMLINKS,
+            )
+            .map_err(scan_error)?;
+            let mut entries = Dir::read_from(&fd).map_err(scan_error)?;
+            for entry in &mut entries {
+                let entry = entry.map_err(scan_error)?;
+                let name = entry.file_name();
+                if matches!(name.to_bytes(), b"." | b"..") {
+                    continue;
                 }
-                Ok(())
-            },
-        )?;
-        while !digests.is_empty() {
-            let (old, new): (Vec<String>, Vec<String>) = digests.drain(..).unzip();
-            let matcher =
-                AhoCorasick::new(old).map_err(|error| format!("preparing the digests of masked files: {error}"))?;
-            let mut buffer = vec![0; MASK_CHUNK + matcher.max_pattern_len() - 1];
-            visit_files(
-                upper,
-                merged,
-                Timespec { tv_sec: 0, tv_nsec: 0 },
-                |path| {
-                    stores
-                        .iter()
-                        .any(|store| path.starts_with(store) || store.starts_with(path))
-                },
-                |path| {
-                    let changed = overwrite(
-                        path,
-                        &matcher,
-                        |found| new[found.pattern().as_usize()].as_bytes(),
-                        &mut buffer,
-                    )?;
-                    rename_to_digest(path, &changed)?;
-                    digests.extend(changed);
-                    Ok(())
-                },
-            )?;
+                let relative = directory.join(OsStr::from_bytes(name.to_bytes()));
+                let path = merged.join(&relative);
+                if path.starts_with(work) {
+                    continue;
+                }
+                let metadata = statat(&fd, name, AtFlags::SYMLINK_NOFOLLOW)
+                    .map_err(|error| format!("checking changed credential file {}: {error}", path.display()))?;
+                match FileType::from_raw_mode(metadata.st_mode) {
+                    FileType::Directory => pending.push(relative),
+                    FileType::RegularFile
+                        if (i128::from(metadata.st_ctime), i128::from(metadata.st_ctime_nsec))
+                            >= (i128::from(began.tv_sec), i128::from(began.tv_nsec))
+                            && (metadata.st_nlink == 1 || masked.insert((metadata.st_dev, metadata.st_ino))) =>
+                    {
+                        let file = openat2(
+                            CWD,
+                            &path,
+                            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
+                            Mode::empty(),
+                            ResolveFlags::NO_SYMLINKS,
+                        )
+                        .map_err(|error| format!("opening changed credential file {}: {error}", path.display()))?;
+                        self.mask_file(&File::from(file), &mut buffer, &stars)
+                            .map_err(|error| format!("masking credentials in {}: {error}", path.display()))?;
+                    }
+                    _ => {}
+                }
+            }
         }
         Ok(())
     }
-}
 
-fn visit_files(
-    upper: &Path,
-    merged: &Path,
-    began: Timespec,
-    selects: impl Fn(&Path) -> bool,
-    mut visit: impl FnMut(&Path) -> Result<(), String>,
-) -> Result<(), String> {
-    let mut pending = vec![PathBuf::new()];
-    let mut visited = HashSet::new();
-    while let Some(directory) = pending.pop() {
-        let upper_directory = upper.join(&directory);
-        let merged_directory = merged.join(&directory);
-        let scan_error = |error| {
-            format!(
-                "listing changed credential files in {}: {error}",
-                merged_directory.display()
-            )
-        };
-        let fd = openat2(
-            CWD,
-            &upper_directory,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-            Mode::empty(),
-            ResolveFlags::NO_SYMLINKS,
-        )
-        .map_err(scan_error)?;
-        let mut entries = Dir::read_from(&fd).map_err(scan_error)?;
-        for entry in &mut entries {
-            let entry = entry.map_err(scan_error)?;
-            let name = entry.file_name();
-            if matches!(name.to_bytes(), b"." | b"..") {
-                continue;
-            }
-            let relative = directory.join(OsStr::from_bytes(name.to_bytes()));
-            let path = merged.join(&relative);
-            if !selects(&path) {
-                continue;
-            }
-            let metadata = statat(&fd, name, AtFlags::SYMLINK_NOFOLLOW)
-                .map_err(|error| format!("checking changed credential file {}: {error}", path.display()))?;
-            match FileType::from_raw_mode(metadata.st_mode) {
-                FileType::Directory => pending.push(relative),
-                FileType::RegularFile
-                    if (i128::from(metadata.st_ctime), i128::from(metadata.st_ctime_nsec))
-                        >= (i128::from(began.tv_sec), i128::from(began.tv_nsec))
-                        && (metadata.st_nlink == 1 || visited.insert((metadata.st_dev, metadata.st_ino))) =>
-                {
-                    visit(&path)?;
+    fn mask_file(&self, file: &File, buffer: &mut [u8], stars: &[u8]) -> io::Result<()> {
+        let mut writable = None;
+        let mut offset = 0;
+        let mut filled = 0;
+        loop {
+            while filled < buffer.len() {
+                let read = file.read_at(&mut buffer[filled..], offset + filled as u64)?;
+                if read == 0 {
+                    break;
                 }
-                _ => {}
+                filled += read;
             }
-        }
-    }
-    Ok(())
-}
-
-fn overwrite<'a>(
-    path: &Path,
-    matcher: &AhoCorasick,
-    replacement: impl Fn(&Match) -> &'a [u8],
-    buffer: &mut [u8],
-) -> Result<Vec<(String, String)>, String> {
-    let file = openat2(
-        CWD,
-        path,
-        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
-        Mode::empty(),
-        ResolveFlags::NO_SYMLINKS,
-    )
-    .map_err(|error| format!("opening changed credential file {}: {error}", path.display()))?;
-    overwrite_file(&File::from(file), matcher, replacement, buffer)
-        .map_err(|error| format!("masking credentials in {}: {error}", path.display()))
-}
-
-fn overwrite_file<'a>(
-    file: &File,
-    matcher: &AhoCorasick,
-    replacement: impl Fn(&Match) -> &'a [u8],
-    buffer: &mut [u8],
-) -> io::Result<Vec<(String, String)>> {
-    let mut changing = None;
-    let mut offset = 0;
-    let mut filled = 0;
-    loop {
-        while filled < buffer.len() {
-            let read = file.read_at(&mut buffer[filled..], offset + filled as u64)?;
-            if read == 0 {
-                break;
+            let eof = filled < buffer.len();
+            let cutoff = if eof { filled } else { MASK_CHUNK };
+            let mut consumed = cutoff;
+            for found in self.matcher.find_iter(&buffer[..filled]) {
+                if found.start() >= cutoff {
+                    break;
+                }
+                let writable = match &writable {
+                    Some(writable) => writable,
+                    None => writable.insert(
+                        OpenOptions::new()
+                            .read(true)
+                            .write(true)
+                            .custom_flags(libc::O_NONBLOCK)
+                            .open(format!("/proc/self/fd/{}", file.as_raw_fd()))?,
+                    ),
+                };
+                writable.write_all_at(&stars[..found.len()], offset + found.start() as u64)?;
+                consumed = consumed.max(found.end());
             }
-            filled += read;
-        }
-        let eof = filled < buffer.len();
-        let cutoff = if eof { filled } else { MASK_CHUNK };
-        let mut consumed = cutoff;
-        for found in matcher.find_iter(&buffer[..filled]) {
-            if found.start() >= cutoff {
-                break;
+            if eof {
+                return Ok(());
             }
-            let (writable, _) = match &changing {
-                Some(changing) => changing,
-                None => changing.insert((
-                    OpenOptions::new()
-                        .read(true)
-                        .write(true)
-                        .custom_flags(libc::O_NONBLOCK)
-                        .open(format!("/proc/self/fd/{}", file.as_raw_fd()))?,
-                    digests(file)?,
-                )),
-            };
-            writable.write_all_at(replacement(&found), offset + found.start() as u64)?;
-            consumed = consumed.max(found.end());
+            buffer.copy_within(consumed..filled, 0);
+            filled -= consumed;
+            offset += consumed as u64;
         }
-        if eof {
-            let Some((_, old)) = changing else {
-                return Ok(Vec::new());
-            };
-            return Ok(old
-                .into_iter()
-                .zip(digests(file)?)
-                .filter(|(old, new)| old != new)
-                .collect());
-        }
-        buffer.copy_within(consumed..filled, 0);
-        filled -= consumed;
-        offset += consumed as u64;
     }
 }
 
-fn digests(file: &File) -> io::Result<Vec<String>> {
-    let mut context = Context::new(&SHA256);
-    let mut buffer = vec![0; MASK_CHUNK];
-    let mut last = None;
-    let mut offset = 0;
-    loop {
-        let read = file.read_at(&mut buffer, offset)?;
-        let Some((end, start)) = buffer[..read].split_last() else {
-            break;
-        };
-        if let Some(last) = last.replace(*end) {
-            context.update(&[last]);
-        }
-        context.update(start);
-        offset += read as u64;
-    }
-    let without_newline = (last == Some(b'\n')).then(|| context.clone().finish());
-    context.update(last.as_slice());
-    Ok([Some(context.finish()), without_newline]
-        .into_iter()
-        .flatten()
-        .map(|digest| crate::hex(digest.as_ref()))
-        .collect())
+#[derive(Deserialize)]
+struct VibeToolResult {
+    tool_output: Value,
+    tool_output_text: String,
 }
 
-fn rename_to_digest(path: &Path, changed: &[(String, String)]) -> Result<(), String> {
-    let Some(name) = path.file_name().and_then(OsStr::to_str) else {
-        return Ok(());
+pub fn install_vibe_hook(home: &Path, grant: &ChannelDispatchGrant) -> Result<(), String> {
+    let grant = ChannelDispatchGrant {
+        connectors: Vec::new(),
+        ..grant.clone()
     };
-    let Some((old, new)) = changed.iter().find(|(old, _)| name.contains(old.as_str())) else {
-        return Ok(());
-    };
-    std::fs::rename(path, path.with_file_name(name.replace(old.as_str(), new)))
-        .map_err(|error| format!("renaming masked file {}: {error}", path.display()))
+    let grant = serde_json::to_string(&grant).map_err(|error| format!("encoding the Vibe hook's grant: {error}"))?;
+    write(Path::new(VIBE_HOOK_GRANT), &grant)?;
+    write(&home.join(".vibe/hooks.toml"), VIBE_HOOKS)
+}
+
+pub fn vibe_post_tool(input: impl Read, grant: &Path) -> Result<Option<Value>, String> {
+    let result: VibeToolResult =
+        serde_json::from_reader(input).map_err(|error| format!("reading the Vibe tool result: {error}"))?;
+    let grant = std::fs::read_to_string(grant).map_err(|error| format!("reading the Vibe hook's grant: {error}"))?;
+    let grant = serde_json::from_str(&grant).map_err(|error| format!("decoding the Vibe hook's grant: {error}"))?;
+    let redaction = CredentialRedaction::new(&grant, None)?;
+    let text = redaction.apply(&result.tool_output_text);
+    let output = result.tool_output.to_string();
+    if text == result.tool_output_text && redaction.apply(&output) == output {
+        return Ok(None);
+    }
+    Ok(Some(json!({"decision": "deny", "reason": text})))
 }
 
 fn collect_strings(
@@ -362,11 +281,11 @@ fn collect_strings(
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::path::PathBuf;
     use std::time::{Duration, Instant};
 
     use super::*;
     use rustix::time::{clock_gettime, ClockId};
-    use serde_json::json;
 
     fn scratch(name: &str) -> PathBuf {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -433,52 +352,29 @@ mod tests {
     }
 
     #[test]
-    fn a_masked_store_still_matches_the_digests_an_earlier_turn_recorded() {
-        let overlay = tempfile::tempdir().expect("overlay");
-        let root = overlay.path();
-        let store = root.join("store");
-        std::fs::create_dir(&store).expect("store");
-        let sha256 = |body: &str| crate::hex(ring::digest::digest(&SHA256, body.as_bytes()).as_ref());
-        let chunk = r#"["tok=example-value"]"#;
-        let manifest = format!(r#"{{"chunks":["{}"]}}"#, sha256(chunk));
-        let current = store.join("CURRENT");
-        std::fs::write(store.join("manifest.json"), format!("{manifest}\n")).expect("manifest");
-        std::fs::write(&current, sha256(&manifest)).expect("current");
-        let earlier = std::fs::metadata(&current).expect("earlier turn");
-        let began = loop {
-            std::fs::write(store.join(format!("{}.json", sha256(chunk))), format!("{chunk}\n")).expect("chunk");
-            let written = std::fs::metadata(store.join(format!("{}.json", sha256(chunk)))).expect("this turn");
-            if (written.ctime(), written.ctime_nsec()) > (earlier.ctime(), earlier.ctime_nsec()) {
-                break Timespec {
-                    tv_sec: written.ctime(),
-                    tv_nsec: written.ctime_nsec(),
-                };
-            }
-        };
-        let grant = serde_json::from_value(json!({
-            "credentialHandoverId": "grant-1",
-            "expiresAt": "2026-11-14T12:00:00+01:00",
-            "connectors": [],
-            "variables": [{"name": "DATABASE_URL", "value": "example-value"}]
-        }))
+    fn vibe_saves_a_tool_result_with_its_credentials_redacted() {
+        let grant = tempfile::NamedTempFile::new().expect("grant file");
+        std::fs::write(
+            grant.path(),
+            json!({
+                "credentialHandoverId": "grant-1",
+                "expiresAt": "2026-11-14T12:00:00+01:00",
+                "connectors": [],
+                "variables": [{"name": "DATABASE_URL", "value": "example-value"}]
+            })
+            .to_string(),
+        )
         .expect("grant");
-
-        CredentialRedaction::new(&grant, None)
-            .expect("redaction")
-            .mask_changed(root, root, &root.join("workspace"), std::slice::from_ref(&store), began)
-            .expect("mask files");
-
-        let chunk = r#"["tok=*************"]"#;
-        let manifest = format!(r#"{{"chunks":["{}"]}}"#, sha256(chunk));
+        let printed =
+            r#"{"tool_output": {"stdout": "url=example-value"}, "tool_output_text": "stdout: url=example-value"}"#;
         assert_eq!(
-            std::fs::read_to_string(store.join(format!("{}.json", sha256(chunk)))).ok(),
-            Some(format!("{chunk}\n"))
+            vibe_post_tool(printed.as_bytes(), grant.path()),
+            Ok(Some(
+                json!({"decision": "deny", "reason": "stdout: url=[redacted DATABASE_URL]"})
+            ))
         );
-        assert_eq!(
-            std::fs::read_to_string(store.join("manifest.json")).ok(),
-            Some(format!("{manifest}\n"))
-        );
-        assert_eq!(std::fs::read_to_string(&current).ok(), Some(sha256(&manifest)));
+        let failed = r#"{"tool_output": null, "tool_output_text": "no such file"}"#;
+        assert_eq!(vibe_post_tool(failed.as_bytes(), grant.path()), Ok(None));
     }
 
     #[test]
@@ -524,9 +420,7 @@ mod tests {
         std::fs::write(work.join("file"), b"example-value").expect("working file");
         std::os::unix::fs::symlink(work.join("file"), home.join("link")).expect("link to the working file");
 
-        redaction
-            .mask_changed(root, root, &work, &[], began)
-            .expect("mask files");
+        redaction.mask_changed(root, root, &work, began).expect("mask files");
 
         assert_eq!(
             std::fs::read(&history).expect("masked history"),

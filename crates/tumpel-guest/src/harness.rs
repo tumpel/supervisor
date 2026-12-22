@@ -1078,6 +1078,7 @@ impl GuestState {
                 Err(error) if error.kind() == ErrorKind::NotFound => {}
                 Err(error) => return Err(format!("removing {}: {error}", usage::VIBE_EXPORT_DIR)),
             }
+            credential_file::install_vibe_hook(&self.home, &start.credential)?;
         }
         let mut variables = environment(&self.config, start, &self.forwarder);
         if let Some((_, path)) = variables.iter_mut().rev().find(|(name, _)| name == "PATH") {
@@ -1220,17 +1221,10 @@ impl GuestState {
             Ok(Some(refreshed)) => refreshed,
             _ => &redaction,
         };
-        let stores = self
-            .config
-            .state_paths
-            .iter()
-            .map(|path| self.home.join(path.as_str()))
-            .collect::<Vec<_>>();
         let masked = disk_redaction.mask_changed(
             Path::new(OVERLAY_UPPER),
             Path::new("/"),
             Path::new(&*self.config.working_directory),
-            &stores,
             began,
         );
         unsafe { libc::sync() };
