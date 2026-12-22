@@ -584,6 +584,7 @@ struct MemoryVmm {
     hands: Hands,
     ended: Ended,
     free_disk: Arc<Mutex<Result<u64, String>>>,
+    kvm_refused: tokio::sync::watch::Sender<Option<String>>,
     bounded_disk_mib: Arc<Mutex<Option<u64>>>,
     sizes: Sizes,
     fails_reattach: Arc<Mutex<BTreeSet<String>>>,
@@ -708,6 +709,10 @@ impl Vmm for MemoryVmm {
                     handed.machine.process_id
                 )
             })
+    }
+
+    fn kvm_refused(&self) -> tokio::sync::watch::Receiver<Option<String>> {
+        self.kvm_refused.subscribe()
     }
 
     fn booted_disk(&self, session_id: &EntityId) -> Result<NonZeroU32, String> {
@@ -1066,6 +1071,7 @@ pub(crate) struct Host {
     pub(crate) holdings: tokio::sync::watch::Receiver<Held>,
     guests: tokio::sync::watch::Receiver<Vec<BoxGuest>>,
     deteriorated: tokio::sync::watch::Receiver<bool>,
+    pub(crate) kvm_refused: tokio::sync::watch::Receiver<Option<String>>,
     pub(crate) runner: tokio::task::JoinHandle<Result<(), String>>,
     staging: Tally,
     answering: Arc<AtomicBool>,
@@ -1112,6 +1118,12 @@ fn host_with(name: &str, capacity: u32, harness: Harness, boot: Boot, settings: 
         settings,
         clone_seconds,
     )
+}
+
+pub(crate) fn host_without_kvm(name: &str) -> Host {
+    let vmm = memory_vmm(staging(name), Harness::Echo, Boot::Works);
+    vmm.kvm_refused.send_replace(Some("cannot open /dev/kvm".to_string()));
+    start_host(vmm, MemoryStore::default(), 1, settings(), 120, None, None, None, true)
 }
 
 fn pack_url(digest: &str) -> String {
@@ -1417,6 +1429,7 @@ fn memory_vmm(staging: PathBuf, harness: Harness, boot: Boot) -> MemoryVmm {
         hands: Arc::default(),
         ended: Arc::new(tokio::sync::watch::Sender::new(BTreeSet::new())),
         free_disk: Arc::new(Mutex::new(Ok(1 << 30))),
+        kvm_refused: tokio::sync::watch::Sender::new(None),
         bounded_disk_mib: Arc::default(),
         ext4: Arc::default(),
         upper_gate: Arc::default(),
@@ -1473,6 +1486,7 @@ fn start_host(
     let holdings = lifecycle.holdings();
     let guests = lifecycle.guests();
     let deteriorated = lifecycle.deteriorated();
+    let kvm_refused = lifecycle.kvm_refused();
     let cancels = lifecycle.cancels();
     let staging = lifecycle.staging();
     if let Some(protocol) = welcome {
@@ -1500,6 +1514,7 @@ fn start_host(
         holdings,
         guests,
         deteriorated,
+        kvm_refused,
         runner,
         staging,
         answering,
@@ -7257,6 +7272,7 @@ fn host_in_slice(name: &str, boot: Boot, slice: &Path) -> Host {
         hands: Arc::default(),
         ended: Arc::new(tokio::sync::watch::Sender::new(BTreeSet::new())),
         free_disk: Arc::new(Mutex::new(Ok(1 << 30))),
+        kvm_refused: tokio::sync::watch::Sender::new(None),
         bounded_disk_mib: Arc::default(),
         ext4: Arc::default(),
         upper_gate: Arc::default(),
@@ -7879,6 +7895,23 @@ async fn a_deteriorated_host_refuses_a_queued_a_warm_and_a_cold_turn_and_a_hando
         TurnFailureReason::HostUpdating
     );
     assert_eq!(host.settle_until(&updating).await, [updating]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_host_refused_kvm_while_it_runs_refuses_the_next_turn_and_names_it() {
+    let mut host = host("kvm-refused", 2, Harness::Echo, Boot::Works);
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    host.settle_until("complete 1").await;
+    host.vmm
+        .kvm_refused
+        .send_replace(Some("cannot open /dev/kvm".to_string()));
+
+    host.turn("turn-2", "session-2", "two", Vec::new());
+    let refused = format!(
+        "failed {}: this host cannot open /dev/kvm and took no turn turn-2; the control plane offers it again once this host is healthy",
+        TurnFailureReason::HostDegraded
+    );
+    assert_eq!(host.settle_until(&refused).await, [refused]);
 }
 
 #[tokio::test(start_paused = true)]

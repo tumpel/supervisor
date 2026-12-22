@@ -9,7 +9,7 @@ use tumpel_protocol::types::SupervisorRuntime;
 
 use crate::dir::{self, CONFIG_FILE, RUNTIME_FILE, SUPERVISOR_UNIT};
 use crate::enrol;
-use crate::firecracker;
+use crate::firecracker::{self, KVM};
 use crate::pool::TAP_POOL;
 
 const FIRECRACKER_ARCHIVE_URL: &str =
@@ -259,37 +259,59 @@ fn migrate_runtime(path: &Path, current: &serde_json::Value) -> Result<Superviso
     Ok(runtime)
 }
 
+fn group_ids(status: &str) -> Result<Vec<u32>> {
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("Groups:"))
+        .context("the process status has no Groups line")?
+        .split_whitespace()
+        .map(|group| group.parse().with_context(|| format!("group {group} is not a number")))
+        .collect()
+}
+
+fn opens_without_login(mode: u32, owner_group: u32, groups: &[u32]) -> bool {
+    mode & 0o006 == 0o006 || (mode & 0o060 == 0o060 && groups.contains(&owner_group))
+}
+
 fn check_kvm(account: &Account) -> Result<()> {
-    let Err(error) = std::fs::OpenOptions::new().read(true).write(true).open("/dev/kvm") else {
-        return Ok(());
+    let device = match std::fs::metadata(KVM) {
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            bail!("{KVM} is missing; enable KVM on this machine (nested virtualisation on a VM) and rerun install")
+        }
+        device => device.with_context(|| format!("reading the group and mode of {KVM}"))?,
     };
-    if error.kind() == ErrorKind::NotFound {
-        bail!("/dev/kvm is missing; enable KVM on this machine (nested virtualisation on a VM) and rerun install");
-    }
-    if error.kind() != ErrorKind::PermissionDenied {
-        return Err(error).context("opening /dev/kvm");
+    let manager = format!("user@{}.service", account.uid);
+    let pid = output("systemctl", &["show", "--property=MainPID", "--value", &manager])?;
+    let path = format!("/proc/{pid}/status");
+    let status =
+        std::fs::read_to_string(&path).with_context(|| format!("reading {path} for the groups of {manager}"))?;
+    let running = group_ids(&status).with_context(|| format!("reading the groups of {manager}"))?;
+    if opens_without_login(device.mode(), device.gid(), &running) {
+        let open = format!("exec 3<>{KVM}");
+        output(
+            "systemd-run",
+            &[
+                "--user",
+                "--wait",
+                "--pipe",
+                "--quiet",
+                "--collect",
+                "/bin/sh",
+                "-c",
+                &open,
+            ],
+        )
+        .with_context(|| format!("checking that a service of {} opens {KVM}", account.name))?;
+        return Ok(());
     }
     let groups = output("id", &["-nG", &account.name])?;
     if !groups.split_whitespace().any(|group| group == "kvm") {
         as_root(&["usermod", "-aG", "kvm", &account.name])?;
     }
-    as_root(&["systemctl", "try-restart", &format!("user@{}.service", account.uid)])?;
-    let usable = Command::new("sg")
-        .args(["kvm", "-c", "test -r /dev/kvm -a -w /dev/kvm"])
-        .status()
-        .context("starting sg to check /dev/kvm under group kvm")?
-        .success();
-    if !usable {
-        bail!(
-            "{} is in group kvm and /dev/kvm still refuses it; check that ls -l /dev/kvm shows group kvm with mode 0660 and rerun install",
-            account.name
-        );
-    }
-    eprintln!(
-        "{} joined group kvm; the supervisor gets it from the restarted user manager",
-        account.name
-    );
-    Ok(())
+    bail!(
+        "{name} is in group kvm, but its services cannot open {KVM} until {manager} restarts, which ends every box on this host; check that ls -l {KVM} shows group kvm with mode 0660, drain the host if it is enrolled, run sudo systemctl restart {manager} or reboot, and rerun install",
+        name = account.name
+    )
 }
 
 async fn install_firecracker(runtime: &SupervisorRuntime, staging: &Path) -> Result<()> {

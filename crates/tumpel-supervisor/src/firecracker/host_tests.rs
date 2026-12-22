@@ -158,6 +158,7 @@ async fn exec_handed_supervisor() {
     let layout = Layout::new(data.join("tumpel-supervisor"), data.clone(), unit_path(UNIT));
     run::refresh_unit(&layout, BUDGET_MIB).await.expect("refresh the unit");
     let vmm = Firecracker {
+        kvm: super::KvmAccess::to("/dev/null"),
         binary: data.join("firecracker"),
         images: data.clone(),
         data: data.clone(),

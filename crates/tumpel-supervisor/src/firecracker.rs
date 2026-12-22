@@ -45,6 +45,7 @@ pub(crate) const BOX_SLICE: &str = "tumpel-boxes.slice";
 const API_WAIT_STEP: Duration = Duration::from_millis(5);
 const API_ANSWER: Duration = Duration::from_secs(5);
 const MEMORY_RECORD: &str = "memory";
+pub(crate) const KVM: &str = "/dev/kvm";
 
 struct Layout {
     rootfs: PathBuf,
@@ -454,6 +455,48 @@ fn scope_args(scope: &str) -> [&str; 8] {
     ]
 }
 
+#[derive(Clone)]
+struct KvmAccess {
+    device: &'static str,
+    refused: tokio::sync::watch::Sender<Option<String>>,
+}
+
+impl KvmAccess {
+    fn to(device: &'static str) -> Self {
+        Self {
+            device,
+            refused: tokio::sync::watch::Sender::new(None),
+        }
+    }
+
+    fn open(&self) -> std::io::Result<()> {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(self.device)
+            .map(drop)
+    }
+
+    fn refuse(&self, error: &std::io::Error) -> String {
+        let refused = format!(
+            "cannot open {} ({error}; to fix it, run tumpel-supervisor install on the host)",
+            self.device
+        );
+        eprintln!("tumpel-supervisor: this host {refused}, so it takes no boxes");
+        self.refused.send_replace(Some(refused.clone()));
+        refused
+    }
+
+    fn open_for_box(&self) -> Result<(), String> {
+        self.open().map_err(|error| {
+            if error.kind() == std::io::ErrorKind::PermissionDenied {
+                return format!("this host {}", self.refuse(&error));
+            }
+            format!("opening {}: {error}", self.device)
+        })
+    }
+}
+
 pub fn memory_delegated(uid: u32) -> Result<&'static str, String> {
     let path = format!("/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/cgroup.controllers");
     let controllers = std::fs::read_to_string(&path).map_err(|error| {
@@ -784,12 +827,18 @@ pub struct Firecracker {
     images: PathBuf,
     data: PathBuf,
     vcpus: u32,
+    kvm: KvmAccess,
 }
 
 impl Firecracker {
     #[must_use]
     pub fn new(runtime: &SupervisorRuntime) -> Self {
+        let kvm = KvmAccess::to(KVM);
+        if let Err(error) = kvm.open() {
+            kvm.refuse(&error);
+        }
         Self {
+            kvm,
             binary: PathBuf::from(&*runtime.firecracker_path),
             images: PathBuf::from(&*runtime.image_cache_dir),
             data: PathBuf::from(&*runtime.data_dir),
@@ -1025,6 +1074,7 @@ impl Vmm for Firecracker {
             memory_mib: tap.memory_mib(),
             overlay_bytes: u64::from(tap.disk_mib().get()) * 1024 * 1024,
             process: None,
+            kvm: self.kvm.clone(),
             exit: tokio::sync::watch::Sender::new(None),
             stdout: None,
             stderr: None,
@@ -1149,6 +1199,10 @@ impl Vmm for Firecracker {
         self.images.clone()
     }
 
+    fn kvm_refused(&self) -> tokio::sync::watch::Receiver<Option<String>> {
+        self.kvm.refused.subscribe()
+    }
+
     fn data_dir(&self) -> PathBuf {
         self.data.clone()
     }
@@ -1167,6 +1221,7 @@ pub struct FirecrackerBox {
     memory_mib: NonZeroU32,
     overlay_bytes: u64,
     process: Option<Process>,
+    kvm: KvmAccess,
     exit: tokio::sync::watch::Sender<Option<Arc<AsyncFd<OwnedFd>>>>,
     stdout: Option<OwnedFd>,
     stderr: Option<OwnedFd>,
@@ -1243,6 +1298,7 @@ impl FirecrackerBox {
     async fn spawn(&mut self) -> Result<(), String> {
         create_private_dir(&self.dir)?;
         self.clear_sockets()?;
+        self.kvm.open_for_box()?;
         let mut child = Command::new("systemd-run")
             .args(scope_args(&scope_of(self.index)))
             .arg("--")

@@ -264,6 +264,7 @@ pub trait Vmm: Send + Sync + 'static {
     fn copy_snapshot(&self, drive: &Path, snapshot_id: &EntityId, to: &Path, size: u64) -> Result<u64, String>;
     fn staging(&self, session_id: &EntityId) -> Result<PathBuf, String>;
     fn image_cache(&self) -> PathBuf;
+    fn kvm_refused(&self) -> watch::Receiver<Option<String>>;
     fn data_dir(&self) -> PathBuf;
 }
 
@@ -3945,6 +3946,11 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
     }
 
     #[must_use]
+    pub fn kvm_refused(&self) -> watch::Receiver<Option<String>> {
+        self.runner.vmm.kvm_refused()
+    }
+
+    #[must_use]
     pub fn boxes(&self) -> watch::Receiver<u32> {
         self.boxes.subscribe()
     }
@@ -4273,14 +4279,19 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         HANDOVER_REPORT_ALLOWANCE + budgets.boot + budgets.snapshot
     }
 
-    fn refusal(&self) -> Option<(TurnFailureReason, &'static str)> {
-        match self.mode {
-            Mode::HandingOver => Some((TurnFailureReason::HostUpdating, HANDING_OVER)),
-            Mode::TakingTurns if self.health.deteriorated() => {
-                Some((TurnFailureReason::HostDegraded, "is under memory or disk pressure"))
-            }
-            Mode::TakingTurns => None,
+    fn refusal(&self) -> Option<(TurnFailureReason, String)> {
+        if self.mode == Mode::HandingOver {
+            return Some((TurnFailureReason::HostUpdating, HANDING_OVER.to_string()));
         }
+        if let Some(refused) = &*self.kvm_refused().borrow() {
+            return Some((TurnFailureReason::HostDegraded, refused.clone()));
+        }
+        self.health.deteriorated().then(|| {
+            (
+                TurnFailureReason::HostDegraded,
+                "is under memory or disk pressure".to_string(),
+            )
+        })
     }
 
     fn refuse_turn(&self, turn_id: &EntityId, reason: TurnFailureReason, why: &str) {
@@ -5113,7 +5124,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
 
     async fn command(&mut self, command: Command) -> Result<(), String> {
         if let (Some((reason, why)), Command::Turn(turn)) = (self.refusal(), &command) {
-            self.refuse_turn(&turn.turn_id, reason, why);
+            self.refuse_turn(&turn.turn_id, reason, &why);
             return Ok(());
         }
         if let Command::Snapshot(order) = &command {
@@ -5199,7 +5210,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         match command {
             Command::Turn(turn) => {
                 if let Some((reason, why)) = self.refusal() {
-                    self.refuse_turn(&turn.turn_id, reason, why);
+                    self.refuse_turn(&turn.turn_id, reason, &why);
                     self.prune(&session);
                     return Ok(());
                 }
