@@ -4040,7 +4040,8 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         }
         if deteriorated {
             eprintln!(
-                "tumpel-supervisor: this host deteriorated: {tripped:?} held for {} s",
+                "tumpel-supervisor: this host deteriorated: {}, held for {} s",
+                reading.named(),
                 HOLD.as_secs()
             );
         } else {

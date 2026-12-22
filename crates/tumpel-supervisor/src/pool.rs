@@ -8,6 +8,8 @@ pub const TAP_POOL: u8 = 64;
 
 pub const BOX_DISK_RESERVE_MIB: u32 = 8192;
 
+pub const HOST_MEMORY_RESERVE_MIB: u64 = 4096;
+
 pub const MAX_MEMORY_OVERSUBSCRIPTION_PERCENT: u64 = 100;
 
 #[must_use]
@@ -53,7 +55,12 @@ impl Drop for Charge {
 
 #[must_use]
 pub fn headroom_mib(total_mib: u64) -> u64 {
-    (total_mib / 4).max(4096)
+    (total_mib / 4).max(HOST_MEMORY_RESERVE_MIB)
+}
+
+#[must_use]
+pub fn memory_cap_mib(total_mib: u64) -> u64 {
+    total_mib.saturating_sub(HOST_MEMORY_RESERVE_MIB)
 }
 
 #[must_use]
@@ -407,8 +414,8 @@ mod tests {
     use std::num::NonZeroU32;
 
     use super::{
-        default_box_capacity, headroom_mib, memory_budget_mib, reserve_mib, Disk, PoolExhausted, Size, TapPool,
-        TAP_POOL,
+        default_box_capacity, headroom_mib, memory_budget_mib, memory_cap_mib, reserve_mib, Disk, PoolExhausted, Size,
+        TapPool, TAP_POOL,
     };
 
     fn memory(memory_mib: u32) -> Size {
@@ -508,6 +515,13 @@ mod tests {
         assert_eq!(memory_budget_mib(59_392), 44_544);
         assert_eq!(memory_budget_mib(8192), 4096);
         assert_eq!(memory_budget_mib(4096), 0);
+    }
+
+    #[test]
+    fn the_cap_is_never_below_the_budget_and_equals_it_up_to_16_gib() {
+        assert_eq!((memory_cap_mib(48_173), memory_budget_mib(48_173)), (44_077, 36_130));
+        assert_eq!((memory_cap_mib(16_384), memory_budget_mib(16_384)), (12_288, 12_288));
+        assert_eq!((memory_cap_mib(8192), memory_budget_mib(8192)), (4096, 4096));
     }
 
     #[test]

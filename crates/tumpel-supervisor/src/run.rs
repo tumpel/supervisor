@@ -41,7 +41,7 @@ use crate::lifecycle::{
     turn_failed, Abandoned, BoxTurn, Budgets, Command, IdleGate, Input, Lifecycle, Out, Outgoing, Settings,
     SetupCommand, SetupOrder, SnapshotOrder, Startup, Taken, TeardownOrder, Vmm,
 };
-use crate::pool::{memory_budget_mib, mib, Held, Size, Tally, TapPool};
+use crate::pool::{memory_budget_mib, memory_cap_mib, mib, Held, Size, Tally, TapPool};
 use crate::pressure::{swapped_in_pages, Reading, SAMPLE};
 use crate::store::{jitter, HttpStore};
 use crate::telemetry::{BoxGuest, Telemetry};
@@ -144,9 +144,9 @@ impl Updates {
     }
 }
 
-pub(crate) async fn refresh_unit(layout: &Layout, memory_budget_mib: u64) -> Result<(), String> {
+pub(crate) async fn refresh_unit(layout: &Layout, memory_cap_mib: u64) -> Result<(), String> {
     let failed = |detail: String| format!("Refreshing {} failed. {detail}", layout.unit.display());
-    if !update::refresh_unit(layout, memory_budget_mib).map_err(failed)? {
+    if !update::refresh_unit(layout, memory_cap_mib).map_err(failed)? {
         return Ok(());
     }
     eprintln!(
@@ -156,12 +156,12 @@ pub(crate) async fn refresh_unit(layout: &Layout, memory_budget_mib: u64) -> Res
     systemctl(&["daemon-reload"]).await.map_err(failed)
 }
 
-async fn slice_caps(budget_mib: u64) -> Option<String> {
-    let cap = budget_mib * 1024 * 1024;
+async fn slice_caps(memory_cap_mib: u64) -> Option<String> {
+    let cap = memory_cap_mib * 1024 * 1024;
     match slice_memory_max().await {
         Ok((slice, max)) if max == cap.to_string() => Some(slice),
         Ok((_, max)) => {
-            eprintln!("tumpel-supervisor: {BOX_SLICE} caps box memory at {max}, not at the budget of {cap} bytes, so boxes are admitted only within the budget; restart the supervisor");
+            eprintln!("tumpel-supervisor: {BOX_SLICE} caps box memory at {max}, not at this host's cap of {cap} bytes, so boxes are admitted only within the memory budget; restart the supervisor");
             None
         }
         Err(error) => {
@@ -1070,10 +1070,9 @@ pub(crate) async fn box_pool(layout: &Layout, box_size: Size, box_capacity: NonZ
         / (1024 * 1024);
     let mut pool = TapPool::new(memory_budget_mib(total_mib), box_size);
     pool.limit_devices(box_capacity);
-    refresh_unit(layout, pool.budget_mib())
-        .await
-        .map_err(RunFailure::Startup)?;
-    if let Some(slice) = slice_caps(pool.budget_mib()).await {
+    let cap_mib = memory_cap_mib(total_mib);
+    refresh_unit(layout, cap_mib).await.map_err(RunFailure::Startup)?;
+    if let Some(slice) = slice_caps(cap_mib).await {
         pool.slice_caps_memory(slice);
     }
     Ok(pool)
