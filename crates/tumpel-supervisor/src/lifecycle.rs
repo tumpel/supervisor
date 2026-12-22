@@ -1710,12 +1710,13 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         }
     }
 
-    fn claim(&self, turn: &BoxTurn) -> Claiming {
+    fn claim(&self, turn: &BoxTurn, retained: bool) -> Claiming {
         let phase = telemetry::phase(Phase::Claim);
         let asking = self.send(
             Key::claim(&turn.turn_id),
             ChannelTurnClaim {
                 box_id: turn.box_id.clone(),
+                retained_disk: retained.then_some(true),
                 turn_id: turn.turn_id.clone(),
                 type_: ChannelTurnClaimType::TurnClaim,
             },
@@ -1753,7 +1754,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             turn_failed(&self.out, &turn.turn_id, TurnFailureReason::BoxBootFailed, detail);
             return Outcome::Unused(live);
         }
-        let mut claiming = self.claim(turn);
+        let mut claiming = self.claim(turn, false);
         let files = match claiming.during(self.attachments(turn)).await {
             Ok(Some(files)) => files,
             Ok(None) => return Outcome::Unused(live),
@@ -1866,7 +1867,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         mut machine: V::Machine,
         retained: bool,
     ) -> Outcome<V::Machine> {
-        let mut claiming = self.claim(turn);
+        let mut claiming = self.claim(turn, retained);
         let files = match claiming.during(self.attachments(turn)).await {
             Ok(Some(files)) => files,
             Ok(None) => return Outcome::Gone(tap, Ok(()), retained, None, None),
