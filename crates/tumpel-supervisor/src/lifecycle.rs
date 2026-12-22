@@ -262,6 +262,7 @@ pub trait Vmm: Send + Sync + 'static {
     fn remove_leftovers(&self, boxes: &[u8], sessions: &[EntityId]) -> Result<(), String>;
     fn open_upper(&self, drive: &Path) -> Result<Self::Upper, String>;
     fn copy_snapshot(&self, drive: &Path, snapshot_id: &EntityId, to: &Path, size: u64) -> Result<u64, String>;
+    fn frozen(&self, drive: &Path) -> Result<bool, String>;
     fn staging(&self, session_id: &EntityId) -> Result<PathBuf, String>;
     fn image_cache(&self) -> PathBuf;
     fn data_dir(&self) -> PathBuf;
@@ -429,7 +430,6 @@ struct LiveBox<M: Machine> {
     image: Box<Boot>,
     _hold: Hold,
     dirty: bool,
-    unflushed: bool,
     credential_file: Option<String>,
     box_retention: BoxRetention,
     idle: Option<Duration>,
@@ -456,7 +456,6 @@ impl<M: Machine> LiveBox<M> {
             image: Box::new(image),
             _hold: hold,
             dirty: false,
-            unflushed: false,
             credential_file: None,
             box_retention: turn.box_retention.clone(),
             idle: idle_limit(turn),
@@ -3050,16 +3049,6 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             self.answer_snapshot(order, Err((ChannelSnapshotFailureReason::SnapshotUnwritable, detail)));
             return Outcome::SnapshotFailed(live);
         }
-        live.dirty = true;
-        live.unflushed = true;
-        if let Err(error) = self.standing.put(&live, None) {
-            let detail = format!(
-                "recording the box of session {} for a supervisor restart before snapshot {} failed: {error}",
-                *order.session_id, *order.snapshot_id
-            );
-            self.answer_snapshot(order, Err((ChannelSnapshotFailureReason::SnapshotUnwritable, detail)));
-            return Outcome::SnapshotFailed(live);
-        }
         if let Some(failed) = self.resume_for_snapshot(&mut live, order).await {
             let gone = gone_order(&live);
             let (tap, tail, stopped) = stop_box(live, BoxEnd::ResumeFailed).await;
@@ -3068,7 +3057,6 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             return Outcome::Gone(tap, stopped, false, Some(gone.box_id.clone()), Some(gone));
         }
         let captured = self.write_snapshot(&mut live, order).await;
-        live.unflushed = !matches!(captured, Captured::Written(_));
         let kept = match captured {
             Captured::Lost(..) => self.recover(live).await,
             Captured::Written(_) | Captured::Refused(..) => self.pause(live, Outcome::Kept).await,
@@ -5081,7 +5069,6 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             image: Box::new(image),
             _hold: hold,
             dirty: handed.dirty,
-            unflushed: false,
             credential_file: handed.credential_file.map(String::from),
             box_retention: handed.box_retention,
             idle,
@@ -5576,7 +5563,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 .and_then(|slot| slot.live.as_mut())
                 .filter(|live| live.box_id == hold.box_id);
             if let (None, Some(live)) = (hold.turn, warm) {
-                let dirty = !hold.snapshot_current || live.unflushed;
+                let dirty = !hold.snapshot_current;
                 if live.dirty != dirty {
                     live.dirty = dirty;
                     self.runner.standing.put(live, None)?;
@@ -5926,10 +5913,16 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             return Ok(());
         };
         self.prune(session);
-        let kept = match stopped {
+        let mut kept = match stopped {
             Ok(()) => disk_bytes(&drive)?,
             Err(_) => None,
         };
+        if kept.is_some() && !self.runner.vmm.frozen(&drive)? {
+            eprintln!(
+                "tumpel-supervisor: the box of session {session} stopped before its drive was frozen, so its disk is freed and the session wakes from its stored snapshot"
+            );
+            kept = None;
+        }
         match kept {
             Some(disk_bytes) => {
                 self.record_suspended(&order, last_used_at)?;

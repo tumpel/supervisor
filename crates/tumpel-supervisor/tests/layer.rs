@@ -139,10 +139,13 @@ fn a_box_killed_right_after_its_snapshot_wakes_with_an_intact_git_index() {
     )
     .expect("the snapshot is written");
     std::fs::write(root.join("box/workspace/late"), "written after the snapshot").expect("a late write");
+    std::fs::copy(root.join("drive.ext4"), root.join("live.ext4")).expect("the live drive is copied");
     let frozen = tumpel_guest::disk::freeze(&root.join("drive")).expect("the drive freezes");
     std::fs::copy(root.join("drive.ext4"), root.join("killed.ext4")).expect("the killed box leaves its drive");
     tumpel_guest::disk::thaw(&frozen).expect("the drive thaws");
     drop(frozen);
+    assert_eq!(tumpel_supervisor::frozen(&root.join("live.ext4")), Ok(false));
+    assert_eq!(tumpel_supervisor::frozen(&root.join("killed.ext4")), Ok(true));
 
     let status = shell(
         &root,

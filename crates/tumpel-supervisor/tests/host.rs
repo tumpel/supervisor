@@ -5,11 +5,10 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use serde_json::json;
-use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tumpel_protocol::types::{
-    BoxRetention, ChannelBoxHold, ChannelHostMessage, ChannelSnapshotCapture, ChannelTurnClaimed,
-    ChannelTurnClaimedType, EntityId, GuestImageManifest, Sequence, SupervisorHandover, SupervisorRuntime,
-    TurnFailureReason,
+    BoxRetention, ChannelHostMessage, ChannelSnapshotCapture, ChannelTurnClaimed, ChannelTurnClaimedType, EntityId,
+    GuestImageManifest, Sequence, SupervisorHandover, SupervisorRuntime, TurnFailureReason,
 };
 use tumpel_supervisor::{
     restored_descriptors, sha256_file, take_notify_socket, Answer, Answers, BootOrder, BoxTurn, Budgets, Command,
@@ -612,16 +611,35 @@ fn with_idle(input: Input, idle_seconds: u32) -> Input {
 }
 
 #[cfg(test)]
-fn clean_hold(session: &str, idle_seconds: u32) -> Input {
-    let hold: ChannelBoxHold = serde_json::from_value(json!({
-        "sessionId": session,
-        "boxId": format!("{session}-box"),
-        "boxRetention": "Auto",
-        "idleSeconds": idle_seconds,
-        "snapshotCurrent": true
-    }))
-    .expect("box hold");
-    Input::Welcomed(52, Some(vec![hold]))
+async fn store_snapshot(
+    commands: &UnboundedSender<Input>,
+    received: &mut UnboundedReceiver<Outgoing>,
+    session: &str,
+    seq: i64,
+) {
+    commands
+        .send(Input::Command(Command::Snapshot(SnapshotOrder {
+            capture: Some(ChannelSnapshotCapture::Work),
+            snapshot_id: format!("host-test-snapshot-{seq}").try_into().expect("snapshot id"),
+            session_id: session.try_into().expect("session id"),
+            box_id: format!("{session}-box").try_into().expect("box id"),
+            snapshot_seq: Sequence(seq),
+            upload_url: SNAPSHOT_URL.to_string(),
+            upload_expires_at: (chrono::Utc::now() + chrono::Duration::minutes(5)).fixed_offset(),
+            answered: None,
+        })))
+        .expect("send the snapshot request");
+    let answered = tokio::time::timeout(Duration::from_mins(1), received.recv())
+        .await
+        .expect("the snapshot is answered within 60 s")
+        .expect("the channel stays open")
+        .message;
+    let ChannelHostMessage::SnapshotDone(done) = answered else {
+        panic!("the snapshot is stored: {answered:?}");
+    };
+    commands
+        .send(Input::SnapshotAccepted(done.snapshot_id))
+        .expect("accept the snapshot");
 }
 
 #[cfg(test)]
@@ -1153,7 +1171,8 @@ async fn a_layered_box_reads_its_retained_file_and_prebuild_layer_on_wake_and_st
     let identity = std::fs::metadata(&drive).expect("the first box writes its overlay");
     let identity = (identity.dev(), identity.ino());
 
-    commands.send(clean_hold(session, 1)).expect("welcome clean hold");
+    commands.send(Input::Welcomed(57, None)).expect("welcome on channel 57");
+    store_snapshot(&commands, &mut received, session, 1).await;
     let reported_bytes = until_suspended(&mut received, session).await;
     stored(&systemd, &mut descriptors);
     assert!(reported_bytes > 0, "BoxSuspended reports written overlay bytes");
@@ -1203,30 +1222,7 @@ async fn a_layered_box_reads_its_retained_file_and_prebuild_layer_on_wake_and_st
         "the wake reuses the retained overlay file"
     );
 
-    commands.send(Input::Welcomed(57, None)).expect("welcome on channel 57");
-    commands
-        .send(Input::Command(Command::Snapshot(SnapshotOrder {
-            capture: Some(ChannelSnapshotCapture::Work),
-            snapshot_id: "host-test-snapshot".try_into().expect("snapshot id"),
-            session_id: session.try_into().expect("session id"),
-            box_id: format!("{session}-box").try_into().expect("box id"),
-            snapshot_seq: Sequence(1),
-            upload_url: SNAPSHOT_URL.to_string(),
-            upload_expires_at: (chrono::Utc::now() + chrono::Duration::minutes(5)).fixed_offset(),
-            answered: None,
-        })))
-        .expect("send the snapshot request");
-    let answered = tokio::time::timeout(Duration::from_mins(1), received.recv())
-        .await
-        .expect("the snapshot is answered within 60 s")
-        .expect("the channel stays open")
-        .message;
-    let ChannelHostMessage::SnapshotDone(done) = answered else {
-        panic!("the snapshot is stored: {answered:?}");
-    };
-    commands
-        .send(Input::SnapshotAccepted(done.snapshot_id))
-        .expect("accept the snapshot");
+    store_snapshot(&commands, &mut received, session, 2).await;
     commands.send(suspend(session)).expect("send BoxSuspend");
     let reported_bytes = until_suspended(&mut received, session).await;
     stored(&systemd, &mut descriptors);

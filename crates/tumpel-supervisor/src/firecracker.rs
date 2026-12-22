@@ -1141,6 +1141,10 @@ impl Vmm for Firecracker {
         crate::snapshot::copy_snapshot(drive, snapshot_id, to, size)
     }
 
+    fn frozen(&self, drive: &Path) -> Result<bool, String> {
+        crate::snapshot::frozen(drive)
+    }
+
     fn staging(&self, session_id: &EntityId) -> Result<PathBuf, String> {
         session_dir(&self.data, session_id)
     }
