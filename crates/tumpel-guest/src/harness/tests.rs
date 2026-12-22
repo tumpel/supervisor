@@ -13,7 +13,8 @@ use crate::forwarder::Forwarder;
 
 use super::{
     answers_no_prompt, ends_turn, environment, exit_reason, harness_session, home_path, launch, priced_by_anthropic,
-    prompt_input, reuses, skips, turn_arguments, turn_environment, without_list_price, HostWatch, Output,
+    prompt_input, reuses, setup_environment, skips, turn_arguments, turn_environment, without_list_price, HostWatch,
+    Output,
 };
 
 fn start(model: &str, variables: &Value, files: &Value) -> GuestTurnStart {
@@ -219,6 +220,36 @@ fn a_changed_git_identity_restarts_the_harness() {
 }
 
 #[test]
+fn prebuild_setup_gets_the_session_id_and_no_other_grant_variable() {
+    let turn = start(
+        "claude-sonnet",
+        &json!([
+            { "name": "TUMPEL_SESSION_ID", "value": "S1" },
+            { "name": "GITHUB_TOKEN", "value": "ghp" },
+            { "name": "NPM_TOKEN", "value": "npm" },
+        ]),
+        &json!([]),
+    );
+    let config: GuestHarness = serde_json::from_value(json!({
+        "harness": "ClaudeCode", "harnessVersion": "1", "protocol": "ClaudeStreamJson",
+        "command": ["claude"], "workingDirectory": "/root/workspace", "cloneSeconds": 120,
+        "environment": { "PATH": "/usr/bin:/bin", "HOME": "/root", "LANG": "C.UTF-8" },
+        "fixedVariables": [{ "name": "DISABLE_AUTOUPDATER", "value": "1" }],
+    }))
+    .expect("the test config matches GuestHarness");
+    assert_eq!(
+        setup_environment(&config, &turn),
+        [
+            ("PATH", "/usr/bin:/bin"),
+            ("HOME", "/root"),
+            ("LANG", "C.UTF-8"),
+            ("TUMPEL_SESSION_ID", "S1"),
+        ]
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+    );
+}
+
+#[test]
 fn a_grant_without_a_github_token_exports_no_credential_helper() {
     let exported = turn_environment(&start("claude-sonnet", &key("sk"), &json!([])));
     for name in ["GH_TOKEN", "GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0"] {
@@ -398,7 +429,7 @@ fn an_antigravity_turn_sends_an_event_and_resumes_the_recorded_conversation() {
             .expect("Antigravity arguments"),
         ["--model", "gemini-3.8-flash", "--conversation", "conversation-1"],
     );
-    let line = prompt_input(&protocol, "line one\nline two", "");
+    let line = prompt_input(&protocol, false, "line one\nline two", "");
     assert_eq!(line.lines().count(), 1);
     assert_eq!(
         serde_json::from_str::<Value>(&line).expect("Antigravity input event"),
@@ -473,7 +504,10 @@ fn a_vibe_turn_names_its_model_only_on_the_first_turn_and_continues_after_it() {
         ["--model", "mistral-medium-3.5", "--continue"].map(String::from)
     );
     assert!(super::per_turn(&VIBE));
-    assert_eq!(super::prompt_input(&VIBE, "fix the build", "marker"), "fix the build");
+    assert_eq!(
+        super::prompt_input(&VIBE, false, "fix the build", "marker"),
+        "fix the build"
+    );
 }
 
 #[test]
@@ -673,6 +707,7 @@ fn a_warm_harness_reads_each_turns_bearer_from_the_same_url() {
         assert_eq!(harness.child.id(), pid);
         let input = super::prompt_input(
             &GuestHarnessProtocol::ShellLines,
+            false,
             r#"printf '%s\n' "$(curl --noproxy '*' -fsS --max-time 5 "$TUMPEL_TOKEN_URL")""#,
             "turn-finished",
         );
