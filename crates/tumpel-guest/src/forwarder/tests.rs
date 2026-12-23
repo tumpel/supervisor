@@ -120,6 +120,16 @@ pub(crate) fn github_down() -> String {
     json_answer("503 Service Unavailable", &problem)
 }
 
+pub(crate) fn token_route_gone() -> String {
+    let problem = json!({
+        "code": "NotFound",
+        "title": "Not found",
+        "detail": "the control plane has no such route",
+        "fix": "Check the path",
+    });
+    json_answer("404 Not Found", &problem)
+}
+
 fn json_answer(status: &str, body: &Value) -> String {
     let body = body.to_string();
     format!(

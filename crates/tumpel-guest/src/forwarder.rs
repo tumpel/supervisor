@@ -566,9 +566,13 @@ async fn fetch_token(
         .await
         .map_err(|error| failed(format!("reading the token answer failed: {error}")))?;
     if !status.is_success() {
+        let refused = match route {
+            RequestRoute::GitHub(_) => 503,
+            RequestRoute::Connector(_) | RequestRoute::Token => status.as_u16(),
+        };
         return Err(match serde_json::from_slice::<Problem>(&body) {
             Ok(problem) => Refusal {
-                status: status.as_u16(),
+                status: refused,
                 code: problem.code,
                 title: problem.title.into(),
                 detail: problem.detail.into(),

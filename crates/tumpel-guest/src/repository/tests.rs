@@ -11,7 +11,9 @@ use base64::Engine;
 use tumpel_protocol::types::{RepositoryCloneFailureCause, Sha256Digest};
 
 use super::{git_environment, CloneFailure, GH_WRAPPER};
-use crate::forwarder::tests::{account, begin, connector, github_down, read_request, token_answer, upstream};
+use crate::forwarder::tests::{
+    account, begin, connector, github_down, read_request, token_answer, token_route_gone, upstream,
+};
 use crate::forwarder::Forwarder;
 use crate::memory::Confinement;
 
@@ -71,7 +73,7 @@ fn scratch(name: &str) -> PathBuf {
     dir
 }
 
-fn box_environment(home: &Path, token: Option<&str>) -> Vec<(String, String)> {
+fn box_environment(home: &Path, token: Option<&str>, by_account: bool) -> Vec<(String, String)> {
     let mut environment = vec![
         ("PATH".to_string(), "/usr/local/bin:/usr/bin:/bin".to_string()),
         ("HOME".to_string(), home.display().to_string()),
@@ -84,7 +86,7 @@ fn box_environment(home: &Path, token: Option<&str>) -> Vec<(String, String)> {
         "Ticket Worker",
         "ticket-worker@acme.test",
         token,
-        false,
+        by_account,
     ));
     environment
 }
@@ -123,7 +125,7 @@ fn public_repository(root: &Path, environment: &[(String, String)]) -> PathBuf {
 #[test]
 fn a_public_repository_clones_at_its_default_branch_and_commits_carry_the_persona_identity() {
     let root = scratch("public");
-    let environment = box_environment(&root, None);
+    let environment = box_environment(&root, None, false);
     let source = public_repository(&root, &environment);
     git(&source, &environment, &["switch", "--quiet", "trunk"]);
     let work = root.join("workspace");
@@ -166,8 +168,13 @@ fn asking_for_credentials() -> u16 {
 fn a_clone_the_host_refuses_without_a_token_fails_refused() {
     let root = scratch("private-without-token");
     let url = format!("http://127.0.0.1:{}/acme/app.git", asking_for_credentials());
-    let error =
-        prepare(&root.join("workspace"), &url, &box_environment(&root, None), LIMIT).expect_err("the clone is refused");
+    let error = prepare(
+        &root.join("workspace"),
+        &url,
+        &box_environment(&root, None, false),
+        LIMIT,
+    )
+    .expect_err("the clone is refused");
     assert_eq!(error.cause, RepositoryCloneFailureCause::Refused, "{}", error.detail);
     assert!(error.detail.contains("without GITHUB_TOKEN failed"), "{}", error.detail);
     assert!(!root.join(".workspace.clone-credentials").exists());
@@ -177,8 +184,13 @@ fn a_clone_the_host_refuses_without_a_token_fails_refused() {
 fn a_clone_of_a_missing_repository_fails_other_and_carries_what_git_reported() {
     let root = scratch("missing-without-token");
     let missing = root.join("private.git").display().to_string();
-    let error =
-        prepare(&root.join("workspace"), &missing, &box_environment(&root, None), LIMIT).expect_err("the clone fails");
+    let error = prepare(
+        &root.join("workspace"),
+        &missing,
+        &box_environment(&root, None, false),
+        LIMIT,
+    )
+    .expect_err("the clone fails");
     assert_eq!(error.cause, RepositoryCloneFailureCause::Other, "{}", error.detail);
     assert!(error.detail.contains("git reported: fatal:"), "{}", error.detail);
 }
@@ -190,7 +202,7 @@ fn a_failed_clone_with_a_token_does_not_show_the_token() {
     let error = prepare(
         &root.join("workspace"),
         &missing,
-        &box_environment(&root, Some("ghp-test")),
+        &box_environment(&root, Some("ghp-test"), false),
         LIMIT,
     )
     .expect_err("the clone fails");
@@ -205,7 +217,8 @@ fn a_working_directory_with_files_but_no_repository_fails_directory_not_empty() 
     std::fs::create_dir_all(&work).expect("the working directory is made");
     std::fs::write(work.join("notes.txt"), "stray\n").expect("a file is written");
     let missing = root.join("gone.git").display().to_string();
-    let error = prepare(&work, &missing, &box_environment(&root, None), LIMIT).expect_err("the clone is refused");
+    let error =
+        prepare(&work, &missing, &box_environment(&root, None, false), LIMIT).expect_err("the clone is refused");
     assert_eq!(
         error.cause,
         RepositoryCloneFailureCause::DirectoryNotEmpty,
@@ -228,7 +241,7 @@ fn a_clone_from_a_host_that_never_answers_stops_at_its_limit_and_leaves_no_parti
     let error = prepare(
         &work,
         &format!("git://127.0.0.1:{port}/acme/app.git"),
-        &box_environment(&root, None),
+        &box_environment(&root, None, false),
         Duration::from_secs(1),
     )
     .expect_err("the stalled clone is stopped");
@@ -247,7 +260,11 @@ fn credential_fill(root: &Path, token: Option<&str>, host: &str) -> String {
         .args(["credential", "fill"])
         .current_dir(root)
         .env_clear()
-        .envs(box_environment(root, token).iter().map(|(name, value)| (name, value)))
+        .envs(
+            box_environment(root, token, false)
+                .iter()
+                .map(|(name, value)| (name, value)),
+        )
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -278,9 +295,10 @@ fn github_forwarder() -> Forwarder {
         ("/mvhenten", token_answer("ghs_own")),
         ("/tumpel", token_answer("ghs_org")),
         ("/down", github_down()),
+        ("/gone", token_route_gone()),
     ]);
     let forwarder = Forwarder::listen(0, Duration::from_secs(10)).expect("the forwarder starts");
-    let accounts = ["mvhenten", "tumpel", "down"].map(|owner| account(owner, control_plane));
+    let accounts = ["mvhenten", "tumpel", "down", "gone"].map(|owner| account(owner, control_plane));
     begin(
         &forwarder,
         &connector("tumpel", control_plane),
@@ -291,19 +309,8 @@ fn github_forwarder() -> Forwarder {
 }
 
 fn account_environment(home: &Path, forwarder: &Forwarder) -> Vec<(String, String)> {
-    let mut environment = vec![
-        ("PATH".to_string(), "/usr/local/bin:/usr/bin:/bin".to_string()),
-        ("HOME".to_string(), home.display().to_string()),
-        ("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string()),
-        ("GITHUB_TOKEN".to_string(), "ghs_start".to_string()),
-        (super::GITHUB_URL.to_string(), forwarder.github_route()),
-    ];
-    environment.extend(git_environment(
-        "Ticket Worker",
-        "ticket-worker@acme.test",
-        Some("ghs_start"),
-        true,
-    ));
+    let mut environment = box_environment(home, Some("ghs_start"), true);
+    environment.push((super::GITHUB_URL.to_string(), forwarder.github_route()));
     environment
 }
 
@@ -343,9 +350,14 @@ fn git_gets_each_accounts_token_from_the_forwarder_and_stops_when_the_fetch_fail
     assert!(own.contains("password=ghs_own\n"), "{own}");
     let (org, _) = fill("Tumpel/protocol.git");
     assert!(org.contains("password=ghs_org\n"), "{org}");
-    let (down, reason) = fill("down/app.git");
-    assert!(!down.contains("password="), "{down}");
-    assert!(reason.contains("GitHub answered 404: gone"), "{reason}");
+    for (path, refusal) in [
+        ("down/app.git", "GitHub answered 404: gone"),
+        ("gone/app.git", "the control plane has no such route"),
+    ] {
+        let (filled, reason) = fill(path);
+        assert!(!filled.contains("password="), "{path}: {filled}");
+        assert!(reason.contains(refusal), "{path}: {reason}");
+    }
     let (uncovered, reason) = fill("acme/app.git");
     assert!(uncovered.contains("password=brought\n"), "{uncovered}");
     assert!(
@@ -427,9 +439,14 @@ fn gh_with(name: &str, variables: &[(&str, &str)], in_checkout: bool, args: &[&s
 
 #[test]
 fn gh_stops_when_the_fetch_fails_and_keeps_a_personal_token_for_an_uncovered_account() {
-    let (sent, reason) = gh_with("gh-down", &[], false, &["pr", "list", "-R", "down/app"]);
-    assert_eq!(sent, Vec::<String>::new());
-    assert!(reason.contains("GitHub answered 404: gone"), "{reason}");
+    for (name, repo, refusal) in [
+        ("gh-down", "down/app", "GitHub answered 404: gone"),
+        ("gh-gone", "gone/app", "the control plane has no such route"),
+    ] {
+        let (sent, reason) = gh_with(name, &[], false, &["pr", "list", "-R", repo]);
+        assert_eq!(sent, Vec::<String>::new(), "{repo}");
+        assert!(reason.contains(refusal), "{repo}: {reason}");
+    }
     let brought = [("GH_TOKEN", "github_pat_mine")];
     let (sent, _) = gh_with("gh-brought", &brought, false, &["pr", "list", "-R", "acme/app"]);
     assert_eq!(sent, ["token github_pat_mine"]);
@@ -539,7 +556,7 @@ fn refused_push(dir: &Path, environment: &[(String, String)], args: &[&str]) -> 
 #[test]
 fn the_pre_push_hook_refuses_the_default_branch_and_force_pushes_and_lets_a_new_branch_through() {
     let root = scratch("pre-push");
-    let environment = box_environment(&root, None);
+    let environment = box_environment(&root, None, false);
     let source = public_repository(&root, &environment);
     let bare = root.join("origin.git");
     git(
@@ -660,7 +677,7 @@ fn serving_with_token(project_root: &Path, token: &str) -> u16 {
 fn a_prebuild_pins_its_commit_and_the_first_turn_restored_from_it_pulls_the_branch_and_starts_once() {
     let root = scratch("prebuild");
     let port = serving_with_token(&root, "ghp-prebuild");
-    let mut environment = box_environment(&root, Some("ghp-prebuild"));
+    let mut environment = box_environment(&root, Some("ghp-prebuild"), false);
     environment.retain(|(name, _)| name != "GIT_CONFIG_COUNT");
     environment.extend([
         ("GIT_CONFIG_COUNT".to_string(), "2".to_string()),
@@ -725,7 +742,7 @@ fn a_prebuild_pins_its_commit_and_the_first_turn_restored_from_it_pulls_the_bran
 #[test]
 fn a_setup_turn_resets_behind_the_branch_head_and_the_next_turn_pulls_the_head_starts_and_reads_the_checkout_digest() {
     let root = scratch("setup-then-prompt");
-    let environment = box_environment(&root, None);
+    let environment = box_environment(&root, None, false);
     let source = public_repository(&root, &environment);
     git(&source, &environment, &["switch", "--quiet", "trunk"]);
     let pinned = text(&git(&source, &environment, &["rev-parse", "HEAD"]));
@@ -779,7 +796,7 @@ fn a_setup_turn_resets_behind_the_branch_head_and_the_next_turn_pulls_the_head_s
 #[test]
 fn after_a_failed_setup_command_the_next_turn_in_the_same_box_pulls_the_head_and_starts() {
     let root = scratch("setup-fails-then-prompt");
-    let environment = box_environment(&root, None);
+    let environment = box_environment(&root, None, false);
     let source = public_repository(&root, &environment);
     git(&source, &environment, &["switch", "--quiet", "trunk"]);
     let pinned = text(&git(&source, &environment, &["rev-parse", "HEAD"]));
@@ -838,7 +855,7 @@ fn archived(file: &Path) -> Vec<String> {
 #[test]
 fn a_work_snapshot_restores_an_unpushed_commit_staged_and_unstaged_changes_and_an_untracked_file_into_a_fresh_clone() {
     let root = scratch("work-snapshot");
-    let environment = box_environment(&root, None);
+    let environment = box_environment(&root, None, false);
     let source = public_repository(&root, &environment);
     git(&source, &environment, &["switch", "--quiet", "trunk"]);
     std::fs::write(source.join(".gitignore"), "node_modules/\n").expect("a file is written");
@@ -937,7 +954,7 @@ fn a_work_snapshot_restores_an_unpushed_commit_staged_and_unstaged_changes_and_a
 #[test]
 fn a_turn_on_an_emptied_index_rebuilds_it_and_its_snapshot_holds_the_work() {
     let root = scratch("emptied-index");
-    let environment = box_environment(&root, None);
+    let environment = box_environment(&root, None, false);
     let url = public_repository(&root, &environment).display().to_string();
     let work = root.join("workspace");
     prepare(&work, &url, &environment, LIMIT).expect("the repository clones");
@@ -983,7 +1000,7 @@ fn a_turn_on_an_emptied_index_rebuilds_it_and_its_snapshot_holds_the_work() {
 #[test]
 fn a_restore_that_fails_keeps_its_work_and_the_next_restore_applies_it_once() {
     let root = scratch("work-snapshot-retry");
-    let environment = box_environment(&root, None);
+    let environment = box_environment(&root, None, false);
     let source = public_repository(&root, &environment);
     let url = source.display().to_string();
     let work = root.join("workspace");
