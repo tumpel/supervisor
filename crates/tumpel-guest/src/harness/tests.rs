@@ -1717,12 +1717,14 @@ fn a_turn_after_a_failed_setup_command_runs_with_the_notice_and_its_redacted_err
 }
 
 #[test]
-fn a_box_booted_on_a_kept_disk_runs_the_start_script_again_and_passes_on_its_new_digest_and_notice() {
+fn a_box_booted_on_a_kept_disk_passes_on_the_new_digest_and_notice_and_keeps_the_sessions_edits() {
     let root = tempfile::tempdir().expect("a scratch directory");
     shell(
         root.path(),
         r"git init --quiet source
-        git -C source -c user.name=box -c user.email=box@acme.test commit --quiet --allow-empty -m start
+        echo committed > source/notes
+        git -C source add notes
+        git -C source -c user.name=box -c user.email=box@acme.test commit --quiet -m start
         git clone --quiet source workspace
         touch workspace/.git/tumpel-prebuilt workspace/.git/tumpel-prebuild-input
         mkdir written
@@ -1760,7 +1762,8 @@ fn a_box_booted_on_a_kept_disk_runs_the_start_script_again_and_passes_on_its_new
     let first_boot = run(&mut boot());
     shell(
         root.path(),
-        r"printf '%064d' 2 > written/tumpel-prebuild-digest
+        r"echo edited > workspace/notes
+        printf '%064d' 2 > written/tumpel-prebuild-digest
         echo 'The dependencies differ.' > written/tumpel-prebuild-notice",
     );
     let mut rebooted = boot();
@@ -1776,6 +1779,8 @@ fn a_box_booted_on_a_kept_disk_runs_the_start_script_again_and_passes_on_its_new
         )
     );
     assert_eq!(same_boot, (None, "fix the build".to_string()));
+    let notes = std::fs::read_to_string(root.path().join("workspace/notes")).expect("the notes are readable");
+    assert_eq!(notes, "edited\n");
 }
 
 #[test]
