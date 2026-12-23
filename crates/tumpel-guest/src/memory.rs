@@ -142,12 +142,9 @@ pub fn victim(records: &[String]) -> Option<Victim> {
 }
 
 fn box_ran_out(records: &[String]) -> bool {
-    records.iter().map(|record| record_text(record)).any(|line| {
-        killed_process(line).is_some()
-            && line
-                .split_once(": Killed process ")
-                .is_some_and(|(cause, _)| cause.ends_with("Out of memory"))
-    })
+    records
+        .iter()
+        .any(|record| record_text(record).starts_with("Out of memory: Killed process "))
 }
 
 fn meminfo_kib(proc_root: &Path) -> Result<(u64, u64), String> {

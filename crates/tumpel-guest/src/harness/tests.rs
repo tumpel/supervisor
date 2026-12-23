@@ -2022,7 +2022,7 @@ fn turn_reason(
         .expect("the harness starts");
     guest.harness = Some(harness);
     let redaction = super::CredentialRedaction::new(&turn.credential, None).expect("redaction");
-    let ending = guest
+    let (ending, _) = guest
         .turn(turn, host, &redaction, chrono::Utc::now())
         .expect("the turn ends");
     guest.harness.take().expect("the harness ran").stop();
@@ -2081,6 +2081,46 @@ fn a_turn_after_a_failed_setup_command_runs_with_the_notice_and_its_redacted_err
         "{prompt}"
     );
     assert!(!root.path().join("workspace/.git/tumpel-prebuilt").exists());
+}
+
+#[test]
+fn a_turn_whose_setup_commands_ran_the_box_out_of_memory_reports_the_whole_box() {
+    let root = tempfile::tempdir().expect("a scratch directory");
+    shell(
+        root.path(),
+        r"git init --quiet source
+        git -C source -c user.name=box -c user.email=box@acme.test commit --quiet --allow-empty -m start
+        git clone --quiet source workspace
+        touch workspace/.git/tumpel-prebuilt kmsg
+        echo '3,1520,8312450,-;Out of memory: Killed process 1234 (rustc) total-vm:812344kB' > killed
+        echo '#!/bin/sh' > setup
+        echo 'cat ../killed >> ../kmsg' >> setup
+        chmod +x setup",
+    );
+    std::fs::write(
+        root.path().join("meminfo"),
+        "MemTotal: 1048576 kB\nMemAvailable: 741376 kB\n",
+    )
+    .expect("the fake meminfo is written");
+    let mut guest = shell_state_in(&root.path().join("workspace"), 2, forwarder());
+    guest.setup_program = root.path().join("setup");
+    guest.constraints_file = root.path().join("constraints.md");
+    guest.config.protocol = GuestHarnessProtocol::ClaudeStreamJson;
+    guest.memory.kernel = crate::memory::KernelLog::open(&root.path().join("kmsg")).expect("the fake kernel log opens");
+    guest.memory.proc_root = root.path().to_path_buf();
+    let turn = start("m", &json!([]), &json!([]));
+    let (mut host, _peer) = std::os::unix::net::UnixStream::pair().expect("a host connection");
+
+    let meter = guest.memory.measure().expect("the measurement starts");
+    let reason = turn_reason(
+        &mut guest,
+        r#"read -r line; echo '{"type":"result"}'"#,
+        &turn,
+        &mut host,
+    );
+
+    assert_eq!(reason, GuestTurnEndReason::Completed);
+    assert_eq!(guest.memory.used_mib(meter), Ok(1024));
 }
 
 #[test]
@@ -2212,7 +2252,7 @@ fn an_unreadable_notice_fails_its_turn_and_the_next_turn_runs_the_start_script_a
     let redaction = super::CredentialRedaction::new(&turn.credential, None).expect("redaction");
     let (mut host, _peer) = std::os::unix::net::UnixStream::pair().expect("a host connection");
 
-    let failed = guest
+    let (failed, _) = guest
         .turn(&turn, &mut host, &redaction, chrono::Utc::now())
         .expect("the turn ends");
     let reason = turn_reason(&mut guest, &harness, &turn, &mut host);
