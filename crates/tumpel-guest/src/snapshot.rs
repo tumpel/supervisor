@@ -202,6 +202,15 @@ fn append_work(
             .map_err(tar_failed)?;
     }
     if !ahead.is_empty() {
+        git(&words(&[
+            "rev-list",
+            "--objects",
+            "--quiet",
+            "--exclude-promisor-objects",
+            "HEAD",
+            "--not",
+            DEFAULT_BRANCH,
+        ]))?;
         let format = git(&words(&["rev-parse", "--show-object-format"]))?;
         let header = [
             &b"# v3 git bundle\n@object-format="[..],
@@ -218,19 +227,6 @@ fn append_work(
         write!(range_writer, "HEAD\n^{DEFAULT_BRANCH}\n").map_err(bundle_failed)?;
         drop(range_writer);
         let pack = bundle.as_file().try_clone().map_err(bundle_failed)?;
-        let unpushed = git(&words(&[
-            "rev-list",
-            "--objects",
-            "--missing=print",
-            "HEAD",
-            "--not",
-            "--remotes=origin",
-        ]))?;
-        let missing = if unpushed.split(|byte| *byte == b'\n').any(|line| line.starts_with(b"?")) {
-            "--missing=allow-promisor"
-        } else {
-            "--missing=allow-any"
-        };
         git_with(
             &words(&[
                 "pack-objects",
@@ -238,7 +234,7 @@ fn append_work(
                 "--revs",
                 "--stdout",
                 "--delta-base-offset",
-                missing,
+                "--missing=allow-any",
             ]),
             [range.into(), pack.into()],
         )?;
