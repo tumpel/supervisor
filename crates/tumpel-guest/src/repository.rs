@@ -23,6 +23,7 @@ const RECORDER: &str = "credential.helper=!f() { printf '%s\\n' \"$1\" >> \"$TUM
 const BLOB_FILTER: &str = "--filter=blob:none";
 const PREBUILT: &str = ".git/tumpel-prebuilt";
 const CHECKOUT_DIGEST: &str = ".git/tumpel-prebuild-digest";
+const PREBUILD_NOTICE: &str = ".git/tumpel-prebuild-notice";
 const SET_ASIDE: &str = ".git/tumpel-setup";
 
 #[derive(Debug)]
@@ -137,6 +138,7 @@ pub fn prepare(
             )
         })?;
     } else if marker.exists() {
+        discard_prebuild_notice(dir).map_err(|detail| failure(RepositoryCloneFailureCause::Other, detail))?;
         git(dir, &["pull", "--quiet", "--ff-only"], environment, confinement, limit)?;
     }
     guard_pushes(dir)
@@ -151,6 +153,28 @@ pub fn finish_start(dir: &Path) -> Result<Option<Sha256Digest>, CloneFailure> {
     let digest = checkout_digest(&dir.join(CHECKOUT_DIGEST)).map_err(other)?;
     remove_file(&dir.join(PREBUILT)).map_err(other)?;
     Ok(digest)
+}
+
+pub fn prebuild_notice(dir: &Path) -> Result<Option<String>, CloneFailure> {
+    let path = dir.join(PREBUILD_NOTICE);
+    match std::fs::read_to_string(&path) {
+        Ok(notice) => Ok(Some(notice.trim().to_string())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(failure(
+            RepositoryCloneFailureCause::Other,
+            format!("reading {}: {error}", path.display()),
+        )),
+    }
+}
+
+fn discard_prebuild_notice(dir: &Path) -> Result<(), String> {
+    remove_file(&dir.join(PREBUILD_NOTICE))
+}
+
+pub fn prebuild_notice_delivered(dir: &Path) {
+    if let Err(error) = discard_prebuild_notice(dir) {
+        eprintln!("tumpel-guest: {error}; the turn goes on and the next prompt repeats the notice");
+    }
 }
 
 fn checkout_digest(path: &Path) -> Result<Option<Sha256Digest>, String> {
