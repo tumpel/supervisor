@@ -14,7 +14,7 @@ use crate::forwarder::Forwarder;
 use super::{
     answers_no_prompt, capture_limit, ends_turn, environment, exit_reason, harness_session, home_path, launch,
     persona_effort, priced_by_anthropic, prompt_input, reuses, setup_environment, skips, turn_arguments,
-    turn_environment, with_settings, without_list_price, HostWatch, Output,
+    turn_environment, with_effort, without_list_price, HostWatch, Output, Steers,
 };
 
 fn start(model: &str, variables: &Value, files: &Value) -> GuestTurnStart {
@@ -360,6 +360,14 @@ fn claude_code_thinking_token_ticks_stay_out_of_the_transcript_and_its_messages_
 }
 
 #[test]
+fn the_echo_of_the_prompt_stays_out_of_the_transcript_and_the_output_of_a_command_stays_in() {
+    let prompt = r#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"fix the build"}]},"uuid":"d4f916bf-ded6-4565-87f8-f1468232b855","isReplay":true}"#;
+    let compacted = r#"{"type":"user","message":{"role":"user","content":"<local-command-stdout>Compacted </local-command-stdout>"},"uuid":"1fdbfa3e-2c44-4f45-9278-0dc5e68626dd","isReplay":true}"#;
+    assert!(Steers::default().echoes_prompt(prompt));
+    assert!(!Steers::default().echoes_prompt(compacted));
+}
+
+#[test]
 fn a_claude_code_result_keeps_its_tokens_and_loses_its_list_price_unless_anthropic_bills_the_turn() {
     let openrouter = json!([{ "name": "ANTHROPIC_AUTH_TOKEN", "value": "sk-or-test" }]);
     assert!(!priced_by_anthropic(&start(
@@ -436,53 +444,20 @@ fn a_result_for_a_background_task_notification_does_not_end_the_turn_and_the_rea
 }
 
 #[test]
-fn the_steer_hooks_join_the_claude_settings_with_and_without_a_persona_effort() {
-    let forwarder = forwarder();
-    let hook = |event: &str| {
-        let route = forwarder.steer_route(event);
-        json!([{ "hooks": [{
-            "type": "command",
-            "command": format!("curl -fsS --noproxy '*' --max-time 5 -X POST {route}"),
-        }] }])
-    };
-    let hooks = json!({
-        "PostToolUse": hook("PostToolUse"),
-        "PostToolUseFailure": hook("PostToolUseFailure"),
-        "Stop": hook("Stop"),
-    });
-    for (persona, expected) in [
-        (
-            r#"{"hooks":{"Stop":[]}}"#,
-            json!({ "permissions": { "deny": ["Agent"] }, "hooks": hooks }),
-        ),
-        (
-            r#"{"env":{"CLAUDE_CODE_EFFORT_LEVEL":"high"}}"#,
-            json!({
-                "permissions": { "deny": ["Agent"] },
-                "env": { "CLAUDE_CODE_EFFORT_LEVEL": "high" },
-                "hooks": hooks,
-            }),
-        ),
-    ] {
-        let home = tempfile::tempdir().expect("a home directory");
-        std::fs::create_dir(home.path().join(".claude")).expect("create the directory");
-        std::fs::write(home.path().join(".claude/settings.json"), persona).expect("write the settings file");
-        let protocol = GuestHarnessProtocol::ClaudeStreamJson;
-        let effort = persona_effort(&protocol, home.path(), &[".claude/settings.json"]).expect("a readable file");
-        let command = ["-p", "--settings", r#"{"permissions":{"deny":["Agent"]}}"#].map(String::from);
-        let arguments = with_settings(&protocol, command.to_vec(), effort, &forwarder).expect("a harness command");
-        assert_eq!(arguments[..2], ["-p", "--settings"]);
-        assert_eq!(
-            serde_json::from_str::<Value>(&arguments[2]).expect("settings in JSON"),
-            expected
-        );
-    }
-}
-
-#[test]
 fn the_effort_in_the_persona_settings_file_joins_the_harness_command() {
     let home = tempfile::tempdir().expect("a home directory");
     for (protocol, path, settings, command, expected) in [
+        (
+            GuestHarnessProtocol::ClaudeStreamJson,
+            ".claude/settings.json",
+            r#"{"env":{"CLAUDE_CODE_EFFORT_LEVEL":"high"}}"#,
+            vec!["-p", "--settings", r#"{"permissions":{"deny":["Agent"]}}"#],
+            vec![
+                "-p",
+                "--settings",
+                r#"{"env":{"CLAUDE_CODE_EFFORT_LEVEL":"high"},"permissions":{"deny":["Agent"]}}"#,
+            ],
+        ),
         (
             GuestHarnessProtocol::PiRpc,
             ".pi/agent/settings.json",
@@ -504,7 +479,7 @@ fn the_effort_in_the_persona_settings_file_joins_the_harness_command() {
         let effort = persona_effort(&protocol, home.path(), &[path]).expect("a readable settings file");
         let command = command.into_iter().map(String::from).collect();
         assert_eq!(
-            with_settings(&protocol, command, effort, &forwarder()).expect("a harness command"),
+            with_effort(&protocol, command, effort).expect("a harness command"),
             expected
         );
     }
@@ -596,7 +571,11 @@ fn a_turn_without_a_model_starts_each_harness_with_its_other_arguments_only() {
     let mut turn = codex_turn(&json!(["-c", "model_provider=openrouter"]));
     turn.model = None;
     for (protocol, session, expected) in [
-        (GuestHarnessProtocol::ClaudeStreamJson, None, vec!["--continue"]),
+        (
+            GuestHarnessProtocol::ClaudeStreamJson,
+            None,
+            vec!["--continue", "--replay-user-messages"],
+        ),
         (GuestHarnessProtocol::PiRpc, None, vec!["--continue"]),
         (GuestHarnessProtocol::PromptOnStdin, None, vec!["--continue"]),
         (
@@ -1634,6 +1613,140 @@ fn a_reused_harness_gets_each_turns_end_time_with_its_prompt() {
             "fix the build",
         ]
     );
+}
+
+#[test]
+fn a_steered_turn_ends_only_when_each_steer_is_over_and_no_result_is_due() {
+    let claude = GuestHarnessProtocol::ClaudeStreamJson;
+    let result = r#"{"type":"result"}"#;
+    let background = r#"{"type":"result","origin":{"kind":"task-notification"}}"#;
+    let started = r#"{"type":"command_lifecycle","command_uuid":"steer-1","state":"started"}"#;
+    let completed = r#"{"type":"command_lifecycle","command_uuid":"steer-1","state":"completed"}"#;
+    let cancelled = r#"{"type":"command_lifecycle","command_uuid":"steer-1","state":"cancelled"}"#;
+    for (case, lines) in [
+        ("joined a running answer", vec![started, completed, result]),
+        ("got its own answer", vec![result, started, result, completed]),
+        ("its answer failed", vec![result, started, result, cancelled]),
+        (
+            "waited for a background task",
+            vec![result, background, started, result, completed],
+        ),
+        ("joined a background task", vec![result, started, completed, background]),
+        (
+            "a background task came in between",
+            vec![result, started, background, result, completed],
+        ),
+    ] {
+        let mut steers = Steers::default();
+        assert!(steers.input("steer-1", "use pnpm").is_some());
+        let last = lines.len() - 1;
+        for (index, line) in lines.into_iter().enumerate() {
+            assert_eq!(steers.end_turn(&claude, line), index == last, "{case}: line {index}");
+        }
+    }
+}
+
+#[test]
+fn a_steer_sent_twice_is_written_once_and_only_its_echo_and_answer_join_the_transcript() {
+    let steer = json!({
+        "type": "user",
+        "uuid": "steer-1",
+        "message": { "role": "user", "content": [{
+            "type": "text",
+            "text": "The person steering this turn says:\n\nuse pnpm",
+        }] },
+    });
+    let echo = r#"{"type":"user","uuid":"steer-1","isReplay":true,"message":{"content":[{"type":"text"}]}}"#;
+    let started = r#"{"type":"command_lifecycle","command_uuid":"steer-1","state":"started"}"#;
+    let completed = r#"{"type":"command_lifecycle","command_uuid":"steer-1","state":"completed"}"#;
+    let answer = r#"{"type":"result","result":"switched"}"#;
+    let background = r#"{"type":"result","origin":{"kind":"task-notification"}}"#;
+    let blocked = r#"{"type":"result","result":"blocked by hook"}"#;
+    for (reply, transcript) in [
+        (vec![started, echo, answer, completed], vec![echo, answer]),
+        (vec![started, echo, completed, background], vec![echo, background]),
+        (vec![started, blocked, completed], vec![blocked]),
+    ] {
+        let read = tempfile::NamedTempFile::new().expect("a file for what the harness reads");
+        let script = format!(
+            r#"read -r prompt
+            echo '{{"type":"user","uuid":"prompt-1","isReplay":true,"message":{{"content":[{{"type":"text"}}]}}}}'
+            echo '{{"type":"assistant"}}'
+            read -r steer
+            printf '%s\n' "$steer" > '{file}'
+            echo '{{"type":"result","result":"fixed"}}'
+            printf '%s\n' '{reply}'
+            cat >> '{file}'"#,
+            file = read.path().display(),
+            reply = reply.join("' '"),
+        );
+        let mut command = std::process::Command::new("sh");
+        command.args(["-c", &script]);
+        let mut guest = shell_state(forwarder());
+        let turn = start("m", &json!([]), &json!([]));
+        let harness = guest
+            .start_process(command, Vec::new(), false, &turn)
+            .expect("the harness starts");
+        let sender = harness.sender.clone();
+        guest.harness = Some(harness);
+        let (mut host, mut peer) = std::os::unix::net::UnixStream::pair().expect("a host connection");
+        let control = std::thread::spawn(move || {
+            let mut decoder = tumpel_guest::Decoder::default();
+            let mut buffer = [0u8; 4096];
+            let mut lines = Vec::new();
+            loop {
+                let size = std::io::Read::read(&mut peer, &mut buffer).expect("the host reads the frames");
+                if size == 0 {
+                    return lines;
+                }
+                decoder.push(&buffer[..size]);
+                while let Some(frame) = decoder.take().expect("a frame") {
+                    let tumpel_protocol::types::GuestMessage::TurnLine(line) = frame else {
+                        panic!("only turn lines");
+                    };
+                    if lines.is_empty() {
+                        for _ in 0..2 {
+                            let id = "steer-1".try_into().expect("a steer id");
+                            sender
+                                .send(Output::Steer(1, id, "use pnpm".to_string()))
+                                .expect("the turn runs");
+                        }
+                    }
+                    lines.push(line.text.as_str().to_string());
+                }
+            }
+        });
+        let redaction = super::CredentialRedaction::new(&turn.credential, None).expect("redaction");
+        let protocol = GuestHarnessProtocol::ClaudeStreamJson;
+        let ending = guest
+            .exchange(
+                &turn,
+                &mut host,
+                &redaction,
+                chrono::Utc::now(),
+                &protocol,
+                &mut super::Spend::new(&protocol),
+                true,
+                &super::Notices::default(),
+            )
+            .expect("the turn ends");
+        assert!(matches!(
+            ending,
+            super::Ending::Turn {
+                reason: GuestTurnEndReason::Completed,
+                ..
+            }
+        ));
+        drop(host);
+        let mut expected = vec![r#"{"type":"assistant"}"#, r#"{"type":"result","result":"fixed"}"#];
+        expected.extend(transcript);
+        assert_eq!(control.join().expect("the host read every frame"), expected);
+        let super::Harness { mut child, stdin, .. } = guest.harness.take().expect("the harness still runs");
+        drop(stdin);
+        child.wait().expect("the harness ends with its input");
+        let read = std::fs::read_to_string(read.path()).expect("what the harness read");
+        assert_eq!(serde_json::from_str::<Value>(&read).expect("one message"), steer);
+    }
 }
 
 #[test]

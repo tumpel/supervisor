@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fs::File;
 use std::hash::{BuildHasher, RandomState};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
@@ -32,7 +32,7 @@ use tumpel_protocol::types::{
 
 use crate::change::Counting;
 use crate::connectors;
-use crate::forwarder::{self, Forwarder, STEER_EVENTS};
+use crate::forwarder::{self, Forwarder};
 use crate::memory::Memory;
 use crate::repository;
 use crate::usage::{self, Spend, Tokens, Usage};
@@ -63,6 +63,14 @@ enum Output {
     Exited(libc::pid_t),
     HostGone(u64, String),
     Cancelled(u64),
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the pinned protocol release has no message that carries a steer to the box"
+        )
+    )]
+    Steer(u64, EntityId, String),
 }
 
 struct HostWatch {
@@ -358,23 +366,41 @@ impl Harness {
     }
 
     fn discard_leftovers(&self, turn_id: &str) {
-        let discarded = std::iter::from_fn(|| match self.output.try_recv() {
-            Ok(Output::Line(_)) => Some(()),
+        let discarded: usize = std::iter::from_fn(|| match self.output.try_recv() {
+            Ok(Output::Line(_)) => Some(1),
+            Ok(Output::Steer(..)) => Some(0),
             _ => None,
         })
-        .count();
+        .sum();
         if discarded != 0 {
             eprintln!("tumpel-guest: turn {turn_id} discarded {discarded} harness lines written after the previous turn ended");
         }
     }
 
-    fn receive(&self, protocol: &GuestHarnessProtocol, turn: u64) -> Result<Output, mpsc::RecvError> {
+    fn write(&mut self, what: &str, input: &str) -> Result<(), Ending> {
+        self.stdin
+            .write_all(input.as_bytes())
+            .and_then(|()| self.stdin.flush())
+            .map_err(|error| {
+                ended(
+                    GuestTurnEndReason::HarnessExited,
+                    format!("writing the {what} failed: {error}; {}", self.stderr_tail()),
+                )
+            })
+    }
+
+    fn receive(
+        &self,
+        protocol: &GuestHarnessProtocol,
+        turn: u64,
+        prompt_answered: bool,
+    ) -> Result<Output, mpsc::RecvError> {
         loop {
             let output = self.output.recv()?;
-            if matches!(output, Output::HostGone(of, _) | Output::Cancelled(of) if of != turn) {
+            if matches!(output, Output::HostGone(of, _) | Output::Cancelled(of) | Output::Steer(of, ..) if of != turn) {
                 continue;
             }
-            if !matches!(&output, Output::Line(text) if answers_no_prompt(protocol, text)) {
+            if prompt_answered || !matches!(&output, Output::Line(text) if answers_no_prompt(protocol, text)) {
                 return Ok(output);
             }
             eprintln!("tumpel-guest: discarded 1 harness result line that answers a background task notification, not the turn's prompt");
@@ -468,12 +494,72 @@ fn spawn_tail(mut stream: impl Read + Send + 'static, tail: Arc<Mutex<VecDeque<u
     });
 }
 
-fn user_message(prompt: &str) -> String {
+fn user_message(prompt: &str) -> Value {
     json!({
         "type": "user",
         "message": { "role": "user", "content": [{ "type": "text", "text": prompt }] }
     })
-    .to_string()
+}
+
+#[derive(Default)]
+struct Steers {
+    written: HashSet<String>,
+    unfinished: HashSet<String>,
+    prompt_answered: bool,
+    result_due: bool,
+}
+
+impl Steers {
+    fn input(&mut self, id: &str, prompt: &str) -> Option<String> {
+        if !self.written.insert(id.to_string()) {
+            return None;
+        }
+        self.unfinished.insert(id.to_string());
+        let mut message = user_message(&format!("The person steering this turn says:\n\n{prompt}"));
+        message["uuid"] = json!(id);
+        Some(format!("{message}\n"))
+    }
+
+    fn end_turn(&mut self, protocol: &GuestHarnessProtocol, line: &str) -> bool {
+        if ends_turn(protocol, line) {
+            self.prompt_answered = true;
+            self.result_due = false;
+            return self.unfinished.is_empty();
+        }
+        if self.unfinished.is_empty() {
+            return false;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            return false;
+        };
+        let Some(id) = value
+            .get("command_uuid")
+            .and_then(Value::as_str)
+            .filter(|id| self.unfinished.contains(*id))
+        else {
+            return false;
+        };
+        match value.get("state").and_then(Value::as_str) {
+            Some("started") => self.result_due = true,
+            Some("completed" | "cancelled") => {
+                self.unfinished.remove(id);
+            }
+            _ => {}
+        }
+        self.unfinished.is_empty() && self.prompt_answered && !self.result_due
+    }
+
+    fn echoes_prompt(&self, line: &str) -> bool {
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            return false;
+        };
+        value.get("isReplay").and_then(Value::as_bool) == Some(true)
+            && value.pointer("/message/content").is_some_and(Value::is_array)
+            && !value
+                .get("uuid")
+                .and_then(Value::as_str)
+                .is_some_and(|id| self.written.contains(id))
+    }
 }
 
 fn pi_prompt(prompt: &str) -> String {
@@ -631,44 +717,28 @@ fn persona_effort(
     Ok(settings.pointer(key).and_then(Value::as_str).map(ToString::to_string))
 }
 
-fn steer_hooks(forwarder: &Forwarder) -> Value {
-    STEER_EVENTS
-        .into_iter()
-        .map(|event| {
-            let command = format!(
-                "curl -fsS --noproxy '*' --max-time 5 -X POST {}",
-                forwarder.steer_route(event)
-            );
-            (event, json!([{ "hooks": [{ "type": "command", "command": command }] }]))
-        })
-        .collect()
-}
-
-fn with_settings(
+fn with_effort(
     protocol: &GuestHarnessProtocol,
     mut arguments: Vec<String>,
     effort: Option<String>,
-    forwarder: &Forwarder,
 ) -> Result<Vec<String>, String> {
-    if *protocol == GuestHarnessProtocol::ClaudeStreamJson {
-        let settings = arguments
-            .iter_mut()
-            .skip_while(|argument| argument.as_str() != "--settings")
-            .nth(1)
-            .ok_or("the harness command in guest.json passes no --settings value for the steer hooks to join")?;
-        let mut merged: Value = serde_json::from_str(settings)
-            .map_err(|error| format!("the --settings value in guest.json is not JSON: {error}"))?;
-        merged["hooks"] = steer_hooks(forwarder);
-        if let Some(effort) = effort {
-            merged["env"]["CLAUDE_CODE_EFFORT_LEVEL"] = Value::String(effort);
-        }
-        *settings = merged.to_string();
-        return Ok(arguments);
-    }
     let Some(effort) = effort else {
         return Ok(arguments);
     };
     match protocol {
+        GuestHarnessProtocol::ClaudeStreamJson => {
+            let settings = arguments
+                .iter_mut()
+                .skip_while(|argument| argument.as_str() != "--settings")
+                .nth(1)
+                .ok_or(
+                    "the harness command in guest.json passes no --settings value for the persona's effort to join",
+                )?;
+            let mut merged: Value = serde_json::from_str(settings)
+                .map_err(|error| format!("the --settings value in guest.json is not JSON: {error}"))?;
+            merged["env"]["CLAUDE_CODE_EFFORT_LEVEL"] = Value::String(effort);
+            *settings = merged.to_string();
+        }
         GuestHarnessProtocol::PiRpc => arguments.extend(["--thinking".to_string(), effort]),
         GuestHarnessProtocol::PromptOnStdin => arguments.push(format!("--variant={effort}")),
         _ => {}
@@ -741,6 +811,9 @@ fn turn_arguments(
             if continues {
                 arguments.push("--continue".to_string());
             }
+            if *protocol == GuestHarnessProtocol::ClaudeStreamJson {
+                arguments.push("--replay-user-messages".to_string());
+            }
             arguments.extend(connectors);
             arguments
         }
@@ -772,7 +845,9 @@ fn skips(protocol: &GuestHarnessProtocol, line: &str) -> bool {
         GuestHarnessProtocol::PiRpc => {
             record_type(&value).is_some_and(|kind| PI_DELTAS.contains(&kind)) || pi_retry_off(&value)
         }
-        GuestHarnessProtocol::ClaudeStreamJson => claude_thinking_tokens(&value),
+        GuestHarnessProtocol::ClaudeStreamJson => {
+            claude_thinking_tokens(&value) || record_type(&value) == Some("command_lifecycle")
+        }
         GuestHarnessProtocol::CodexExecJson => record_type(&value) == Some("item.updated"),
         GuestHarnessProtocol::ShellLines
         | GuestHarnessProtocol::PromptOnStdin
@@ -1216,11 +1291,10 @@ impl GuestState {
             .ok_or("guest.json names an empty command")?;
         let per_turn = per_turn(&self.config.protocol);
         let mut command = Command::new(program);
-        command.args(with_settings(
+        command.args(with_effort(
             &self.config.protocol,
             arguments.iter().map(ToString::to_string).collect(),
             persona_effort(&self.config.protocol, &self.home, &persona_files)?,
-            &self.forwarder,
         )?);
         command.args(turn_arguments(
             &self.config.protocol,
@@ -1642,26 +1716,28 @@ impl GuestState {
             .turn_seconds
             .map(|seconds| began_at + TimeDelta::seconds(i64::from(seconds.get())));
         let input = prompt_input(protocol, setup, &turn_prompt(&start.prompt, ends_at, notices), &marker);
-        let written = harness
-            .stdin
-            .write_all(input.as_bytes())
-            .and_then(|()| harness.stdin.flush());
+        let written = harness.write("prompt", &input);
         if per_turn(protocol) {
             harness.stdin = Box::new(std::io::sink());
         }
-        if let Err(error) = written {
-            let ending = ended(
-                GuestTurnEndReason::HarnessExited,
-                format!("writing the prompt failed: {error}; {}", harness.stderr_tail()),
-            );
+        if let Err(ending) = written {
             return self.box_ending(ending);
         }
         if notices.prebuild.is_some() {
             repository::prebuild_notice_delivered(Path::new(&*self.config.working_directory));
         }
+        let mut steers = Steers::default();
         let ending = loop {
-            let text = match harness.receive(protocol, turn) {
+            let text = match harness.receive(protocol, turn, steers.prompt_answered) {
                 Ok(Output::Line(text)) => text,
+                Ok(Output::Steer(_, id, prompt)) => {
+                    if let Some(input) = steers.input(&id, &prompt) {
+                        if let Err(ending) = harness.write("steer", &input) {
+                            break ending;
+                        }
+                    }
+                    continue;
+                }
                 Ok(Output::Exited(pid)) => {
                     unsafe { libc::kill(-pid, libc::SIGKILL) };
                     continue;
@@ -1690,7 +1766,11 @@ impl GuestState {
             if *protocol == GuestHarnessProtocol::ShellLines && text == marker {
                 break ended(GuestTurnEndReason::Completed, "");
             }
-            if skips(protocol, &text) {
+            let finished = steers.end_turn(protocol, &text);
+            if skips(protocol, &text) || steers.echoes_prompt(&text) {
+                if finished {
+                    break ended(GuestTurnEndReason::Completed, "");
+                }
                 continue;
             }
             if let Err(error) = record_session(protocol, &text) {
@@ -1701,7 +1781,6 @@ impl GuestState {
             if !setup {
                 spend.read(&text);
             }
-            let finished = ends_turn(protocol, &text);
             let text = if priced { text } else { without_list_price(text) };
             if let Err(error) = send_line(host, &start.turn_id, last_line_seq, redaction.apply(&text)) {
                 self.last_line_seq = last_line_seq;

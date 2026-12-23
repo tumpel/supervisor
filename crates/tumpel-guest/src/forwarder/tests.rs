@@ -7,9 +7,7 @@ use chrono::{TimeDelta, Utc};
 use serde_json::{json, Value};
 use tumpel_guest::credential_file::CredentialRedaction;
 
-use super::{
-    destination, fresh, parse_head, steer_answer, Forwarder, RequestRoute, Token, CONNECTOR_MARGIN, GITHUB_MARGIN,
-};
+use super::{destination, fresh, parse_head, Forwarder, RequestRoute, Token, CONNECTOR_MARGIN, GITHUB_MARGIN};
 
 const CONNECTOR: &str = "01HZY8Q6V0M1C2D3E4F5G6H7J8";
 
@@ -499,21 +497,4 @@ fn the_route_written_for_a_uuid_connector_parses_back_to_its_id() {
     let request = format!("POST {path} HTTP/1.1\r\nhost: 127.0.0.1:{port}\r\n\r\n");
     let parsed = parse_head(request.as_bytes(), port);
     assert!(matches!(parsed, Ok(super::Head { route: RequestRoute::Connector(parsed), .. }) if parsed == id));
-}
-
-#[test]
-fn a_steer_is_context_after_a_tool_call_and_blocks_the_end_of_a_turn() {
-    let text = "The person steering this turn says:\n\nuse pnpm\n\nskip the docs";
-    for event in ["PostToolUse", "PostToolUseFailure"] {
-        assert_eq!(
-            steer_answer(event, &["use pnpm", "skip the docs"]),
-            json!({ "hookSpecificOutput": { "hookEventName": event, "additionalContext": text } })
-        );
-        assert_eq!(steer_answer(event, &[]), json!({}));
-    }
-    assert_eq!(
-        steer_answer("Stop", &["use pnpm", "skip the docs"]),
-        json!({ "decision": "block", "reason": text })
-    );
-    assert_eq!(steer_answer("Stop", &[]), json!({}));
 }
