@@ -52,7 +52,7 @@ fn prepare_at(
         .status()
         .expect("the start runs");
     assert!(started.success(), "{started}");
-    super::finish_start(dir)
+    super::finish_start(dir).map(|(digest, _)| digest)
 }
 
 fn scratch(name: &str) -> PathBuf {

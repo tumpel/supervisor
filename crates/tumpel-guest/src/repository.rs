@@ -23,6 +23,7 @@ const RECORDER: &str = "credential.helper=!f() { printf '%s\\n' \"$1\" >> \"$TUM
 const BLOB_FILTER: &str = "--filter=blob:none";
 const PREBUILT: &str = ".git/tumpel-prebuilt";
 const CHECKOUT_DIGEST: &str = ".git/tumpel-prebuild-digest";
+const PREBUILD_NOTICE: &str = ".git/tumpel-prebuild-notice";
 const SET_ASIDE: &str = ".git/tumpel-setup";
 
 #[derive(Debug)]
@@ -137,6 +138,8 @@ pub fn prepare(
             )
         })?;
     } else if marker.exists() {
+        remove_file(&dir.join(PREBUILD_NOTICE))
+            .map_err(|detail| failure(RepositoryCloneFailureCause::Other, detail))?;
         git(dir, &["pull", "--quiet", "--ff-only"], environment, confinement, limit)?;
     }
     guard_pushes(dir)
@@ -146,17 +149,26 @@ pub fn prebuilt(dir: &Path) -> bool {
     dir.join(PREBUILT).exists()
 }
 
-pub fn finish_start(dir: &Path) -> Result<Option<Sha256Digest>, CloneFailure> {
+pub fn finish_start(dir: &Path) -> Result<(Option<Sha256Digest>, Option<String>), CloneFailure> {
     let other = |detail: String| failure(RepositoryCloneFailureCause::Other, detail);
     let digest = checkout_digest(&dir.join(CHECKOUT_DIGEST)).map_err(other)?;
+    let notice = take_file(&dir.join(PREBUILD_NOTICE)).map_err(other)?;
     remove_file(&dir.join(PREBUILT)).map_err(other)?;
-    Ok(digest)
+    Ok((digest, notice.map(|notice| notice.trim().to_string())))
 }
 
-fn checkout_digest(path: &Path) -> Result<Option<Sha256Digest>, String> {
+fn take_file(path: &Path) -> Result<Option<String>, String> {
     let text = match std::fs::read_to_string(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         read => read.map_err(|error| format!("reading {}: {error}", path.display()))?,
+    };
+    remove_file(path)?;
+    Ok(Some(text))
+}
+
+fn checkout_digest(path: &Path) -> Result<Option<Sha256Digest>, String> {
+    let Some(text) = take_file(path)? else {
+        return Ok(None);
     };
     let digest = text.trim().parse().map_err(|error| {
         format!(
@@ -164,7 +176,6 @@ fn checkout_digest(path: &Path) -> Result<Option<Sha256Digest>, String> {
             path.display()
         )
     })?;
-    remove_file(path)?;
     Ok(Some(digest))
 }
 

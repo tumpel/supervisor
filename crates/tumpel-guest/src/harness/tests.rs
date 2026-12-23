@@ -1667,6 +1667,78 @@ fn a_turn_after_a_failed_setup_command_runs_with_its_redacted_error_in_the_promp
 }
 
 #[test]
+fn a_turn_reads_the_notice_of_the_start_script_before_the_error_the_script_then_failed_with() {
+    let root = tempfile::tempdir().expect("a scratch directory");
+    shell(
+        root.path(),
+        r#"git init --quiet source
+        git -C source -c user.name=box -c user.email=box@acme.test commit --quiet --allow-empty -m start
+        git clone --quiet source workspace
+        touch workspace/.git/tumpel-prebuilt
+        echo '#!/bin/sh' > setup
+        echo 'echo "The dependencies differ." > .git/tumpel-prebuild-notice' >> setup
+        echo 'echo "postStartCommand exited with 1" >&2; exit 1' >> setup
+        chmod +x setup"#,
+    );
+    let mut guest = shell_state_in(&root.path().join("workspace"), 2, forwarder());
+    guest.setup_program = root.path().join("setup");
+    guest.constraints_file = root.path().join("constraints.md");
+    guest.config.protocol = GuestHarnessProtocol::ClaudeStreamJson;
+    let stdin = root.path().join("stdin");
+    let harness = format!(
+        r#"read -r line; printf '%s' "$line" > '{}'; echo '{{"type":"result"}}'"#,
+        stdin.display()
+    );
+    let turn = start("m", &json!([]), &json!([]));
+    let (mut host, _peer) = std::os::unix::net::UnixStream::pair().expect("a host connection");
+
+    let reason = turn_reason(&mut guest, &harness, &turn, &mut host);
+
+    assert_eq!(reason, GuestTurnEndReason::Completed);
+    let prompt = prompt_on(&stdin);
+    assert!(
+        prompt.starts_with("The dependencies differ.\n\nThe repository's setup commands failed before this turn"),
+        "{prompt}"
+    );
+    assert!(
+        prompt.ends_with("postStartCommand exited with 1\n\nfix the build"),
+        "{prompt}"
+    );
+    assert!(!root.path().join("workspace/.git/tumpel-prebuild-notice").exists());
+}
+
+#[test]
+fn a_notice_left_by_a_cancelled_start_stays_out_of_the_prompt_when_the_next_start_writes_none() {
+    let root = tempfile::tempdir().expect("a scratch directory");
+    shell(
+        root.path(),
+        r"git init --quiet source
+        git -C source -c user.name=box -c user.email=box@acme.test commit --quiet --allow-empty -m start
+        git clone --quiet source workspace
+        touch workspace/.git/tumpel-prebuilt
+        echo 'The dependencies differ.' > workspace/.git/tumpel-prebuild-notice
+        echo '#!/bin/sh' > setup
+        chmod +x setup",
+    );
+    let mut guest = shell_state_in(&root.path().join("workspace"), 2, forwarder());
+    guest.setup_program = root.path().join("setup");
+    guest.constraints_file = root.path().join("constraints.md");
+    guest.config.protocol = GuestHarnessProtocol::ClaudeStreamJson;
+    let stdin = root.path().join("stdin");
+    let harness = format!(
+        r#"read -r line; printf '%s' "$line" > '{}'; echo '{{"type":"result"}}'"#,
+        stdin.display()
+    );
+    let turn = start("m", &json!([]), &json!([]));
+    let (mut host, _peer) = std::os::unix::net::UnixStream::pair().expect("a host connection");
+
+    let reason = turn_reason(&mut guest, &harness, &turn, &mut host);
+
+    assert_eq!(reason, GuestTurnEndReason::Completed);
+    assert_eq!(prompt_on(&stdin), "fix the build");
+}
+
+#[test]
 fn a_turn_runs_after_setup_commands_that_take_longer_than_clone_seconds() {
     let root = tempfile::tempdir().expect("a scratch directory");
     shell(
