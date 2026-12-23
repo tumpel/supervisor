@@ -141,10 +141,8 @@ pub fn victim(records: &[String]) -> Option<Victim> {
     })
 }
 
-fn box_ran_out(records: &[String]) -> bool {
-    records
-        .iter()
-        .any(|record| record_text(record).starts_with("Out of memory: Killed process "))
+fn whole_box(line: &str) -> bool {
+    line.starts_with("Out of memory: Killed process ")
 }
 
 fn meminfo_kib(proc_root: &Path) -> Result<(u64, u64), String> {
@@ -263,7 +261,7 @@ impl Memory {
 
     pub fn kernel_records(&mut self) -> Result<Vec<String>, String> {
         let records = self.kernel.drain()?;
-        self.ran_out |= box_ran_out(&records);
+        self.ran_out |= records.iter().any(|record| whole_box(record_text(record)));
         Ok(records)
     }
 
@@ -276,6 +274,12 @@ impl Memory {
     }
 
     pub fn out_of_memory(&self, victim: &Victim) -> String {
+        if !whole_box(&victim.line) {
+            return format!(
+                "a group of processes in the box reached its own memory limit and the kernel killed {} ({}); raise the limit of that group or have it run lighter builds",
+                victim.process, victim.line
+            );
+        }
         format!(
             "the box ran out of its {} MiB of memory and the kernel killed {} ({}); give the session or its persona more boxMemoryMib, or have it run lighter builds",
             self.box_mib, victim.process, victim.line

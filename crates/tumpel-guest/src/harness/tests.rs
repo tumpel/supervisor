@@ -1081,7 +1081,7 @@ fn a_harness_that_exits_after_an_oom_kill_of_any_process_fails_harness_out_of_me
     let harness = "Memory cgroup out of memory: Killed process 1100 (test-harness) total-vm:1200000kB, anon-rss:300000kB, file-rss:0kB, shmem-rss:0kB, UID:0 pgtables:900kB oom_score_adj:500";
     let killed = (
         GuestTurnEndReason::HarnessOutOfMemory,
-        format!("the box ran out of its 1024 MiB of memory and the kernel killed test-harness ({harness}); {advice}"),
+        format!("a group of processes in the box reached its own memory limit and the kernel killed test-harness ({harness}); raise the limit of that group or have it run lighter builds"),
     );
     assert_eq!(
         turn(&format!("read -r line; {}; kill -9 $$", record(harness)), false),
