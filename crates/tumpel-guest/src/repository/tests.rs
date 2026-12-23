@@ -1074,3 +1074,137 @@ fn a_restore_that_fails_keeps_its_work_and_the_next_restore_applies_it_once() {
     );
     assert!(!restored.exists());
 }
+
+#[test]
+fn a_work_snapshot_of_a_branch_from_the_remote_is_written_and_restored_without_its_older_blobs() {
+    let root = scratch("work-snapshot-missing-blobs");
+    let environment = box_environment(&root, None, false);
+    let source = public_repository(&root, &environment);
+    git(&source, &environment, &["config", "uploadpack.allowFilter", "true"]);
+    for version in ["first\n", "second\n", "third\n"] {
+        std::fs::write(source.join("README.md"), version).expect("a file is written");
+        git(
+            &source,
+            &environment,
+            &["commit", "--quiet", "--all", "-m", "feat: next"],
+        );
+    }
+    git(&source, &environment, &["switch", "--quiet", "trunk"]);
+    let url = format!("file://{}", source.display());
+    let work = root.join("workspace");
+    prepare(&work, &url, &environment, LIMIT).expect("the repository clones");
+    git(&work, &environment, &["switch", "--quiet", "feature"]);
+    std::fs::write(work.join("CHANGE.md"), "unpushed\n").expect("a file is written");
+    git(&work, &environment, &["add", "CHANGE.md"]);
+    git(&work, &environment, &["commit", "--quiet", "-m", "feat: unpushed"]);
+    let state = root.join("state");
+    std::fs::create_dir_all(&state).expect("the state directory is created");
+    let file = root.join("snapshot/snapshot-1");
+    let away = root.join("away");
+    std::fs::rename(&source, &away).expect("the remote goes away");
+
+    tumpel_guest::snapshot::work(
+        &tumpel_guest::snapshot::Work {
+            workspace: &work,
+            state: &state,
+            home: &root,
+            state_paths: &[],
+            environment: &environment,
+            limit: LIMIT,
+        },
+        &file,
+    )
+    .expect("the Work tar is written without the remote");
+
+    std::fs::rename(&away, &source).expect("the remote comes back");
+    git(&source, &environment, &["branch", "--quiet", "-D", "feature"]);
+    let upper = root.join("upper");
+    tar::Archive::new(std::fs::File::open(&file).expect("the tar opens"))
+        .unpack(&upper)
+        .expect("the tar unpacks");
+    let fresh = root.join("fresh");
+    prepare(&fresh, &url, &environment, LIMIT).expect("a fresh clone");
+    let confinement = Confinement::Score {
+        score: c"/proc/self/oom_score_adj".to_owned(),
+    };
+    super::restore(
+        &fresh,
+        &upper.join("var/lib/tumpel/work"),
+        &environment,
+        &confinement,
+        LIMIT,
+    )
+    .expect("the work restores");
+
+    for args in [&["log", "--format=%H %s"][..], &["status", "--porcelain"][..]] {
+        assert_eq!(
+            text(&git(&fresh, &environment, args)),
+            text(&git(&work, &environment, args)),
+            "git {args:?}"
+        );
+    }
+    for (name, content) in [("README.md", "third\n"), ("CHANGE.md", "unpushed\n")] {
+        assert_eq!(
+            std::fs::read_to_string(fresh.join(name)).expect("a restored file"),
+            content
+        );
+    }
+}
+
+#[test]
+fn a_restore_keeps_the_older_blobs_of_commits_the_remote_already_has() {
+    let root = scratch("restore-pushed-commits");
+    let environment = box_environment(&root, None, false);
+    let source = public_repository(&root, &environment);
+    git(&source, &environment, &["config", "uploadpack.allowFilter", "true"]);
+    git(&source, &environment, &["switch", "--quiet", "trunk"]);
+    let url = format!("file://{}", source.display());
+    let work = root.join("workspace");
+    prepare(&work, &url, &environment, LIMIT).expect("the repository clones");
+    git(&work, &environment, &["switch", "--quiet", "-c", "ticket"]);
+    for version in ["first\n", "second\n", "third\n"] {
+        std::fs::write(work.join("README.md"), version).expect("a file is written");
+        git(&work, &environment, &["commit", "--quiet", "--all", "-m", "feat: next"]);
+    }
+    git(&work, &environment, &["push", "--quiet", "origin", "ticket"]);
+    let state = root.join("state");
+    std::fs::create_dir_all(&state).expect("the state directory is created");
+    let file = root.join("snapshot/snapshot-1");
+    tumpel_guest::snapshot::work(
+        &tumpel_guest::snapshot::Work {
+            workspace: &work,
+            state: &state,
+            home: &root,
+            state_paths: &[],
+            environment: &environment,
+            limit: LIMIT,
+        },
+        &file,
+    )
+    .expect("the Work tar is written");
+    let upper = root.join("upper");
+    tar::Archive::new(std::fs::File::open(&file).expect("the tar opens"))
+        .unpack(&upper)
+        .expect("the tar unpacks");
+    let fresh = root.join("fresh");
+    prepare(&fresh, &url, &environment, LIMIT).expect("a fresh clone");
+    let confinement = Confinement::Score {
+        score: c"/proc/self/oom_score_adj".to_owned(),
+    };
+
+    super::restore(
+        &fresh,
+        &upper.join("var/lib/tumpel/work"),
+        &environment,
+        &confinement,
+        LIMIT,
+    )
+    .expect("the work restores");
+
+    let objects = text(&git(
+        &fresh,
+        &environment,
+        &["rev-list", "--objects", "--missing=print", "HEAD"],
+    ));
+    assert!(!objects.contains('?'), "{objects}");
+}

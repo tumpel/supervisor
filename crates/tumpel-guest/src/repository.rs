@@ -218,7 +218,7 @@ pub fn restore(
     let bundle = work.join(BUNDLE);
     if bundle.exists() {
         let bundle = bundle.display().to_string();
-        git(&["fetch", "--quiet", bundle.as_str(), "HEAD"])?;
+        git(&["bundle", "unbundle", bundle.as_str()])?;
     }
     let at: &[&str] = if branch.is_empty() {
         &["checkout", "--quiet", "--force", "--detach", commit]
