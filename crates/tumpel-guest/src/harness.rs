@@ -1471,23 +1471,27 @@ impl GuestState {
                 format!("the work of the last snapshot did not apply to the workspace: {detail}"),
             )));
         }
-        let (prebuild_input_digest, notices) = if setup.is_some() || !repository::prebuilt(dir) {
-            (None, Vec::new())
+        let (prebuild_input_digest, setup_failure) = if setup.is_some() || !repository::prebuilt(dir) {
+            (None, None)
         } else {
             let setup_failure = match self.install(start, environment, host)? {
                 Ok(setup_failure) => setup_failure,
                 Err(ending) => return Ok(Err(ending)),
             };
-            let setup_notice = setup_failure.map(|detail| {
-                format!(
-                    "The repository's setup commands failed before this turn, so its dependencies may be missing or incomplete. Fix the cause or work without them. {detail}"
-                )
-            });
             match repository::finish_start(dir) {
-                Ok((digest, prebuild_notice)) => (digest, prebuild_notice.into_iter().chain(setup_notice).collect()),
+                Ok(digest) => (digest, setup_failure),
                 Err(failure) => return Ok(Err(Ending::Clone(failure))),
             }
         };
+        let prebuild_notice = match repository::prebuild_notice(dir) {
+            Ok(notice) => notice,
+            Err(failure) => return Ok(Err(Ending::Clone(failure))),
+        };
+        let setup_notice = setup_failure.map(|detail| {
+            format!(
+                "The repository's setup commands failed before this turn, so its dependencies may be missing or incomplete. Fix the cause or work without them. {detail}"
+            )
+        });
         let ready: GuestMessage = GuestTurnRepositoryReady {
             turn_id: start.turn_id.clone(),
             type_: GuestTurnRepositoryReadyType::TurnRepositoryReady,
@@ -1495,7 +1499,7 @@ impl GuestState {
         }
         .into();
         send(host, &ready)?;
-        Ok(Ok(notices))
+        Ok(Ok(prebuild_notice.into_iter().chain(setup_notice).collect()))
     }
 
     fn launched(&mut self, start: &GuestTurnStart, setup: bool) -> Result<&mut Harness, String> {
@@ -1597,6 +1601,7 @@ impl GuestState {
             );
             return self.box_ending(ending);
         }
+        repository::discard_prebuild_notice(Path::new(&*self.config.working_directory))?;
         let ending = loop {
             let text = match harness.receive(protocol, turn) {
                 Ok(Output::Line(text)) => text,

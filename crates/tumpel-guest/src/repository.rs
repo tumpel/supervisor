@@ -138,8 +138,7 @@ pub fn prepare(
             )
         })?;
     } else if marker.exists() {
-        remove_file(&dir.join(PREBUILD_NOTICE))
-            .map_err(|detail| failure(RepositoryCloneFailureCause::Other, detail))?;
+        discard_prebuild_notice(dir).map_err(|detail| failure(RepositoryCloneFailureCause::Other, detail))?;
         git(dir, &["pull", "--quiet", "--ff-only"], environment, confinement, limit)?;
     }
     guard_pushes(dir)
@@ -149,26 +148,33 @@ pub fn prebuilt(dir: &Path) -> bool {
     dir.join(PREBUILT).exists()
 }
 
-pub fn finish_start(dir: &Path) -> Result<(Option<Sha256Digest>, Option<String>), CloneFailure> {
+pub fn finish_start(dir: &Path) -> Result<Option<Sha256Digest>, CloneFailure> {
     let other = |detail: String| failure(RepositoryCloneFailureCause::Other, detail);
     let digest = checkout_digest(&dir.join(CHECKOUT_DIGEST)).map_err(other)?;
-    let notice = take_file(&dir.join(PREBUILD_NOTICE)).map_err(other)?;
     remove_file(&dir.join(PREBUILT)).map_err(other)?;
-    Ok((digest, notice.map(|notice| notice.trim().to_string())))
+    Ok(digest)
 }
 
-fn take_file(path: &Path) -> Result<Option<String>, String> {
-    let text = match std::fs::read_to_string(path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        read => read.map_err(|error| format!("reading {}: {error}", path.display()))?,
-    };
-    remove_file(path)?;
-    Ok(Some(text))
+pub fn prebuild_notice(dir: &Path) -> Result<Option<String>, CloneFailure> {
+    let path = dir.join(PREBUILD_NOTICE);
+    match std::fs::read_to_string(&path) {
+        Ok(notice) => Ok(Some(notice.trim().to_string())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(failure(
+            RepositoryCloneFailureCause::Other,
+            format!("reading {}: {error}", path.display()),
+        )),
+    }
+}
+
+pub fn discard_prebuild_notice(dir: &Path) -> Result<(), String> {
+    remove_file(&dir.join(PREBUILD_NOTICE))
 }
 
 fn checkout_digest(path: &Path) -> Result<Option<Sha256Digest>, String> {
-    let Some(text) = take_file(path)? else {
-        return Ok(None);
+    let text = match std::fs::read_to_string(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        read => read.map_err(|error| format!("reading {}: {error}", path.display()))?,
     };
     let digest = text.trim().parse().map_err(|error| {
         format!(
@@ -176,6 +182,7 @@ fn checkout_digest(path: &Path) -> Result<Option<Sha256Digest>, String> {
             path.display()
         )
     })?;
+    remove_file(path)?;
     Ok(Some(digest))
 }
 
