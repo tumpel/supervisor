@@ -18,7 +18,7 @@ use base64::Engine;
 use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
 use rustix::time::{clock_gettime, ClockId};
 use serde_json::{json, Value};
-use tumpel_guest::credential_file::{CredentialRedaction, OWNER_TOKENS};
+use tumpel_guest::credential_file::CredentialRedaction;
 use tumpel_guest::disk::{self, Space};
 use tumpel_guest::{credential_file, encode, snapshot, Decoder};
 use tumpel_protocol::types::{
@@ -217,25 +217,19 @@ fn setup_environment(config: &GuestHarness, start: &GuestTurnStart) -> Vec<(Stri
     image_environment(config).into_iter().chain(credential).collect()
 }
 
-fn owner_tokens(start: &GuestTurnStart) -> bool {
+fn by_account(start: &GuestTurnStart) -> bool {
     !start.credential.git_hub_accounts.is_empty()
-        || start
-            .credential
-            .variables
-            .iter()
-            .any(|variable| variable.name.as_str() == OWNER_TOKENS)
 }
 
 fn environment(config: &GuestHarness, start: &GuestTurnStart, forwarder: &Forwarder) -> Vec<(String, String)> {
-    let routed = owner_tokens(start);
+    let routed = by_account(start);
     let token_url = start
         .credential
         .connectors
         .iter()
         .any(|connector| connector.connector_id.as_str() == forwarder::TUMPEL_CONNECTOR_ID)
         .then(|| ("TUMPEL_TOKEN_URL".to_string(), forwarder.token_route()));
-    let github_url = (!start.credential.git_hub_accounts.is_empty())
-        .then(|| (repository::GITHUB_URL.to_string(), forwarder.github_route()));
+    let github_url = routed.then(|| (repository::GITHUB_URL.to_string(), forwarder.github_route()));
     image_environment(config)
         .into_iter()
         .map(|(name, value)| match name.as_str() {
@@ -275,7 +269,7 @@ fn turn_environment(start: &GuestTurnStart) -> Vec<(String, String)> {
         &start.git_author_name,
         &start.git_author_email,
         token,
-        owner_tokens(start),
+        by_account(start),
     ));
     environment
 }

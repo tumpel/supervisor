@@ -8,7 +8,7 @@ for dir in $PATH; do
 done
 unset IFS
 [ -n "$real" ] || { echo "tumpel: the guest image has no gh on its PATH" >&2; exit 127; }
-[ -n "$TUMPEL_GITHUB_URL$TUMPEL_GITHUB_TOKENS" ] || exec "$real" "$@"
+[ -n "$TUMPEL_GITHUB_URL" ] || exec "$real" "$@"
 repo=
 previous=
 for arg in "$@"; do
@@ -35,35 +35,24 @@ if [ -z "$repo" ]; then
   case $url in *github.com[:/]*) repo=${url#*github.com[:/]} ;; esac
 fi
 owner=$(printf '%s' "${repo%%/*}" | tr '[:upper:]' '[:lower:]')
-if [ -n "$TUMPEL_GITHUB_URL" ]; then
-  ask() { curl -sS -g --path-as-is --noproxy '*' -w ' %{http_code}' "$TUMPEL_GITHUB_URL$1/token"; }
-  answer=' 404'
-  [ -z "$owner" ] || answer=$(ask "/$owner")
-  case $answer in
-    *' 404')
-      case $GH_TOKEN in
-        '' | ghs_*) answer=$(ask '') ;;
-        *) exec "$real" "$@" ;;
-      esac
-      ;;
-  esac
-  case $answer in
-    *' 200') GH_TOKEN=${answer% 200} ;;
-    *)
-      printf 'tumpel: no GitHub token for gh: %s\n' "${answer% *}" >&2
-      exit 1
-      ;;
-  esac
-  GITHUB_TOKEN=$GH_TOKEN
-  export GH_TOKEN GITHUB_TOKEN
-  exec "$real" "$@"
-fi
-for pair in $TUMPEL_GITHUB_TOKENS; do
-  if [ -n "$owner" ] && [ "${pair%%=*}" = "$owner" ]; then
-    GH_TOKEN=${pair#*=}
-    GITHUB_TOKEN=$GH_TOKEN
-    export GH_TOKEN GITHUB_TOKEN
-    break
-  fi
-done
+ask() { curl -sS -g --path-as-is --noproxy '*' -w ' %{http_code}' "$TUMPEL_GITHUB_URL$1/token"; }
+answer=' 404'
+[ -z "$owner" ] || answer=$(ask "/$owner")
+case $answer in
+  *' 404')
+    case $GH_TOKEN in
+      '' | ghs_*) answer=$(ask '') ;;
+      *) exec "$real" "$@" ;;
+    esac
+    ;;
+esac
+case $answer in
+  *' 200') GH_TOKEN=${answer% 200} ;;
+  *)
+    printf 'tumpel: no GitHub token for gh: %s\n' "${answer% *}" >&2
+    exit 1
+    ;;
+esac
+GITHUB_TOKEN=$GH_TOKEN
+export GH_TOKEN GITHUB_TOKEN
 exec "$real" "$@"

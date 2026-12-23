@@ -11,7 +11,7 @@ use super::{destination, fresh, parse_head, Forwarder, RequestRoute, Token, CONN
 
 const CONNECTOR: &str = "01HZY8Q6V0M1C2D3E4F5G6H7J8";
 
-fn upstream(answers: Vec<(&'static str, String)>) -> (u16, Arc<Mutex<Vec<String>>>) {
+pub(crate) fn upstream(answers: Vec<(&'static str, String)>) -> (u16, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("the fake upstream binds");
     let port = listener.local_addr().expect("the fake upstream has an address").port();
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -48,7 +48,7 @@ fn request_complete(bytes: &[u8]) -> bool {
     body.len() >= length
 }
 
-fn connector(id: &str, upstream: u16) -> Value {
+pub(crate) fn connector(id: &str, upstream: u16) -> Value {
     json!({
         "connectorId": id,
         "url": format!("http://127.0.0.1:{upstream}/mcp"),
@@ -57,7 +57,19 @@ fn connector(id: &str, upstream: u16) -> Value {
     })
 }
 
-fn begin(forwarder: &Forwarder, connector: &Value, accounts: &Value) -> Result<Arc<CredentialRedaction>, String> {
+pub(crate) fn account(owner: &str, upstream: u16) -> Value {
+    json!({
+        "owner": owner,
+        "tokenUrl": format!("http://127.0.0.1:{upstream}/{owner}"),
+        "tokenCredential": "g".repeat(43),
+    })
+}
+
+pub(crate) fn begin(
+    forwarder: &Forwarder,
+    connector: &Value,
+    accounts: &Value,
+) -> Result<Arc<CredentialRedaction>, String> {
     let grant = serde_json::from_value(json!({
         "credentialHandoverId": "grant-1",
         "expiresAt": "2026-11-14T12:00:00+01:00",
@@ -93,14 +105,25 @@ fn call(port: u16, extra: &str) -> String {
     answer
 }
 
-fn token_answer(token: &str) -> String {
-    token_answer_for(token, TimeDelta::hours(1))
+pub(crate) fn token_answer(token: &str) -> String {
+    let expires_at = (Utc::now() + TimeDelta::hours(1)).to_rfc3339();
+    json_answer("200 OK", &json!({ "accessToken": token, "expiresAt": expires_at }))
 }
 
-fn token_answer_for(token: &str, left: TimeDelta) -> String {
-    let body = json!({ "accessToken": token, "expiresAt": (Utc::now() + left).to_rfc3339() }).to_string();
+pub(crate) fn github_down() -> String {
+    let problem = json!({
+        "code": "ConnectorRefreshFailed",
+        "title": "GitHub token not minted",
+        "detail": "GitHub answered 404: gone",
+        "fix": "Run the command again",
+    });
+    json_answer("503 Service Unavailable", &problem)
+}
+
+fn json_answer(status: &str, body: &Value) -> String {
+    let body = body.to_string();
     format!(
-        "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+        "HTTP/1.1 {status}\r\nconnection: close\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
         body.len()
     )
 }
@@ -127,40 +150,17 @@ fn a_connector_token_is_fetched_again_at_30_seconds_left_and_a_github_token_at_3
 }
 
 #[test]
-fn a_process_gets_a_kept_or_renewed_token_that_redaction_already_knows() {
-    let refusal = r#"{"code":"ConnectorRefreshFailed","title":"GitHub token not minted","detail":"GitHub answered 502","fix":"Run the command again"}"#;
+fn a_process_gets_a_kept_token_that_redaction_already_knows() {
     let (port, seen) = upstream(vec![
         ("/own", token_answer("ghs_own-account")),
-        ("/short", token_answer_for("ghs_short-account", TimeDelta::minutes(29))),
-        (
-            "/down",
-            format!(
-                "HTTP/1.1 503 Service Unavailable\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{refusal}",
-                refusal.len()
-            ),
-        ),
         ("/token", token_answer("tumpel-access")),
     ]);
-    let account = |owner: &str| {
-        json!({
-            "owner": owner,
-            "tokenUrl": format!("http://127.0.0.1:{port}/{owner}"),
-            "tokenCredential": "g".repeat(43),
-        })
-    };
     let forwarder = Forwarder::listen(0, Duration::from_secs(10)).expect("the forwarder starts");
-    let redaction = begin(
-        &forwarder,
-        &connector("tumpel", port),
-        &json!([account("own"), account("short"), account("down")]),
-    )
-    .expect("the turn begins");
+    let redaction = begin(&forwarder, &connector("tumpel", port), &json!([account("own", port)])).expect("a turn");
 
     for (path, token, shown) in [
         ("/github/token", "ghs_own-account", "[redacted GITHUB_TOKEN]"),
         ("/github/Own/token", "ghs_own-account", "[redacted GITHUB_TOKEN]"),
-        ("/github/short/token", "ghs_short-account", "[redacted GITHUB_TOKEN]"),
-        ("/github/short/token", "ghs_short-account", "[redacted GITHUB_TOKEN]"),
         ("/token", "tumpel-access", "[redacted TUMPEL_TOKEN]"),
     ] {
         let answer = get(forwarder.port, path);
@@ -168,20 +168,9 @@ fn a_process_gets_a_kept_or_renewed_token_that_redaction_already_knows() {
         assert!(answer.ends_with(&format!("\r\n\r\n{token}")), "{path}: {answer}");
         assert_eq!(redaction.apply(token), shown, "{path}");
     }
-    let failed = get(forwarder.port, "/github/down/token");
-    assert!(failed.starts_with("HTTP/1.1 503"), "{failed}");
-    assert!(failed.contains("GitHub answered 502"), "{failed}");
-    let stranger = get(forwarder.port, "/github/acme/token");
-    assert!(stranger.starts_with("HTTP/1.1 404"), "{stranger}");
-    assert!(get(forwarder.port, "/github/../token").starts_with("HTTP/1.1 404"));
 
     let seen = seen.lock().expect("the record lock");
-    let fetches = |path: &str| {
-        seen.iter()
-            .filter(|request| request.starts_with(&format!("POST {path} ")))
-            .count()
-    };
-    assert_eq!((fetches("/own"), fetches("/short"), fetches("/token")), (1, 2, 1));
+    assert_eq!(seen.len(), 2, "one fetch for each account: {seen:?}");
     assert!(
         seen[0].contains(&format!("authorization: Bearer {}", "g".repeat(43))),
         "{seen:?}"
@@ -189,6 +178,38 @@ fn a_process_gets_a_kept_or_renewed_token_that_redaction_already_knows() {
     forwarder.end().expect("the turn ends");
     let idle = get(forwarder.port, "/github/own/token");
     assert!(idle.contains("No turn is running"), "{idle}");
+}
+
+#[test]
+fn a_github_token_that_is_short_endless_refused_or_for_another_account_is_not_handed_out() {
+    let short = (Utc::now() + TimeDelta::minutes(29)).to_rfc3339();
+    let (port, _) = upstream(vec![
+        (
+            "/short",
+            json_answer("200 OK", &json!({ "accessToken": "ghs_short", "expiresAt": short })),
+        ),
+        (
+            "/endless",
+            json_answer("200 OK", &json!({ "accessToken": "ghs_endless" })),
+        ),
+        ("/down", github_down()),
+    ]);
+    let forwarder = Forwarder::listen(0, Duration::from_secs(10)).expect("the forwarder starts");
+    let accounts = ["short", "endless", "down"].map(|owner| account(owner, port));
+    begin(&forwarder, &connector("tumpel", port), &json!(accounts)).expect("the turn begins");
+
+    for (path, status, reason) in [
+        ("/github/short/token", 503, "under 30 minutes left"),
+        ("/github/endless/token", 503, "missing field"),
+        ("/github/down/token", 503, "GitHub answered 404: gone"),
+        ("/github/acme/token", 404, "no GitHub App installation"),
+        ("/github/../token", 404, "no GitHub App installation"),
+    ] {
+        let answer = get(forwarder.port, path);
+        assert!(answer.starts_with(&format!("HTTP/1.1 {status}")), "{path}: {answer}");
+        assert!(answer.contains(reason), "{path}: {answer}");
+        assert!(!answer.contains("ghs_"), "{path}: {answer}");
+    }
 }
 
 #[test]
@@ -257,7 +278,7 @@ fn an_upstream_refusal_fails_the_call_without_the_oauth_challenge() {
     assert!(call(forwarder_port, "").contains("ConnectorTurnNotRunning"));
 }
 
-fn read_request(stream: &mut TcpStream) -> String {
+pub(crate) fn read_request(stream: &mut impl Read) -> String {
     let mut bytes = Vec::new();
     let mut buffer = [0u8; 8192];
     while !request_complete(&bytes) {

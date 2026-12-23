@@ -8,7 +8,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tumpel_guest::credential_file::CredentialRedaction;
-use tumpel_protocol::types::{ChannelDispatchGrant, ConnectorAccessToken, Problem, ProblemCode};
+use tumpel_protocol::types::{ChannelDispatchGrant, ConnectorAccessToken, GitHubAccessToken, Problem, ProblemCode};
 
 const PORT: u16 = 47160;
 pub const TUMPEL_CONNECTOR_ID: &str = "tumpel";
@@ -577,17 +577,24 @@ async fn fetch_token(
             Err(_) => failed(format!("the control plane answered {status}")),
         });
     }
-    let token: ConnectorAccessToken = serde_json::from_slice(&body)
-        .map_err(|error| failed(format!("the token answer does not match ConnectorAccessToken: {error}")))?;
-    let token = Token {
-        value: token.access_token.to_string(),
-        expires_at: token.expires_at,
+    let mismatch = |error: serde_json::Error| failed(format!("the token answer does not match the contract: {error}"));
+    let (token, least, short) = if let RequestRoute::GitHub(_) = route {
+        let token: GitHubAccessToken = serde_json::from_slice(&body).map_err(mismatch)?;
+        let token = Token {
+            value: token.access_token.to_string(),
+            expires_at: Some(token.expires_at),
+        };
+        (token, GITHUB_MARGIN, "a token with under 30 minutes left")
+    } else {
+        let token: ConnectorAccessToken = serde_json::from_slice(&body).map_err(mismatch)?;
+        let token = Token {
+            value: token.access_token.to_string(),
+            expires_at: token.expires_at,
+        };
+        (token, TimeDelta::zero(), "an expired token")
     };
-    if token
-        .expires_at
-        .is_some_and(|expires_at| expires_at.with_timezone(&Utc) <= Utc::now())
-    {
-        return Err(failed("the control plane answered an expired token".to_string()));
+    if !fresh(&token, least, Utc::now()) {
+        return Err(failed(format!("the control plane answered {short}")));
     }
     Ok(token)
 }
@@ -887,4 +894,4 @@ async fn proxy(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

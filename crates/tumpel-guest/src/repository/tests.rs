@@ -1,7 +1,9 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
+use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD;
@@ -9,6 +11,8 @@ use base64::Engine;
 use tumpel_protocol::types::{RepositoryCloneFailureCause, Sha256Digest};
 
 use super::{git_environment, CloneFailure, GH_WRAPPER};
+use crate::forwarder::tests::{account, begin, connector, github_down, read_request, token_answer, upstream};
+use crate::forwarder::Forwarder;
 use crate::memory::Confinement;
 
 const LIMIT: Duration = Duration::from_mins(1);
@@ -269,202 +273,190 @@ fn the_credential_helper_answers_github_with_the_token_from_the_environment() {
     assert!(!root.join(".git-credentials").exists());
 }
 
-#[test]
-fn the_credential_helper_answers_each_owner_with_its_own_installation_token() {
-    let (mine, _) = owner_fill("owner-helper-mine", None, "mvhenten/tumpel.git");
-    assert!(mine.contains("password=ghs-mine\n"), "{mine}");
-    let (org, _) = owner_fill("owner-helper-org", None, "Tumpel/protocol.git");
-    assert!(org.contains("password=ghs-org\n"), "{org}");
-    let (stranger, refused) = owner_fill("owner-helper-stranger", None, "acme/app.git");
-    assert!(!stranger.contains("password="), "{stranger}");
-    assert!(
-        refused.contains("no GitHub App installation of this tenant covers github.com/acme"),
-        "{refused}"
-    );
+fn github_forwarder() -> Forwarder {
+    let (control_plane, _) = upstream(vec![
+        ("/mvhenten", token_answer("ghs_own")),
+        ("/tumpel", token_answer("ghs_org")),
+        ("/down", github_down()),
+    ]);
+    let forwarder = Forwarder::listen(0, Duration::from_secs(10)).expect("the forwarder starts");
+    let accounts = ["mvhenten", "tumpel", "down"].map(|owner| account(owner, control_plane));
+    begin(
+        &forwarder,
+        &connector("tumpel", control_plane),
+        &serde_json::json!(accounts),
+    )
+    .expect("the turn begins");
+    forwarder
 }
 
-#[test]
-fn the_credential_helper_takes_a_fresh_token_from_the_forwarder_and_never_an_offered_one() {
-    let url = token_forwarder();
-    let (org, _) = owner_fill("owner-helper-fresh", Some(&url), "Tumpel/protocol.git");
-    assert!(org.contains("password=ghs_fresh-org\n"), "{org}");
-    let (down, reason) = owner_fill("owner-helper-down", Some(&url), "mvhenten/tumpel.git");
-    assert!(!down.contains("password="), "{down}");
-    assert!(reason.contains("GitHub answered 404: gone"), "{reason}");
-}
-
-fn token_forwarder() -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("the fake forwarder binds");
-    let address = listener.local_addr().expect("the fake forwarder has an address");
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let mut stream = stream.expect("the fake forwarder accepts");
-            let head: Vec<String> = BufReader::new(&stream)
-                .lines()
-                .map(|line| line.expect("a request header"))
-                .take_while(|line| !line.is_empty())
-                .collect();
-            let (status, body) = match head[0].as_str() {
-                "GET /github/token HTTP/1.1" => ("200 OK", "ghs_fresh-own"),
-                "GET /github/tumpel/token HTTP/1.1" => ("200 OK", "ghs_fresh-org"),
-                "GET /github/mvhenten/token HTTP/1.1" => ("503 Service Unavailable", "GitHub answered 404: gone"),
-                _ => ("404 Not Found", "no installation covers it"),
-            };
-            write!(
-                stream,
-                "HTTP/1.1 {status}\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{body}",
-                body.len()
-            )
-            .expect("the fake forwarder answers");
-        }
-    });
-    format!("http://{address}/github")
-}
-
-fn owner_fill(name: &str, url: Option<&str>, path: &str) -> (String, String) {
-    let root = scratch(name);
+fn account_environment(home: &Path, forwarder: &Forwarder) -> Vec<(String, String)> {
     let mut environment = vec![
         ("PATH".to_string(), "/usr/local/bin:/usr/bin:/bin".to_string()),
-        ("HOME".to_string(), root.display().to_string()),
+        ("HOME".to_string(), home.display().to_string()),
         ("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string()),
-        ("GITHUB_TOKEN".to_string(), "ghs-mine".to_string()),
-        (
-            "TUMPEL_GITHUB_TOKENS".to_string(),
-            "mvhenten=ghs-mine tumpel=ghs-org".to_string(),
-        ),
+        ("GITHUB_TOKEN".to_string(), "ghs_start".to_string()),
+        (super::GITHUB_URL.to_string(), forwarder.github_route()),
     ];
     environment.extend(git_environment(
         "Ticket Worker",
         "ticket-worker@acme.test",
-        Some("ghs-mine"),
+        Some("ghs_start"),
         true,
     ));
-    environment.extend(url.map(|url| (super::GITHUB_URL.to_string(), url.to_string())));
-    let mut child = Command::new("git")
-        .args(["credential", "fill"])
-        .current_dir(&root)
-        .env_clear()
-        .envs(environment.iter().map(|(name, value)| (name, value)))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("git credential runs");
-    child
-        .stdin
-        .take()
-        .expect("git credential reads standard input")
-        .write_all(format!("protocol=https\nhost=github.com\npath={path}\n\n").as_bytes())
-        .expect("the request is written");
-    let output = child.wait_with_output().expect("git credential ends");
-    (
-        String::from_utf8_lossy(&output.stdout).to_string(),
-        String::from_utf8_lossy(&output.stderr).to_string(),
-    )
+    environment
 }
 
 #[test]
-fn gh_takes_a_fresh_token_from_the_forwarder_and_keeps_a_token_the_command_brings_for_an_uncovered_account() {
-    let url = token_forwarder();
-    for (name, repo, token, expected) in [
+fn git_gets_each_accounts_token_from_the_forwarder_and_stops_when_the_fetch_fails() {
+    let root = scratch("account-helper");
+    let environment = account_environment(&root, &github_forwarder());
+    let fill = |path: &str| {
+        let mut child = Command::new("git")
+            .args([
+                "-c",
+                "credential.helper=!f() { echo username=me; echo password=brought; }; f",
+                "credential",
+                "fill",
+            ])
+            .current_dir(&root)
+            .env_clear()
+            .envs(environment.iter().map(|(name, value)| (name, value)))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("git credential runs");
+        child
+            .stdin
+            .take()
+            .expect("git credential reads standard input")
+            .write_all(format!("protocol=https\nhost=github.com\npath={path}\n\n").as_bytes())
+            .expect("the request is written");
+        let output = child.wait_with_output().expect("git credential ends");
         (
-            "gh-fresh-org",
-            "Tumpel/protocol",
-            "ghs_start",
-            ("ghs_fresh-org ghs_fresh-org", true),
-        ),
-        (
-            "gh-fresh-own",
-            "acme/app",
-            "ghs_start",
-            ("ghs_fresh-own ghs_fresh-own", true),
-        ),
-        (
-            "gh-brought",
-            "acme/app",
-            "github_pat_mine",
-            ("github_pat_mine ghs-session", true),
-        ),
-        ("gh-down", "mvhenten/tumpel", "ghs_start", ("", false)),
-    ] {
-        let variables = [(super::GITHUB_URL, url.as_str()), ("GH_TOKEN", token)];
-        let (printed, succeeded) = gh_with(name, &variables, false, &["pr", "list", "-R", repo]);
-        assert_eq!((printed.as_str(), succeeded), expected, "{name}");
-    }
+            String::from_utf8_lossy(&output.stdout).to_string(),
+            String::from_utf8_lossy(&output.stderr).to_string(),
+        )
+    };
+    let (own, _) = fill("mvhenten/tumpel.git");
+    assert!(own.contains("password=ghs_own\n"), "{own}");
+    let (org, _) = fill("Tumpel/protocol.git");
+    assert!(org.contains("password=ghs_org\n"), "{org}");
+    let (down, reason) = fill("down/app.git");
+    assert!(!down.contains("password="), "{down}");
+    assert!(reason.contains("GitHub answered 404: gone"), "{reason}");
+    let (uncovered, reason) = fill("acme/app.git");
+    assert!(uncovered.contains("password=brought\n"), "{uncovered}");
+    assert!(
+        reason.contains("no GitHub App installation of this tenant covers GitHub account acme"),
+        "{reason}"
+    );
 }
 
-fn wrapped_gh(name: &str, gh_repo: Option<&str>, in_checkout: bool, args: &[&str]) -> (String, bool) {
+fn github(socket: &Path) -> Arc<Mutex<Vec<String>>> {
+    let listener = UnixListener::bind(socket).expect("the fake GitHub binds");
+    let authorizations = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&authorizations);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.expect("the fake GitHub accepts");
+            let request = read_request(&mut stream);
+            let authorization = request
+                .lines()
+                .find_map(|line| line.strip_prefix("Authorization: "))
+                .unwrap_or("none")
+                .to_string();
+            seen.lock().expect("the record lock").push(authorization);
+            stream
+                .write_all(b"HTTP/1.1 404 Not Found\r\nconnection: close\r\ncontent-type: application/json\r\ncontent-length: 2\r\n\r\n{}")
+                .expect("the fake GitHub answers");
+        }
+    });
+    authorizations
+}
+
+fn wrapped_gh(name: &str, gh_repo: Option<&str>, in_checkout: bool, args: &[&str]) -> Vec<String> {
     let variables: Vec<(&str, &str)> = gh_repo.map(|repo| ("GH_REPO", repo)).into_iter().collect();
-    gh_with(name, &variables, in_checkout, args)
+    gh_with(name, &variables, in_checkout, args).0
 }
 
-fn gh_with(name: &str, variables: &[(&str, &str)], in_checkout: bool, args: &[&str]) -> (String, bool) {
+fn gh_with(name: &str, variables: &[(&str, &str)], in_checkout: bool, args: &[&str]) -> (Vec<String>, String) {
     let root = scratch(name);
     let wrapper = root.join("wrapper");
-    let real = root.join("real");
     let checkout = root.join("checkout");
-    for dir in [&wrapper, &real, &checkout] {
+    for dir in [&wrapper, &checkout] {
         std::fs::create_dir_all(dir).expect("a fixture directory is created");
     }
-    std::fs::write(wrapper.join("gh"), GH_WRAPPER).expect("the wrapper is written");
-    std::fs::write(real.join("gh"), "#!/bin/sh\necho \"$GH_TOKEN $GITHUB_TOKEN\"\n").expect("a fake gh is written");
-    for gh in [wrapper.join("gh"), real.join("gh")] {
-        std::fs::set_permissions(&gh, std::os::unix::fs::PermissionsExt::from_mode(0o755)).expect("gh is executable");
-    }
-    let environment = box_environment(&root, None);
+    let gh = wrapper.join("gh");
+    std::fs::write(&gh, GH_WRAPPER).expect("the wrapper is written");
+    std::fs::set_permissions(&gh, std::os::unix::fs::PermissionsExt::from_mode(0o755)).expect("gh is executable");
+    let config = tempfile::tempdir().expect("a gh configuration directory");
+    let socket = config.path().join("github.sock");
+    std::fs::write(
+        config.path().join("config.yml"),
+        format!("http_unix_socket: {}\n", socket.display()),
+    )
+    .expect("the gh configuration is written");
+    let authorizations = github(&socket);
+    let environment = account_environment(&root, &github_forwarder());
     git(&checkout, &environment, &["init", "--quiet"]);
     git(
         &checkout,
         &environment,
         &["remote", "add", "origin", "https://github.com/mvhenten/tumpel"],
     );
-    let mut command = Command::new(wrapper.join("gh"));
-    command
+    let output = Command::new(&gh)
         .args(args)
         .current_dir(if in_checkout { &checkout } else { &root })
         .env_clear()
-        .env(
-            "PATH",
-            format!("{}:{}:/usr/bin:/bin", wrapper.display(), real.display()),
-        )
-        .env("HOME", &root)
+        .envs(environment.iter().map(|(name, value)| (name, value)))
+        .env("PATH", format!("{}:/usr/local/bin:/usr/bin:/bin", wrapper.display()))
         .env(
             "GIT_CEILING_DIRECTORIES",
             root.parent().expect("the scratch directory has a parent"),
         )
-        .env("GH_TOKEN", "ghs-session")
-        .env("GITHUB_TOKEN", "ghs-session")
-        .env("TUMPEL_GITHUB_TOKENS", "mvhenten=ghs-mine tumpel=ghs-org")
-        .envs(variables.iter().copied());
-    let output = command.output().expect("the wrapper runs");
-    (
-        String::from_utf8_lossy(&output.stdout).trim().to_string(),
-        output.status.success(),
-    )
+        .env("GH_CONFIG_DIR", config.path())
+        .envs(variables.iter().copied())
+        .output()
+        .expect("the wrapper runs");
+    let mut sent = authorizations.lock().expect("the record lock").clone();
+    sent.dedup();
+    (sent, String::from_utf8_lossy(&output.stderr).to_string())
+}
+
+#[test]
+fn gh_stops_when_the_fetch_fails_and_keeps_a_personal_token_for_an_uncovered_account() {
+    let (sent, reason) = gh_with("gh-down", &[], false, &["pr", "list", "-R", "down/app"]);
+    assert_eq!(sent, Vec::<String>::new());
+    assert!(reason.contains("GitHub answered 404: gone"), "{reason}");
+    let brought = [("GH_TOKEN", "github_pat_mine")];
+    let (sent, _) = gh_with("gh-brought", &brought, false, &["pr", "list", "-R", "acme/app"]);
+    assert_eq!(sent, ["token github_pat_mine"]);
 }
 
 #[test]
 fn gh_in_a_clone_uses_the_token_of_its_origin_owner() {
     let picked = wrapped_gh("gh-origin", None, true, &["pr", "list"]);
-    assert_eq!(picked, ("ghs-mine ghs-mine".to_string(), true));
+    assert_eq!(picked, ["token ghs_own"]);
 }
 
 #[test]
 fn gh_with_a_repo_flag_uses_the_token_of_that_owner() {
     let picked = wrapped_gh("gh-repo-flag", None, true, &["pr", "list", "-R", "tumpel/protocol"]);
-    assert_eq!(picked, ("ghs-org ghs-org".to_string(), true));
+    assert_eq!(picked, ["token ghs_org"]);
 }
 
 #[test]
 fn gh_with_gh_repo_uses_the_token_of_that_owner() {
-    let picked = wrapped_gh("gh-gh-repo", Some("tumpel/protocol"), true, &["auth", "token"]);
-    assert_eq!(picked, ("ghs-org ghs-org".to_string(), true));
+    let picked = wrapped_gh("gh-gh-repo", Some("tumpel/protocol"), true, &["pr", "list"]);
+    assert_eq!(picked, ["token ghs_org"]);
 }
 
 #[test]
 fn gh_repo_with_an_owner_and_name_argument_uses_the_token_of_that_owner() {
     let picked = wrapped_gh("gh-repo-argument", None, true, &["repo", "view", "Tumpel/protocol"]);
-    assert_eq!(picked, ("ghs-org ghs-org".to_string(), true));
+    assert_eq!(picked, ["token ghs_org"]);
 }
 
 #[test]
@@ -475,7 +467,7 @@ fn gh_with_a_github_url_argument_uses_the_token_of_that_owner() {
         true,
         &["pr", "view", "https://github.com/tumpel/protocol/pull/1"],
     );
-    assert_eq!(picked, ("ghs-org ghs-org".to_string(), true));
+    assert_eq!(picked, ["token ghs_org"]);
 }
 
 #[test]
@@ -486,13 +478,13 @@ fn gh_api_on_a_repository_path_beats_gh_repo() {
         true,
         &["api", "repos/tumpel/protocol/pulls"],
     );
-    assert_eq!(picked, ("ghs-org ghs-org".to_string(), true));
+    assert_eq!(picked, ["token ghs_org"]);
 }
 
 #[test]
 fn gh_api_with_placeholders_uses_the_token_of_the_origin_owner() {
     let picked = wrapped_gh("gh-api-placeholder", None, true, &["api", "repos/{owner}/{repo}/pulls"]);
-    assert_eq!(picked, ("ghs-mine ghs-mine".to_string(), true));
+    assert_eq!(picked, ["token ghs_own"]);
 }
 
 #[test]
@@ -501,28 +493,35 @@ fn gh_reads_no_target_from_an_option_value() {
         "gh-option-value",
         Some("tumpel/protocol"),
         true,
-        &["repo", "create", "mine", "--source", "./app", "--private"],
+        &["repo", "create", "mine", "--description", "./app", "--private"],
     );
-    assert_eq!(picked, ("ghs-org ghs-org".to_string(), true));
+    assert_eq!(picked, ["token ghs_org"]);
     let picked = wrapped_gh(
         "gh-body-url",
         None,
         true,
-        &["pr", "create", "--body", "https://github.com/tumpel/protocol/pull/3"],
+        &[
+            "issue",
+            "create",
+            "--title",
+            "t",
+            "--body",
+            "https://github.com/tumpel/protocol/pull/3",
+        ],
     );
-    assert_eq!(picked, ("ghs-mine ghs-mine".to_string(), true));
+    assert_eq!(picked, ["token ghs_own"]);
 }
 
 #[test]
 fn gh_without_an_owner_uses_the_session_token() {
     let picked = wrapped_gh("gh-no-owner", None, false, &["api", "user/repos"]);
-    assert_eq!(picked, ("ghs-session ghs-session".to_string(), true));
+    assert_eq!(picked, ["token ghs_own"]);
 }
 
 #[test]
 fn gh_on_an_owner_without_an_installation_uses_the_session_token() {
     let picked = wrapped_gh("gh-stranger", None, true, &["repo", "view", "cli/cli"]);
-    assert_eq!(picked, ("ghs-session ghs-session".to_string(), true));
+    assert_eq!(picked, ["token ghs_own"]);
 }
 
 fn refused_push(dir: &Path, environment: &[(String, String)], args: &[&str]) -> String {

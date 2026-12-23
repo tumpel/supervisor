@@ -61,7 +61,7 @@ pub fn take_changed(target: &Path, written: &str) -> Result<Option<String>, Stri
     Ok((!left.trim().is_empty() && left != written).then_some(left))
 }
 
-pub const OWNER_TOKENS: &str = "TUMPEL_GITHUB_TOKENS";
+const OWNER_TOKENS: &str = "TUMPEL_GITHUB_TOKENS";
 
 fn finding<'a>(patterns: impl Iterator<Item = &'a [u8]>) -> Result<AhoCorasick, String> {
     AhoCorasick::new(patterns).map_err(|error| format!("preparing credential redaction: {error}"))
