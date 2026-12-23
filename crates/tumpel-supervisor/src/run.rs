@@ -2122,7 +2122,7 @@ mod tests {
                     continue;
                 };
                 sent.push(kind.to_string());
-                if kind == "TurnComplete" {
+                if matches!(kind, "TurnComplete" | "TurnFailed") {
                     return sent;
                 }
                 if kind == "TurnLines" {
@@ -2141,7 +2141,7 @@ mod tests {
         let serving = serve(
             &mut host.channel,
             &url,
-            Duration::from_millis(10),
+            Duration::from_secs(1),
             &host.usage,
             &commands,
             &mut new.received,
