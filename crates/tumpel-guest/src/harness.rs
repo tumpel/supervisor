@@ -877,7 +877,13 @@ fn write_constraints(file: &Path, memory_mib: u64, turn_seconds: Option<NonZeroU
     std::fs::write(file, note).map_err(|error| format!("writing {}: {error}", file.display()))
 }
 
-fn turn_prompt(prompt: &str, ends_at: Option<DateTime<Utc>>, notices: &[String]) -> String {
+#[derive(Default)]
+struct Notices {
+    prebuild: Option<String>,
+    setup: Option<String>,
+}
+
+fn turn_prompt(prompt: &str, ends_at: Option<DateTime<Utc>>, notices: &Notices) -> String {
     let ends = ends_at.map(|ends_at| {
         format!(
             "This turn ends at {}. Run `date -u` to see how much time is left.\n\n",
@@ -885,7 +891,12 @@ fn turn_prompt(prompt: &str, ends_at: Option<DateTime<Utc>>, notices: &[String])
         )
     });
     ends.into_iter()
-        .chain(notices.iter().map(|notice| format!("{notice}\n\n")))
+        .chain(
+            [&notices.prebuild, &notices.setup]
+                .into_iter()
+                .flatten()
+                .map(|notice| format!("{notice}\n\n")),
+        )
         .chain([prompt.to_string()])
         .collect()
 }
@@ -1448,7 +1459,8 @@ impl GuestState {
         &mut self,
         start: &GuestTurnStart,
         host: &mut (impl Write + AsFd),
-    ) -> Result<Result<Vec<String>, Ending>, String> {
+        redaction: &CredentialRedaction,
+    ) -> Result<Result<Notices, Ending>, String> {
         let dir = &PathBuf::from(&*self.config.working_directory);
         let environment = environment(&self.config, start, &self.forwarder);
         let limit = Duration::from_secs(u64::from(self.config.clone_seconds.get()));
@@ -1484,13 +1496,14 @@ impl GuestState {
             let digest = if starting { repository::finish_start(dir)? } else { None };
             Ok((notice, digest))
         });
-        let (prebuild_notice, prebuild_input_digest) = match read {
+        let (prebuild, prebuild_input_digest) = match read {
             Ok(read) => read,
             Err(failure) => return Ok(Err(Ending::Clone(failure))),
         };
-        let setup_notice = setup_failure.map(|detail| {
+        let setup = setup_failure.map(|detail| {
             format!(
-                "The repository's setup commands failed before this turn, so its dependencies may be missing or incomplete. Fix the cause or work without them. {detail}"
+                "The repository's setup commands failed before this turn, so its dependencies may be missing or incomplete. Fix the cause or work without them. {}",
+                redaction.apply(&detail)
             )
         });
         let ready: GuestMessage = GuestTurnRepositoryReady {
@@ -1500,7 +1513,10 @@ impl GuestState {
         }
         .into();
         send(host, &ready)?;
-        Ok(Ok(prebuild_notice.into_iter().chain(setup_notice).collect()))
+        Ok(Ok(Notices {
+            prebuild: prebuild.map(|notice| redaction.apply(&notice)),
+            setup,
+        }))
     }
 
     fn launched(&mut self, start: &GuestTurnStart, setup: bool) -> Result<&mut Harness, String> {
@@ -1532,15 +1548,18 @@ impl GuestState {
             self.config.protocol.clone()
         };
         let priced = protocol != GuestHarnessProtocol::ClaudeStreamJson || priced_by_anthropic(start);
-        let notices = match self.prepare(start, host)? {
+        let mut notices = match self.prepare(start, host, redaction)? {
             Ok(notices) => notices,
             Err(ending) => return Ok(ending),
         };
-        let mut notices: Vec<String> = notices.iter().map(|notice| redaction.apply(notice)).collect();
         if protocol == GuestHarnessProtocol::ShellLines {
-            for notice in notices.drain(..) {
+            let Notices { prebuild, setup } = std::mem::take(&mut notices);
+            let prebuilt = prebuild.is_some();
+            for notice in prebuild.into_iter().chain(setup) {
                 self.last_line_seq += 1;
                 send_line(host, &start.turn_id, self.last_line_seq, notice)?;
+            }
+            if prebuilt {
                 repository::prebuild_notice_delivered(Path::new(&*self.config.working_directory));
             }
         }
@@ -1567,7 +1586,7 @@ impl GuestState {
         protocol: &GuestHarnessProtocol,
         spend: &mut Spend,
         priced: bool,
-        notices: &[String],
+        notices: &Notices,
     ) -> Result<Ending, String> {
         self.markers += 1;
         let turn = self.markers;
@@ -1603,7 +1622,7 @@ impl GuestState {
             );
             return self.box_ending(ending);
         }
-        if !notices.is_empty() {
+        if notices.prebuild.is_some() {
             repository::prebuild_notice_delivered(Path::new(&*self.config.working_directory));
         }
         let ending = loop {

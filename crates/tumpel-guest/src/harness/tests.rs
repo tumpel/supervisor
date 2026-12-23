@@ -976,7 +976,7 @@ fn a_harness_that_exits_after_an_oom_kill_of_any_process_fails_harness_out_of_me
                 &protocol,
                 &mut super::Spend::new(&protocol),
                 true,
-                &[],
+                &super::Notices::default(),
             )
             .expect("the turn ends");
         guest.harness.take().expect("the shell ran").stop();
@@ -1522,7 +1522,7 @@ fn a_reused_harness_gets_each_turns_end_time_with_its_prompt() {
                 &protocol,
                 &mut super::Spend::new(&protocol),
                 true,
-                &[],
+                &super::Notices::default(),
             )
             .expect("the turn ends");
         assert!(matches!(
@@ -1740,42 +1740,34 @@ fn an_unreadable_notice_fails_its_turn_and_the_next_turn_runs_the_start_script_a
 }
 
 #[test]
-fn a_turn_whose_delivered_notice_cannot_be_deleted_still_completes() {
+fn a_turn_whose_delivered_notice_cannot_be_deleted_still_completes_and_keeps_the_notice() {
     let root = tempfile::tempdir().expect("a scratch directory");
-    std::fs::create_dir_all(root.path().join(".git/tumpel-prebuild-notice")).expect("a path that unlink refuses");
-    let mut guest = shell_state_in(root.path(), 2, forwarder());
+    shell(
+        root.path(),
+        r"git init --quiet source
+        git -C source -c user.name=box -c user.email=box@acme.test commit --quiet --allow-empty -m start
+        git clone --quiet source workspace
+        mkdir -p workspace/.git/hooks
+        echo 'The dependencies differ.' > workspace/.git/tumpel-prebuild-notice
+        chmod a-w workspace/.git",
+    );
+    let mut guest = shell_state_in(&root.path().join("workspace"), 2, forwarder());
+    guest.constraints_file = root.path().join("constraints.md");
+    guest.config.protocol = GuestHarnessProtocol::ClaudeStreamJson;
+    let stdin = root.path().join("stdin");
+    let harness = format!(
+        r#"read -r line; printf '%s' "$line" > '{}'; echo '{{"type":"result"}}'"#,
+        stdin.display()
+    );
     let turn = start("m", &json!([]), &json!([]));
-    let mut command = std::process::Command::new("sh");
-    command.args(["-c", r#"read -r line; echo '{"type":"result"}'"#]);
-    let harness = guest
-        .start_process(command, Vec::new(), false, &turn)
-        .expect("the harness starts");
-    guest.harness = Some(harness);
-    let redaction = super::CredentialRedaction::new(&turn.credential, None).expect("redaction");
-    let protocol = GuestHarnessProtocol::ClaudeStreamJson;
     let (mut host, _peer) = std::os::unix::net::UnixStream::pair().expect("a host connection");
 
-    let ending = guest
-        .exchange(
-            &turn,
-            &mut host,
-            &redaction,
-            chrono::Utc::now(),
-            &protocol,
-            &mut super::Spend::new(&protocol),
-            true,
-            &["The dependencies differ.".to_string()],
-        )
-        .expect("the turn ends");
+    let reason = turn_reason(&mut guest, &harness, &turn, &mut host);
+    shell(root.path(), "chmod u+w workspace/.git");
 
-    guest.harness.take().expect("the harness ran").stop();
-    assert!(matches!(
-        ending,
-        super::Ending::Turn {
-            reason: GuestTurnEndReason::Completed,
-            ..
-        }
-    ));
+    assert_eq!(reason, GuestTurnEndReason::Completed);
+    assert_eq!(prompt_on(&stdin), "The dependencies differ.\n\nfix the build");
+    assert!(root.path().join("workspace/.git/tumpel-prebuild-notice").exists());
 }
 
 #[test]
