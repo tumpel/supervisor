@@ -1717,6 +1717,58 @@ fn a_turn_after_a_failed_setup_command_runs_with_the_notice_and_its_redacted_err
 }
 
 #[test]
+fn a_box_booted_on_a_kept_disk_puts_the_notice_in_its_first_prompt_after_an_earlier_turn_switched_branches() {
+    let root = tempfile::tempdir().expect("a scratch directory");
+    shell(
+        root.path(),
+        r#"git init --quiet source
+        echo installed > source/lockfile
+        git -C source add lockfile
+        git -C source -c user.name=box -c user.email=box@acme.test commit --quiet -m start
+        git clone --quiet source workspace
+        touch workspace/.git/tumpel-prebuilt
+        cp workspace/lockfile workspace/.git/tumpel-prebuild-input
+        echo '#!/bin/sh' > setup
+        echo 'test "$(cat lockfile)" = "$(cat .git/tumpel-prebuild-input)" || echo "The dependencies differ." > .git/tumpel-prebuild-notice' >> setup
+        chmod +x setup"#,
+    );
+    let boot = || {
+        let mut guest = shell_state_in(&root.path().join("workspace"), 2, forwarder());
+        guest.setup_program = root.path().join("setup");
+        guest.constraints_file = root.path().join("constraints.md");
+        guest.config.protocol = GuestHarnessProtocol::ClaudeStreamJson;
+        guest
+    };
+    let stdin = root.path().join("stdin");
+    let harness = format!(
+        r#"read -r line; printf '%s' "$line" > '{}'; echo '{{"type":"result"}}'"#,
+        stdin.display()
+    );
+    let turn = start("m", &json!([]), &json!([]));
+    let (mut host, _peer) = std::os::unix::net::UnixStream::pair().expect("a host connection");
+    let mut prompt = |guest: &mut super::GuestState| {
+        let reason = turn_reason(guest, &harness, &turn, &mut host);
+        assert_eq!(reason, GuestTurnEndReason::Completed);
+        prompt_on(&stdin)
+    };
+
+    let matching = prompt(&mut boot());
+    shell(
+        root.path(),
+        r"git -C workspace switch --quiet --create other
+        echo changed > workspace/lockfile
+        git -C workspace -c user.name=box -c user.email=box@acme.test commit --quiet --all -m change",
+    );
+    let mut rebooted = boot();
+    let differing = prompt(&mut rebooted);
+    let same_boot = prompt(&mut rebooted);
+
+    assert_eq!(matching, "fix the build");
+    assert_eq!(differing, "The dependencies differ.\n\nfix the build");
+    assert_eq!(same_boot, "fix the build");
+}
+
+#[test]
 fn a_notice_waits_for_the_next_turn_when_the_harness_fails_to_launch() {
     let root = tempfile::tempdir().expect("a scratch directory");
     shell(

@@ -402,6 +402,7 @@ pub struct GuestState {
     forwarder: Forwarder,
     caches_masked: bool,
     pi_config_mounted: bool,
+    prebuild_started: bool,
     redaction: fn(&ChannelDispatchGrant, Option<&str>) -> Result<CredentialRedaction, String>,
     handed_out: Vec<ChannelDispatchVariable>,
     setup_program: PathBuf,
@@ -1070,6 +1071,7 @@ impl GuestState {
             forwarder,
             caches_masked: false,
             pi_config_mounted: false,
+            prebuild_started: false,
             redaction: CredentialRedaction::new,
             handed_out: Vec::new(),
             setup_program: PathBuf::from(SETUP_PROGRAM),
@@ -1489,8 +1491,11 @@ impl GuestState {
                 format!("the work of the last snapshot did not apply to the workspace: {detail}"),
             )));
         }
-        let starting = setup.is_none() && repository::prebuilt(dir);
+        let starting = setup.is_none() && !self.prebuild_started && repository::prebuilt(dir);
         let setup_failure = if starting {
+            if let Err(failure) = repository::begin_start(dir) {
+                return Ok(Err(Ending::Clone(failure)));
+            }
             match self.install(start, environment, host)? {
                 Ok(setup_failure) => setup_failure,
                 Err(ending) => return Ok(Err(ending)),
@@ -1506,6 +1511,7 @@ impl GuestState {
             Ok(read) => read,
             Err(failure) => return Ok(Err(Ending::Clone(failure))),
         };
+        self.prebuild_started |= starting;
         let setup = setup_failure.map(|detail| {
             format!(
                 "The repository's setup commands failed before this turn, so its dependencies may be missing or incomplete. Fix the cause or work without them. {}",

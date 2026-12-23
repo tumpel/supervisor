@@ -23,6 +23,7 @@ const ASKED: &str = "TUMPEL_CLONE_CREDENTIAL_LOG";
 const RECORDER: &str = "credential.helper=!f() { printf '%s\\n' \"$1\" >> \"$TUMPEL_CLONE_CREDENTIAL_LOG\"; }; f";
 const BLOB_FILTER: &str = "--filter=blob:none";
 const PREBUILT: &str = ".git/tumpel-prebuilt";
+const PREBUILD_INPUT: &str = ".git/tumpel-prebuild-input";
 const CHECKOUT_DIGEST: &str = ".git/tumpel-prebuild-digest";
 const PREBUILD_NOTICE: &str = ".git/tumpel-prebuild-notice";
 const SET_ASIDE: &str = ".git/tumpel-setup";
@@ -139,14 +140,17 @@ pub fn prepare(
             )
         })?;
     } else if marker.exists() {
-        discard_prebuild_notice(dir).map_err(|detail| failure(RepositoryCloneFailureCause::Other, detail))?;
         git(dir, &["pull", "--quiet", "--ff-only"], environment, confinement, limit)?;
     }
     guard_pushes(dir)
 }
 
 pub fn prebuilt(dir: &Path) -> bool {
-    dir.join(PREBUILT).exists()
+    dir.join(PREBUILT).exists() || dir.join(PREBUILD_INPUT).exists()
+}
+
+pub fn begin_start(dir: &Path) -> Result<(), CloneFailure> {
+    discard_prebuild_notice(dir).map_err(|detail| failure(RepositoryCloneFailureCause::Other, detail))
 }
 
 pub fn finish_start(dir: &Path) -> Result<Option<Sha256Digest>, CloneFailure> {
