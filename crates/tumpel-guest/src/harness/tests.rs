@@ -1703,6 +1703,82 @@ fn a_notice_waits_for_the_next_turn_when_the_harness_fails_to_launch() {
 }
 
 #[test]
+fn an_unreadable_notice_fails_its_turn_and_the_next_turn_runs_the_start_script_again() {
+    let root = tempfile::tempdir().expect("a scratch directory");
+    shell(
+        root.path(),
+        r#"git init --quiet source
+        git -C source -c user.name=box -c user.email=box@acme.test commit --quiet --allow-empty -m start
+        git clone --quiet source workspace
+        touch workspace/.git/tumpel-prebuilt
+        printf '\377' > garbled
+        echo '#!/bin/sh' > setup
+        echo 'mv ../garbled .git/tumpel-prebuild-notice || echo "The dependencies differ." > .git/tumpel-prebuild-notice' >> setup
+        chmod +x setup"#,
+    );
+    let mut guest = shell_state_in(&root.path().join("workspace"), 2, forwarder());
+    guest.setup_program = root.path().join("setup");
+    guest.constraints_file = root.path().join("constraints.md");
+    guest.config.protocol = GuestHarnessProtocol::ClaudeStreamJson;
+    let stdin = root.path().join("stdin");
+    let harness = format!(
+        r#"read -r line; printf '%s' "$line" > '{}'; echo '{{"type":"result"}}'"#,
+        stdin.display()
+    );
+    let turn = start("m", &json!([]), &json!([]));
+    let redaction = super::CredentialRedaction::new(&turn.credential, None).expect("redaction");
+    let (mut host, _peer) = std::os::unix::net::UnixStream::pair().expect("a host connection");
+
+    let failed = guest
+        .turn(&turn, &mut host, &redaction, chrono::Utc::now())
+        .expect("the turn ends");
+    let reason = turn_reason(&mut guest, &harness, &turn, &mut host);
+
+    assert!(matches!(failed, super::Ending::Clone(_)));
+    assert_eq!(reason, GuestTurnEndReason::Completed);
+    assert_eq!(prompt_on(&stdin), "The dependencies differ.\n\nfix the build");
+}
+
+#[test]
+fn a_turn_whose_delivered_notice_cannot_be_deleted_still_completes() {
+    let root = tempfile::tempdir().expect("a scratch directory");
+    std::fs::create_dir_all(root.path().join(".git/tumpel-prebuild-notice")).expect("a path that unlink refuses");
+    let mut guest = shell_state_in(root.path(), 2, forwarder());
+    let turn = start("m", &json!([]), &json!([]));
+    let mut command = std::process::Command::new("sh");
+    command.args(["-c", r#"read -r line; echo '{"type":"result"}'"#]);
+    let harness = guest
+        .start_process(command, Vec::new(), false, &turn)
+        .expect("the harness starts");
+    guest.harness = Some(harness);
+    let redaction = super::CredentialRedaction::new(&turn.credential, None).expect("redaction");
+    let protocol = GuestHarnessProtocol::ClaudeStreamJson;
+    let (mut host, _peer) = std::os::unix::net::UnixStream::pair().expect("a host connection");
+
+    let ending = guest
+        .exchange(
+            &turn,
+            &mut host,
+            &redaction,
+            chrono::Utc::now(),
+            &protocol,
+            &mut super::Spend::new(&protocol),
+            true,
+            &["The dependencies differ.".to_string()],
+        )
+        .expect("the turn ends");
+
+    guest.harness.take().expect("the harness ran").stop();
+    assert!(matches!(
+        ending,
+        super::Ending::Turn {
+            reason: GuestTurnEndReason::Completed,
+            ..
+        }
+    ));
+}
+
+#[test]
 fn a_notice_left_by_a_cancelled_start_stays_out_of_the_prompt_when_the_next_start_writes_none() {
     let root = tempfile::tempdir().expect("a scratch directory");
     shell(

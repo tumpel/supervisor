@@ -1471,20 +1471,21 @@ impl GuestState {
                 format!("the work of the last snapshot did not apply to the workspace: {detail}"),
             )));
         }
-        let (prebuild_input_digest, setup_failure) = if setup.is_some() || !repository::prebuilt(dir) {
-            (None, None)
-        } else {
-            let setup_failure = match self.install(start, environment, host)? {
+        let starting = setup.is_none() && repository::prebuilt(dir);
+        let setup_failure = if starting {
+            match self.install(start, environment, host)? {
                 Ok(setup_failure) => setup_failure,
                 Err(ending) => return Ok(Err(ending)),
-            };
-            match repository::finish_start(dir) {
-                Ok(digest) => (digest, setup_failure),
-                Err(failure) => return Ok(Err(Ending::Clone(failure))),
             }
+        } else {
+            None
         };
-        let prebuild_notice = match repository::prebuild_notice(dir) {
-            Ok(notice) => notice,
+        let read = repository::prebuild_notice(dir).and_then(|notice| {
+            let digest = if starting { repository::finish_start(dir)? } else { None };
+            Ok((notice, digest))
+        });
+        let (prebuild_notice, prebuild_input_digest) = match read {
+            Ok(read) => read,
             Err(failure) => return Ok(Err(Ending::Clone(failure))),
         };
         let setup_notice = setup_failure.map(|detail| {
@@ -1540,6 +1541,7 @@ impl GuestState {
             for notice in notices.drain(..) {
                 self.last_line_seq += 1;
                 send_line(host, &start.turn_id, self.last_line_seq, notice)?;
+                repository::prebuild_notice_delivered(Path::new(&*self.config.working_directory));
             }
         }
         let counting = self.counting(start, began);
@@ -1601,7 +1603,9 @@ impl GuestState {
             );
             return self.box_ending(ending);
         }
-        repository::discard_prebuild_notice(Path::new(&*self.config.working_directory))?;
+        if !notices.is_empty() {
+            repository::prebuild_notice_delivered(Path::new(&*self.config.working_directory));
+        }
         let ending = loop {
             let text = match harness.receive(protocol, turn) {
                 Ok(Output::Line(text)) => text,

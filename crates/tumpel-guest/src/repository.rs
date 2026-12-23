@@ -167,8 +167,14 @@ pub fn prebuild_notice(dir: &Path) -> Result<Option<String>, CloneFailure> {
     }
 }
 
-pub fn discard_prebuild_notice(dir: &Path) -> Result<(), String> {
+fn discard_prebuild_notice(dir: &Path) -> Result<(), String> {
     remove_file(&dir.join(PREBUILD_NOTICE))
+}
+
+pub fn prebuild_notice_delivered(dir: &Path) {
+    if let Err(error) = discard_prebuild_notice(dir) {
+        eprintln!("tumpel-guest: {error}; the turn goes on and the next prompt repeats the notice");
+    }
 }
 
 fn checkout_digest(path: &Path) -> Result<Option<Sha256Digest>, String> {
