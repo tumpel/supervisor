@@ -639,10 +639,7 @@ fn steer_hooks(forwarder: &Forwarder) -> Value {
                 "curl -fsS --noproxy '*' --max-time 5 -X POST {}",
                 forwarder.steer_route(event)
             );
-            (
-                event.to_string(),
-                json!([{ "hooks": [{ "type": "command", "command": command }] }]),
-            )
+            (event, json!([{ "hooks": [{ "type": "command", "command": command }] }]))
         })
         .collect()
 }
