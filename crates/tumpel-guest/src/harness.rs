@@ -1,4 +1,4 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::fs::File;
 use std::hash::{BuildHasher, RandomState};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
@@ -22,12 +22,12 @@ use tumpel_guest::credential_file::CredentialRedaction;
 use tumpel_guest::disk::{self, Space};
 use tumpel_guest::{credential_file, encode, snapshot, Decoder};
 use tumpel_protocol::types::{
-    ChannelDispatchGrant, ChannelDispatchVariable, ChannelSnapshotCapture, EntityId, GuestHarness,
-    GuestHarnessProtocol, GuestInput, GuestMessage, GuestMetric, GuestSnapshotCapture, GuestSnapshotFailed,
-    GuestSnapshotFailedType, GuestSnapshotFailureReason, GuestSnapshotWritten, GuestSnapshotWrittenType, GuestTurnEnd,
-    GuestTurnEndReason, GuestTurnEndType, GuestTurnLine, GuestTurnLineType, GuestTurnRepositoryCloneFailed,
-    GuestTurnRepositoryCloneFailedType, GuestTurnRepositoryReady, GuestTurnRepositoryReadyType, GuestTurnStart,
-    LongText, Sequence,
+    ChannelDispatchGrant, ChannelDispatchVariable, ChannelSnapshotCapture, ChannelTurnSteer, ChannelTurnSteerDelivered,
+    ChannelTurnSteerDeliveredType, EntityId, GuestHarness, GuestHarnessProtocol, GuestInput, GuestMessage, GuestMetric,
+    GuestSnapshotCapture, GuestSnapshotFailed, GuestSnapshotFailedType, GuestSnapshotFailureReason,
+    GuestSnapshotWritten, GuestSnapshotWrittenType, GuestTurnEnd, GuestTurnEndReason, GuestTurnEndType, GuestTurnLine,
+    GuestTurnLineType, GuestTurnRepositoryCloneFailed, GuestTurnRepositoryCloneFailedType, GuestTurnRepositoryReady,
+    GuestTurnRepositoryReadyType, GuestTurnStart, LongText, Sequence,
 };
 
 use crate::change::Counting;
@@ -63,14 +63,7 @@ enum Output {
     Exited(libc::pid_t),
     HostGone(u64, String),
     Cancelled(u64),
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the pinned protocol release has no message that carries a steer to the box"
-        )
-    )]
-    Steer(u64, EntityId, String),
+    Steer(u64, ChannelTurnSteer),
 }
 
 struct HostWatch {
@@ -121,8 +114,11 @@ impl HostWatch {
                 loop {
                     match decoder.take::<GuestInput>() {
                         Ok(None) => break,
-                        Ok(Some(GuestInput::TurnCancel(cancel))) if cancel.turn_id == turn_id => {
+                        Ok(Some(GuestInput::GuestTurnCancel(cancel))) if cancel.turn_id == turn_id => {
                             let _ = sender.send(Output::Cancelled(turn));
+                        }
+                        Ok(Some(GuestInput::ChannelTurnSteer(steer))) if steer.turn_id == turn_id => {
+                            let _ = sender.send(Output::Steer(turn, steer));
                         }
                         Ok(Some(GuestInput::Unrecognised(_))) => tumpel_guest::update_required(),
                         Ok(Some(_)) => {}
@@ -365,9 +361,9 @@ impl Harness {
         String::from_utf8_lossy(&tail.unwrap_or_default()).trim().to_string()
     }
 
-    fn discard_leftovers(&self, turn_id: &str) {
+    fn discard_leftovers(&self, protocol: &GuestHarnessProtocol, turn_id: &str) {
         let discarded: usize = std::iter::from_fn(|| match self.output.try_recv() {
-            Ok(Output::Line(_)) => Some(1),
+            Ok(Output::Line(text)) => Some(usize::from(!skips(protocol, &text))),
             Ok(Output::Steer(..)) => Some(0),
             _ => None,
         })
@@ -389,21 +385,12 @@ impl Harness {
             })
     }
 
-    fn receive(
-        &self,
-        protocol: &GuestHarnessProtocol,
-        turn: u64,
-        prompt_answered: bool,
-    ) -> Result<Output, mpsc::RecvError> {
+    fn receive(&self, turn: u64) -> Result<Output, mpsc::RecvError> {
         loop {
             let output = self.output.recv()?;
-            if matches!(output, Output::HostGone(of, _) | Output::Cancelled(of) | Output::Steer(of, ..) if of != turn) {
-                continue;
-            }
-            if prompt_answered || !matches!(&output, Output::Line(text) if answers_no_prompt(protocol, text)) {
+            if !matches!(output, Output::HostGone(of, _) | Output::Cancelled(of) | Output::Steer(of, _) if of != turn) {
                 return Ok(output);
             }
-            eprintln!("tumpel-guest: discarded 1 harness result line that answers a background task notification, not the turn's prompt");
         }
     }
 
@@ -501,65 +488,106 @@ fn user_message(prompt: &str) -> Value {
     })
 }
 
+struct Steer {
+    id: EntityId,
+    echoed: bool,
+    delivered: bool,
+    over: bool,
+}
+
 #[derive(Default)]
 struct Steers {
-    written: HashSet<String>,
-    unfinished: HashSet<String>,
+    written: Vec<Steer>,
     prompt_answered: bool,
     result_due: bool,
 }
 
 impl Steers {
-    fn input(&mut self, id: &str, prompt: &str) -> Option<String> {
-        if !self.written.insert(id.to_string()) {
-            return None;
+    fn find(&mut self, id: Option<&Value>) -> Option<&mut Steer> {
+        let id = id?.as_str()?;
+        self.written.iter_mut().find(|steer| steer.id.as_str() == id)
+    }
+
+    fn input(&mut self, steer: &ChannelTurnSteer) -> String {
+        self.written.push(Steer {
+            id: steer.steer_id.clone(),
+            echoed: false,
+            delivered: false,
+            over: false,
+        });
+        let mut message = user_message(&format!("The person steering this turn says:\n\n{}", *steer.prompt));
+        message["uuid"] = json!(steer.steer_id);
+        format!("{message}\n")
+    }
+
+    fn read(&mut self, line: &str) -> Vec<EntityId> {
+        if self.written.iter().all(|steer| steer.over) {
+            return Vec::new();
         }
-        self.unfinished.insert(id.to_string());
-        let mut message = user_message(&format!("The person steering this turn says:\n\n{prompt}"));
-        message["uuid"] = json!(id);
-        Some(format!("{message}\n"))
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            return Vec::new();
+        };
+        match record_type(&value) {
+            Some("command_lifecycle") => {
+                let state = value.get("state").and_then(Value::as_str);
+                if let Some(steer) = self.find(value.get("command_uuid")) {
+                    steer.over |= matches!(state, Some("completed" | "cancelled" | "discarded" | "refused"));
+                    self.result_due |= state == Some("started");
+                }
+            }
+            Some("result") => {
+                for id in value
+                    .get("user_message_uuids")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Some(steer) = self.find(Some(id)) {
+                        steer.over = true;
+                    }
+                }
+            }
+            Some("user") if replayed(&value) => {
+                if let Some(steer) = self.find(value.get("uuid")) {
+                    steer.echoed = true;
+                }
+            }
+            Some("assistant") if value.get("parent_tool_use_id").is_none_or(Value::is_null) => {
+                return self
+                    .written
+                    .iter_mut()
+                    .filter(|steer| steer.echoed && !steer.over && !steer.delivered)
+                    .map(|steer| {
+                        steer.delivered = true;
+                        steer.id.clone()
+                    })
+                    .collect();
+            }
+            _ => {}
+        }
+        Vec::new()
     }
 
     fn end_turn(&mut self, protocol: &GuestHarnessProtocol, line: &str) -> bool {
         if ends_turn(protocol, line) {
             self.prompt_answered = true;
             self.result_due = false;
-            return self.unfinished.is_empty();
         }
-        if self.unfinished.is_empty() {
-            return false;
-        }
-        let Ok(value) = serde_json::from_str::<Value>(line) else {
-            return false;
-        };
-        let Some(id) = value
-            .get("command_uuid")
-            .and_then(Value::as_str)
-            .filter(|id| self.unfinished.contains(*id))
-        else {
-            return false;
-        };
-        match value.get("state").and_then(Value::as_str) {
-            Some("started") => self.result_due = true,
-            Some("completed" | "cancelled") => {
-                self.unfinished.remove(id);
-            }
-            _ => {}
-        }
-        self.unfinished.is_empty() && self.prompt_answered && !self.result_due
+        self.prompt_answered && !self.result_due && self.written.iter().all(|steer| steer.over)
     }
 
-    fn echoes_prompt(&self, line: &str) -> bool {
+    fn echoes_prompt(&mut self, line: &str) -> bool {
         let Ok(value) = serde_json::from_str::<Value>(line) else {
             return false;
         };
-        value.get("isReplay").and_then(Value::as_bool) == Some(true)
+        replayed(&value)
             && value.pointer("/message/content").is_some_and(Value::is_array)
-            && !value
-                .get("uuid")
-                .and_then(Value::as_str)
-                .is_some_and(|id| self.written.contains(id))
+            && self.find(value.get("uuid")).is_none()
     }
+}
+
+fn replayed(value: &Value) -> bool {
+    value.get("isReplay").and_then(Value::as_bool) == Some(true)
 }
 
 fn pi_prompt(prompt: &str) -> String {
@@ -1700,10 +1728,9 @@ impl GuestState {
         let turn = self.markers;
         let marker = format!("tumpel-turn-end-{}-{turn}", std::process::id());
         let setup = start.prebuild_commit_sha.is_some();
-        let mut last_line_seq = self.last_line_seq;
         let harness = self.harness.as_mut().ok_or("the harness did not start")?;
         if !setup {
-            harness.discard_leftovers(&start.turn_id);
+            harness.discard_leftovers(protocol, &start.turn_id);
         }
         let _host = HostWatch::watch(
             host.as_fd(),
@@ -1728,12 +1755,17 @@ impl GuestState {
         }
         let mut steers = Steers::default();
         let ending = loop {
-            let text = match harness.receive(protocol, turn, steers.prompt_answered) {
+            let text = match harness.receive(turn) {
                 Ok(Output::Line(text)) => text,
-                Ok(Output::Steer(_, id, prompt)) => {
-                    if let Some(input) = steers.input(&id, &prompt) {
-                        if let Err(ending) = harness.write("steer", &input) {
-                            break ending;
+                Ok(Output::Steer(_, steer)) => {
+                    let written = steers.written.iter().find(|written| written.id == steer.steer_id);
+                    match written.map(|written| written.delivered) {
+                        Some(true) => send_delivered(host, &start.turn_id, steer.steer_id)?,
+                        Some(false) => {}
+                        None => {
+                            if let Err(ending) = harness.write("steer", &steers.input(&steer)) {
+                                break ending;
+                            }
                         }
                     }
                     continue;
@@ -1742,10 +1774,7 @@ impl GuestState {
                     unsafe { libc::kill(-pid, libc::SIGKILL) };
                     continue;
                 }
-                Ok(Output::HostGone(_, why)) => {
-                    self.last_line_seq = last_line_seq;
-                    return Err(format!("{why} during turn {}", *start.turn_id));
-                }
+                Ok(Output::HostGone(_, why)) => return Err(format!("{why} during turn {}", *start.turn_id)),
                 Ok(Output::Cancelled(_)) => {
                     harness.stop_group()?;
                     break ended(GuestTurnEndReason::Cancelled, "the host cancelled the turn");
@@ -1766,6 +1795,13 @@ impl GuestState {
             if *protocol == GuestHarnessProtocol::ShellLines && text == marker {
                 break ended(GuestTurnEndReason::Completed, "");
             }
+            for steer_id in steers.read(&text) {
+                send_delivered(host, &start.turn_id, steer_id)?;
+            }
+            if !steers.prompt_answered && answers_no_prompt(protocol, &text) {
+                eprintln!("tumpel-guest: discarded 1 harness result line that answers a background task notification, not the turn's prompt");
+                continue;
+            }
             let finished = steers.end_turn(protocol, &text);
             if skips(protocol, &text) || steers.echoes_prompt(&text) {
                 if finished {
@@ -1773,24 +1809,17 @@ impl GuestState {
                 }
                 continue;
             }
-            if let Err(error) = record_session(protocol, &text) {
-                self.last_line_seq = last_line_seq;
-                return Err(error);
-            }
-            last_line_seq += 1;
+            record_session(protocol, &text)?;
+            self.last_line_seq += 1;
             if !setup {
                 spend.read(&text);
             }
             let text = if priced { text } else { without_list_price(text) };
-            if let Err(error) = send_line(host, &start.turn_id, last_line_seq, redaction.apply(&text)) {
-                self.last_line_seq = last_line_seq;
-                return Err(error);
-            }
+            send_line(host, &start.turn_id, self.last_line_seq, redaction.apply(&text))?;
             if finished {
                 break ended(GuestTurnEndReason::Completed, "");
             }
         };
-        self.last_line_seq = last_line_seq;
         self.box_ending(ending)
     }
 
@@ -1896,6 +1925,15 @@ fn send_line(host: &mut impl Write, turn_id: &EntityId, line_seq: i64, text: Str
     let notice = LongText::try_from(format!("tumpel: harness line {line_seq} was left out: {too_long}"))
         .map_err(|error| format!("harness line {line_seq}: {error}"))?;
     send(host, &line(notice))
+}
+
+fn send_delivered(host: &mut impl Write, turn_id: &EntityId, steer_id: EntityId) -> Result<(), String> {
+    let delivered = ChannelTurnSteerDelivered {
+        steer_id,
+        turn_id: turn_id.clone(),
+        type_: ChannelTurnSteerDeliveredType::TurnSteerDelivered,
+    };
+    send(host, &delivered.into())
 }
 
 const CONTROL_PLANE_FRAME_BYTES: usize = 4_000_000;

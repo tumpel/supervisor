@@ -25,8 +25,8 @@ use tumpel_channel::{
 use tumpel_protocol::types::{
     BoxDiskLimit, BoxMemoryLimit, BoxRetention, ChannelBoxDiscard, ChannelBoxHold, ChannelBoxSuspend,
     ChannelBoxTeardown, ChannelClaudeSetupBoxOffer, ChannelCloseCode, ChannelControlMessage, ChannelHostMessage,
-    ChannelSupervisorUpdateStepReleaseVersion, ChannelTurnOffer, ClaudeSetupHarness, EntityId, HostReportedHealth,
-    Sha256Digest, SupervisorChannelState, SupervisorConfig, SupervisorFailure, SupervisorHandover,
+    ChannelSupervisorUpdateStepReleaseVersion, ChannelTurnOffer, ChannelTurnSteer, ClaudeSetupHarness, EntityId,
+    HostReportedHealth, Sha256Digest, SupervisorChannelState, SupervisorConfig, SupervisorFailure, SupervisorHandover,
     SupervisorHandoverBoxState, SupervisorHostKey, SupervisorRuntime, TurnFailureReason,
 };
 
@@ -360,6 +360,7 @@ enum BoxCommand {
     Suspend(ChannelBoxSuspend),
     Answer(Answer),
     Cancel(EntityId),
+    Steer(ChannelTurnSteer),
     Setup(SetupCommand),
     HandOver(oneshot::Sender<()>),
     Settled(oneshot::Sender<SupervisorHandover>),
@@ -439,31 +440,26 @@ async fn boxes(
     lifecycle: UnboundedSender<Input>,
 ) {
     while let Some(command) = commands.recv().await {
-        let next = match command {
+        let input = match command {
             BoxCommand::Turn(turn) => {
                 let (offer, image) = *turn;
-                self::command(&files_dir, offer, image)
+                Input::Command(self::command(&files_dir, offer, image))
             }
-            BoxCommand::Snapshot(order) => Command::Snapshot(order),
-            BoxCommand::Teardown(teardown) => Command::Teardown(TeardownOrder {
+            BoxCommand::Snapshot(order) => Input::Command(Command::Snapshot(order)),
+            BoxCommand::Teardown(teardown) => Input::Command(Command::Teardown(TeardownOrder {
                 session_id: teardown.session_id,
                 box_id: teardown.box_id,
-            }),
-            BoxCommand::Discard(discard) => Command::Discard(TeardownOrder {
+            })),
+            BoxCommand::Discard(discard) => Input::Command(Command::Discard(TeardownOrder {
                 session_id: discard.session_id,
                 box_id: discard.box_id,
-            }),
-            BoxCommand::Suspend(suspend) => Command::Suspend(TeardownOrder {
+            })),
+            BoxCommand::Suspend(suspend) => Input::Command(Command::Suspend(TeardownOrder {
                 session_id: suspend.session_id,
                 box_id: suspend.box_id,
-            }),
-            BoxCommand::Setup(setup) => {
-                if lifecycle.send(Input::Setup(setup)).is_err() {
-                    eprintln!("tumpel-supervisor: the box runner stopped; restart the supervisor");
-                    return;
-                }
-                continue;
-            }
+            })),
+            BoxCommand::Setup(setup) => Input::Setup(setup),
+            BoxCommand::Steer(steer) => Input::Steer(steer),
             BoxCommand::Answer(answer) => {
                 answers.deliver(answer);
                 continue;
@@ -484,50 +480,14 @@ async fn boxes(
                 let _ = lifecycle.send(Input::Abandon(reply, abandoned));
                 continue;
             }
-            BoxCommand::SnapshotAccepted(snapshot_id) => {
-                if lifecycle.send(Input::SnapshotAccepted(snapshot_id)).is_err() {
-                    eprintln!("tumpel-supervisor: the box runner stopped; restart the supervisor");
-                    return;
-                }
-                continue;
-            }
-            BoxCommand::SnapshotFailed(snapshot_id) => {
-                if lifecycle.send(Input::SnapshotFailed(snapshot_id)).is_err() {
-                    eprintln!("tumpel-supervisor: the box runner stopped; restart the supervisor");
-                    return;
-                }
-                continue;
-            }
-            BoxCommand::SnapshotNotStored(snapshot_id) => {
-                if lifecycle.send(Input::SnapshotNotStored(snapshot_id)).is_err() {
-                    eprintln!("tumpel-supervisor: the box runner stopped; restart the supervisor");
-                    return;
-                }
-                continue;
-            }
-            BoxCommand::AnswersLost => {
-                if lifecycle.send(Input::AnswersLost).is_err() {
-                    eprintln!("tumpel-supervisor: the box runner stopped; restart the supervisor");
-                    return;
-                }
-                continue;
-            }
-            BoxCommand::Welcomed(protocol, holds) => {
-                if lifecycle.send(Input::Welcomed(protocol, holds)).is_err() {
-                    eprintln!("tumpel-supervisor: the box runner stopped; restart the supervisor");
-                    return;
-                }
-                continue;
-            }
-            BoxCommand::RetiredStored(session_id, box_id) => {
-                if lifecycle.send(Input::RetiredStored(session_id, box_id)).is_err() {
-                    eprintln!("tumpel-supervisor: the box runner stopped; restart the supervisor");
-                    return;
-                }
-                continue;
-            }
+            BoxCommand::SnapshotAccepted(snapshot_id) => Input::SnapshotAccepted(snapshot_id),
+            BoxCommand::SnapshotFailed(snapshot_id) => Input::SnapshotFailed(snapshot_id),
+            BoxCommand::SnapshotNotStored(snapshot_id) => Input::SnapshotNotStored(snapshot_id),
+            BoxCommand::AnswersLost => Input::AnswersLost,
+            BoxCommand::Welcomed(protocol, holds) => Input::Welcomed(protocol, holds),
+            BoxCommand::RetiredStored(session_id, box_id) => Input::RetiredStored(session_id, box_id),
         };
-        if lifecycle.send(Input::Command(next)).is_err() {
+        if lifecycle.send(input).is_err() {
             eprintln!("tumpel-supervisor: the box runner stopped; restart the supervisor");
             return;
         }
@@ -1487,6 +1447,7 @@ async fn session(
                                 Ok(None) => None,
                                 Err(error) => Some(Err(fail(SupervisorFailure::ProtocolError, error))),
                             },
+                            Ok(Event::TurnSteer(steer)) => commands.send(BoxCommand::Steer(steer)).err().map(|_| Err(fail(SupervisorFailure::ProtocolError, "the box task stopped; restart the supervisor"))),
                             Ok(Event::PackAnswer(answer)) => pack_answer(*answer).and_then(|command| commands.send(command).err().map(|_| Err(fail(SupervisorFailure::ProtocolError, "the box task stopped; restart the supervisor")))),
                             Ok(Event::FrameRefused { seq: _, reason, key }) => {
                                 match frame_dropped(commands, reason, key) {

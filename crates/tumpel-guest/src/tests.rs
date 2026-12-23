@@ -24,7 +24,7 @@ fn frames_split_at_any_byte_decode_in_order() {
     for byte in wire {
         decoder.push(&[byte]);
         while let Some(message) = decoder.take::<GuestMessage>().expect("decodes") {
-            let GuestMessage::TurnLine(line) = message else {
+            let GuestMessage::GuestTurnLine(line) = message else {
                 panic!("expected a TurnLine, got {message:?}");
             };
             texts.push((line.line_seq.0, line.text.to_string()));
@@ -61,6 +61,6 @@ fn an_unknown_guest_message_keeps_its_value_and_leaves_the_next_message_readable
         Some(GuestMessage::Unrecognised(_))
     ));
     assert!(
-        matches!(decoder.take::<GuestMessage>().expect("known message"), Some(GuestMessage::TurnLine(line)) if line.text.as_str() == "known")
+        matches!(decoder.take::<GuestMessage>().expect("known message"), Some(GuestMessage::GuestTurnLine(line)) if line.text.as_str() == "known")
     );
 }

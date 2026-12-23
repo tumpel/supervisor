@@ -192,20 +192,20 @@ impl MemoryGuest {
     }
 
     fn send_now(&mut self, input: &GuestInput) {
-        if let GuestInput::SnapshotCapture(capture) = input {
+        if let GuestInput::GuestSnapshotCapture(capture) = input {
             self.capture(&capture.snapshot_id);
             return;
         }
-        if let GuestInput::TurnCancel(cancel) = input {
+        if let GuestInput::GuestTurnCancel(cancel) = input {
             note(&self.log, format!("cancel {}", *cancel.turn_id));
         }
-        if let (GuestInput::TurnCancel(cancel), Harness::StallsAfterFirstLine) = (input, self.harness) {
+        if let (GuestInput::GuestTurnCancel(cancel), Harness::StallsAfterFirstLine) = (input, self.harness) {
             self.pending.push_back(message(json!({
                 "type": "TurnEnd", "turnId": *cancel.turn_id, "reason": "Cancelled", "lastLineSeq": self.lines,
                 "detail": "the host cancelled the turn", "credentialFile": "refreshed"
             })));
         }
-        let GuestInput::TurnStart(start) = input else {
+        let GuestInput::GuestTurnStart(start) = input else {
             return;
         };
         if start.turn_id.starts_with("late") {
@@ -298,11 +298,11 @@ impl Guest for MemoryGuest {
     }
 
     async fn receive(&mut self) -> Result<GuestMessage, String> {
-        let cloning = matches!(self.pending.front(), Some(GuestMessage::TurnRepositoryReady(_)));
+        let cloning = matches!(self.pending.front(), Some(GuestMessage::GuestTurnRepositoryReady(_)));
         if let (true, Harness::SlowClone, Some(ready_at)) = (cloning, self.harness, self.ready_at) {
             tokio::time::sleep_until(ready_at).await;
         }
-        let later_line = matches!(self.pending.front(), Some(GuestMessage::TurnLine(line)) if line.line_seq.0 > 1);
+        let later_line = matches!(self.pending.front(), Some(GuestMessage::GuestTurnLine(line)) if line.line_seq.0 > 1);
         if let (true, Harness::SlowLine) = (later_line, self.harness) {
             let complete_at = *self
                 .mid_frame
@@ -1023,6 +1023,7 @@ fn describe(message: ChannelHostMessage) -> Option<String> {
                 .collect::<Vec<_>>()
                 .join(" ")
         ),
+        ChannelHostMessage::TurnSteerDelivered(steer) => format!("delivered {}", *steer.steer_id),
         ChannelHostMessage::TurnComplete(done) => format!("complete {}", done.last_line_seq.0),
         ChannelHostMessage::TurnRepositoryCloneFailed(failed) => {
             format!("clone failed {}: {}", failed.cause, failed.detail)
@@ -7736,6 +7737,7 @@ async fn the_victim_is_the_auto_box_idle_longest_then_the_largest_running_turn()
             turn_id: EntityId::try_from(format!("turn-{session}")).expect("id"),
             box_id: EntityId::try_from(session).expect("id"),
             memory_mib: NonZeroU32::new(mib).expect("a positive size"),
+            steers: unbounded_channel().0,
         };
         let slot = Slot {
             busy: true,

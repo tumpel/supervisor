@@ -29,16 +29,16 @@ use tumpel_protocol::types::{
     ChannelTurnClaim, ChannelTurnClaimType, ChannelTurnComplete, ChannelTurnCompleteType, ChannelTurnCompleteWarning,
     ChannelTurnFailed, ChannelTurnFailedType, ChannelTurnImageFetching, ChannelTurnImageFetchingType, ChannelTurnLines,
     ChannelTurnLinesType, ChannelTurnRepositoryCloneFailed, ChannelTurnRepositoryCloneFailedType,
-    ChannelTurnRepositoryReady, ChannelTurnRepositoryReadyType, CredentialText, DisplayName, EmailAddress, EntityId,
-    GuestHarnessProtocol, GuestHello, GuestInput, GuestMessage, GuestProtocol, GuestSnapshotCapture,
-    GuestSnapshotCaptureType, GuestSnapshotFailureReason, GuestSnapshotWritten, GuestTurnCancel, GuestTurnCancelType,
-    GuestTurnLine, GuestTurnRepositoryReady, GuestTurnStart, GuestTurnStartPrebuildCommitSha, GuestTurnStartType,
-    ModelName, Prompt, RepositoryCloneFailureCause, RepositoryUrl, Sequence, Sha256Digest, SupervisorChannelState,
-    SupervisorHandover, SupervisorHandoverBox, SupervisorHandoverBoxState, SupervisorHandoverCommand,
-    SupervisorHandoverDiscard, SupervisorHandoverDiscardKind, SupervisorHandoverMachine, SupervisorHandoverSnapshot,
-    SupervisorHandoverSnapshotKind, SupervisorHandoverTeardown, SupervisorHandoverTeardownKind, SupervisorHandoverTurn,
-    SupervisorHandoverTurnError, SupervisorHandoverTurnKind, SupervisorHandoverTurnTelemetry, SupervisorHandoverWarm,
-    SupervisorHandoverWarmKind, TurnFailureReason,
+    ChannelTurnRepositoryReady, ChannelTurnRepositoryReadyType, ChannelTurnSteer, CredentialText, DisplayName,
+    EmailAddress, EntityId, GuestHarnessProtocol, GuestHello, GuestInput, GuestMessage, GuestProtocol,
+    GuestSnapshotCapture, GuestSnapshotCaptureType, GuestSnapshotFailureReason, GuestSnapshotWritten, GuestTurnCancel,
+    GuestTurnCancelType, GuestTurnLine, GuestTurnRepositoryReady, GuestTurnStart, GuestTurnStartPrebuildCommitSha,
+    GuestTurnStartType, ModelName, Prompt, RepositoryCloneFailureCause, RepositoryUrl, Sequence, Sha256Digest,
+    SupervisorChannelState, SupervisorHandover, SupervisorHandoverBox, SupervisorHandoverBoxState,
+    SupervisorHandoverCommand, SupervisorHandoverDiscard, SupervisorHandoverDiscardKind, SupervisorHandoverMachine,
+    SupervisorHandoverSnapshot, SupervisorHandoverSnapshotKind, SupervisorHandoverTeardown,
+    SupervisorHandoverTeardownKind, SupervisorHandoverTurn, SupervisorHandoverTurnError, SupervisorHandoverTurnKind,
+    SupervisorHandoverTurnTelemetry, SupervisorHandoverWarm, SupervisorHandoverWarmKind, TurnFailureReason,
 };
 
 use crate::boot::{self, Boot, BootOrder, Caches, Hold, Holds};
@@ -86,6 +86,7 @@ const CONTROL_PLANE_LIFECYCLE_PROTOCOL: u16 = 58;
 const PREBUILD_DIGEST_PROTOCOL: u16 = 59;
 const SNAPSHOT_CAPTURE_GUEST_PROTOCOL: u32 = 20;
 const OPTIONAL_MODEL_GUEST_PROTOCOL: u32 = 23;
+const STEER_GUEST_PROTOCOL: u32 = 24;
 const SNAPSHOT_OBJECT: &str = "snapshot";
 const HANDOVER_SUSPEND_KIND: &str = "Suspend";
 const SUSPENDED_FILE: &str = "suspended.json";
@@ -842,6 +843,7 @@ struct Follow {
     seen_line: bool,
     setup: bool,
     error: Option<(TurnFailureReason, String)>,
+    steers: UnboundedReceiver<ChannelTurnSteer>,
 }
 
 enum Followed {
@@ -871,7 +873,7 @@ impl Follow {
 }
 
 impl Left {
-    fn resume(self) -> Follow {
+    fn resume(self, steers: UnboundedReceiver<ChannelTurnSteer>) -> Follow {
         let now = Instant::now();
         Follow {
             end: now + self.turn,
@@ -880,6 +882,7 @@ impl Left {
             seen_line: self.seen_line,
             setup: false,
             error: self.error,
+            steers,
         }
     }
 }
@@ -914,6 +917,7 @@ enum Running {
         turn_id: EntityId,
         box_id: EntityId,
         memory_mib: NonZeroU32,
+        steers: UnboundedSender<ChannelTurnSteer>,
     },
     Snapshot(EntityId),
 }
@@ -1306,7 +1310,7 @@ fn console_during_turn(tail: &str) -> String {
 async fn cancel<M: Machine>(live: &mut LiveBox<M>, turn_id: &EntityId, state: &mut Follow) -> Result<(), Failure> {
     state.end = state.end.min(Instant::now() + CANCEL_END);
     state.first_line = state.first_line.min(state.end);
-    let cancel = GuestInput::TurnCancel(GuestTurnCancel {
+    let cancel = GuestInput::GuestTurnCancel(GuestTurnCancel {
         turn_id: turn_id.clone(),
         type_: GuestTurnCancelType::TurnCancel,
     });
@@ -1316,6 +1320,13 @@ async fn cancel<M: Machine>(live: &mut LiveBox<M>, turn_id: &EntityId, state: &m
             format!("handing the cancel of turn {} to the guest failed: {error}.", **turn_id),
         )
     })
+}
+
+fn guest_lost(error: &str) -> Failure {
+    Failure {
+        report: Report::Lost(TurnFailureReason::HarnessExited),
+        detail: format!("the guest connection dropped mid-turn: {error}."),
+    }
 }
 
 fn gone_order<M: Machine>(live: &LiveBox<M>) -> TeardownOrder {
@@ -1712,13 +1723,14 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         }
     }
 
-    fn claim(&self, turn: &BoxTurn, retained: bool) -> Claiming {
+    fn claim(&self, turn: &BoxTurn, retained: bool, guest_protocol: Option<NonZeroU32>) -> Claiming {
         let phase = telemetry::phase(Phase::Claim);
         let asking = self.send(
             Key::claim(&turn.turn_id),
             ChannelTurnClaim {
                 box_id: turn.box_id.clone(),
                 retained_disk: retained.then_some(true),
+                takes_steers: takes_steers(turn, guest_protocol).then_some(true),
                 turn_id: turn.turn_id.clone(),
                 type_: ChannelTurnClaimType::TurnClaim,
             },
@@ -1751,12 +1763,17 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         }
     }
 
-    async fn warm_turn(&self, mut live: LiveBox<V::Machine>, turn: &BoxTurn) -> Outcome<V::Machine> {
+    async fn warm_turn(
+        &self,
+        mut live: LiveBox<V::Machine>,
+        turn: &BoxTurn,
+        steers: UnboundedReceiver<ChannelTurnSteer>,
+    ) -> Outcome<V::Machine> {
         if let Some(detail) = needs_model(turn, live.machine.guest_protocol_version()) {
             turn_failed(&self.out, &turn.turn_id, TurnFailureReason::BoxBootFailed, detail);
             return Outcome::Unused(live);
         }
-        let mut claiming = self.claim(turn, false);
+        let mut claiming = self.claim(turn, false, live.machine.guest_protocol_version());
         let files = match claiming.during(self.attachments(turn)).await {
             Ok(Some(files)) => files,
             Ok(None) => return Outcome::Unused(live),
@@ -1779,7 +1796,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
                     self.cancels.forget(&turn.turn_id);
                     return self.pause(live, Outcome::Unused).await;
                 }
-                Ok(Resume::Resumed) => return self.run_turn(live, turn, files, claiming).await,
+                Ok(Resume::Resumed) => return self.run_turn(live, turn, files, claiming, steers).await,
                 Ok(Resume::Failed(error)) => (
                     format!("resuming the paused box of session {} failed: {error}", *turn.session_id),
                     None,
@@ -1829,7 +1846,12 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             })?
     }
 
-    async fn cold_turn(&self, tap: Tap, turn: &BoxTurn) -> Outcome<V::Machine> {
+    async fn cold_turn(
+        &self,
+        tap: Tap,
+        turn: &BoxTurn,
+        steers: UnboundedReceiver<ChannelTurnSteer>,
+    ) -> Outcome<V::Machine> {
         let machine = match self.vmm.machine(&turn.session_id, &tap) {
             Ok(machine) => machine,
             Err(error) => {
@@ -1859,7 +1881,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
                 return Outcome::Gone(tap, Ok(()), true, None, None);
             }
         };
-        self.cold_boot(tap, turn, machine, retained).await
+        self.cold_boot(tap, turn, machine, retained, steers).await
     }
 
     async fn cold_boot(
@@ -1868,8 +1890,13 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         turn: &BoxTurn,
         mut machine: V::Machine,
         retained: bool,
+        steers: UnboundedReceiver<ChannelTurnSteer>,
     ) -> Outcome<V::Machine> {
-        let mut claiming = self.claim(turn, retained);
+        let guest_protocol = match turn.image {
+            BootOrder::Layered(_) => NonZeroU32::new(u32::from(tumpel_channel::GUEST_PROTOCOL_VERSION)),
+            BootOrder::Full(_) => None,
+        };
+        let mut claiming = self.claim(turn, retained, guest_protocol);
         let files = match claiming.during(self.attachments(turn)).await {
             Ok(Some(files)) => files,
             Ok(None) => return Outcome::Gone(tap, Ok(()), retained, None, None),
@@ -1945,7 +1972,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
                 match mismatch(&hello, &image).or_else(|| needs_model(turn, Some(hello.protocol_version))) {
                     None => {
                         let live = LiveBox::booted(turn, (machine, guest, tap), base, image, hold, oom_kills);
-                        return self.first_turn(live, turn, files, claiming, retained).await;
+                        return self.first_turn(live, turn, files, claiming, retained, steers).await;
                     }
                     Some(mismatch) => mismatch,
                 }
@@ -1988,9 +2015,10 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         attachments: Attachments,
         claiming: Claiming,
         retained: bool,
+        steers: UnboundedReceiver<ChannelTurnSteer>,
     ) -> Outcome<V::Machine> {
         let Err(error) = self.standing.put(&live, Some(&turn.turn_id)) else {
-            return self.run_turn(live, turn, attachments, claiming).await;
+            return self.run_turn(live, turn, attachments, claiming, steers).await;
         };
         let (tap, tail, stopped) = stop_box(live, BoxEnd::NotRecorded).await;
         turn_failed(
@@ -2532,9 +2560,15 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         }
     }
 
-    async fn start(&self, live: &mut LiveBox<V::Machine>, turn: &BoxTurn, start: GuestTurnStart) -> Followed {
+    async fn start(
+        &self,
+        live: &mut LiveBox<V::Machine>,
+        turn: &BoxTurn,
+        start: GuestTurnStart,
+        steers: UnboundedReceiver<ChannelTurnSteer>,
+    ) -> Followed {
         let started = Instant::now();
-        if let Err(error) = live.guest.send(&GuestInput::TurnStart(start)).await {
+        if let Err(error) = live.guest.send(&GuestInput::GuestTurnStart(start)).await {
             return Followed::Ended(Err(Failure::turn(
                 TurnFailureReason::BoxBootFailed,
                 format!("handing turn {} to the guest failed: {error}", *turn.turn_id),
@@ -2549,6 +2583,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             seen_line: false,
             setup: turn.prebuild_commit_sha.is_some(),
             error: None,
+            steers,
         };
         let phases = (
             Some(telemetry::phase(Phase::Clone)),
@@ -2557,14 +2592,19 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         self.follow(live, &turn.turn_id, state, phases).await
     }
 
-    async fn resume_turn(&self, mut live: LiveBox<V::Machine>, parked: Box<Parked>) -> Outcome<V::Machine> {
+    async fn resume_turn(
+        &self,
+        mut live: LiveBox<V::Machine>,
+        parked: Box<Parked>,
+        steers: UnboundedReceiver<ChannelTurnSteer>,
+    ) -> Outcome<V::Machine> {
         let parked = *parked;
         let span = parked.telemetry.as_ref().map_or_else(tracing::Span::none, |carried| {
             telemetry::resumed(&parked.turn_id, &live.session_id, carried)
         });
         async {
             let followed = self
-                .follow(&mut live, &parked.turn_id, parked.left.resume(), (None, None))
+                .follow(&mut live, &parked.turn_id, parked.left.resume(steers), (None, None))
                 .await;
             self.end_turn(live, &parked.turn_id, followed).await
         }
@@ -2578,6 +2618,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         turn: &BoxTurn,
         attachments: Attachments,
         mut claiming: Claiming,
+        steers: UnboundedReceiver<ChannelTurnSteer>,
     ) -> Outcome<V::Machine> {
         let typed_files = live
             .machine
@@ -2646,7 +2687,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
                             *turn.session_id
                         ),
                     ))),
-                    (Ok(()), Ok(start)) => self.start(&mut live, turn, start).await,
+                    (Ok(()), Ok(start)) => self.start(&mut live, turn, start, steers).await,
                     (Ok(()), Err(failure)) => Followed::Ended(Err(failure)),
                 }
             }
@@ -2909,6 +2950,12 @@ impl<V: Vmm, S: Store> Runner<V, S> {
                     }
                     continue;
                 }
+                Some(steer) = state.steers.recv(), if state.repository_ready => {
+                    if let Err(error) = live.guest.send(&GuestInput::ChannelTurnSteer(steer)).await {
+                        return Followed::Ended(Err(guest_lost(&error)));
+                    }
+                    continue;
+                }
                 received = timeout_at(deadline, live.guest.receive()) => Some(received),
             };
             let Some(received) = received else {
@@ -2923,13 +2970,8 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             };
             match received {
                 Ok(GuestMessage::Unrecognised(_)) => tumpel_channel::update_required(),
-                Err(error) => {
-                    return Followed::Ended(Err(Failure {
-                        report: Report::Lost(TurnFailureReason::HarnessExited),
-                        detail: format!("the guest connection dropped mid-turn: {error}."),
-                    }))
-                }
-                Ok(GuestMessage::TurnRepositoryReady(ready))
+                Err(error) => return Followed::Ended(Err(guest_lost(&error))),
+                Ok(GuestMessage::GuestTurnRepositoryReady(ready))
                     if ready.turn_id == *turn_id && !state.repository_ready =>
                 {
                     state.repository_ready = true;
@@ -2940,12 +2982,15 @@ impl<V: Vmm, S: Store> Runner<V, S> {
                     state.first_line = Instant::now() + self.settings.budgets.first_line;
                     emit(&self.out, self.repository_ready(ready));
                 }
-                Ok(GuestMessage::TurnLine(output)) if output.turn_id == *turn_id => {
+                Ok(GuestMessage::GuestTurnLine(output)) if output.turn_id == *turn_id => {
                     if let Err(failure) = self.line(&mut state, &protocol, &mut first_output, output) {
                         return Followed::Ended(Err(failure));
                     }
                 }
-                Ok(GuestMessage::TurnEnd(end)) if end.turn_id == *turn_id => {
+                Ok(GuestMessage::ChannelTurnSteerDelivered(delivered)) if delivered.turn_id == *turn_id => {
+                    emit(&self.out, delivered);
+                }
+                Ok(GuestMessage::GuestTurnEnd(end)) if end.turn_id == *turn_id => {
                     live.credential_file = end.credential_file.as_deref().cloned();
                     telemetry::guest_metrics(&end.metrics);
                     let error = state.error.or_else(|| exit_result(&protocol, &end));
@@ -2959,7 +3004,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
                         }
                     }));
                 }
-                Ok(GuestMessage::TurnRepositoryCloneFailed(failed)) if failed.turn_id == *turn_id => {
+                Ok(GuestMessage::GuestTurnRepositoryCloneFailed(failed)) if failed.turn_id == *turn_id => {
                     return Followed::Ended(Err(Failure {
                         report: Report::Clone(failed.cause),
                         detail: failed.detail.into(),
@@ -3107,7 +3152,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
     }
 
     async fn write_snapshot(&self, live: &mut LiveBox<V::Machine>, order: &SnapshotOrder) -> Captured {
-        let capture = GuestInput::SnapshotCapture(GuestSnapshotCapture {
+        let capture = GuestInput::GuestSnapshotCapture(GuestSnapshotCapture {
             capture: order.capture.clone().unwrap_or(ChannelSnapshotCapture::Work),
             snapshot_id: order.snapshot_id.clone(),
             type_: GuestSnapshotCaptureType::SnapshotCapture,
@@ -3132,10 +3177,10 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             };
             match received {
                 Ok(GuestMessage::Unrecognised(_)) => tumpel_channel::update_required(),
-                Ok(GuestMessage::SnapshotWritten(written)) if written.snapshot_id == order.snapshot_id => {
+                Ok(GuestMessage::GuestSnapshotWritten(written)) if written.snapshot_id == order.snapshot_id => {
                     return Captured::Written(written)
                 }
-                Ok(GuestMessage::SnapshotFailed(failed)) if failed.snapshot_id == order.snapshot_id => {
+                Ok(GuestMessage::GuestSnapshotFailed(failed)) if failed.snapshot_id == order.snapshot_id => {
                     let reason = match failed.reason {
                         GuestSnapshotFailureReason::WorkUnreadable => ChannelSnapshotFailureReason::WorkUnreadable,
                         GuestSnapshotFailureReason::UpperDirectoryUnreadable => {
@@ -3685,6 +3730,12 @@ fn needs_model(turn: &BoxTurn, guest_protocol: Option<NonZeroU32>) -> Option<Str
     })
 }
 
+fn takes_steers(turn: &BoxTurn, guest_protocol: Option<NonZeroU32>) -> bool {
+    turn.image.harness().0 == "ClaudeCode"
+        && turn.prebuild_commit_sha.is_none()
+        && guest_protocol.is_some_and(|spoken| spoken.get() >= STEER_GUEST_PROTOCOL)
+}
+
 fn mismatch(hello: &GuestHello, boot: &Boot) -> Option<String> {
     let spoken = hello.protocol_version.get();
     let oldest = u32::from(GuestProtocol::OLDEST);
@@ -3729,6 +3780,7 @@ pub struct Abandoned {
 
 pub enum Input {
     Command(Command),
+    Steer(ChannelTurnSteer),
     Setup(SetupCommand),
     HandOver(oneshot::Sender<()>),
     Settled(oneshot::Sender<SupervisorHandover>),
@@ -4222,6 +4274,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             tokio::select! {
                 input = inputs.recv() => match input {
                     Some(Input::Command(command)) => self.command(command).await?,
+                    Some(Input::Steer(steer)) => self.steer(steer),
                     Some(Input::Setup(setup)) => self.setup_command(setup),
                     Some(Input::HandOver(reply)) => self.start_handover(reply),
                     Some(Input::Abandon(reply, abandoned)) => self.abandon(reply, abandoned).await,
@@ -4577,13 +4630,15 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         };
         slot.busy = true;
         let runner = self.runner.clone();
+        let (steers, pushed) = unbounded_channel();
         let running = Running::Turn {
             turn_id: parked.turn_id.clone(),
             box_id: live.box_id.clone(),
             memory_mib: live.tap.memory_mib(),
+            steers,
         };
         self.spawn(session, Work::Turn(None), running, async move {
-            runner.resume_turn(live, parked).await
+            runner.resume_turn(live, parked, pushed).await
         });
     }
 
@@ -5106,6 +5161,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                         turn_id: turn.turn_id,
                         box_id: live.box_id.clone(),
                         memory_mib: live.tap.memory_mib(),
+                        steers: unbounded_channel().0,
                     },
                     async move { runner.recover(live).await },
                 );
@@ -5237,6 +5293,16 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             Command::Teardown(order) => self.start_teardown(session, order).await,
             Command::Discard(order) => self.start_discard(session, order).await,
             Command::Suspend(order) => self.start_suspend(session, order).await,
+        }
+    }
+
+    fn steer(&self, steer: ChannelTurnSteer) {
+        let running = self.slots.values().find_map(|slot| match &slot.task {
+            Some((Running::Turn { turn_id, steers, .. }, _)) if *turn_id == steer.turn_id => Some(steers),
+            _ => None,
+        });
+        if let Some(steers) = running {
+            let _ = steers.send(steer);
         }
     }
 
@@ -5427,17 +5493,19 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         }
         let runner = self.runner.clone();
         telemetry::start_kind(&root, warm.is_some());
+        let (steers, pushed) = unbounded_channel();
         if let Some((live, idle_end)) = warm {
             let running = Running::Turn {
                 turn_id: turn.turn_id.clone(),
                 box_id: turn.box_id.clone(),
                 memory_mib: live.tap.memory_mib(),
+                steers,
             };
             self.spawn(
                 session,
                 Work::Turn(idle_end),
                 running,
-                async move { runner.warm_turn(live, &turn).await }.instrument(root),
+                async move { runner.warm_turn(live, &turn, pushed).await }.instrument(root),
             );
             return Ok(());
         }
@@ -5471,8 +5539,9 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                     turn_id: turn.turn_id.clone(),
                     box_id: turn.box_id.clone(),
                     memory_mib: tap.memory_mib(),
+                    steers,
                 };
-                let cold = async move { runner.cold_turn(tap, &turn).await };
+                let cold = async move { runner.cold_turn(tap, &turn, pushed).await };
                 self.spawn(session, Work::Turn(None), running, cold.instrument(root));
                 return Ok(());
             }

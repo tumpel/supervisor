@@ -253,7 +253,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
                 stopped,
             ));
         };
-        let start = GuestInput::ClaudeSetupStart(GuestClaudeSetupStart {
+        let start = GuestInput::GuestClaudeSetupStart(GuestClaudeSetupStart {
             claude_setup_id: order.claude_setup_id.clone(),
             tenant_id: order.tenant_id.clone(),
             token_credential,
@@ -308,7 +308,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
                 })) => {
                     phase_end = Instant::now() + Duration::from_secs(u64::from(mint_budget_seconds.get())) + MINT_GRACE;
                     on_expiry = mint_missing(id, mint_budget_seconds);
-                    let message = GuestInput::ClaudeSetupCode(GuestClaudeSetupCode {
+                    let message = GuestInput::GuestClaudeSetupCode(GuestClaudeSetupCode {
                         claude_setup_id: id.clone(),
                         code,
                         mint_budget_seconds,
@@ -325,7 +325,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
                     })
                 }
                 Next::Input(Some(SetupInput::Discard) | None) => Some(Ended::Discarded),
-                Next::Received(Ok(GuestMessage::ClaudeSetupUrl(printed))) if printed.claude_setup_id == *id => {
+                Next::Received(Ok(GuestMessage::GuestClaudeSetupUrl(printed))) if printed.claude_setup_id == *id => {
                     phase_end = Instant::now() + order.code;
                     on_expiry = code_missing(id, order.code);
                     emit(
@@ -339,10 +339,10 @@ impl<V: Vmm, S: Store> Runner<V, S> {
                     );
                     None
                 }
-                Next::Received(Ok(GuestMessage::ClaudeSetupStored(stored))) if stored.claude_setup_id == *id => {
+                Next::Received(Ok(GuestMessage::GuestClaudeSetupStored(stored))) if stored.claude_setup_id == *id => {
                     Some(Ended::Stored)
                 }
-                Next::Received(Ok(GuestMessage::ClaudeSetupFailed(failed))) if failed.claude_setup_id == *id => {
+                Next::Received(Ok(GuestMessage::GuestClaudeSetupFailed(failed))) if failed.claude_setup_id == *id => {
                     Some(failed_in_guest(&failed.reason, failed.detail.into()))
                 }
                 Next::Received(Ok(GuestMessage::Unrecognised(_))) => {
