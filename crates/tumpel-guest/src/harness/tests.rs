@@ -14,7 +14,7 @@ use crate::forwarder::Forwarder;
 use super::{
     answers_no_prompt, capture_limit, ends_turn, environment, exit_reason, harness_session, home_path, launch,
     persona_effort, priced_by_anthropic, prompt_input, reuses, setup_environment, skips, turn_arguments,
-    turn_environment, with_effort, without_list_price, HostWatch, Output,
+    turn_environment, with_effort, without_list_price, HostWatch, Output, Steers,
 };
 
 fn start(model: &str, variables: &Value, files: &Value) -> GuestTurnStart {
@@ -360,6 +360,14 @@ fn claude_code_thinking_token_ticks_stay_out_of_the_transcript_and_its_messages_
 }
 
 #[test]
+fn the_echo_of_the_prompt_stays_out_of_the_transcript_and_the_output_of_a_command_stays_in() {
+    let prompt = r#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"fix the build"}]},"uuid":"d4f916bf-ded6-4565-87f8-f1468232b855","isReplay":true}"#;
+    let compacted = r#"{"type":"user","message":{"role":"user","content":"<local-command-stdout>Compacted </local-command-stdout>"},"uuid":"1fdbfa3e-2c44-4f45-9278-0dc5e68626dd","isReplay":true}"#;
+    assert!(Steers::default().echoes_prompt(prompt));
+    assert!(!Steers::default().echoes_prompt(compacted));
+}
+
+#[test]
 fn a_claude_code_result_keeps_its_tokens_and_loses_its_list_price_unless_anthropic_bills_the_turn() {
     let openrouter = json!([{ "name": "ANTHROPIC_AUTH_TOKEN", "value": "sk-or-test" }]);
     assert!(!priced_by_anthropic(&start(
@@ -563,7 +571,11 @@ fn a_turn_without_a_model_starts_each_harness_with_its_other_arguments_only() {
     let mut turn = codex_turn(&json!(["-c", "model_provider=openrouter"]));
     turn.model = None;
     for (protocol, session, expected) in [
-        (GuestHarnessProtocol::ClaudeStreamJson, None, vec!["--continue"]),
+        (
+            GuestHarnessProtocol::ClaudeStreamJson,
+            None,
+            vec!["--continue", "--replay-user-messages"],
+        ),
         (GuestHarnessProtocol::PiRpc, None, vec!["--continue"]),
         (GuestHarnessProtocol::PromptOnStdin, None, vec!["--continue"]),
         (
@@ -1358,7 +1370,7 @@ fn a_harness_line_over_the_limit_is_sent_as_a_notice_under_its_own_sequence() {
     super::send_line(&mut host, &turn_id, 7, "x".repeat(1_048_577)).expect("the notice is sent");
     let mut decoder = tumpel_guest::Decoder::default();
     decoder.push(&host);
-    let Some(tumpel_protocol::types::GuestMessage::TurnLine(line)) = decoder.take().expect("a frame") else {
+    let Some(tumpel_protocol::types::GuestMessage::GuestTurnLine(line)) = decoder.take().expect("a frame") else {
         panic!("a turn line");
     };
     assert_eq!(line.line_seq.0, 7);
@@ -1377,7 +1389,7 @@ fn a_harness_line_within_the_character_limit_but_over_the_host_frame_cap_is_sent
     super::send_line(&mut host, &turn_id, 8, "\u{1f600}".repeat(1_000_000)).expect("the notice is sent");
     let mut decoder = tumpel_guest::Decoder::default();
     decoder.push(&host);
-    let Some(tumpel_protocol::types::GuestMessage::TurnLine(line)) = decoder.take().expect("a frame") else {
+    let Some(tumpel_protocol::types::GuestMessage::GuestTurnLine(line)) = decoder.take().expect("a frame") else {
         panic!("a turn line");
     };
     assert_eq!(line.line_seq.0, 8);
@@ -1435,7 +1447,7 @@ fn stream_json_redacts_tokens_and_preserves_ordinary_values() {
     super::send_line(&mut bytes, &turn.turn_id, 1, redaction.apply(&text)).expect("transcript frame");
     let mut decoder = tumpel_guest::Decoder::default();
     decoder.push(&bytes);
-    let Some(tumpel_protocol::types::GuestMessage::TurnLine(line)) = decoder.take().expect("valid frame") else {
+    let Some(tumpel_protocol::types::GuestMessage::GuestTurnLine(line)) = decoder.take().expect("valid frame") else {
         panic!("a turn line");
     };
     assert_eq!(
@@ -1588,7 +1600,7 @@ fn a_reused_harness_gets_each_turns_end_time_with_its_prompt() {
     let seen: Vec<String> = host_frames(host, peer)
         .into_iter()
         .map(|frame| match frame {
-            tumpel_protocol::types::GuestMessage::TurnLine(line) => line.text.as_str().to_string(),
+            tumpel_protocol::types::GuestMessage::GuestTurnLine(line) => line.text.as_str().to_string(),
             _ => panic!("only turn lines"),
         })
         .collect();
@@ -1603,6 +1615,264 @@ fn a_reused_harness_gets_each_turns_end_time_with_its_prompt() {
     );
 }
 
+fn steer(turn_id: &str, steer_id: &str) -> Value {
+    json!({ "type": "TurnSteer", "turnId": turn_id, "steerId": steer_id, "prompt": "use pnpm" })
+}
+
+fn steers(ids: &[&str]) -> Steers {
+    let mut steers = Steers::default();
+    for id in ids {
+        steers.input(&serde_json::from_value(steer("turn-1", id)).expect("a steer"));
+    }
+    steers
+}
+
+#[test]
+fn a_steered_turn_ends_only_when_each_steer_is_over_and_no_result_is_due() {
+    let claude = GuestHarnessProtocol::ClaudeStreamJson;
+    let result = r#"{"type":"result"}"#;
+    let naming = r#"{"type":"result","user_message_uuids":["prompt-1","steer-1"]}"#;
+    let background = r#"{"type":"result","origin":{"kind":"task-notification"}}"#;
+    let started = r#"{"type":"command_lifecycle","command_uuid":"steer-1","state":"started"}"#;
+    let completed = r#"{"type":"command_lifecycle","command_uuid":"steer-1","state":"completed"}"#;
+    let cancelled = r#"{"type":"command_lifecycle","command_uuid":"steer-1","state":"cancelled"}"#;
+    let discarded = r#"{"type":"command_lifecycle","command_uuid":"steer-1","state":"discarded"}"#;
+    let refused = r#"{"type":"command_lifecycle","command_uuid":"steer-1","state":"refused"}"#;
+    for (case, lines) in [
+        ("joined a running answer", vec![started, completed, result]),
+        ("joined a running answer that gave no end state", vec![started, naming]),
+        (
+            "got its own answer that gave no end state",
+            vec![result, started, naming],
+        ),
+        ("completed", vec![result, started, result, completed]),
+        ("cancelled", vec![result, started, result, cancelled]),
+        ("discarded", vec![result, started, result, discarded]),
+        ("refused", vec![result, started, result, refused]),
+        (
+            "waited for a background task",
+            vec![result, background, started, result, completed],
+        ),
+        ("joined a background task", vec![result, started, completed, background]),
+        (
+            "a background task came in between",
+            vec![result, started, background, result, completed],
+        ),
+    ] {
+        let mut steers = steers(&["steer-1"]);
+        let last = lines.len() - 1;
+        for (index, line) in lines.into_iter().enumerate() {
+            steers.read(line);
+            assert_eq!(steers.end_turn(&claude, line), index == last, "{case}: line {index}");
+        }
+    }
+}
+
+#[test]
+fn a_steer_is_confirmed_by_the_first_main_answer_after_its_echo_while_it_is_not_over() {
+    let echo = |id: &str| json!({ "type": "user", "uuid": id, "isReplay": true });
+    let state = |id: &str, state: &str| json!({ "type": "command_lifecycle", "command_uuid": id, "state": state });
+    let answer = json!({ "type": "assistant", "parent_tool_use_id": null });
+    let subagent = json!({ "type": "assistant", "parent_tool_use_id": "tool-1" });
+    let result = |ids: &[&str]| json!({ "type": "result", "user_message_uuids": ids });
+    for (case, lines, confirmed) in [
+        (
+            "an echo, a subagent's answer and a result prove nothing",
+            vec![echo("steer-1"), subagent.clone(), result(&["steer-1"]), answer.clone()],
+            vec![],
+        ),
+        (
+            "an answer before the echo proves nothing and the first one after it does",
+            vec![
+                answer.clone(),
+                echo("steer-1"),
+                subagent,
+                answer.clone(),
+                answer.clone(),
+            ],
+            vec!["steer-1"],
+        ),
+        (
+            "a hook refuses the prompt that merges two steers and lets the third through",
+            vec![
+                state("steer-1", "started"),
+                state("steer-2", "started"),
+                echo("steer-1"),
+                result(&["steer-1", "steer-2"]),
+                state("steer-1", "completed"),
+                state("steer-2", "completed"),
+                state("steer-3", "started"),
+                echo("steer-3"),
+                answer.clone(),
+            ],
+            vec!["steer-3"],
+        ),
+        (
+            "two steers join one answer",
+            vec![echo("steer-1"), echo("steer-2"), answer],
+            vec!["steer-1", "steer-2"],
+        ),
+    ] {
+        let mut steers = steers(&["steer-1", "steer-2", "steer-3"]);
+        let read: Vec<String> = lines
+            .iter()
+            .flat_map(|line| steers.read(&line.to_string()))
+            .map(|id| id.to_string())
+            .collect();
+        assert_eq!(read, confirmed, "{case}");
+    }
+}
+
+const DELIVERED: &str = "delivered steer-1";
+const REPEATED: &str = "once the repeat is confirmed";
+
+fn steering_host(peer: &std::os::unix::net::UnixStream, reply: &[&str], confirmed: &Path) -> Vec<String> {
+    use std::io::{Read, Write};
+    let (mut from_box, mut to_box) = (peer, peer);
+    let mut push = |steers: &[(&str, &str)]| {
+        for (turn_id, steer_id) in steers {
+            let frame = tumpel_guest::encode(&steer(turn_id, steer_id)).expect("a steer frame");
+            to_box.write_all(&frame).expect("the steer is sent");
+        }
+    };
+    let mut decoder = tumpel_guest::Decoder::default();
+    let mut buffer = [0u8; 4096];
+    let mut seen: Vec<String> = Vec::new();
+    loop {
+        let size = from_box.read(&mut buffer).expect("the host reads the frames");
+        if size == 0 {
+            return seen;
+        }
+        decoder.push(&buffer[..size]);
+        while let Some(frame) = decoder.take().expect("a frame") {
+            seen.push(match frame {
+                tumpel_protocol::types::GuestMessage::GuestTurnLine(line) => line.text.to_string(),
+                tumpel_protocol::types::GuestMessage::ChannelTurnSteerDelivered(delivered) => {
+                    format!("delivered {}", *delivered.steer_id)
+                }
+                other => panic!("unexpected {other:?}"),
+            });
+            let confirmations = seen.iter().filter(|line| *line == DELIVERED).count();
+            if seen.len() == 1 {
+                push(&[("turn-0", "steer-0"), ("turn-1", "steer-1")]);
+                if !reply.iter().any(|line| line.contains("assistant")) {
+                    push(&[("turn-1", "steer-1")]);
+                }
+            } else if seen.last().is_some_and(|line| line == DELIVERED) && reply.contains(&REPEATED) {
+                if confirmations == 1 {
+                    push(&[("turn-1", "steer-1")]);
+                } else {
+                    std::fs::write(confirmed, "\n").expect("the harness goes on");
+                }
+            }
+        }
+    }
+}
+
+fn steered_turn(reply: &[&str]) -> (Vec<String>, String) {
+    let dir = tempfile::tempdir().expect("a directory for the harness");
+    let (read, confirmed) = (dir.path().join("read"), dir.path().join("confirmed"));
+    let script = format!(
+        r#"mkfifo '{confirmed}'
+        read -r prompt
+        echo '{{"type":"user","uuid":"prompt-1","isReplay":true,"message":{{"content":[{{"type":"text"}}]}}}}'
+        echo '{{"type":"system"}}'
+        read -r steer
+        printf '%s\n' "$steer" > '{read}'
+        for line in '{reply}'; do
+            case "$line" in
+                '{REPEATED}') read -r go < '{confirmed}' ;;
+                *) printf '%s\n' "$line" ;;
+            esac
+        done
+        cat >> '{read}'"#,
+        read = read.display(),
+        confirmed = confirmed.display(),
+        reply = reply.join("' '"),
+    );
+    let mut command = std::process::Command::new("sh");
+    command.args(["-c", &script]);
+    let mut guest = shell_state(forwarder());
+    let turn = start("m", &json!([]), &json!([]));
+    let harness = guest
+        .start_process(command, Vec::new(), false, &turn)
+        .expect("the harness starts");
+    guest.harness = Some(harness);
+    let redaction = super::CredentialRedaction::new(&turn.credential, None).expect("redaction");
+    let protocol = GuestHarnessProtocol::ClaudeStreamJson;
+    let (mut host, peer) = std::os::unix::net::UnixStream::pair().expect("a host connection");
+    let (ending, seen) = std::thread::scope(|scope| {
+        let control = scope.spawn(|| steering_host(&peer, reply, &confirmed));
+        let ending = guest.exchange(
+            &turn,
+            &mut host,
+            &redaction,
+            chrono::Utc::now(),
+            &protocol,
+            &mut super::Spend::new(&protocol),
+            true,
+            &super::Notices::default(),
+        );
+        drop(host);
+        (ending, control.join().expect("the host read every frame"))
+    });
+    assert!(matches!(
+        ending,
+        Ok(super::Ending::Turn {
+            reason: GuestTurnEndReason::Completed,
+            ..
+        })
+    ));
+    let super::Harness { mut child, stdin, .. } = guest.harness.take().expect("the harness still runs");
+    drop(stdin);
+    child.wait().expect("the harness ends with its input");
+    (seen, std::fs::read_to_string(&read).expect("what the harness read"))
+}
+
+#[test]
+fn a_steer_sent_twice_is_written_once_and_the_repeat_is_confirmed_only_after_the_first_was() {
+    let written = json!({
+        "type": "user",
+        "uuid": "steer-1",
+        "message": { "role": "user", "content": [{
+            "type": "text",
+            "text": "The person steering this turn says:\n\nuse pnpm",
+        }] },
+    });
+    let system = r#"{"type":"system"}"#;
+    let echo = r#"{"type":"user","uuid":"steer-1","isReplay":true,"message":{"content":[{"type":"text"}]}}"#;
+    let started = r#"{"type":"command_lifecycle","command_uuid":"steer-1","state":"started"}"#;
+    let completed = r#"{"type":"command_lifecycle","command_uuid":"steer-1","state":"completed"}"#;
+    let answer = r#"{"type":"assistant","message":{}}"#;
+    let fixed = r#"{"type":"result","result":"fixed"}"#;
+    let switched = r#"{"type":"result","result":"switched","user_message_uuids":["steer-1"]}"#;
+    let background = r#"{"type":"result","origin":{"kind":"task-notification"},"user_message_uuids":["steer-1"]}"#;
+    let blocked = r#"{"type":"result","result":"blocked by hook"}"#;
+    for (reply, transcript) in [
+        (
+            vec![echo, started, answer, REPEATED, completed, fixed],
+            vec![system, echo, DELIVERED, answer, DELIVERED, fixed],
+        ),
+        (
+            vec![fixed, started, echo, answer, switched],
+            vec![system, fixed, echo, DELIVERED, answer, switched],
+        ),
+        (
+            vec![fixed, echo, started, answer, completed, background],
+            vec![system, fixed, echo, DELIVERED, answer, background],
+        ),
+        (
+            vec![echo, started, answer, background, fixed],
+            vec![system, echo, DELIVERED, answer, fixed],
+        ),
+        (vec![fixed, started, blocked, completed], vec![system, fixed, blocked]),
+    ] {
+        let (seen, read) = steered_turn(&reply);
+        assert_eq!(seen, transcript);
+        assert_eq!(serde_json::from_str::<Value>(&read).expect("one message"), written);
+    }
+}
+
 #[test]
 fn a_failed_redaction_setup_still_ends_the_turn_harness_start_failed() {
     let mut guest = shell_state(forwarder());
@@ -1612,7 +1882,7 @@ fn a_failed_redaction_setup_still_ends_the_turn_harness_start_failed() {
     guest.redaction = |_, _| Err("preparing credential redaction: too big".to_string());
     guest.run(&turn, &mut host).expect("the turn end is sent");
     let frames = host_frames(host, peer);
-    let [tumpel_protocol::types::GuestMessage::TurnEnd(end)] = frames.as_slice() else {
+    let [tumpel_protocol::types::GuestMessage::GuestTurnEnd(end)] = frames.as_slice() else {
         panic!("one turn end");
     };
     assert_eq!(end.reason, GuestTurnEndReason::HarnessStartFailed);
@@ -1751,7 +2021,7 @@ fn a_box_booted_on_a_kept_disk_passes_on_the_new_digest_and_notice_and_keeps_the
         let reason = turn_reason(guest, &harness, &turn, &mut host);
         assert_eq!(reason, GuestTurnEndReason::Completed);
         let digest = host_frames(host, peer).into_iter().find_map(|frame| match frame {
-            tumpel_protocol::types::GuestMessage::TurnRepositoryReady(ready) => {
+            tumpel_protocol::types::GuestMessage::GuestTurnRepositoryReady(ready) => {
                 ready.prebuild_input_digest.map(|digest| digest.to_string())
             }
             _ => None,
@@ -1974,7 +2244,7 @@ fn a_shell_turn_prints_the_setup_error_and_never_runs_it() {
     let lines: Vec<String> = host_frames(host, peer)
         .into_iter()
         .filter_map(|frame| match frame {
-            tumpel_protocol::types::GuestMessage::TurnLine(line) => Some(line.text.as_str().to_string()),
+            tumpel_protocol::types::GuestMessage::GuestTurnLine(line) => Some(line.text.as_str().to_string()),
             _ => None,
         })
         .collect();

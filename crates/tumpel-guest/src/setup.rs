@@ -251,7 +251,7 @@ fn await_code(stream: &mut File, decoder: &mut Decoder) -> Result<Option<GuestCl
     loop {
         if let Some(input) = decoder.take::<GuestInput>().map_err(|error| error.to_string())? {
             match input {
-                GuestInput::ClaudeSetupCode(code) => return Ok(Some(code)),
+                GuestInput::GuestClaudeSetupCode(code) => return Ok(Some(code)),
                 GuestInput::Unrecognised(_) => tumpel_guest::update_required(),
                 _ => {}
             }

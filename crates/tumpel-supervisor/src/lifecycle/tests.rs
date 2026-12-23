@@ -23,9 +23,9 @@ use tumpel_protocol::types::{
 };
 
 use super::{
-    oom_sentence, restore_budget, victim, BoxTurn, Budgets, Command, Guest, Input, Left, Lifecycle, LiveBox, Machine,
-    Outgoing, Parked, Running, ScannedBoxes, Settings, SetupCommand, SliceSample, Slot, SnapshotOrder, Startup, Taken,
-    TeardownOrder, Unstopped, Victim, Vmm,
+    oom_sentence, restore_budget, takes_steers, victim, BoxTurn, Budgets, Command, Guest, Input, Left, Lifecycle,
+    LiveBox, Machine, Outgoing, Parked, Running, ScannedBoxes, Settings, SetupCommand, SliceSample, Slot,
+    SnapshotOrder, Startup, Taken, TeardownOrder, Unstopped, Victim, Vmm,
 };
 use crate::boot::{BootOrder, Holds};
 use crate::dir;
@@ -133,7 +133,41 @@ fn note(log: &Log, event: String) {
     log.lock().expect("log").push(event);
 }
 
+pub(crate) struct GuestLink {
+    received: tokio::sync::watch::Sender<Vec<String>>,
+    frames: tokio::sync::broadcast::Sender<GuestMessage>,
+}
+
+impl Default for GuestLink {
+    fn default() -> Self {
+        Self {
+            received: tokio::sync::watch::Sender::default(),
+            frames: tokio::sync::broadcast::Sender::new(16),
+        }
+    }
+}
+
+impl GuestLink {
+    pub(crate) fn sends(&self, frame: serde_json::Value) {
+        self.frames.send(message(frame)).expect("a guest in a box");
+    }
+
+    pub(crate) async fn received(&self, inputs: usize) -> Vec<String> {
+        let mut received = self.received.subscribe();
+        let seen = tokio::time::timeout(
+            Duration::from_secs(5),
+            received.wait_for(|received| received.len() >= inputs),
+        )
+        .await
+        .expect("the guest receives its inputs within five seconds")
+        .expect("an open link");
+        seen.to_vec()
+    }
+}
+
 struct MemoryGuest {
+    link: Arc<GuestLink>,
+    frames: tokio::sync::broadcast::Receiver<GuestMessage>,
     harness: Harness,
     log: Log,
     drive: PathBuf,
@@ -192,20 +226,20 @@ impl MemoryGuest {
     }
 
     fn send_now(&mut self, input: &GuestInput) {
-        if let GuestInput::SnapshotCapture(capture) = input {
+        if let GuestInput::GuestSnapshotCapture(capture) = input {
             self.capture(&capture.snapshot_id);
             return;
         }
-        if let GuestInput::TurnCancel(cancel) = input {
+        if let GuestInput::GuestTurnCancel(cancel) = input {
             note(&self.log, format!("cancel {}", *cancel.turn_id));
         }
-        if let (GuestInput::TurnCancel(cancel), Harness::StallsAfterFirstLine) = (input, self.harness) {
+        if let (GuestInput::GuestTurnCancel(cancel), Harness::StallsAfterFirstLine) = (input, self.harness) {
             self.pending.push_back(message(json!({
                 "type": "TurnEnd", "turnId": *cancel.turn_id, "reason": "Cancelled", "lastLineSeq": self.lines,
                 "detail": "the host cancelled the turn", "credentialFile": "refreshed"
             })));
         }
-        let GuestInput::TurnStart(start) = input else {
+        let GuestInput::GuestTurnStart(start) = input else {
             return;
         };
         if start.turn_id.starts_with("late") {
@@ -293,16 +327,22 @@ impl MemoryGuest {
 
 impl Guest for MemoryGuest {
     fn send(&mut self, input: &GuestInput) -> impl Future<Output = Result<(), String>> + Send {
+        let received = match input {
+            GuestInput::GuestTurnStart(start) => Some(format!("start {}", *start.turn_id)),
+            GuestInput::ChannelTurnSteer(steer) => Some(format!("steer {}", *steer.steer_id)),
+            _ => None,
+        };
+        self.link.received.send_modify(|inputs| inputs.extend(received));
         self.send_now(input);
         std::future::ready(Ok(()))
     }
 
     async fn receive(&mut self) -> Result<GuestMessage, String> {
-        let cloning = matches!(self.pending.front(), Some(GuestMessage::TurnRepositoryReady(_)));
+        let cloning = matches!(self.pending.front(), Some(GuestMessage::GuestTurnRepositoryReady(_)));
         if let (true, Harness::SlowClone, Some(ready_at)) = (cloning, self.harness, self.ready_at) {
             tokio::time::sleep_until(ready_at).await;
         }
-        let later_line = matches!(self.pending.front(), Some(GuestMessage::TurnLine(line)) if line.line_seq.0 > 1);
+        let later_line = matches!(self.pending.front(), Some(GuestMessage::GuestTurnLine(line)) if line.line_seq.0 > 1);
         if let (true, Harness::SlowLine) = (later_line, self.harness) {
             let complete_at = *self
                 .mid_frame
@@ -316,8 +356,12 @@ impl Guest for MemoryGuest {
         if let Some(message) = self.pending.pop_front() {
             return Ok(message);
         }
-        ended(self.ended.subscribe(), self.session.clone()).await;
-        Err("the box's Firecracker process ended, so the guest connection closed".to_string())
+        tokio::select! {
+            Ok(frame) = self.frames.recv() => Ok(frame),
+            () = ended(self.ended.subscribe(), self.session.clone()) => {
+                Err("the box's Firecracker process ended, so the guest connection closed".to_string())
+            }
+        }
     }
 
     fn between_frames(&self) -> bool {
@@ -355,6 +399,7 @@ fn restored(archive: &[u8]) -> Files {
 }
 
 struct MemoryMachine {
+    link: Arc<GuestLink>,
     harness: Harness,
     boot: Boot,
     session: String,
@@ -374,6 +419,8 @@ struct MemoryMachine {
 impl MemoryMachine {
     fn guest(&self) -> MemoryGuest {
         MemoryGuest {
+            link: Arc::clone(&self.link),
+            frames: self.link.frames.subscribe(),
             harness: self.harness,
             log: Arc::clone(&self.log),
             drive: self.drive.clone(),
@@ -576,6 +623,7 @@ impl Machine for MemoryMachine {
 
 #[derive(Clone)]
 struct MemoryVmm {
+    link: Arc<GuestLink>,
     harness: Harness,
     boot: Boot,
     staging: PathBuf,
@@ -640,6 +688,7 @@ impl Vmm for MemoryVmm {
         };
         self.sizes.lock().expect("sizes").insert(session_id.to_string(), size);
         Ok(MemoryMachine {
+            link: Arc::clone(&self.link),
             harness: self.harness,
             boot: self.boot,
             session: session_id.to_string(),
@@ -1023,6 +1072,7 @@ fn describe(message: ChannelHostMessage) -> Option<String> {
                 .collect::<Vec<_>>()
                 .join(" ")
         ),
+        ChannelHostMessage::TurnSteerDelivered(steer) => format!("delivered {}", *steer.steer_id),
         ChannelHostMessage::TurnComplete(done) => format!("complete {}", done.last_line_seq.0),
         ChannelHostMessage::TurnRepositoryCloneFailed(failed) => {
             format!("clone failed {}: {}", failed.cause, failed.detail)
@@ -1426,6 +1476,7 @@ fn host_on(
 fn memory_vmm(staging: PathBuf, harness: Harness, boot: Boot) -> MemoryVmm {
     std::fs::create_dir_all(&staging).expect("the staging directory is created");
     MemoryVmm {
+        link: Arc::default(),
         harness,
         boot,
         staging,
@@ -1892,6 +1943,13 @@ impl Host {
         self.send(Command::Turn(Box::new(turn)));
     }
 
+    pub(crate) fn steer(&self, turn_id: &str, steer_id: &str) {
+        let steer = json!({ "type": "TurnSteer", "turnId": turn_id, "steerId": steer_id, "prompt": "use pnpm" });
+        self.commands
+            .send(Input::Steer(serde_json::from_value(steer).expect("a steer")))
+            .expect("the lifecycle reads its steers");
+    }
+
     fn cancel(&self, turn_id: &str) {
         self.cancels.cancel(turn_id.try_into().expect("turn id"));
     }
@@ -2021,6 +2079,10 @@ impl Host {
 
     pub(crate) fn log(&self) -> Vec<String> {
         std::mem::take(&mut *self.log.lock().expect("log"))
+    }
+
+    pub(crate) fn guest(&self) -> Arc<GuestLink> {
+        Arc::clone(&self.vmm.link)
     }
 
     pub(crate) fn line_gate(&self) -> Arc<tokio::sync::Semaphore> {
@@ -4276,6 +4338,77 @@ async fn a_turn_with_tools_is_handed_to_the_new_supervisor_without_restarting_it
             "pause session-1"
         ]
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn steers_sent_during_boot_wait_for_the_repository_and_are_reported_delivered_before_the_turn_ends() {
+    let mut host = host("steers-during-boot", 1, Harness::HangsCloning, Boot::Slow);
+    host.turn_seconds = NonZeroU32::new(30).expect("thirty seconds");
+    let guest = host.guest();
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    host.steer("turn-0", "steer-0");
+    host.steer("turn-1", "steer-1");
+    host.steer("turn-1", "steer-1");
+    assert_eq!(host.settle(SLOW_BOOT + SETTLE).await, ["claim turn-1"]);
+    assert_eq!(guest.received(1).await, ["start turn-1"]);
+
+    guest.sends(json!({ "type": "TurnRepositoryReady", "turnId": "turn-1" }));
+    guest.sends(json!({ "type": "TurnLine", "turnId": "turn-1", "lineSeq": 1, "text": "working" }));
+    assert_eq!(host.settle(SETTLE).await, ["line 1 working"]);
+    assert_eq!(
+        guest.received(3).await,
+        ["start turn-1", "steer steer-1", "steer steer-1"]
+    );
+
+    guest.sends(json!({ "type": "TurnSteerDelivered", "turnId": "turn-1", "steerId": "steer-1" }));
+    guest
+        .sends(json!({ "type": "TurnEnd", "turnId": "turn-1", "reason": "Completed", "lastLineSeq": 1, "detail": "" }));
+    assert_eq!(host.settle(SETTLE).await, ["delivered steer-1", "complete 1"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_claim_names_takes_steers_only_for_claude_code_in_a_box_whose_guest_is_known_to_take_them() {
+    let mut host = host("claims-steers", 2, Harness::Echo, Boot::Works);
+    let turn = |harness: &str, prebuild: Option<&str>| {
+        let mut turn = host.box_turn("turn-1", "session-1", "one", Vec::new(), 300);
+        let mut image = host.cached_image(&GuestHarnessProtocol::ClaudeStreamJson);
+        image.harness = harness.to_string();
+        turn.image = BootOrder::Full(image);
+        turn.prebuild_commit_sha = prebuild.map(str::to_string);
+        turn
+    };
+    for (turn, spoken, takes) in [
+        (turn("ClaudeCode", None), Some(24), true),
+        (turn("ClaudeCode", None), Some(23), false),
+        (turn("ClaudeCode", None), None, false),
+        (turn("ClaudeCode", Some("c0ffee")), Some(24), false),
+        (turn("Codex", None), Some(24), false),
+    ] {
+        assert_eq!(takes_steers(&turn, spoken.and_then(NonZeroU32::new)), takes);
+    }
+    let mut layered = host.layered_image();
+    if let BootOrder::Layered(order) = &mut layered {
+        order.harness = "ClaudeCode".to_string();
+    }
+    let full = turn("ClaudeCode", None).image;
+    for (turn_id, session_id, image, takes, end) in [
+        ("turn-1", "session-1", full.clone(), None, "complete 1"),
+        ("turn-2", "session-1", full, Some(true), "complete 1"),
+        ("turn-3", "session-2", layered, Some(true), "failed BoxBootFailed"),
+    ] {
+        let mut turn = host.box_turn(turn_id, session_id, "one", Vec::new(), 300);
+        turn.image = image;
+        host.send(Command::Turn(Box::new(turn)));
+        let next = tokio::time::timeout(Duration::from_secs(5), host.received.recv())
+            .await
+            .expect("a message within five seconds")
+            .expect("an open channel");
+        let ChannelHostMessage::TurnClaim(claim) = next.message else {
+            panic!("{turn_id} was not claimed first");
+        };
+        assert_eq!((claim.turn_id.as_str(), claim.takes_steers), (turn_id, takes));
+        host.settle_until_starts(end).await;
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -7291,6 +7424,7 @@ fn host_in_slice(name: &str, boot: Boot, slice: &Path) -> Host {
     let staging = staging(name);
     std::fs::create_dir_all(&staging).expect("the staging directory is created");
     let vmm = MemoryVmm {
+        link: Arc::default(),
         harness: Harness::Echo,
         boot,
         staging,
@@ -7736,6 +7870,7 @@ async fn the_victim_is_the_auto_box_idle_longest_then_the_largest_running_turn()
             turn_id: EntityId::try_from(format!("turn-{session}")).expect("id"),
             box_id: EntityId::try_from(session).expect("id"),
             memory_mib: NonZeroU32::new(mib).expect("a positive size"),
+            steers: unbounded_channel().0,
         };
         let slot = Slot {
             busy: true,
@@ -8649,6 +8784,7 @@ async fn fresh_start_without_boxes_json_still_reconciles_suspended_json() {
     }
     std::fs::remove_file(old.overlay("session-2")).expect("losing session-2 overlay");
     let vmm = MemoryVmm {
+        link: Arc::default(),
         log: Arc::default(),
         ..old.vmm.clone()
     };

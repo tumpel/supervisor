@@ -1989,6 +1989,7 @@ async fn unfamiliar_envelopes_leave_the_handshake_and_known_notifications_workin
     for known in [
         json!({"type":"Heartbeat","sentAt":"2026-11-23T12:00:00Z","extra":true}),
         json!({"type":"ReleasePublished","releaseVersion":"1.0.0","extra":true}),
+        json!({"type":"TurnSteer","turnId":"turn-1","steerId":"steer-1","prompt":"use pnpm","extra":true}),
         json!({"type":"Ack","seq":0,"extra":true}),
         json!({"type":"FrameRefused","seq":0,"reason":"FutureFailureReason","extra":true}),
         json!({"type":"FrameRateLimited","seq":1,"reason":"FuturePauseReason","framesPerMinute":60,"retryAfter":"2026-11-23T12:00:00Z","extra":true}),
@@ -2000,6 +2001,9 @@ async fn unfamiliar_envelopes_leave_the_handshake_and_known_notifications_workin
         match known["type"].as_str().expect("type") {
             "Heartbeat" => assert!(matches!(event, Event::Heartbeat)),
             "ReleasePublished" => assert!(matches!(event, Event::ReleasePublished)),
+            "TurnSteer" => assert!(
+                matches!(event, Event::TurnSteer(steer) if steer.turn_id.as_str() == "turn-1" && steer.steer_id.as_str() == "steer-1")
+            ),
             "Ack" => assert!(matches!(event, Event::None)),
             "FrameRefused" => {
                 assert!(matches!(event, Event::FrameRefused { reason, .. } if reason == "FutureFailureReason"));
@@ -2011,7 +2015,7 @@ async fn unfamiliar_envelopes_leave_the_handshake_and_known_notifications_workin
         }
         assert_eq!(channel.phase(), Phase::Open);
     }
-    assert_eq!(*logs.0.lock().expect("logs"), vec![super::UPDATE_REQUIRED; 7]);
+    assert_eq!(*logs.0.lock().expect("logs"), vec![super::UPDATE_REQUIRED; 8]);
 }
 
 #[tokio::test(start_paused = true)]
