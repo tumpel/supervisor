@@ -4,6 +4,13 @@ use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::process::Command;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+static CHILDREN: Mutex<()> = Mutex::new(());
+
+fn sole_spawner() -> MutexGuard<'static, ()> {
+    CHILDREN.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 fn c_path(path: &Path) -> Result<CString, std::ffi::NulError> {
     CString::new(path.as_os_str().as_bytes())
@@ -26,6 +33,7 @@ fn listed(args: &[&str], file: &Path) -> Result<String, String> {
 
 #[test]
 fn a_layer_snapshot_keeps_the_whiteout_and_the_opaque_directory_of_the_upper() {
+    let _spawner = sole_spawner();
     let root = std::env::temp_dir().join(format!("tumpel-layer-{}", std::process::id()));
     let upper = root.join("upper");
     std::fs::create_dir_all(upper.join("opaque")).expect("the upper is created");
@@ -105,6 +113,7 @@ fn shell(root: &Path, script: &str) -> String {
 
 #[test]
 fn a_box_killed_right_after_its_snapshot_wakes_with_an_intact_git_index() {
+    let _spawner = sole_spawner();
     let root = std::env::temp_dir().join(format!("tumpel-wake-{}", std::process::id()));
     std::fs::create_dir_all(&root).expect("the scratch directory is created");
     shell(
