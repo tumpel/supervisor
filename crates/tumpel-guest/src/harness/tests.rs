@@ -263,6 +263,50 @@ fn a_grant_without_a_github_token_exports_no_credential_helper() {
 }
 
 #[test]
+fn git_and_gh_ask_the_forwarder_for_listed_accounts_and_use_the_offered_tokens_without_them() {
+    let guest = shell_state(forwarder());
+    let own = json!({ "name": "GITHUB_TOKEN", "value": "ghs_own" });
+    let every = json!({ "name": "TUMPEL_GITHUB_TOKENS", "value": "acme=ghs_own umbrella=ghs_other" });
+    let accounts = json!([{
+        "owner": "acme",
+        "tokenUrl": "https://tumpel.example.com/v1/turns/turn-1/github-tokens/acme",
+        "tokenCredential": "c".repeat(43),
+    }]);
+    for (variables, accounts, asks, by_owner) in [
+        (json!([own, every]), &accounts, true, true),
+        (json!([own]), &accounts, true, true),
+        (json!([own, every]), &json!([]), false, true),
+        (json!([own]), &json!([]), false, false),
+    ] {
+        let mut turn = start("m", &variables, &json!([]));
+        turn.credential.git_hub_accounts = serde_json::from_value(accounts.clone()).expect("the accounts read");
+        let exported = environment(&guest.config, &turn, &guest.forwarder);
+        let last = |name: &str| {
+            exported
+                .iter()
+                .rev()
+                .find(|(held, _)| held == name)
+                .map(|(_, set)| set.clone())
+        };
+        assert_eq!(
+            last("TUMPEL_GITHUB_URL"),
+            asks.then(|| guest.forwarder.github_route()),
+            "{variables} {accounts}"
+        );
+        assert_eq!(
+            last("PATH").is_some_and(|path| path.starts_with(super::GH_DIR)),
+            by_owner,
+            "{variables} {accounts}"
+        );
+        assert_eq!(last("GIT_CONFIG_KEY_1").is_some(), by_owner, "{variables} {accounts}");
+        assert!(
+            exported.iter().all(|(_, value)| !value.contains(&"c".repeat(43))),
+            "a credential that fetches tokens is in the environment"
+        );
+    }
+}
+
+#[test]
 fn a_pi_turn_ends_when_pi_settles_or_answers_the_prompt_without_a_run() {
     let pi = GuestHarnessProtocol::PiRpc;
     let settled = r#"{"type":"agent_settled","aborted":false}"#;
@@ -789,9 +833,10 @@ fn a_warm_harness_reads_each_turns_bearer_from_the_same_url() {
     let pid = shell.child.id();
     guest.harness = Some(shell);
     for (number, start) in [(1, &turn), (2, &next)] {
+        let redaction = super::CredentialRedaction::new(&start.credential, None).expect("redaction");
         guest
             .forwarder
-            .begin(&start.credential.connectors)
+            .begin(&start.credential, &std::sync::Arc::new(redaction))
             .expect("the turn starts");
         let harness = guest.harness_for(start).expect("the shell is reused");
         assert_eq!(harness.child.id(), pid);
