@@ -1717,6 +1717,73 @@ fn a_turn_after_a_failed_setup_command_runs_with_the_notice_and_its_redacted_err
 }
 
 #[test]
+fn a_box_booted_on_a_kept_disk_passes_on_the_new_digest_and_notice_and_keeps_the_sessions_edits() {
+    let root = tempfile::tempdir().expect("a scratch directory");
+    shell(
+        root.path(),
+        r"git init --quiet source
+        echo committed > source/notes
+        git -C source add notes
+        git -C source -c user.name=box -c user.email=box@acme.test commit --quiet -m start
+        git clone --quiet source workspace
+        touch workspace/.git/tumpel-prebuilt workspace/.git/tumpel-prebuild-input
+        mkdir written
+        printf '%064d' 1 > written/tumpel-prebuild-digest
+        echo '#!/bin/sh' > setup
+        echo 'cp ../written/* .git/' >> setup
+        chmod +x setup",
+    );
+    let boot = || {
+        let mut guest = shell_state_in(&root.path().join("workspace"), 2, forwarder());
+        guest.setup_program = root.path().join("setup");
+        guest.constraints_file = root.path().join("constraints.md");
+        guest.config.protocol = GuestHarnessProtocol::ClaudeStreamJson;
+        guest
+    };
+    let stdin = root.path().join("stdin");
+    let harness = format!(
+        r#"read -r line; printf '%s' "$line" > '{}'; echo '{{"type":"result"}}'"#,
+        stdin.display()
+    );
+    let turn = start("m", &json!([]), &json!([]));
+    let run = |guest: &mut super::GuestState| {
+        let (mut host, peer) = std::os::unix::net::UnixStream::pair().expect("a host connection");
+        let reason = turn_reason(guest, &harness, &turn, &mut host);
+        assert_eq!(reason, GuestTurnEndReason::Completed);
+        let digest = host_frames(host, peer).into_iter().find_map(|frame| match frame {
+            tumpel_protocol::types::GuestMessage::TurnRepositoryReady(ready) => {
+                ready.prebuild_input_digest.map(|digest| digest.to_string())
+            }
+            _ => None,
+        });
+        (digest, prompt_on(&stdin))
+    };
+
+    let first_boot = run(&mut boot());
+    shell(
+        root.path(),
+        r"echo edited > workspace/notes
+        printf '%064d' 2 > written/tumpel-prebuild-digest
+        echo 'The dependencies differ.' > written/tumpel-prebuild-notice",
+    );
+    let mut rebooted = boot();
+    let second_boot = run(&mut rebooted);
+    let same_boot = run(&mut rebooted);
+
+    assert_eq!(first_boot, (Some(format!("{:064}", 1)), "fix the build".to_string()));
+    assert_eq!(
+        second_boot,
+        (
+            Some(format!("{:064}", 2)),
+            "The dependencies differ.\n\nfix the build".to_string()
+        )
+    );
+    assert_eq!(same_boot, (None, "fix the build".to_string()));
+    let notes = std::fs::read_to_string(root.path().join("workspace/notes")).expect("the notes are readable");
+    assert_eq!(notes, "edited\n");
+}
+
+#[test]
 fn a_notice_waits_for_the_next_turn_when_the_harness_fails_to_launch() {
     let root = tempfile::tempdir().expect("a scratch directory");
     shell(
