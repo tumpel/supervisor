@@ -1208,3 +1208,38 @@ fn a_restore_keeps_the_older_blobs_of_commits_the_remote_already_has() {
     ));
     assert!(!objects.contains('?'), "{objects}");
 }
+
+#[test]
+fn a_work_snapshot_fails_when_an_unpushed_commit_lost_a_blob() {
+    let root = scratch("work-snapshot-lost-blob");
+    let environment = box_environment(&root, None, false);
+    let source = public_repository(&root, &environment);
+    git(&source, &environment, &["config", "uploadpack.allowFilter", "true"]);
+    git(&source, &environment, &["switch", "--quiet", "trunk"]);
+    let work = root.join("workspace");
+    prepare(&work, &format!("file://{}", source.display()), &environment, LIMIT).expect("the repository clones");
+    for version in ["first\n", "second\n"] {
+        std::fs::write(work.join("README.md"), version).expect("a file is written");
+        git(&work, &environment, &["commit", "--quiet", "--all", "-m", "feat: next"]);
+    }
+    let lost = text(&git(&work, &environment, &["rev-parse", "HEAD~1:README.md"]));
+    let (fan, name) = lost.split_at(2);
+    std::fs::remove_file(work.join(".git/objects").join(fan).join(name)).expect("the blob is lost");
+    let state = root.join("state");
+    std::fs::create_dir_all(&state).expect("the state directory is created");
+
+    let failure = tumpel_guest::snapshot::work(
+        &tumpel_guest::snapshot::Work {
+            workspace: &work,
+            state: &state,
+            home: &root,
+            state_paths: &[],
+            environment: &environment,
+            limit: LIMIT,
+        },
+        &root.join("snapshot/snapshot-1"),
+    )
+    .expect_err("the lost work fails the capture");
+
+    assert!(failure.detail.contains(&lost), "{}", failure.detail);
+}
