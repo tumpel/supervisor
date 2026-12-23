@@ -33,7 +33,7 @@ use tumpel_protocol::types::{
 use crate::change::Counting;
 use crate::connectors;
 use crate::forwarder::{self, Forwarder};
-use crate::memory::Memory;
+use crate::memory::{Memory, Meter};
 use crate::repository;
 use crate::usage::{self, Spend, Tokens, Usage};
 
@@ -57,6 +57,11 @@ const OVERLAY_UPPER: &str = "/rom/overlay/upper";
 const CONSTRAINTS_FILE: &str = "/etc/claude-code/CLAUDE.md";
 pub const STDERR_TAIL: usize = 4096;
 const STDERR_CLOSE_LIMIT: Duration = Duration::from_secs(5);
+const MEMORY_USED: (&str, &str, &str) = (
+    "turn.memory.used",
+    "MiB",
+    "Most memory in use in the box during a turn, without the file cache the kernel can give back",
+);
 
 enum Output {
     Line(String),
@@ -1147,6 +1152,21 @@ fn add_warning(warning: &mut Option<String>, text: &str) {
     }
 }
 
+#[expect(clippy::cast_precision_loss, reason = "a box has far fewer than 2^52 MiB of memory")]
+fn with_memory(mut ending: Ending, used_mib: Result<u64, String>) -> Ending {
+    let Ending::Turn { metrics, warning, .. } = &mut ending else {
+        return ending;
+    };
+    match used_mib.and_then(|mib| usage::metric(MEMORY_USED, mib as f64, &[])) {
+        Ok(point) => metrics.push(point),
+        Err(error) => add_warning(
+            warning,
+            &format!("measuring the memory of the box failed, so turn.memory.used is missing for this turn: {error}"),
+        ),
+    }
+    ending
+}
+
 fn with_change(mut ending: Ending, counting: &Counting) -> Ending {
     let Ending::Turn { metrics, warning, .. } = &mut ending else {
         return ending;
@@ -1448,6 +1468,7 @@ impl GuestState {
 
     pub fn run(&mut self, start: &GuestTurnStart, host: &mut (impl Write + AsFd)) -> Result<(), String> {
         self.thaw()?;
+        let meter = self.memory.measure()?;
         let began = clock_gettime(ClockId::RealtimeCoarse);
         let began_at = Utc::now();
         self.turn_ends = start
@@ -1463,7 +1484,7 @@ impl GuestState {
         let redaction = match (self.redaction)(&credential, None) {
             Ok(redaction) => Arc::new(redaction),
             Err(error) => {
-                let ending = ended(GuestTurnEndReason::HarnessStartFailed, error);
+                let ending = self.measured(meter, ended(GuestTurnEndReason::HarnessStartFailed, error), None);
                 return send(
                     host,
                     &end_frame(start, self.last_line_seq, None, ending, str::to_owned)?,
@@ -1476,8 +1497,9 @@ impl GuestState {
             .and_then(|()| crate::tools::publish(Path::new(STATE_DIR), &start.tools));
         let ending = match prepared {
             Ok(()) => self.turn(start, host, &redaction, began_at),
-            Err(error) => Ok(ended(GuestTurnEndReason::HarnessStartFailed, error)),
-        };
+            Err(error) => Ok((ended(GuestTurnEndReason::HarnessStartFailed, error), None)),
+        }
+        .map(|(ending, counting)| self.measured(meter, ending, counting));
         let forwarded = self.forwarder.end();
         if !matches!(
             ending,
@@ -1536,6 +1558,14 @@ impl GuestState {
             redaction.apply(text)
         })?;
         send(host, &end)
+    }
+
+    fn measured(&mut self, meter: Meter, ending: Ending, counting: Option<Counting>) -> Ending {
+        let ending = with_memory(ending, self.memory.used_mib(meter));
+        match counting {
+            Some(counting) => with_change(ending, &counting),
+            None => ending,
+        }
     }
 
     fn install(
@@ -1679,7 +1709,7 @@ impl GuestState {
         host: &mut (impl Write + AsFd),
         redaction: &CredentialRedaction,
         began_at: DateTime<Utc>,
-    ) -> Result<Ending, String> {
+    ) -> Result<(Ending, Option<Counting>), String> {
         let began = Instant::now();
         let setup = start.prebuild_commit_sha.is_some();
         let protocol = if setup {
@@ -1690,7 +1720,7 @@ impl GuestState {
         let priced = protocol != GuestHarnessProtocol::ClaudeStreamJson || priced_by_anthropic(start);
         let mut notices = match self.prepare(start, host, redaction)? {
             Ok(notices) => notices,
-            Err(ending) => return Ok(ending),
+            Err(ending) => return Ok((ending, None)),
         };
         if protocol == GuestHarnessProtocol::ShellLines {
             let Notices { prebuild, setup } = std::mem::take(&mut notices);
@@ -1704,21 +1734,21 @@ impl GuestState {
             }
         }
         let counting = self.counting(start, began);
-        self.memory.kernel.drain()?;
+        self.memory.kernel_records()?;
         if protocol == GuestHarnessProtocol::VibeStreaming {
             if let Err(error) = redaction.share_with_vibe(Path::new(credential_file::VIBE_HOOK_GRANT)) {
-                return Ok(ended(GuestTurnEndReason::HarnessStartFailed, error));
+                return Ok((ended(GuestTurnEndReason::HarnessStartFailed, error), None));
             }
         }
         if let Err(error) = self.launched(start, setup) {
-            return Ok(ended(GuestTurnEndReason::HarnessStartFailed, error));
+            return Ok((ended(GuestTurnEndReason::HarnessStartFailed, error), None));
         }
         let mut spend = Spend::new(&protocol);
         let ending = self.exchange(
             start, host, redaction, began_at, &protocol, &mut spend, priced, &notices,
         )?;
         let ending = spent(ending, &mut spend, &protocol, priced)?;
-        Ok(with_change(ending, &counting))
+        Ok((ending, Some(counting)))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1860,7 +1890,7 @@ impl GuestState {
         else {
             return Ok(ending);
         };
-        let Some(victim) = crate::memory::victim(&self.memory.kernel.drain()?) else {
+        let Some(victim) = crate::memory::victim(&self.memory.kernel_records()?) else {
             return Ok(ending);
         };
         Ok(ended(

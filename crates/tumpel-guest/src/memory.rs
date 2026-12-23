@@ -4,11 +4,17 @@ use std::io::{ErrorKind, Read};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::Duration;
 
 pub const AGENT_SCORE: &str = "-1000";
 pub const HARNESS_SCORE: &[u8] = b"500";
+const READING_EVERY: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Confinement {
@@ -135,15 +141,69 @@ pub fn victim(records: &[String]) -> Option<Victim> {
     })
 }
 
-pub fn memory_mib(proc_root: &Path) -> Result<u64, String> {
+fn box_ran_out(records: &[String]) -> bool {
+    records.iter().map(|record| record_text(record)).any(|line| {
+        killed_process(line).is_some()
+            && line
+                .split_once(": Killed process ")
+                .is_some_and(|(cause, _)| cause.ends_with("Out of memory"))
+    })
+}
+
+fn meminfo_kib(proc_root: &Path) -> Result<(u64, u64), String> {
     let path = proc_root.join("meminfo");
     let text = std::fs::read_to_string(&path).map_err(|error| format!("reading {}: {error}", path.display()))?;
-    text.lines()
-        .find_map(|line| line.strip_prefix("MemTotal:"))
-        .and_then(|value| value.trim().strip_suffix("kB"))
-        .and_then(|kib| kib.trim().parse::<u64>().ok())
-        .map(|kib| kib / 1024)
-        .ok_or_else(|| format!("{} has no MemTotal line in kB", path.display()))
+    let kib = |field: &str| {
+        text.lines()
+            .find_map(|line| line.strip_prefix(field))
+            .and_then(|value| value.trim().strip_suffix("kB"))
+            .and_then(|kib| kib.trim().parse::<u64>().ok())
+            .ok_or_else(|| format!("{} has no {field} line in kB", path.display()))
+    };
+    Ok((kib("MemTotal:")?, kib("MemAvailable:")?))
+}
+
+pub fn memory_mib(proc_root: &Path) -> Result<u64, String> {
+    meminfo_kib(proc_root).map(|(total, _)| total / 1024)
+}
+
+fn used_mib(proc_root: &Path) -> Result<u64, String> {
+    meminfo_kib(proc_root).map(|(total, available)| total.saturating_sub(available) / 1024)
+}
+
+pub struct Meter {
+    highest_mib: Arc<AtomicU64>,
+    readings: JoinHandle<Result<(), String>>,
+    stop: Sender<()>,
+}
+
+impl Meter {
+    fn start(proc_root: PathBuf, every: Duration) -> Self {
+        let (stop, stopped) = mpsc::channel();
+        let highest_mib = Arc::new(AtomicU64::new(0));
+        let highest = Arc::clone(&highest_mib);
+        let readings = std::thread::spawn(move || -> Result<(), String> {
+            loop {
+                highest.fetch_max(used_mib(&proc_root)?, Ordering::Relaxed);
+                if stopped.recv_timeout(every) != Err(RecvTimeoutError::Timeout) {
+                    return Ok(());
+                }
+            }
+        });
+        Self {
+            highest_mib,
+            readings,
+            stop,
+        }
+    }
+
+    fn finish(self) -> Result<u64, String> {
+        drop(self.stop);
+        self.readings
+            .join()
+            .map_err(|_| "the thread that reads the memory panicked")??;
+        Ok(self.highest_mib.load(Ordering::Relaxed))
+    }
 }
 
 pub struct KernelLog {
@@ -183,6 +243,8 @@ pub struct Memory {
     pub confinement: Confinement,
     pub kernel: KernelLog,
     pub box_mib: u64,
+    pub proc_root: PathBuf,
+    pub ran_out: bool,
 }
 
 impl Memory {
@@ -191,12 +253,34 @@ impl Memory {
             confinement: protect(proc_root, cgroup_root, std::process::id())?,
             kernel: KernelLog::open(kernel_log)?,
             box_mib: memory_mib(proc_root)?,
+            proc_root: proc_root.to_path_buf(),
+            ran_out: false,
         })
+    }
+
+    pub fn measure(&mut self) -> Result<Meter, String> {
+        self.kernel.drain()?;
+        self.ran_out = false;
+        Ok(Meter::start(self.proc_root.clone(), READING_EVERY))
+    }
+
+    pub fn kernel_records(&mut self) -> Result<Vec<String>, String> {
+        let records = self.kernel.drain()?;
+        self.ran_out |= box_ran_out(&records);
+        Ok(records)
+    }
+
+    pub fn used_mib(&mut self, meter: Meter) -> Result<u64, String> {
+        self.kernel_records()?;
+        if self.ran_out {
+            return Ok(self.box_mib);
+        }
+        meter.finish()
     }
 
     pub fn out_of_memory(&self, victim: &Victim) -> String {
         format!(
-            "the box ran out of its {} MiB of memory and the kernel killed {} ({}); give the persona more boxMemoryMib or have it run lighter builds",
+            "the box ran out of its {} MiB of memory and the kernel killed {} ({}); give the session or its persona more boxMemoryMib, or have it run lighter builds",
             self.box_mib, victim.process, victim.line
         )
     }

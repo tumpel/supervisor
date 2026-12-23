@@ -1,7 +1,9 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
-use super::{c_path, protect, victim, Confinement, Victim};
+use super::{c_path, protect, victim, Confinement, Meter, Victim};
 
 const SERVICE: &str = "system.slice/tumpel-guest.service";
 
@@ -127,4 +129,46 @@ fn a_kernel_log_without_an_oom_kill_names_no_victim() {
         "6,3,300,-;virtio_blk virtio1: [vda] 4194304 512-byte logical blocks\n".to_string(),
     ];
     assert_eq!(victim(&records), None);
+}
+
+fn write_meminfo(proc_root: &Path, text: &str) {
+    let next = proc_root.join("meminfo.next");
+    std::fs::write(&next, text).expect("the fake meminfo is written");
+    std::fs::rename(&next, proc_root.join("meminfo")).expect("the fake meminfo is swapped in");
+}
+
+#[test]
+fn the_memory_of_a_turn_is_its_highest_reading_without_the_file_cache() {
+    let proc_root = scratch("memory-highest");
+    write_meminfo(
+        &proc_root,
+        "MemTotal:        3067904 kB\nMemFree:          102400 kB\nMemAvailable:    2043904 kB\nCached:          1941504 kB\n",
+    );
+    let meter = Meter::start(proc_root.clone(), Duration::ZERO);
+    let wait_for = |mib: u64| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while meter.highest_mib.load(Ordering::Relaxed) != mib {
+            assert!(Instant::now() < deadline, "no reading of {mib} MiB");
+            std::thread::yield_now();
+        }
+    };
+    wait_for(1000);
+    write_meminfo(&proc_root, "MemTotal: 3067904 kB\nMemAvailable: 507904 kB\n");
+    wait_for(2500);
+    for freed_mib in 1..=200 {
+        let available = 507_904 + freed_mib * 1024;
+        write_meminfo(
+            &proc_root,
+            &format!("MemTotal: 3067904 kB\nMemAvailable: {available} kB\n"),
+        );
+    }
+    assert_eq!(meter.finish(), Ok(2500));
+}
+
+#[test]
+fn a_reading_that_fails_leaves_the_turn_without_a_number() {
+    let proc_root = scratch("memory-unreadable");
+    write_meminfo(&proc_root, "MemTotal: 3067904 kB\n");
+    let error = Meter::start(proc_root, Duration::ZERO).finish().expect_err("no number");
+    assert!(error.ends_with("meminfo has no MemAvailable: line in kB"), "{error}");
 }
