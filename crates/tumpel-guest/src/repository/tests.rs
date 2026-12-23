@@ -1210,7 +1210,7 @@ fn a_restore_keeps_the_older_blobs_of_commits_the_remote_already_has() {
 }
 
 #[test]
-fn a_work_snapshot_fails_when_its_own_commit_lost_a_blob_also_behind_a_stale_tracking_ref() {
+fn a_work_snapshot_fails_when_its_own_commit_lost_a_blob_also_behind_a_stale_tracking_ref_or_a_replaced_commit() {
     let root = scratch("work-snapshot-lost-blob");
     let environment = box_environment(&root, None, false);
     let source = public_repository(&root, &environment);
@@ -1245,11 +1245,13 @@ fn a_work_snapshot_fails_when_its_own_commit_lost_a_blob_also_behind_a_stale_tra
         )
     };
 
-    let stale = capture().expect_err("the lost work behind a stale tracking ref fails the capture");
+    let tracked = capture().expect_err("the lost work behind a stale tracking ref fails the capture");
     git(&work, &environment, &["update-ref", "-d", "refs/remotes/origin/ticket"]);
     let unpushed = capture().expect_err("the lost work of an unpushed commit fails the capture");
+    git(&work, &environment, &["replace", "HEAD~1", "HEAD~2"]);
+    let replaced = capture().expect_err("the lost work behind a replaced commit fails the capture");
 
-    for failure in [stale, unpushed] {
+    for failure in [tracked, unpushed, replaced] {
         assert!(failure.detail.contains(&lost), "{}", failure.detail);
     }
 }

@@ -169,7 +169,7 @@ fn append_work(
     let git_with = |args: &[&OsStr], streams: [Stdio; 2]| {
         run(
             "git",
-            args,
+            &[&[OsStr::new("--no-replace-objects")][..], args].concat(),
             work.workspace,
             work.environment,
             streams,
