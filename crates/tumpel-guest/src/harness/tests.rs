@@ -1717,20 +1717,19 @@ fn a_turn_after_a_failed_setup_command_runs_with_the_notice_and_its_redacted_err
 }
 
 #[test]
-fn a_box_booted_on_a_kept_disk_puts_the_notice_in_its_first_prompt_after_an_earlier_turn_switched_branches() {
+fn a_box_booted_on_a_kept_disk_runs_the_start_script_again_and_passes_on_its_new_digest_and_notice() {
     let root = tempfile::tempdir().expect("a scratch directory");
     shell(
         root.path(),
-        r#"git init --quiet source
-        echo installed > source/lockfile
-        git -C source add lockfile
-        git -C source -c user.name=box -c user.email=box@acme.test commit --quiet -m start
+        r"git init --quiet source
+        git -C source -c user.name=box -c user.email=box@acme.test commit --quiet --allow-empty -m start
         git clone --quiet source workspace
-        touch workspace/.git/tumpel-prebuilt
-        cp workspace/lockfile workspace/.git/tumpel-prebuild-input
+        touch workspace/.git/tumpel-prebuilt workspace/.git/tumpel-prebuild-input
+        mkdir written
+        printf '%064d' 1 > written/tumpel-prebuild-digest
         echo '#!/bin/sh' > setup
-        echo 'test "$(cat lockfile)" = "$(cat .git/tumpel-prebuild-input)" || echo "The dependencies differ." > .git/tumpel-prebuild-notice' >> setup
-        chmod +x setup"#,
+        echo 'cp ../written/* .git/' >> setup
+        chmod +x setup",
     );
     let boot = || {
         let mut guest = shell_state_in(&root.path().join("workspace"), 2, forwarder());
@@ -1745,27 +1744,38 @@ fn a_box_booted_on_a_kept_disk_puts_the_notice_in_its_first_prompt_after_an_earl
         stdin.display()
     );
     let turn = start("m", &json!([]), &json!([]));
-    let (mut host, _peer) = std::os::unix::net::UnixStream::pair().expect("a host connection");
-    let mut prompt = |guest: &mut super::GuestState| {
+    let run = |guest: &mut super::GuestState| {
+        let (mut host, peer) = std::os::unix::net::UnixStream::pair().expect("a host connection");
         let reason = turn_reason(guest, &harness, &turn, &mut host);
         assert_eq!(reason, GuestTurnEndReason::Completed);
-        prompt_on(&stdin)
+        let digest = host_frames(host, peer).into_iter().find_map(|frame| match frame {
+            tumpel_protocol::types::GuestMessage::TurnRepositoryReady(ready) => {
+                ready.prebuild_input_digest.map(|digest| digest.to_string())
+            }
+            _ => None,
+        });
+        (digest, prompt_on(&stdin))
     };
 
-    let matching = prompt(&mut boot());
+    let first_boot = run(&mut boot());
     shell(
         root.path(),
-        r"git -C workspace switch --quiet --create other
-        echo changed > workspace/lockfile
-        git -C workspace -c user.name=box -c user.email=box@acme.test commit --quiet --all -m change",
+        r"printf '%064d' 2 > written/tumpel-prebuild-digest
+        echo 'The dependencies differ.' > written/tumpel-prebuild-notice",
     );
     let mut rebooted = boot();
-    let differing = prompt(&mut rebooted);
-    let same_boot = prompt(&mut rebooted);
+    let second_boot = run(&mut rebooted);
+    let same_boot = run(&mut rebooted);
 
-    assert_eq!(matching, "fix the build");
-    assert_eq!(differing, "The dependencies differ.\n\nfix the build");
-    assert_eq!(same_boot, "fix the build");
+    assert_eq!(first_boot, (Some(format!("{:064}", 1)), "fix the build".to_string()));
+    assert_eq!(
+        second_boot,
+        (
+            Some(format!("{:064}", 2)),
+            "The dependencies differ.\n\nfix the build".to_string()
+        )
+    );
+    assert_eq!(same_boot, (None, "fix the build".to_string()));
 }
 
 #[test]
