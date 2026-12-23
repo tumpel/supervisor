@@ -25,8 +25,8 @@ use tumpel_channel::{
 use tumpel_protocol::types::{
     BoxDiskLimit, BoxMemoryLimit, BoxRetention, ChannelBoxDiscard, ChannelBoxHold, ChannelBoxSuspend,
     ChannelBoxTeardown, ChannelClaudeSetupBoxOffer, ChannelCloseCode, ChannelControlMessage, ChannelHostMessage,
-    ChannelSupervisorUpdateStepReleaseVersion, ChannelTurnOffer, ClaudeSetupHarness, EntityId, HostReportedHealth,
-    Sha256Digest, SupervisorChannelState, SupervisorConfig, SupervisorFailure, SupervisorHandover,
+    ChannelSupervisorUpdateStepReleaseVersion, ChannelTurnOffer, ChannelTurnSteer, ClaudeSetupHarness, EntityId,
+    HostReportedHealth, Sha256Digest, SupervisorChannelState, SupervisorConfig, SupervisorFailure, SupervisorHandover,
     SupervisorHandoverBoxState, SupervisorHostKey, SupervisorRuntime, TurnFailureReason,
 };
 
@@ -360,6 +360,7 @@ enum BoxCommand {
     Suspend(ChannelBoxSuspend),
     Answer(Answer),
     Cancel(EntityId),
+    Steer(ChannelTurnSteer),
     Setup(SetupCommand),
     HandOver(oneshot::Sender<()>),
     Settled(oneshot::Sender<SupervisorHandover>),
@@ -439,31 +440,26 @@ async fn boxes(
     lifecycle: UnboundedSender<Input>,
 ) {
     while let Some(command) = commands.recv().await {
-        let next = match command {
+        let input = match command {
             BoxCommand::Turn(turn) => {
                 let (offer, image) = *turn;
-                self::command(&files_dir, offer, image)
+                Input::Command(self::command(&files_dir, offer, image))
             }
-            BoxCommand::Snapshot(order) => Command::Snapshot(order),
-            BoxCommand::Teardown(teardown) => Command::Teardown(TeardownOrder {
+            BoxCommand::Snapshot(order) => Input::Command(Command::Snapshot(order)),
+            BoxCommand::Teardown(teardown) => Input::Command(Command::Teardown(TeardownOrder {
                 session_id: teardown.session_id,
                 box_id: teardown.box_id,
-            }),
-            BoxCommand::Discard(discard) => Command::Discard(TeardownOrder {
+            })),
+            BoxCommand::Discard(discard) => Input::Command(Command::Discard(TeardownOrder {
                 session_id: discard.session_id,
                 box_id: discard.box_id,
-            }),
-            BoxCommand::Suspend(suspend) => Command::Suspend(TeardownOrder {
+            })),
+            BoxCommand::Suspend(suspend) => Input::Command(Command::Suspend(TeardownOrder {
                 session_id: suspend.session_id,
                 box_id: suspend.box_id,
-            }),
-            BoxCommand::Setup(setup) => {
-                if lifecycle.send(Input::Setup(setup)).is_err() {
-                    eprintln!("tumpel-supervisor: the box runner stopped; restart the supervisor");
-                    return;
-                }
-                continue;
-            }
+            })),
+            BoxCommand::Setup(setup) => Input::Setup(setup),
+            BoxCommand::Steer(steer) => Input::Steer(steer),
             BoxCommand::Answer(answer) => {
                 answers.deliver(answer);
                 continue;
@@ -484,50 +480,14 @@ async fn boxes(
                 let _ = lifecycle.send(Input::Abandon(reply, abandoned));
                 continue;
             }
-            BoxCommand::SnapshotAccepted(snapshot_id) => {
-                if lifecycle.send(Input::SnapshotAccepted(snapshot_id)).is_err() {
-                    eprintln!("tumpel-supervisor: the box runner stopped; restart the supervisor");
-                    return;
-                }
-                continue;
-            }
-            BoxCommand::SnapshotFailed(snapshot_id) => {
-                if lifecycle.send(Input::SnapshotFailed(snapshot_id)).is_err() {
-                    eprintln!("tumpel-supervisor: the box runner stopped; restart the supervisor");
-                    return;
-                }
-                continue;
-            }
-            BoxCommand::SnapshotNotStored(snapshot_id) => {
-                if lifecycle.send(Input::SnapshotNotStored(snapshot_id)).is_err() {
-                    eprintln!("tumpel-supervisor: the box runner stopped; restart the supervisor");
-                    return;
-                }
-                continue;
-            }
-            BoxCommand::AnswersLost => {
-                if lifecycle.send(Input::AnswersLost).is_err() {
-                    eprintln!("tumpel-supervisor: the box runner stopped; restart the supervisor");
-                    return;
-                }
-                continue;
-            }
-            BoxCommand::Welcomed(protocol, holds) => {
-                if lifecycle.send(Input::Welcomed(protocol, holds)).is_err() {
-                    eprintln!("tumpel-supervisor: the box runner stopped; restart the supervisor");
-                    return;
-                }
-                continue;
-            }
-            BoxCommand::RetiredStored(session_id, box_id) => {
-                if lifecycle.send(Input::RetiredStored(session_id, box_id)).is_err() {
-                    eprintln!("tumpel-supervisor: the box runner stopped; restart the supervisor");
-                    return;
-                }
-                continue;
-            }
+            BoxCommand::SnapshotAccepted(snapshot_id) => Input::SnapshotAccepted(snapshot_id),
+            BoxCommand::SnapshotFailed(snapshot_id) => Input::SnapshotFailed(snapshot_id),
+            BoxCommand::SnapshotNotStored(snapshot_id) => Input::SnapshotNotStored(snapshot_id),
+            BoxCommand::AnswersLost => Input::AnswersLost,
+            BoxCommand::Welcomed(protocol, holds) => Input::Welcomed(protocol, holds),
+            BoxCommand::RetiredStored(session_id, box_id) => Input::RetiredStored(session_id, box_id),
         };
-        if lifecycle.send(Input::Command(next)).is_err() {
+        if lifecycle.send(input).is_err() {
             eprintln!("tumpel-supervisor: the box runner stopped; restart the supervisor");
             return;
         }
@@ -1487,6 +1447,7 @@ async fn session(
                                 Ok(None) => None,
                                 Err(error) => Some(Err(fail(SupervisorFailure::ProtocolError, error))),
                             },
+                            Ok(Event::TurnSteer(steer)) => commands.send(BoxCommand::Steer(steer)).err().map(|_| Err(fail(SupervisorFailure::ProtocolError, "the box task stopped; restart the supervisor"))),
                             Ok(Event::PackAnswer(answer)) => pack_answer(*answer).and_then(|command| commands.send(command).err().map(|_| Err(fail(SupervisorFailure::ProtocolError, "the box task stopped; restart the supervisor")))),
                             Ok(Event::FrameRefused { seq: _, reason, key }) => {
                                 match frame_dropped(commands, reason, key) {
@@ -2122,6 +2083,79 @@ mod tests {
         assert_eq!(
             sent,
             [r#"box gone "session-2" "box-absent""#, r#"lines from 2: ["two"]"#]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_steer_lost_in_a_handover_reaches_the_guest_when_the_control_plane_sends_it_again_after_welcome() {
+        use crate::lifecycle::tests::{Boot, Harness};
+        let mut old = crate::lifecycle::tests::host("run-steer-again", 1, Harness::HangsCloning, Boot::Works);
+        old.turn_seconds = NonZeroU32::new(30).expect("thirty seconds");
+        let guest = old.guest();
+        old.turn("turn-1", "session-1", "one", Vec::new());
+        assert_eq!(guest.received(1).await, ["start turn-1"]);
+        old.steer("turn-1", "steer-1");
+        let handover = old.ask_handover().await.expect("the boxes are handed over");
+        let mut new = old.successor_welcomed(&handover, None);
+        let mut host = host("steer-again");
+        let (commands, from_run) = unbounded_channel();
+        tokio::spawn(boxes(
+            host.dir.clone(),
+            new.answers.clone(),
+            new.cancels.clone(),
+            from_run,
+            new.commands.clone(),
+        ));
+        let (listener, url) = listening().await;
+        let control_plane = async {
+            let mut socket = greeted(&listener).await;
+            let welcome = json!({"type": "Welcome", "hostId": "host-1", "protocolVersion": 63});
+            socket.send(Message::text(welcome.to_string())).await.expect("welcome");
+            guest.sends(json!({"type": "TurnRepositoryReady", "turnId": "turn-1"}));
+            guest.sends(json!({"type": "TurnLine", "turnId": "turn-1", "lineSeq": 1, "text": "working"}));
+            let mut sent = Vec::new();
+            loop {
+                let message = socket.next().await.expect("the host stays connected").expect("a frame");
+                let wire: serde_json::Value =
+                    serde_json::from_str(message.to_text().expect("a text frame")).expect("a JSON frame");
+                let Some(kind) = wire["message"]["type"].as_str().filter(|kind| kind.starts_with("Turn")) else {
+                    continue;
+                };
+                sent.push(kind.to_string());
+                if matches!(kind, "TurnComplete" | "TurnFailed") {
+                    return sent;
+                }
+                if kind == "TurnLines" {
+                    assert_eq!(guest.received(1).await, ["start turn-1"]);
+                    let steer =
+                        json!({"type": "TurnSteer", "turnId": "turn-1", "steerId": "steer-1", "prompt": "use pnpm"});
+                    socket.send(Message::text(steer.to_string())).await.expect("steer");
+                    assert_eq!(guest.received(2).await, ["start turn-1", "steer steer-1"]);
+                    guest.sends(json!({"type": "TurnSteerDelivered", "turnId": "turn-1", "steerId": "steer-1"}));
+                    guest.sends(
+                        json!({"type": "TurnEnd", "turnId": "turn-1", "reason": "Completed", "lastLineSeq": 1, "detail": ""}),
+                    );
+                }
+            }
+        };
+        let serving = serve(
+            &mut host.channel,
+            &url,
+            Duration::from_secs(1),
+            &host.usage,
+            &commands,
+            &mut new.received,
+            &host.config,
+            &host.dir,
+            &host.updates,
+        );
+        let sent = tokio::select! {
+            _ = serving => panic!("serving ended before the turn completed"),
+            sent = control_plane => sent,
+        };
+        assert_eq!(
+            sent,
+            ["TurnRepositoryReady", "TurnLines", "TurnSteerDelivered", "TurnComplete"]
         );
     }
 

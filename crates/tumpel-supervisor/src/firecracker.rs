@@ -122,7 +122,7 @@ impl VsockGuest {
 
     async fn hello(mut self) -> Result<(Self, GuestHello), String> {
         match self.read_message().await? {
-            GuestMessage::Hello(hello) => Ok((self, hello)),
+            GuestMessage::GuestHello(hello) => Ok((self, hello)),
             other => Err(format!("the guest opened with {other:?} instead of GuestHello")),
         }
     }

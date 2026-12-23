@@ -273,7 +273,7 @@ fn reattach_adopts_a_live_child_and_its_guest_connection_where_the_old_binary_le
                 .peer
                 .write_all(&handed.rest)
                 .expect("the guest writes the rest of its frame");
-            let GuestMessage::TurnLine(line) = guest.receive().await.expect("a message") else {
+            let GuestMessage::GuestTurnLine(line) = guest.receive().await.expect("a message") else {
                 panic!("the guest sent its line");
             };
             assert_eq!(line.text.as_str(), "one");
@@ -613,7 +613,7 @@ fn guest_pair() -> (tokio::net::UnixStream, super::VsockGuest) {
 
 fn line_seq(message: &GuestMessage) -> i64 {
     match message {
-        GuestMessage::TurnLine(line) => line.line_seq.0,
+        GuestMessage::GuestTurnLine(line) => line.line_seq.0,
         other => panic!("expected a turn line, got {other:?}"),
     }
 }

@@ -12,8 +12,8 @@ use tumpel_protocol::types::{
     ChannelHello, ChannelHelloType, ChannelHostHeartbeat, ChannelHostHeartbeatType, ChannelHostMessage,
     ChannelProtocol, ChannelSnapshotDone, ChannelSnapshotDoneType, ChannelSnapshotFailed, ChannelSnapshotFailedType,
     ChannelStoredHostFrame, ChannelStoredHostFrameType, ChannelTurnFailed, ChannelTurnFailedType, ChannelTurnLines,
-    ChannelWelcome, Detail, EntityId, GuestProtocol, GuestProtocolRange, HostDiskRoom, HostReportedHealth, HostUsage,
-    MetricBatch, Sequence, SupervisorChannelState, TurnFailureReason,
+    ChannelTurnSteer, ChannelWelcome, Detail, EntityId, GuestProtocol, GuestProtocolRange, HostDiskRoom,
+    HostReportedHealth, HostUsage, MetricBatch, Sequence, SupervisorChannelState, TurnFailureReason,
 };
 
 pub const HEARTBEAT_DEADLINE: Duration = Duration::from_secs(30);
@@ -311,8 +311,8 @@ impl RateLimit {
     }
 }
 
-pub const CHANNEL_VERSION: u16 = 61;
-pub const GUEST_PROTOCOL_VERSION: u16 = 23;
+pub const CHANNEL_VERSION: u16 = 63;
+pub const GUEST_PROTOCOL_VERSION: u16 = 24;
 const TOOL_OFFER_PROTOCOL: u16 = 49;
 const DETERIORATED_PROTOCOL: u16 = 50;
 const NOT_STOPPED_PROTOCOL: u16 = 54;
@@ -411,6 +411,7 @@ pub enum Event {
     Welcomed(Option<Vec<ChannelBoxHold>>),
     Heartbeat,
     ReleasePublished,
+    TurnSteer(ChannelTurnSteer),
     FrameRefused {
         seq: i64,
         reason: String,
@@ -865,6 +866,7 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
             (Phase::Open, ChannelControlEnvelope::ControlFrame(frame)) => self.accept(frame),
             (Phase::AwaitingWelcome | Phase::Open, ChannelControlEnvelope::Heartbeat(_)) => Ok(Event::Heartbeat),
             (Phase::Open, ChannelControlEnvelope::ReleasePublished(_)) => Ok(Event::ReleasePublished),
+            (Phase::Open, ChannelControlEnvelope::TurnSteer(steer)) => Ok(Event::TurnSteer(steer)),
             (Phase::Open, ChannelControlEnvelope::FrameRefused(refused)) => {
                 self.refused(&refused.seq, String::from(refused.reason))
             }
@@ -1131,6 +1133,7 @@ fn kind(envelope: &ChannelControlEnvelope) -> &'static str {
         ChannelControlEnvelope::Welcome(_) => "Welcome",
         ChannelControlEnvelope::Heartbeat(_) => "Heartbeat",
         ChannelControlEnvelope::ReleasePublished(_) => "ReleasePublished",
+        ChannelControlEnvelope::TurnSteer(_) => "TurnSteer",
         ChannelControlEnvelope::FrameRefused(_) => "FrameRefused",
         ChannelControlEnvelope::FrameRateLimited(_) => "FrameRateLimited",
         ChannelControlEnvelope::Ack(_) => "Ack",

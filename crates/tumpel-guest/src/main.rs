@@ -135,18 +135,18 @@ fn connection(mut stream: File, guest: &Mutex<GuestState>) -> Result<(), String>
         while let Some(input) = decoder.take::<GuestInput>().map_err(|error| error.to_string())? {
             match input {
                 GuestInput::Unrecognised(_) => tumpel_guest::update_required(),
-                GuestInput::TurnStart(start) => {
+                GuestInput::GuestTurnStart(start) => {
                     let mut guest = guest.lock().map_err(|_| "the box state was poisoned by a panic")?;
                     guest.run(&start, &mut stream)?;
                 }
-                GuestInput::ClaudeSetupStart(start) => {
+                GuestInput::GuestClaudeSetupStart(start) => {
                     let (config, confinement) = {
                         let guest = guest.lock().map_err(|_| "the box state was poisoned by a panic")?;
                         (guest.config().clone(), guest.memory().confinement.clone())
                     };
                     setup::run(&start, &config, &confinement, &mut stream, &mut decoder)?;
                 }
-                GuestInput::SnapshotCapture(capture) => {
+                GuestInput::GuestSnapshotCapture(capture) => {
                     let answer = guest
                         .lock()
                         .map_err(|_| "the box state was poisoned by a panic")?
@@ -158,7 +158,9 @@ fn connection(mut stream: File, guest: &Mutex<GuestState>) -> Result<(), String>
                             .map_err(|error| format!("sending the answer to SnapshotCapture: {error}"))?;
                     }
                 }
-                GuestInput::ClaudeSetupCode(_) | GuestInput::TurnCancel(_) => {}
+                GuestInput::GuestClaudeSetupCode(_)
+                | GuestInput::GuestTurnCancel(_)
+                | GuestInput::ChannelTurnSteer(_) => {}
             }
         }
         let read = stream
