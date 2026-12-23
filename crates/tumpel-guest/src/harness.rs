@@ -18,14 +18,14 @@ use base64::Engine;
 use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
 use rustix::time::{clock_gettime, ClockId};
 use serde_json::{json, Value};
-use tumpel_guest::credential_file::{CredentialRedaction, OWNER_TOKENS};
+use tumpel_guest::credential_file::CredentialRedaction;
 use tumpel_guest::disk::{self, Space};
 use tumpel_guest::{credential_file, encode, snapshot, Decoder};
 use tumpel_protocol::types::{
-    ChannelDispatchGrant, ChannelSnapshotCapture, EntityId, GuestHarness, GuestHarnessProtocol, GuestInput,
-    GuestMessage, GuestMetric, GuestSnapshotCapture, GuestSnapshotFailed, GuestSnapshotFailedType,
-    GuestSnapshotFailureReason, GuestSnapshotWritten, GuestSnapshotWrittenType, GuestTurnEnd, GuestTurnEndReason,
-    GuestTurnEndType, GuestTurnLine, GuestTurnLineType, GuestTurnRepositoryCloneFailed,
+    ChannelDispatchGrant, ChannelDispatchVariable, ChannelSnapshotCapture, EntityId, GuestHarness,
+    GuestHarnessProtocol, GuestInput, GuestMessage, GuestMetric, GuestSnapshotCapture, GuestSnapshotFailed,
+    GuestSnapshotFailedType, GuestSnapshotFailureReason, GuestSnapshotWritten, GuestSnapshotWrittenType, GuestTurnEnd,
+    GuestTurnEndReason, GuestTurnEndType, GuestTurnLine, GuestTurnLineType, GuestTurnRepositoryCloneFailed,
     GuestTurnRepositoryCloneFailedType, GuestTurnRepositoryReady, GuestTurnRepositoryReadyType, GuestTurnStart,
     LongText, Sequence,
 };
@@ -217,22 +217,19 @@ fn setup_environment(config: &GuestHarness, start: &GuestTurnStart) -> Vec<(Stri
     image_environment(config).into_iter().chain(credential).collect()
 }
 
-fn owner_tokens(start: &GuestTurnStart) -> bool {
-    start
-        .credential
-        .variables
-        .iter()
-        .any(|variable| variable.name.as_str() == OWNER_TOKENS)
+fn by_account(start: &GuestTurnStart) -> bool {
+    !start.credential.git_hub_accounts.is_empty()
 }
 
 fn environment(config: &GuestHarness, start: &GuestTurnStart, forwarder: &Forwarder) -> Vec<(String, String)> {
-    let routed = owner_tokens(start);
+    let routed = by_account(start);
     let token_url = start
         .credential
         .connectors
         .iter()
         .any(|connector| connector.connector_id.as_str() == forwarder::TUMPEL_CONNECTOR_ID)
         .then(|| ("TUMPEL_TOKEN_URL".to_string(), forwarder.token_route()));
+    let github_url = routed.then(|| (repository::GITHUB_URL.to_string(), forwarder.github_route()));
     image_environment(config)
         .into_iter()
         .map(|(name, value)| match name.as_str() {
@@ -252,6 +249,7 @@ fn environment(config: &GuestHarness, start: &GuestTurnStart, forwarder: &Forwar
             forwarder,
         ))
         .chain(token_url)
+        .chain(github_url)
         .collect()
 }
 
@@ -271,7 +269,7 @@ fn turn_environment(start: &GuestTurnStart) -> Vec<(String, String)> {
         &start.git_author_name,
         &start.git_author_email,
         token,
-        owner_tokens(start),
+        by_account(start),
     ));
     environment
 }
@@ -405,6 +403,7 @@ pub struct GuestState {
     caches_masked: bool,
     pi_config_mounted: bool,
     redaction: fn(&ChannelDispatchGrant, Option<&str>) -> Result<CredentialRedaction, String>,
+    handed_out: Vec<ChannelDispatchVariable>,
     setup_program: PathBuf,
     constraints_file: PathBuf,
 }
@@ -1072,6 +1071,7 @@ impl GuestState {
             caches_masked: false,
             pi_config_mounted: false,
             redaction: CredentialRedaction::new,
+            handed_out: Vec::new(),
             setup_program: PathBuf::from(SETUP_PROGRAM),
             constraints_file: PathBuf::from(CONSTRAINTS_FILE),
         })
@@ -1224,7 +1224,7 @@ impl GuestState {
                 Err(error) if error.kind() == ErrorKind::NotFound => {}
                 Err(error) => return Err(format!("removing {}: {error}", usage::VIBE_EXPORT_DIR)),
             }
-            credential_file::install_vibe_hook(&self.home, &start.credential)?;
+            credential_file::install_vibe_hook(&self.home)?;
         }
         let mut variables = environment(&self.config, start, &self.forwarder);
         if let Some((_, path)) = variables.iter_mut().rev().find(|(name, _)| name == "PATH") {
@@ -1326,8 +1326,12 @@ impl GuestState {
         self.from_host = Decoder::default();
         self.last_line_seq = start.last_line_seq.0;
         let first = self.last_line_seq;
-        let redaction = match (self.redaction)(&start.credential, None) {
-            Ok(redaction) => redaction,
+        let credential = ChannelDispatchGrant {
+            variables: [&start.credential.variables[..], &self.handed_out].concat(),
+            ..start.credential.clone()
+        };
+        let redaction = match (self.redaction)(&credential, None) {
+            Ok(redaction) => Arc::new(redaction),
             Err(error) => {
                 let ending = ended(GuestTurnEndReason::HarnessStartFailed, error);
                 return send(
@@ -1338,7 +1342,7 @@ impl GuestState {
         };
         let prepared = self
             .forwarder
-            .begin(&start.credential.connectors)
+            .begin(&start.credential, &redaction)
             .and_then(|()| crate::tools::publish(Path::new(STATE_DIR), &start.tools));
         let ending = match prepared {
             Ok(()) => self.turn(start, host, &redaction, began_at),
@@ -1373,11 +1377,13 @@ impl GuestState {
         } else {
             Ok(())
         };
+        let known = redaction.grant();
+        self.handed_out = known.variables[start.credential.variables.len()..].to_vec();
         let refreshed = match &credential_file {
-            Ok(Some(file)) => (self.redaction)(&start.credential, Some(file)).map(Some),
+            Ok(Some(file)) => (self.redaction)(&known, Some(file)).map(Some),
             _ => Ok(None),
         };
-        let disk_redaction = match &refreshed {
+        let disk_redaction: &CredentialRedaction = match &refreshed {
             Ok(Some(refreshed)) => refreshed,
             _ => &redaction,
         };
@@ -1565,6 +1571,11 @@ impl GuestState {
         }
         let counting = self.counting(start, began);
         self.memory.kernel.drain()?;
+        if protocol == GuestHarnessProtocol::VibeStreaming {
+            if let Err(error) = redaction.share_with_vibe(Path::new(credential_file::VIBE_HOOK_GRANT)) {
+                return Ok(ended(GuestTurnEndReason::HarnessStartFailed, error));
+            }
+        }
         if let Err(error) = self.launched(start, setup) {
             return Ok(ended(GuestTurnEndReason::HarnessStartFailed, error));
         }

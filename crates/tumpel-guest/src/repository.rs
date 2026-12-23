@@ -12,6 +12,7 @@ use crate::harness::STDERR_TAIL;
 use crate::memory::Confinement;
 
 pub const TOKEN: &str = "GITHUB_TOKEN";
+pub const GITHUB_URL: &str = "TUMPEL_GITHUB_URL";
 pub const GH_WRAPPER: &str = include_str!("repository/gh.sh");
 const OWNER_HELPER: &str = include_str!("repository/owner-helper.sh");
 const HELPER_KEY: &str = "credential.https://github.com.helper";
@@ -54,7 +55,7 @@ pub fn git_environment(
     author_name: &str,
     author_email: &str,
     token: Option<&str>,
-    owner_tokens: bool,
+    by_account: bool,
 ) -> Vec<(String, String)> {
     let mut environment: Vec<(String, String)> = [
         ("GIT_TERMINAL_PROMPT", "0"),
@@ -67,7 +68,7 @@ pub fn git_environment(
     .map(|(name, value)| (name.to_string(), value.to_string()))
     .collect();
     if let Some(token) = token {
-        if owner_tokens {
+        if by_account {
             environment.extend(
                 [
                     ("GH_TOKEN", token),

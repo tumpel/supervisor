@@ -1,21 +1,25 @@
 use chrono::{DateTime, FixedOffset, TimeDelta, Utc};
 use std::collections::HashMap;
+use std::fmt;
 use std::net::IpAddr;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
-use tumpel_protocol::types::{ChannelDispatchConnector, ConnectorAccessToken, Problem, ProblemCode};
+use tumpel_guest::credential_file::CredentialRedaction;
+use tumpel_protocol::types::{ChannelDispatchGrant, ConnectorAccessToken, GitHubAccessToken, Problem, ProblemCode};
 
 const PORT: u16 = 47160;
 pub const TUMPEL_CONNECTOR_ID: &str = "tumpel";
 const TOKEN_PATH: &str = "/token";
+const GITHUB_PREFIX: &str = "/github";
 const UPSTREAM_BUDGET: Duration = Duration::from_secs(10);
 const TOKEN_BUDGET: Duration = Duration::from_secs(15);
 const DRAIN_BUDGET: Duration = Duration::from_secs(5);
 const POISONED: &str = "the connector forwarder state was poisoned by a panic";
-const EARLY_SECONDS: i64 = 30;
+const CONNECTOR_MARGIN: TimeDelta = TimeDelta::seconds(30);
+const GITHUB_MARGIN: TimeDelta = TimeDelta::minutes(30);
 const HEAD_LIMIT: usize = 64 * 1024;
 const BODY_LIMIT: usize = 16 * 1024 * 1024;
 const PREFIX: &str = "/connectors/";
@@ -53,16 +57,34 @@ struct Token {
 }
 
 struct Route {
-    url: String,
+    upstream: Option<String>,
     token_url: String,
     credential: String,
+    margin: TimeDelta,
     token: Option<Token>,
 }
 
 struct Live {
     generation: u64,
-    routes: HashMap<String, Route>,
+    connectors: HashMap<String, Route>,
+    accounts: Vec<(String, Route)>,
+    redaction: Arc<CredentialRedaction>,
     ended: watch::Sender<bool>,
+}
+
+impl Live {
+    fn route(&mut self, wanted: &RequestRoute) -> Option<&mut Route> {
+        match wanted {
+            RequestRoute::Connector(id) => self.connectors.get_mut(id),
+            RequestRoute::Token => self.connectors.get_mut(TUMPEL_CONNECTOR_ID),
+            RequestRoute::GitHub(None) => self.accounts.first_mut().map(|(_, route)| route),
+            RequestRoute::GitHub(Some(owner)) => self
+                .accounts
+                .iter_mut()
+                .find(|(account, _)| account.eq_ignore_ascii_case(owner))
+                .map(|(_, route)| route),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -102,18 +124,17 @@ fn private(host: &str) -> bool {
     }
 }
 
-fn destination(raw: &str, what: &str, connector_id: &str) -> Result<String, String> {
-    let url = reqwest::Url::parse(raw)
-        .map_err(|error| format!("connector {connector_id}: the {what} {raw} is not a URL: {error}"))?;
+fn destination(raw: &str, what: &str, holder: &str) -> Result<String, String> {
+    let url = reqwest::Url::parse(raw).map_err(|error| format!("{holder}: the {what} {raw} is not a URL: {error}"))?;
     let host = url
         .host_str()
-        .ok_or_else(|| format!("connector {connector_id}: the {what} {raw} names no host"))?;
+        .ok_or_else(|| format!("{holder}: the {what} {raw} names no host"))?;
     let test_loopback = cfg!(test) && loopback(host);
     match url.scheme() {
         "https" if !private(host) || test_loopback => Ok(raw.to_string()),
         "http" if test_loopback => Ok(raw.to_string()),
         _ => Err(format!(
-            "connector {connector_id}: the {what} {raw} is not a public HTTPS address, so the turn's credential would leave over the box network in the clear or to a private host"
+            "{holder}: the {what} {raw} is not a public HTTPS address, so the turn's credential would leave over the box network in the clear or to a private host"
         )),
     }
 }
@@ -135,6 +156,10 @@ impl Forwarder {
 
     pub fn token_route(&self) -> String {
         format!("http://127.0.0.1:{}{TOKEN_PATH}", self.port)
+    }
+
+    pub fn github_route(&self) -> String {
+        format!("http://127.0.0.1:{}{GITHUB_PREFIX}", self.port)
     }
 
     pub(crate) fn listen(port: u16, budget: Duration) -> Result<Self, String> {
@@ -180,17 +205,31 @@ impl Forwarder {
         Ok(forwarder)
     }
 
-    pub fn begin(&self, connectors: &[ChannelDispatchConnector]) -> Result<(), String> {
-        let mut routes = HashMap::new();
-        for connector in connectors {
+    pub fn begin(&self, grant: &ChannelDispatchGrant, redaction: &Arc<CredentialRedaction>) -> Result<(), String> {
+        let mut connectors = HashMap::new();
+        for connector in &grant.connectors {
             let id = connector.connector_id.to_string();
+            let holder = format!("connector {id}");
             let route = Route {
-                url: destination(&connector.url, "connector URL", &id)?,
-                token_url: destination(&connector.token_url, "token URL", &id)?,
+                upstream: Some(destination(&connector.url, "connector URL", &holder)?),
+                token_url: destination(&connector.token_url, "token URL", &holder)?,
                 credential: connector.token_credential.to_string(),
+                margin: CONNECTOR_MARGIN,
                 token: None,
             };
-            routes.insert(id, route);
+            connectors.insert(id, route);
+        }
+        let mut accounts = Vec::new();
+        for account in &grant.git_hub_accounts {
+            let owner = account.owner.to_string();
+            let route = Route {
+                upstream: None,
+                token_url: destination(&account.token_url, "token URL", &format!("GitHub account {owner}"))?,
+                credential: account.token_credential.to_string(),
+                margin: GITHUB_MARGIN,
+                token: None,
+            };
+            accounts.push((owner, route));
         }
         let mut state = self.turn.state.lock().map_err(|_| POISONED)?;
         if state.live.is_some() {
@@ -199,7 +238,9 @@ impl Forwarder {
         state.generation += 1;
         state.live = Some(Live {
             generation: state.generation,
-            routes,
+            connectors,
+            accounts,
+            redaction: Arc::clone(redaction),
             ended: watch::channel(false).0,
         });
         Ok(())
@@ -284,10 +325,10 @@ fn refusal(status: u16, code: ProblemCode, title: &str, detail: String, fix: &st
     }
 }
 
-fn fresh(token: &Token, now: DateTime<Utc>) -> bool {
+fn fresh(token: &Token, margin: TimeDelta, now: DateTime<Utc>) -> bool {
     token
         .expires_at
-        .is_none_or(|expires_at| expires_at.with_timezone(&Utc) - now > TimeDelta::seconds(EARLY_SECONDS))
+        .is_none_or(|expires_at| expires_at.with_timezone(&Utc) - now > margin)
 }
 
 fn local_host(value: &str, port: u16) -> bool {
@@ -298,6 +339,16 @@ fn connector_id(path: &str) -> Option<&str> {
     path.strip_prefix(PREFIX).filter(|id| !id.is_empty())
 }
 
+fn token_route(path: &str) -> Option<RequestRoute> {
+    if path == TOKEN_PATH {
+        return Some(RequestRoute::Token);
+    }
+    match path.strip_prefix(GITHUB_PREFIX)?.strip_suffix(TOKEN_PATH)? {
+        "" => Some(RequestRoute::GitHub(None)),
+        owner => Some(RequestRoute::GitHub(Some(owner.strip_prefix('/')?.to_string()))),
+    }
+}
+
 fn forwarded(name: &str, dropped: &[&str]) -> bool {
     !dropped.iter().any(|header| name.eq_ignore_ascii_case(header))
 }
@@ -305,6 +356,18 @@ fn forwarded(name: &str, dropped: &[&str]) -> bool {
 enum RequestRoute {
     Connector(String),
     Token,
+    GitHub(Option<String>),
+}
+
+impl fmt::Display for RequestRoute {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Connector(id) => write!(f, "connector {id}"),
+            Self::Token => write!(f, "connector {TUMPEL_CONNECTOR_ID}"),
+            Self::GitHub(Some(owner)) => write!(f, "GitHub account {owner}"),
+            Self::GitHub(None) => write!(f, "the session's GitHub account"),
+        }
+    }
 }
 
 struct Head {
@@ -359,11 +422,11 @@ fn parse_head(bytes: &[u8], port: u16) -> Result<Head, Refusal> {
     let path = request
         .path
         .ok_or_else(|| invalid("the request has no path".to_string()))?;
-    let route = if path == TOKEN_PATH {
+    let route = if let Some(route) = token_route(path) {
         if method != reqwest::Method::GET {
             return Err(invalid("the token route requires GET".to_string()));
         }
-        RequestRoute::Token
+        route
     } else {
         connector_id(path)
             .map(|id| RequestRoute::Connector(id.to_string()))
@@ -433,29 +496,61 @@ async fn read_request(stream: &mut TcpStream, port: u16) -> Result<(Head, Vec<u8
     Ok((head, body))
 }
 
-fn not_running(connector_id: &str) -> Refusal {
+fn not_running(route: &RequestRoute) -> Refusal {
     refusal(
         409,
         ProblemCode::ConnectorTurnNotRunning,
         "No turn is running",
-        format!("connector {connector_id} serves requests only while a turn runs"),
-        "Call the connector during a turn.",
+        format!("{route} serves requests only while a turn runs"),
+        match route {
+            RequestRoute::GitHub(_) => "Run the command during a turn.",
+            RequestRoute::Connector(_) | RequestRoute::Token => "Call the connector during a turn.",
+        },
     )
+}
+
+fn not_granted(route: &RequestRoute) -> Refusal {
+    match route {
+        RequestRoute::GitHub(_) => refusal(
+            404,
+            ProblemCode::NotFound,
+            "GitHub account not connected",
+            format!("no GitHub App installation of this tenant covers {route}"),
+            "Install the App on the account, then send the turn again.",
+        ),
+        RequestRoute::Connector(_) | RequestRoute::Token => refusal(
+            404,
+            ProblemCode::NotFound,
+            "Connector not in this session",
+            format!("{route} is not one of this session's connectors"),
+            "Use a connector the session's persona lists.",
+        ),
+    }
 }
 
 async fn fetch_token(
     client: &reqwest::Client,
-    connector_id: &str,
+    route: &RequestRoute,
     token_url: &str,
     credential: &str,
 ) -> Result<Token, Refusal> {
+    let (title, fix) = match route {
+        RequestRoute::GitHub(_) => (
+            "GitHub token unavailable",
+            "Run the command again; if it keeps failing, send a new turn.",
+        ),
+        RequestRoute::Connector(_) | RequestRoute::Token => (
+            "Connector token unavailable",
+            "Try the tool call again; if it keeps failing, an Owner reconnects the connector.",
+        ),
+    };
     let failed = |detail: String| {
         refusal(
             503,
             ProblemCode::ConnectorRefreshFailed,
-            "Connector token unavailable",
-            format!("connector {connector_id}: {detail}"),
-            "Try the tool call again; if it keeps failing, an Owner reconnects the connector.",
+            title,
+            format!("{route}: {detail}"),
+            fix,
         )
     };
     let response = client
@@ -471,9 +566,13 @@ async fn fetch_token(
         .await
         .map_err(|error| failed(format!("reading the token answer failed: {error}")))?;
     if !status.is_success() {
+        let refused = match route {
+            RequestRoute::GitHub(_) => 503,
+            RequestRoute::Connector(_) | RequestRoute::Token => status.as_u16(),
+        };
         return Err(match serde_json::from_slice::<Problem>(&body) {
             Ok(problem) => Refusal {
-                status: status.as_u16(),
+                status: refused,
                 code: problem.code,
                 title: problem.title.into(),
                 detail: problem.detail.into(),
@@ -482,17 +581,24 @@ async fn fetch_token(
             Err(_) => failed(format!("the control plane answered {status}")),
         });
     }
-    let token: ConnectorAccessToken = serde_json::from_slice(&body)
-        .map_err(|error| failed(format!("the token answer does not match ConnectorAccessToken: {error}")))?;
-    let token = Token {
-        value: token.access_token.to_string(),
-        expires_at: token.expires_at,
+    let mismatch = |error: serde_json::Error| failed(format!("the token answer does not match the contract: {error}"));
+    let (token, least, short) = if let RequestRoute::GitHub(_) = route {
+        let token: GitHubAccessToken = serde_json::from_slice(&body).map_err(mismatch)?;
+        let token = Token {
+            value: token.access_token.to_string(),
+            expires_at: Some(token.expires_at),
+        };
+        (token, GITHUB_MARGIN, "a token with under 30 minutes left")
+    } else {
+        let token: ConnectorAccessToken = serde_json::from_slice(&body).map_err(mismatch)?;
+        let token = Token {
+            value: token.access_token.to_string(),
+            expires_at: token.expires_at,
+        };
+        (token, TimeDelta::zero(), "an expired token")
     };
-    if token
-        .expires_at
-        .is_some_and(|expires_at| expires_at.with_timezone(&Utc) <= Utc::now())
-    {
-        return Err(failed("the control plane answered an expired token".to_string()));
+    if !fresh(&token, least, Utc::now()) {
+        return Err(failed(format!("the control plane answered {short}")));
     }
     Ok(token)
 }
@@ -509,56 +615,52 @@ fn poisoned() -> Refusal {
 
 struct Admitted {
     admission: Admission,
-    url: String,
+    redaction: Arc<CredentialRedaction>,
+    upstream: Option<String>,
     token_url: String,
     credential: String,
     token: Option<String>,
 }
 
-fn admit(turn: &Turn, connector_id: &str) -> Result<Admitted, Refusal> {
+fn admit(turn: &Turn, wanted: &RequestRoute) -> Result<Admitted, Refusal> {
     let mut state = turn.state.lock().map_err(|_| poisoned())?;
-    let live = state.live.as_ref().ok_or_else(|| not_running(connector_id))?;
-    let route = live.routes.get(connector_id).ok_or_else(|| {
-        refusal(
-            404,
-            ProblemCode::NotFound,
-            "Connector not in this session",
-            format!("connector {connector_id} is not one of this session's connectors"),
-            "Use a connector the session's persona lists.",
-        )
-    })?;
+    let live = state.live.as_mut().ok_or_else(|| not_running(wanted))?;
+    let (generation, ended) = (live.generation, live.ended.subscribe());
+    let redaction = Arc::clone(&live.redaction);
+    let route = live.route(wanted).ok_or_else(|| not_granted(wanted))?;
     let admitted = Admitted {
         admission: Admission {
             turn: Arc::clone(turn),
-            generation: live.generation,
-            ended: live.ended.subscribe(),
+            generation,
+            ended,
         },
-        url: route.url.clone(),
+        redaction,
+        upstream: route.upstream.clone(),
         token_url: route.token_url.clone(),
         credential: route.credential.clone(),
         token: route
             .token
             .as_ref()
-            .filter(|token| fresh(token, Utc::now()))
+            .filter(|token| fresh(token, route.margin, Utc::now()))
             .map(|token| token.value.clone()),
     };
     state.active += 1;
     Ok(admitted)
 }
 
-async fn token(admitted: &Admitted, client: &reqwest::Client, connector_id: &str) -> Result<String, Refusal> {
+async fn token(admitted: &Admitted, client: &reqwest::Client, wanted: &RequestRoute) -> Result<String, Refusal> {
     if let Some(token) = &admitted.token {
         return Ok(token.clone());
     }
-    let fetched = fetch_token(client, connector_id, &admitted.token_url, &admitted.credential).await?;
+    let fetched = fetch_token(client, wanted, &admitted.token_url, &admitted.credential).await?;
     let value = fetched.value.clone();
     let mut state = admitted.admission.turn.state.lock().map_err(|_| poisoned())?;
     let route = state
         .live
         .as_mut()
         .filter(|live| live.generation == admitted.admission.generation)
-        .and_then(|live| live.routes.get_mut(connector_id))
-        .ok_or_else(|| not_running(connector_id))?;
+        .and_then(|live| live.route(wanted))
+        .ok_or_else(|| not_running(wanted))?;
     route.token = Some(fetched);
     Ok(value)
 }
@@ -635,39 +737,47 @@ async fn forward(
     budget: Duration,
 ) -> Result<(), Failure> {
     let (head, body) = read_request(stream, forwarder.port).await?;
-    let id = match &head.route {
-        RequestRoute::Connector(id) => id.as_str(),
-        RequestRoute::Token => TUMPEL_CONNECTOR_ID,
-    };
-    let admitted = admit(&forwarder.turn, id)?;
+    let admitted = admit(&forwarder.turn, &head.route)?;
     let ended = admitted.admission.ended.clone();
     tokio::select! {
         biased;
         () = turn_ended(ended) => Ok(()),
         answered = async {
-            let access_token = token(&admitted, client, id).await?;
+            let access_token = token(&admitted, client, &head.route).await?;
             match &head.route {
                 RequestRoute::Connector(id) => {
-                    let url = &admitted.url;
+                    let url = admitted.upstream.as_deref().ok_or_else(|| not_granted(&head.route))?;
                     let mut request = client.request(head.method, url).bearer_auth(access_token).body(body);
                     for (name, value) in head.headers {
                         request = request.header(name, value);
                     }
                     proxy(stream, forwarder, budget, id, url, request).await
                 }
-                RequestRoute::Token => {
-                    let head = format!(
-                        "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncache-control: no-store\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
-                        access_token.len()
-                    );
-                    stream.write_all(head.as_bytes()).await?;
-                    stream.write_all(access_token.as_bytes()).await?;
-                    stream.flush().await?;
-                    Ok(())
-                }
+                RequestRoute::Token => hand_out(stream, &admitted, "TUMPEL_TOKEN", &access_token).await,
+                RequestRoute::GitHub(_) => hand_out(stream, &admitted, "GITHUB_TOKEN", &access_token).await,
             }
         } => answered,
     }
+}
+
+async fn hand_out(stream: &mut TcpStream, admitted: &Admitted, name: &str, access_token: &str) -> Result<(), Failure> {
+    admitted.redaction.learn(name, access_token).map_err(|error| {
+        refusal(
+            500,
+            ProblemCode::ConnectorRefreshFailed,
+            "Token not handed out",
+            format!("the token cannot be kept out of the transcript: {error}"),
+            "Start a new turn.",
+        )
+    })?;
+    let head = format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncache-control: no-store\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+        access_token.len()
+    );
+    stream.write_all(head.as_bytes()).await?;
+    stream.write_all(access_token.as_bytes()).await?;
+    stream.flush().await?;
+    Ok(())
 }
 
 fn upstream_failure(status: reqwest::StatusCode, id: &str, url: &str) -> Refusal {
@@ -788,4 +898,4 @@ async fn proxy(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

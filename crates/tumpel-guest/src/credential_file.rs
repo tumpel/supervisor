@@ -7,7 +7,8 @@ use std::ops::Range;
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use aho_corasick::AhoCorasick;
 use rustix::fs::{openat2, statat, AtFlags, Dir, FileType, Mode, OFlags, ResolveFlags, CWD};
@@ -15,7 +16,7 @@ use rustix::time::Timespec;
 use serde::de::IgnoredAny;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tumpel_protocol::types::ChannelDispatchGrant;
+use tumpel_protocol::types::{ChannelDispatchGrant, ChannelDispatchVariable};
 
 const MODE: u32 = 0o600;
 const MASK_CHUNK: usize = 64 * 1024;
@@ -60,7 +61,7 @@ pub fn take_changed(target: &Path, written: &str) -> Result<Option<String>, Stri
     Ok((!left.trim().is_empty() && left != written).then_some(left))
 }
 
-pub const OWNER_TOKENS: &str = "TUMPEL_GITHUB_TOKENS";
+const OWNER_TOKENS: &str = "TUMPEL_GITHUB_TOKENS";
 
 fn finding<'a>(patterns: impl Iterator<Item = &'a [u8]>) -> Result<AhoCorasick, String> {
     AhoCorasick::new(patterns).map_err(|error| format!("preparing credential redaction: {error}"))
@@ -139,13 +140,87 @@ impl Secret {
 }
 
 pub struct CredentialRedaction {
+    known: Mutex<Known>,
+}
+
+struct Known {
+    grant: ChannelDispatchGrant,
+    patterns: Patterns,
+    vibe_grant: Option<PathBuf>,
+}
+
+impl CredentialRedaction {
+    pub fn new(grant: &ChannelDispatchGrant, refreshed: Option<&str>) -> Result<Self, String> {
+        let patterns = Patterns::new(grant, refreshed)?;
+        let grant = ChannelDispatchGrant {
+            connectors: Vec::new(),
+            git_hub_accounts: Vec::new(),
+            ..grant.clone()
+        };
+        Ok(Self {
+            known: Mutex::new(Known {
+                grant,
+                patterns,
+                vibe_grant: None,
+            }),
+        })
+    }
+
+    fn known(&self) -> MutexGuard<'_, Known> {
+        self.known.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    #[must_use]
+    pub fn grant(&self) -> ChannelDispatchGrant {
+        self.known().grant.clone()
+    }
+
+    pub fn learn(&self, name: &str, token: &str) -> Result<(), String> {
+        let mut known = self.known();
+        let mut variables = known.grant.variables.iter();
+        if variables.any(|variable| variable.secret && variable.value.as_str() == token) {
+            return Ok(());
+        }
+        let mut grant = known.grant.clone();
+        grant.variables.push(ChannelDispatchVariable {
+            name: name.try_into().map_err(|error| format!("naming {name}: {error}"))?,
+            secret: true,
+            value: token.try_into().map_err(|error| format!("reading {name}: {error}"))?,
+        });
+        let patterns = Patterns::new(&grant, None)?;
+        if let Some(path) = &known.vibe_grant {
+            write_vibe_grant(path, &grant)?;
+        }
+        known.grant = grant;
+        known.patterns = patterns;
+        Ok(())
+    }
+
+    pub fn share_with_vibe(&self, path: &Path) -> Result<(), String> {
+        let mut known = self.known();
+        write_vibe_grant(path, &known.grant)?;
+        known.vibe_grant = Some(path.to_path_buf());
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn apply(&self, text: &str) -> String {
+        self.known().patterns.apply(text)
+    }
+
+    pub fn mask_changed(&self, upper: &Path, merged: &Path, work: &Path, began: Timespec) -> Result<(), String> {
+        self.known().patterns.mask_changed(upper, merged, work, began)
+    }
+}
+
+struct Patterns {
     whole: AhoCorasick,
     starts: AhoCorasick,
     secrets: Vec<Secret>,
 }
 
-impl CredentialRedaction {
-    pub fn new(grant: &ChannelDispatchGrant, refreshed: Option<&str>) -> Result<Self, String> {
+impl Patterns {
+    fn new(grant: &ChannelDispatchGrant, refreshed: Option<&str>) -> Result<Self, String> {
         let mut secrets = Vec::new();
         {
             let mut add = |value: &str, name: &str| -> Result<(), String> {
@@ -194,8 +269,7 @@ impl CredentialRedaction {
         })
     }
 
-    #[must_use]
-    pub fn apply(&self, text: &str) -> String {
+    fn apply(&self, text: &str) -> String {
         if !self.starts.is_match(text) {
             return text.to_string();
         }
@@ -224,7 +298,7 @@ impl CredentialRedaction {
         redacted
     }
 
-    pub fn mask_changed(&self, upper: &Path, merged: &Path, work: &Path, began: Timespec) -> Result<(), String> {
+    fn mask_changed(&self, upper: &Path, merged: &Path, work: &Path, began: Timespec) -> Result<(), String> {
         if self.secrets.is_empty() {
             return Ok(());
         }
@@ -342,13 +416,14 @@ struct VibeToolResult {
     tool_output_text: String,
 }
 
-pub fn install_vibe_hook(home: &Path, grant: &ChannelDispatchGrant) -> Result<(), String> {
-    let grant = ChannelDispatchGrant {
-        connectors: Vec::new(),
-        ..grant.clone()
-    };
-    let grant = serde_json::to_string(&grant).map_err(|error| format!("encoding the Vibe hook's grant: {error}"))?;
-    write(Path::new(VIBE_HOOK_GRANT), &grant)?;
+fn write_vibe_grant(path: &Path, grant: &ChannelDispatchGrant) -> Result<(), String> {
+    let grant = serde_json::to_string(grant).map_err(|error| format!("encoding the Vibe hook's grant: {error}"))?;
+    let next = path.with_extension("next");
+    write(&next, &grant)?;
+    std::fs::rename(&next, path).map_err(|error| format!("replacing {}: {error}", path.display()))
+}
+
+pub fn install_vibe_hook(home: &Path) -> Result<(), String> {
     let plugin = home.join(".vibe/plugins/tumpel");
     let extension = plugin.join("ai.mistral.vibe");
     std::fs::create_dir_all(&extension).map_err(|error| format!("creating {}: {error}", extension.display()))?;
@@ -551,6 +626,54 @@ mod tests {
         );
         let failed = r#"{"tool_output": null, "tool_output_text": "no such file"}"#;
         assert_eq!(vibe_post_tool(failed.as_bytes(), grant.path()), Ok(None));
+    }
+
+    #[test]
+    fn a_token_fetched_during_the_turn_is_redacted_and_reaches_the_vibe_hook_without_the_credentials_that_fetch_one() {
+        let credential = "c".repeat(43);
+        let grant = serde_json::from_value(json!({
+            "credentialHandoverId": "grant-1",
+            "expiresAt": "2026-11-14T12:00:00+01:00",
+            "connectors": [{
+                "connectorId": "tumpel",
+                "url": "https://tumpel.example.com/mcp",
+                "tokenUrl": "https://tumpel.example.com/token",
+                "tokenCredential": credential
+            }],
+            "gitHubAccounts": [{
+                "owner": "acme",
+                "tokenUrl": "https://tumpel.example.com/acme",
+                "tokenCredential": credential
+            }],
+            "variables": [{"name": "DATABASE_URL", "value": "example-value"}]
+        }))
+        .expect("grant");
+        let directory = tempfile::tempdir().expect("hook directory");
+        let hook = directory.path().join("hook.json");
+        let redaction = CredentialRedaction::new(&grant, None).expect("redaction");
+        redaction.share_with_vibe(&hook).expect("the hook's grant");
+
+        redaction.learn("GITHUB_TOKEN", "ghs_fetched").expect("learned");
+        redaction.learn("GITHUB_TOKEN", "ghs_fetched").expect("known already");
+
+        assert_eq!(
+            redaction.apply("example-value ghs_fetched"),
+            "[redacted DATABASE_URL] [redacted GITHUB_TOKEN]"
+        );
+        let printed = r#"{"tool_output": null, "tool_output_text": "ghs_fetched"}"#;
+        assert_eq!(
+            vibe_post_tool(printed.as_bytes(), &hook),
+            Ok(Some(json!({"decision": "deny", "reason": "[redacted GITHUB_TOKEN]"})))
+        );
+        assert!(!std::fs::read_to_string(&hook)
+            .expect("the hook's grant")
+            .contains(&credential));
+        assert_eq!(redaction.grant().variables.len(), 2);
+        let next = CredentialRedaction::new(&redaction.grant(), Some("refreshed-value")).expect("redaction");
+        assert_eq!(
+            next.apply("ghs_fetched refreshed-value"),
+            "[redacted GITHUB_TOKEN] [redacted CREDENTIAL_FILE]"
+        );
     }
 
     #[test]
