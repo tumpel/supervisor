@@ -2944,7 +2944,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
                         ),
                     ))),
                 },
-                Ok(_) = parking.wait_for(|parking| *parking), if live.guest.between_frames() => {
+                true = async { parking.wait_for(|parking| *parking).await.is_ok() }, if live.guest.between_frames() => {
                     if live.guest.between_frames() {
                         return Followed::Parked(state.park());
                     }

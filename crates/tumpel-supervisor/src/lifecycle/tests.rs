@@ -23,9 +23,9 @@ use tumpel_protocol::types::{
 };
 
 use super::{
-    oom_sentence, restore_budget, victim, BoxTurn, Budgets, Command, Guest, Input, Left, Lifecycle, LiveBox, Machine,
-    Outgoing, Parked, Running, ScannedBoxes, Settings, SetupCommand, SliceSample, Slot, SnapshotOrder, Startup, Taken,
-    TeardownOrder, Unstopped, Victim, Vmm,
+    oom_sentence, restore_budget, takes_steers, victim, BoxTurn, Budgets, Command, Guest, Input, Left, Lifecycle,
+    LiveBox, Machine, Outgoing, Parked, Running, ScannedBoxes, Settings, SetupCommand, SliceSample, Slot,
+    SnapshotOrder, Startup, Taken, TeardownOrder, Unstopped, Victim, Vmm,
 };
 use crate::boot::{BootOrder, Holds};
 use crate::dir;
@@ -57,6 +57,7 @@ pub(crate) enum Harness {
     HangsCloning,
     Gated,
     RefusesClone,
+    Steered,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -205,6 +206,17 @@ impl MemoryGuest {
                 "detail": "the host cancelled the turn", "credentialFile": "refreshed"
             })));
         }
+        if let GuestInput::ChannelTurnSteer(steer) = input {
+            note(&self.log, format!("steer {}", *steer.steer_id));
+            self.pending.push_back(message(json!({
+                "type": "TurnSteerDelivered", "turnId": *steer.turn_id, "steerId": *steer.steer_id
+            })));
+            if steer.prompt.as_str() == "finish" {
+                self.pending.push_back(message(json!({
+                    "type": "TurnEnd", "turnId": *steer.turn_id, "reason": "Completed", "lastLineSeq": self.lines, "detail": ""
+                })));
+            }
+        }
         let GuestInput::GuestTurnStart(start) = input else {
             return;
         };
@@ -239,7 +251,9 @@ impl MemoryGuest {
             | Harness::SlowLine
             | Harness::Gated => start.prompt.lines().collect(),
             Harness::StallsAfterFirstLine => start.prompt.lines().take(1).collect(),
-            Harness::HangsCloning | Harness::Quota | Harness::RefusesClone | Harness::Silent => Vec::new(),
+            Harness::HangsCloning | Harness::Quota | Harness::RefusesClone | Harness::Silent | Harness::Steered => {
+                Vec::new()
+            }
         };
         for text in texts {
             self.lines += 1;
@@ -299,8 +313,11 @@ impl Guest for MemoryGuest {
 
     async fn receive(&mut self) -> Result<GuestMessage, String> {
         let cloning = matches!(self.pending.front(), Some(GuestMessage::GuestTurnRepositoryReady(_)));
-        if let (true, Harness::SlowClone, Some(ready_at)) = (cloning, self.harness, self.ready_at) {
+        if let (true, Harness::SlowClone | Harness::Steered, Some(ready_at)) = (cloning, self.harness, self.ready_at) {
             tokio::time::sleep_until(ready_at).await;
+        }
+        if cloning && self.harness == Harness::Steered {
+            note(&self.log, "repository ready".to_string());
         }
         let later_line = matches!(self.pending.front(), Some(GuestMessage::GuestTurnLine(line)) if line.line_seq.0 > 1);
         if let (true, Harness::SlowLine) = (later_line, self.harness) {
@@ -1891,6 +1908,13 @@ impl Host {
         let mut turn = self.box_turn(turn_id, session_id, prompt, Vec::new(), 300);
         turn.box_id = box_id.try_into().expect("box id");
         self.send(Command::Turn(Box::new(turn)));
+    }
+
+    fn steer(&self, turn_id: &str, steer_id: &str, prompt: &str) {
+        let steer = json!({ "type": "TurnSteer", "turnId": turn_id, "steerId": steer_id, "prompt": prompt });
+        self.commands
+            .send(Input::Steer(serde_json::from_value(steer).expect("a steer")))
+            .expect("the lifecycle reads its steers");
     }
 
     fn cancel(&self, turn_id: &str) {
@@ -4277,6 +4301,109 @@ async fn a_turn_with_tools_is_handed_to_the_new_supervisor_without_restarting_it
             "pause session-1"
         ]
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn steers_sent_during_boot_reach_the_guest_once_the_repository_is_ready_and_are_reported_before_the_end() {
+    let mut host = host("steers-during-boot", 1, Harness::Steered, Boot::Slow);
+    host.turn("turn-1", "session-1", "one", Vec::new());
+    host.steer("turn-0", "steer-0", "for no turn of this host");
+    host.steer("turn-1", "steer-1", "go on");
+    host.steer("turn-1", "steer-1", "go on");
+    host.steer("turn-1", "steer-2", "finish");
+    assert_eq!(
+        host.settle_until("complete 0").await,
+        [
+            "claim turn-1",
+            "delivered steer-1",
+            "delivered steer-1",
+            "delivered steer-2",
+            "complete 0"
+        ]
+    );
+    assert_eq!(
+        host.log(),
+        [
+            "boot session-1 on tumpel0",
+            "repository ready",
+            "steer steer-1",
+            "steer steer-1",
+            "steer steer-2",
+            "reconnect session-1",
+            "pause session-1"
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_steer_that_waits_during_a_handover_reaches_the_guest_when_the_control_plane_sends_it_again() {
+    let mut old = host("steer-handover", 1, Harness::Steered, Boot::Works);
+    old.turn("turn-1", "session-1", "one", Vec::new());
+    old.steer("turn-1", "steer-1", "finish");
+    assert_eq!(old.settle_until("claim turn-1").await, ["claim turn-1"]);
+    tokio::time::sleep(SLOW_CLONE / 2).await;
+    let mut new = old.hand_over().await;
+    new.steer("turn-1", "steer-1", "finish");
+    assert_eq!(
+        new.settle_until("complete 0").await,
+        ["delivered steer-1", "complete 0"]
+    );
+    assert_eq!(
+        new.log(),
+        [
+            "boot session-1 on tumpel0",
+            "hand over session-1",
+            "reattach session-1 on tumpel0",
+            "keep boxes [0] and stop the rest",
+            "repository ready",
+            "steer steer-1",
+            "reconnect session-1",
+            "pause session-1"
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_claim_names_takes_steers_only_for_claude_code_in_a_box_whose_guest_is_known_to_take_them() {
+    let mut host = host("claims-steers", 2, Harness::Echo, Boot::Works);
+    let turn = |harness: &str, prebuild: Option<&str>| {
+        let mut turn = host.box_turn("turn-1", "session-1", "one", Vec::new(), 300);
+        let mut image = host.cached_image(&GuestHarnessProtocol::ClaudeStreamJson);
+        image.harness = harness.to_string();
+        turn.image = BootOrder::Full(image);
+        turn.prebuild_commit_sha = prebuild.map(str::to_string);
+        turn
+    };
+    for (turn, spoken, takes) in [
+        (turn("ClaudeCode", None), Some(24), true),
+        (turn("ClaudeCode", None), Some(23), false),
+        (turn("ClaudeCode", None), None, false),
+        (turn("ClaudeCode", Some("c0ffee")), Some(24), false),
+        (turn("Codex", None), Some(24), false),
+    ] {
+        assert_eq!(takes_steers(&turn, spoken.and_then(NonZeroU32::new)), takes);
+    }
+    let mut layered = host.layered_image();
+    if let BootOrder::Layered(order) = &mut layered {
+        order.harness = "ClaudeCode".to_string();
+    }
+    let full = turn("ClaudeCode", None).image;
+    for (turn_id, session_id, image, takes, end) in [
+        ("turn-1", "session-1", full.clone(), None, "complete 1"),
+        ("turn-2", "session-1", full, Some(true), "complete 1"),
+        ("turn-3", "session-2", layered, Some(true), "failed BoxBootFailed"),
+    ] {
+        let mut turn = host.box_turn(turn_id, session_id, "one", Vec::new(), 300);
+        turn.image = image;
+        host.send(Command::Turn(Box::new(turn)));
+        let claim = loop {
+            if let ChannelHostMessage::TurnClaim(claim) = host.received.recv().await.expect("an open channel").message {
+                break claim;
+            }
+        };
+        assert_eq!((claim.turn_id.as_str(), claim.takes_steers), (turn_id, takes));
+        host.settle_until_starts(end).await;
+    }
 }
 
 #[tokio::test(start_paused = true)]

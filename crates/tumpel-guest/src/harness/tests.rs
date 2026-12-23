@@ -1726,19 +1726,20 @@ fn a_steer_is_confirmed_by_the_first_main_answer_after_its_echo_while_it_is_not_
 const DELIVERED: &str = "delivered steer-1";
 const REPEATED: &str = "once the repeat is confirmed";
 
-fn steering_host(peer: std::os::unix::net::UnixStream, reply: &[&str], confirmed: &Path) -> Vec<String> {
+fn steering_host(peer: &std::os::unix::net::UnixStream, reply: &[&str], confirmed: &Path) -> Vec<String> {
     use std::io::{Read, Write};
-    let push = |steers: &[(&str, &str)]| {
+    let (mut from_box, mut to_box) = (peer, peer);
+    let mut push = |steers: &[(&str, &str)]| {
         for (turn_id, steer_id) in steers {
             let frame = tumpel_guest::encode(&steer(turn_id, steer_id)).expect("a steer frame");
-            (&peer).write_all(&frame).expect("the steer is sent");
+            to_box.write_all(&frame).expect("the steer is sent");
         }
     };
     let mut decoder = tumpel_guest::Decoder::default();
     let mut buffer = [0u8; 4096];
     let mut seen: Vec<String> = Vec::new();
     loop {
-        let size = (&peer).read(&mut buffer).expect("the host reads the frames");
+        let size = from_box.read(&mut buffer).expect("the host reads the frames");
         if size == 0 {
             return seen;
         }
@@ -1758,9 +1759,10 @@ fn steering_host(peer: std::os::unix::net::UnixStream, reply: &[&str], confirmed
                     push(&[("turn-1", "steer-1")]);
                 }
             } else if seen.last().is_some_and(|line| line == DELIVERED) && reply.contains(&REPEATED) {
-                match confirmations {
-                    1 => push(&[("turn-1", "steer-1")]),
-                    _ => std::fs::write(confirmed, "\n").expect("the harness goes on"),
+                if confirmations == 1 {
+                    push(&[("turn-1", "steer-1")]);
+                } else {
+                    std::fs::write(confirmed, "\n").expect("the harness goes on");
                 }
             }
         }
@@ -1800,7 +1802,7 @@ fn steered_turn(reply: &[&str]) -> (Vec<String>, String) {
     let protocol = GuestHarnessProtocol::ClaudeStreamJson;
     let (mut host, peer) = std::os::unix::net::UnixStream::pair().expect("a host connection");
     let (ending, seen) = std::thread::scope(|scope| {
-        let control = scope.spawn(|| steering_host(peer, reply, &confirmed));
+        let control = scope.spawn(|| steering_host(&peer, reply, &confirmed));
         let ending = guest.exchange(
             &turn,
             &mut host,
