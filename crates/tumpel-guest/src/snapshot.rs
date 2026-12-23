@@ -1,11 +1,13 @@
 use std::ffi::OsStr;
 use std::fs::File;
+use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use tempfile::NamedTempFile;
 use tumpel_protocol::types::{GuestSnapshotFailureReason, PathText};
 
 pub const STATE: &str = "var/lib/tumpel";
@@ -51,8 +53,8 @@ fn run(
     args: &[&OsStr],
     dir: &Path,
     environment: &[(String, String)],
-    deadline: Instant,
-    budget: &str,
+    [stdin, stdout]: [Stdio; 2],
+    (deadline, budget): (Instant, &str),
 ) -> Result<Vec<u8>, String> {
     let shown = args
         .iter()
@@ -65,8 +67,8 @@ fn run(
         .env_clear()
         .envs(environment.iter().map(|(name, value)| (name, value)))
         .process_group(0)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
+        .stdin(stdin)
+        .stdout(stdout)
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|error| format!("starting {program} {shown}: {error}"))?;
@@ -127,7 +129,7 @@ pub fn work(work: &Work, file: &Path) -> Result<Written, Failure> {
         None
     } else {
         Some(
-            tempfile::NamedTempFile::new_in(&dir)
+            NamedTempFile::new_in(&dir)
                 .map_err(|error| unwritable(format!("creating a bundle in {}: {error}", dir.display())))?,
         )
     };
@@ -136,7 +138,7 @@ pub fn work(work: &Work, file: &Path) -> Result<Written, Failure> {
     );
     tar.follow_symlinks(false);
     if let Some(bundle) = &bundle {
-        append_work(&mut tar, work, bundle.path(), deadline)?;
+        append_work(&mut tar, work, bundle, deadline)?;
     }
     let tar_failed = |error: std::io::Error| unwritable(format!("writing {}: {error}", file.display()));
     tar.append_dir_all(STATE, work.state).map_err(tar_failed)?;
@@ -158,24 +160,33 @@ fn words<'a>(text: &[&'a str]) -> Vec<&'a OsStr> {
     text.iter().map(|word| OsStr::new(*word)).collect()
 }
 
-fn append_work(tar: &mut tar::Builder<File>, work: &Work, bundle: &Path, deadline: Instant) -> Result<(), Failure> {
-    let git = |args: &[&OsStr]| {
+fn append_work(
+    tar: &mut tar::Builder<File>,
+    work: &Work,
+    bundle: &NamedTempFile,
+    deadline: Instant,
+) -> Result<(), Failure> {
+    let git_with = |args: &[&OsStr], streams: [Stdio; 2]| {
         run(
             "git",
-            args,
+            &[&[OsStr::new("--no-replace-objects")][..], args].concat(),
             work.workspace,
             work.environment,
-            deadline,
-            "cloneSeconds of the harness",
+            streams,
+            (deadline, "cloneSeconds of the harness"),
         )
         .map_err(|detail| Failure {
             reason: GuestSnapshotFailureReason::WorkUnreadable,
             detail,
         })
     };
+    let git = |args: &[&OsStr]| git_with(args, [Stdio::null(), Stdio::piped()]);
     let commit = git(&words(&["rev-parse", "HEAD"]))?;
     let branch = git(&words(&["branch", "--show-current"]))?;
-    let ahead = git(&words(&["rev-list", "--count", "HEAD", "--not", DEFAULT_BRANCH]))?;
+    let listed = git(&words(&["rev-list", "--boundary", "HEAD", "--not", DEFAULT_BRANCH]))?;
+    let (needed, ahead): (Vec<&[u8]>, Vec<&[u8]>) = listed
+        .split_inclusive(|byte| *byte == b'\n')
+        .partition(|line| line.starts_with(b"-"));
     let staged = git(&words(&["diff", "--cached", "--binary", "--no-color", "--no-ext-diff"]))?;
     let unstaged = git(&words(&["diff", "--binary", "--no-color", "--no-ext-diff"]))?;
     let untracked = git(&words(&["ls-files", "--others", "--exclude-standard", "-z"]))?;
@@ -190,16 +201,44 @@ fn append_work(tar: &mut tar::Builder<File>, work: &Work, bundle: &Path, deadlin
         tar.append_data(&mut header, root.join(name), bytes.as_slice())
             .map_err(tar_failed)?;
     }
-    if ahead.trim_ascii() != b"0" {
-        git(&[
-            OsStr::new("bundle"),
-            OsStr::new("create"),
-            bundle.as_os_str(),
-            OsStr::new("HEAD"),
-            OsStr::new("--not"),
-            OsStr::new(DEFAULT_BRANCH),
-        ])?;
-        tar.append_path_with_name(bundle, root.join(BUNDLE))
+    if !ahead.is_empty() {
+        git(&words(&[
+            "rev-list",
+            "--objects",
+            "--quiet",
+            "--exclude-promisor-objects",
+            "HEAD",
+            "--not",
+            DEFAULT_BRANCH,
+        ]))?;
+        let format = git(&words(&["rev-parse", "--show-object-format"]))?;
+        let header = [
+            &b"# v3 git bundle\n@object-format="[..],
+            format.as_slice(),
+            b"@filter=blob:none\n",
+            &needed.concat(),
+            commit.trim_ascii(),
+            b" HEAD\n\n",
+        ]
+        .concat();
+        let bundle_failed = |error: std::io::Error| unwritable(format!("writing {}: {error}", bundle.path().display()));
+        bundle.as_file().write_all(&header).map_err(bundle_failed)?;
+        let (range, mut range_writer) = std::io::pipe().map_err(bundle_failed)?;
+        write!(range_writer, "HEAD\n^{DEFAULT_BRANCH}\n").map_err(bundle_failed)?;
+        drop(range_writer);
+        let pack = bundle.as_file().try_clone().map_err(bundle_failed)?;
+        git_with(
+            &words(&[
+                "pack-objects",
+                "--quiet",
+                "--revs",
+                "--stdout",
+                "--delta-base-offset",
+                "--missing=allow-any",
+            ]),
+            [range.into(), pack.into()],
+        )?;
+        tar.append_path_with_name(bundle.path(), root.join(BUNDLE))
             .map_err(tar_failed)?;
     }
     for path in untracked.split(|byte| *byte == 0).filter(|path| !path.is_empty()) {
@@ -227,8 +266,8 @@ pub fn layer(upper: &Path, file: &Path, environment: &[(String, String)], limit:
         ],
         &dir,
         environment,
-        deadline,
-        "turnSeconds of the prebuild's turn",
+        [Stdio::null(), Stdio::piped()],
+        (deadline, "turnSeconds of the prebuild's turn"),
     )
     .map_err(|detail| Failure {
         reason: GuestSnapshotFailureReason::UpperDirectoryUnreadable,
