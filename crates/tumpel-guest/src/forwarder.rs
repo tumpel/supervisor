@@ -1,4 +1,5 @@
 use chrono::{DateTime, FixedOffset, TimeDelta, Utc};
+use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fmt;
 use std::net::IpAddr;
@@ -23,6 +24,8 @@ const GITHUB_MARGIN: TimeDelta = TimeDelta::minutes(30);
 const HEAD_LIMIT: usize = 64 * 1024;
 const BODY_LIMIT: usize = 16 * 1024 * 1024;
 const PREFIX: &str = "/connectors/";
+const STEERS_PREFIX: &str = "/steers/";
+pub const STEER_EVENTS: [&str; 3] = ["PostToolUse", "PostToolUseFailure", "Stop"];
 const DROPPED_REQUEST: [&str; 13] = [
     "host",
     "origin",
@@ -160,6 +163,10 @@ impl Forwarder {
 
     pub fn github_route(&self) -> String {
         format!("http://127.0.0.1:{}{GITHUB_PREFIX}", self.port)
+    }
+
+    pub fn steer_route(&self, event: &str) -> String {
+        format!("http://127.0.0.1:{}{STEERS_PREFIX}{event}", self.port)
     }
 
     pub(crate) fn listen(port: u16, budget: Duration) -> Result<Self, String> {
@@ -778,6 +785,17 @@ async fn hand_out(stream: &mut TcpStream, admitted: &Admitted, name: &str, acces
     stream.write_all(access_token.as_bytes()).await?;
     stream.flush().await?;
     Ok(())
+}
+
+fn steer_answer(event: &str, prompts: &[&str]) -> Value {
+    if prompts.is_empty() {
+        return json!({});
+    }
+    let text = format!("The person steering this turn says:\n\n{}", prompts.join("\n\n"));
+    if event == "Stop" {
+        return json!({ "decision": "block", "reason": text });
+    }
+    json!({ "hookSpecificOutput": { "hookEventName": event, "additionalContext": text } })
 }
 
 fn upstream_failure(status: reqwest::StatusCode, id: &str, url: &str) -> Refusal {

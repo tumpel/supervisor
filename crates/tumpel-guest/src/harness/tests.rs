@@ -14,7 +14,7 @@ use crate::forwarder::Forwarder;
 use super::{
     answers_no_prompt, capture_limit, ends_turn, environment, exit_reason, harness_session, home_path, launch,
     persona_effort, priced_by_anthropic, prompt_input, reuses, setup_environment, skips, turn_arguments,
-    turn_environment, with_effort, without_list_price, HostWatch, Output,
+    turn_environment, with_settings, without_list_price, HostWatch, Output,
 };
 
 fn start(model: &str, variables: &Value, files: &Value) -> GuestTurnStart {
@@ -436,20 +436,53 @@ fn a_result_for_a_background_task_notification_does_not_end_the_turn_and_the_rea
 }
 
 #[test]
+fn the_steer_hooks_join_the_claude_settings_with_and_without_a_persona_effort() {
+    let forwarder = forwarder();
+    let hook = |event: &str| {
+        let route = forwarder.steer_route(event);
+        json!([{ "hooks": [{
+            "type": "command",
+            "command": format!("curl -fsS --noproxy '*' --max-time 5 -X POST {route}"),
+        }] }])
+    };
+    let hooks = json!({
+        "PostToolUse": hook("PostToolUse"),
+        "PostToolUseFailure": hook("PostToolUseFailure"),
+        "Stop": hook("Stop"),
+    });
+    for (persona, expected) in [
+        (
+            r#"{"hooks":{"Stop":[]}}"#,
+            json!({ "permissions": { "deny": ["Agent"] }, "hooks": hooks }),
+        ),
+        (
+            r#"{"env":{"CLAUDE_CODE_EFFORT_LEVEL":"high"}}"#,
+            json!({
+                "permissions": { "deny": ["Agent"] },
+                "env": { "CLAUDE_CODE_EFFORT_LEVEL": "high" },
+                "hooks": hooks,
+            }),
+        ),
+    ] {
+        let home = tempfile::tempdir().expect("a home directory");
+        std::fs::create_dir(home.path().join(".claude")).expect("create the directory");
+        std::fs::write(home.path().join(".claude/settings.json"), persona).expect("write the settings file");
+        let protocol = GuestHarnessProtocol::ClaudeStreamJson;
+        let effort = persona_effort(&protocol, home.path(), &[".claude/settings.json"]).expect("a readable file");
+        let command = ["-p", "--settings", r#"{"permissions":{"deny":["Agent"]}}"#].map(String::from);
+        let arguments = with_settings(&protocol, command.to_vec(), effort, &forwarder).expect("a harness command");
+        assert_eq!(arguments[..2], ["-p", "--settings"]);
+        assert_eq!(
+            serde_json::from_str::<Value>(&arguments[2]).expect("settings in JSON"),
+            expected
+        );
+    }
+}
+
+#[test]
 fn the_effort_in_the_persona_settings_file_joins_the_harness_command() {
     let home = tempfile::tempdir().expect("a home directory");
     for (protocol, path, settings, command, expected) in [
-        (
-            GuestHarnessProtocol::ClaudeStreamJson,
-            ".claude/settings.json",
-            r#"{"env":{"CLAUDE_CODE_EFFORT_LEVEL":"high"}}"#,
-            vec!["-p", "--settings", r#"{"permissions":{"deny":["Agent"]}}"#],
-            vec![
-                "-p",
-                "--settings",
-                r#"{"env":{"CLAUDE_CODE_EFFORT_LEVEL":"high"},"permissions":{"deny":["Agent"]}}"#,
-            ],
-        ),
         (
             GuestHarnessProtocol::PiRpc,
             ".pi/agent/settings.json",
@@ -471,7 +504,7 @@ fn the_effort_in_the_persona_settings_file_joins_the_harness_command() {
         let effort = persona_effort(&protocol, home.path(), &[path]).expect("a readable settings file");
         let command = command.into_iter().map(String::from).collect();
         assert_eq!(
-            with_effort(&protocol, command, effort).expect("a harness command"),
+            with_settings(&protocol, command, effort, &forwarder()).expect("a harness command"),
             expected
         );
     }

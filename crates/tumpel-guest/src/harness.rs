@@ -32,7 +32,7 @@ use tumpel_protocol::types::{
 
 use crate::change::Counting;
 use crate::connectors;
-use crate::forwarder::{self, Forwarder};
+use crate::forwarder::{self, Forwarder, STEER_EVENTS};
 use crate::memory::Memory;
 use crate::repository;
 use crate::usage::{self, Spend, Tokens, Usage};
@@ -631,28 +631,47 @@ fn persona_effort(
     Ok(settings.pointer(key).and_then(Value::as_str).map(ToString::to_string))
 }
 
-fn with_effort(
+fn steer_hooks(forwarder: &Forwarder) -> Value {
+    STEER_EVENTS
+        .into_iter()
+        .map(|event| {
+            let command = format!(
+                "curl -fsS --noproxy '*' --max-time 5 -X POST {}",
+                forwarder.steer_route(event)
+            );
+            (
+                event.to_string(),
+                json!([{ "hooks": [{ "type": "command", "command": command }] }]),
+            )
+        })
+        .collect()
+}
+
+fn with_settings(
     protocol: &GuestHarnessProtocol,
     mut arguments: Vec<String>,
     effort: Option<String>,
+    forwarder: &Forwarder,
 ) -> Result<Vec<String>, String> {
+    if *protocol == GuestHarnessProtocol::ClaudeStreamJson {
+        let settings = arguments
+            .iter_mut()
+            .skip_while(|argument| argument.as_str() != "--settings")
+            .nth(1)
+            .ok_or("the harness command in guest.json passes no --settings value for the steer hooks to join")?;
+        let mut merged: Value = serde_json::from_str(settings)
+            .map_err(|error| format!("the --settings value in guest.json is not JSON: {error}"))?;
+        merged["hooks"] = steer_hooks(forwarder);
+        if let Some(effort) = effort {
+            merged["env"]["CLAUDE_CODE_EFFORT_LEVEL"] = Value::String(effort);
+        }
+        *settings = merged.to_string();
+        return Ok(arguments);
+    }
     let Some(effort) = effort else {
         return Ok(arguments);
     };
     match protocol {
-        GuestHarnessProtocol::ClaudeStreamJson => {
-            let settings = arguments
-                .iter_mut()
-                .skip_while(|argument| argument.as_str() != "--settings")
-                .nth(1)
-                .ok_or(
-                    "the harness command in guest.json passes no --settings value for the persona's effort to join",
-                )?;
-            let mut merged: Value = serde_json::from_str(settings)
-                .map_err(|error| format!("the --settings value in guest.json is not JSON: {error}"))?;
-            merged["env"]["CLAUDE_CODE_EFFORT_LEVEL"] = Value::String(effort);
-            *settings = merged.to_string();
-        }
         GuestHarnessProtocol::PiRpc => arguments.extend(["--thinking".to_string(), effort]),
         GuestHarnessProtocol::PromptOnStdin => arguments.push(format!("--variant={effort}")),
         _ => {}
@@ -1200,10 +1219,11 @@ impl GuestState {
             .ok_or("guest.json names an empty command")?;
         let per_turn = per_turn(&self.config.protocol);
         let mut command = Command::new(program);
-        command.args(with_effort(
+        command.args(with_settings(
             &self.config.protocol,
             arguments.iter().map(ToString::to_string).collect(),
             persona_effort(&self.config.protocol, &self.home, &persona_files)?,
+            &self.forwarder,
         )?);
         command.args(turn_arguments(
             &self.config.protocol,
