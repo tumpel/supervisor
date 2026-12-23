@@ -759,6 +759,8 @@ fn shell_state_in(workspace: &Path, clone_seconds: u32, forwarder: Forwarder) ->
         },
         kernel: crate::memory::KernelLog::open(Path::new("/dev/null")).expect("a kernel log"),
         box_mib: 1024,
+        proc_root: Path::new("/proc").to_path_buf(),
+        ran_out: false,
     };
     super::GuestState::new(config, memory, forwarder).expect("a guest state")
 }
@@ -1048,7 +1050,7 @@ fn a_harness_that_exits_after_an_oom_kill_of_any_process_fails_harness_out_of_me
     };
     let log = log.display();
     let record = |line: &str| format!("printf '3,1520,8312450,-;%s\\n' '{line}' >> {log}");
-    let advice = "give the persona more boxMemoryMib or have it run lighter builds";
+    let advice = "give the session or its persona more boxMemoryMib, or have it run lighter builds";
 
     let build = "Out of memory: Killed process 1234 (rustc) total-vm:812344kB, anon-rss:546012kB, file-rss:0kB, shmem-rss:0kB, UID:0 pgtables:1400kB oom_score_adj:500";
     assert_eq!(
@@ -1079,7 +1081,7 @@ fn a_harness_that_exits_after_an_oom_kill_of_any_process_fails_harness_out_of_me
     let harness = "Memory cgroup out of memory: Killed process 1100 (test-harness) total-vm:1200000kB, anon-rss:300000kB, file-rss:0kB, shmem-rss:0kB, UID:0 pgtables:900kB oom_score_adj:500";
     let killed = (
         GuestTurnEndReason::HarnessOutOfMemory,
-        format!("the box ran out of its 1024 MiB of memory and the kernel killed test-harness ({harness}); {advice}"),
+        format!("a group of processes in the box reached its own memory limit and the kernel killed test-harness ({harness}); raise the limit of that group or have it run lighter builds"),
     );
     assert_eq!(
         turn(&format!("read -r line; {}; kill -9 $$", record(harness)), false),
@@ -1892,6 +1894,101 @@ fn a_failed_redaction_setup_still_ends_the_turn_harness_start_failed() {
 }
 
 #[test]
+fn a_turn_reports_the_whole_box_after_it_ran_out_of_memory_and_its_reading_after_a_kill_in_a_limited_group() {
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    let log = dir.path().join("kmsg");
+    std::fs::write(&log, "").expect("the fake kernel log is written");
+    std::fs::write(
+        dir.path().join("meminfo"),
+        "MemTotal: 1048576 kB\nMemAvailable: 741376 kB\n",
+    )
+    .expect("the fake meminfo is written");
+    let mut guest = shell_state(forwarder());
+    guest.memory.kernel = crate::memory::KernelLog::open(&log).expect("the fake kernel log opens");
+    guest.memory.proc_root = dir.path().to_path_buf();
+    let (mut host, _peer) = std::os::unix::net::UnixStream::pair().expect("a host connection");
+    let whole = "3,1520,8312450,-;Out of memory: Killed process 1234 (rustc) total-vm:812344kB, anon-rss:546012kB";
+    let limited =
+        "3,1521,8312455,-;Memory cgroup out of memory: Killed process 1300 (node) total-vm:612344kB, anon-rss:246012kB";
+    for (before, during, exit, reason, used) in [
+        ("", whole, "exec sh", GuestTurnEndReason::Completed, 1024.0),
+        (whole, "", "exec sh", GuestTurnEndReason::Completed, 300.0),
+        ("", limited, "exec sh", GuestTurnEndReason::Completed, 300.0),
+        ("", whole, "exit 1", GuestTurnEndReason::HarnessOutOfMemory, 1024.0),
+        ("", limited, "exit 1", GuestTurnEndReason::HarnessOutOfMemory, 300.0),
+    ] {
+        let mut grown = std::fs::read(&log).expect("the fake kernel log is read");
+        grown.extend(before.as_bytes());
+        std::fs::write(&log, grown).expect("the fake kernel log grows");
+        let meter = guest.memory.measure().expect("the measurement starts");
+        let start = start("m", &json!([]), &json!([]));
+        let mut shell = std::process::Command::new("sh");
+        shell.args([
+            "-c",
+            &format!("read -r line; printf '%s' '{during}' >> '{}'; {exit}", log.display()),
+        ]);
+        let harness = guest
+            .start_process(shell, Vec::new(), false, &start)
+            .expect("the shell starts");
+        guest.harness = Some(harness);
+        let redaction = super::CredentialRedaction::new(&start.credential, None).expect("redaction");
+        let protocol = GuestHarnessProtocol::ShellLines;
+        let ending = guest
+            .exchange(
+                &start,
+                &mut host,
+                &redaction,
+                chrono::Utc::now(),
+                &protocol,
+                &mut super::Spend::new(&protocol),
+                true,
+                &super::Notices::default(),
+            )
+            .expect("the turn ends");
+        guest.harness.take().expect("the shell ran").stop();
+        let super::Ending::Turn {
+            reason: ended,
+            metrics,
+            warning,
+            ..
+        } = guest.measured(meter, ending, None)
+        else {
+            panic!("a turn ending");
+        };
+        let case = format!("{before:?} before the turn, {during:?} in it, then {exit}");
+        assert_eq!(ended, reason, "{case}");
+        assert_eq!(warning, None, "{case}");
+        let points: Vec<_> = metrics
+            .iter()
+            .map(|point| (point.metric.as_str(), point.unit.as_str(), point.value))
+            .collect();
+        assert_eq!(points, [("turn.memory.used", "MiB", used)], "{case}");
+    }
+}
+
+#[test]
+fn a_memory_reading_that_fails_keeps_the_turn_result_and_warns() {
+    let super::Ending::Turn {
+        reason,
+        metrics,
+        warning,
+        ..
+    } = super::with_memory(
+        super::ended(GuestTurnEndReason::Completed, ""),
+        Err("reading /proc/meminfo: No such file or directory".to_string()),
+    )
+    else {
+        panic!("a turn ending");
+    };
+    assert_eq!(reason, GuestTurnEndReason::Completed);
+    assert_eq!(metrics, Vec::<tumpel_protocol::types::GuestMetric>::new());
+    assert_eq!(
+        warning.as_deref(),
+        Some("measuring the memory of the box failed, so turn.memory.used is missing for this turn: reading /proc/meminfo: No such file or directory")
+    );
+}
+
+#[test]
 fn a_layer_capture_gets_what_is_left_of_the_turn_and_a_work_capture_the_clone_limit() {
     let clone = Duration::from_secs(1);
     let left = Some(Duration::from_mins(10));
@@ -1925,7 +2022,7 @@ fn turn_reason(
         .expect("the harness starts");
     guest.harness = Some(harness);
     let redaction = super::CredentialRedaction::new(&turn.credential, None).expect("redaction");
-    let ending = guest
+    let (ending, _) = guest
         .turn(turn, host, &redaction, chrono::Utc::now())
         .expect("the turn ends");
     guest.harness.take().expect("the harness ran").stop();
@@ -1984,6 +2081,46 @@ fn a_turn_after_a_failed_setup_command_runs_with_the_notice_and_its_redacted_err
         "{prompt}"
     );
     assert!(!root.path().join("workspace/.git/tumpel-prebuilt").exists());
+}
+
+#[test]
+fn a_turn_whose_setup_commands_ran_the_box_out_of_memory_reports_the_whole_box() {
+    let root = tempfile::tempdir().expect("a scratch directory");
+    shell(
+        root.path(),
+        r"git init --quiet source
+        git -C source -c user.name=box -c user.email=box@acme.test commit --quiet --allow-empty -m start
+        git clone --quiet source workspace
+        touch workspace/.git/tumpel-prebuilt kmsg
+        echo '3,1520,8312450,-;Out of memory: Killed process 1234 (rustc) total-vm:812344kB' > killed
+        echo '#!/bin/sh' > setup
+        echo 'cat ../killed >> ../kmsg' >> setup
+        chmod +x setup",
+    );
+    std::fs::write(
+        root.path().join("meminfo"),
+        "MemTotal: 1048576 kB\nMemAvailable: 741376 kB\n",
+    )
+    .expect("the fake meminfo is written");
+    let mut guest = shell_state_in(&root.path().join("workspace"), 2, forwarder());
+    guest.setup_program = root.path().join("setup");
+    guest.constraints_file = root.path().join("constraints.md");
+    guest.config.protocol = GuestHarnessProtocol::ClaudeStreamJson;
+    guest.memory.kernel = crate::memory::KernelLog::open(&root.path().join("kmsg")).expect("the fake kernel log opens");
+    guest.memory.proc_root = root.path().to_path_buf();
+    let turn = start("m", &json!([]), &json!([]));
+    let (mut host, _peer) = std::os::unix::net::UnixStream::pair().expect("a host connection");
+
+    let meter = guest.memory.measure().expect("the measurement starts");
+    let reason = turn_reason(
+        &mut guest,
+        r#"read -r line; echo '{"type":"result"}'"#,
+        &turn,
+        &mut host,
+    );
+
+    assert_eq!(reason, GuestTurnEndReason::Completed);
+    assert_eq!(guest.memory.used_mib(meter), Ok(1024));
 }
 
 #[test]
@@ -2115,7 +2252,7 @@ fn an_unreadable_notice_fails_its_turn_and_the_next_turn_runs_the_start_script_a
     let redaction = super::CredentialRedaction::new(&turn.credential, None).expect("redaction");
     let (mut host, _peer) = std::os::unix::net::UnixStream::pair().expect("a host connection");
 
-    let failed = guest
+    let (failed, _) = guest
         .turn(&turn, &mut host, &redaction, chrono::Utc::now())
         .expect("the turn ends");
     let reason = turn_reason(&mut guest, &harness, &turn, &mut host);
