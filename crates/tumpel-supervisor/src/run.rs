@@ -2086,6 +2086,79 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_steer_lost_in_a_handover_reaches_the_guest_when_the_control_plane_sends_it_again_after_welcome() {
+        use crate::lifecycle::tests::{Boot, Harness};
+        let mut old = crate::lifecycle::tests::host("run-steer-again", 1, Harness::HangsCloning, Boot::Works);
+        old.turn_seconds = NonZeroU32::new(30).expect("thirty seconds");
+        let guest = old.guest();
+        old.turn("turn-1", "session-1", "one", Vec::new());
+        assert_eq!(guest.received(1).await, ["start turn-1"]);
+        old.steer("turn-1", "steer-1");
+        let handover = old.ask_handover().await.expect("the boxes are handed over");
+        let mut new = old.successor_welcomed(&handover, None);
+        let mut host = host("steer-again");
+        let (commands, from_run) = unbounded_channel();
+        tokio::spawn(boxes(
+            host.dir.clone(),
+            new.answers.clone(),
+            new.cancels.clone(),
+            from_run,
+            new.commands.clone(),
+        ));
+        let (listener, url) = listening().await;
+        let control_plane = async {
+            let mut socket = greeted(&listener).await;
+            let welcome = json!({"type": "Welcome", "hostId": "host-1", "protocolVersion": 63});
+            socket.send(Message::text(welcome.to_string())).await.expect("welcome");
+            guest.sends(json!({"type": "TurnRepositoryReady", "turnId": "turn-1"}));
+            guest.sends(json!({"type": "TurnLine", "turnId": "turn-1", "lineSeq": 1, "text": "working"}));
+            let mut sent = Vec::new();
+            loop {
+                let message = socket.next().await.expect("the host stays connected").expect("a frame");
+                let wire: serde_json::Value =
+                    serde_json::from_str(message.to_text().expect("a text frame")).expect("a JSON frame");
+                let Some(kind) = wire["message"]["type"].as_str().filter(|kind| kind.starts_with("Turn")) else {
+                    continue;
+                };
+                sent.push(kind.to_string());
+                if kind == "TurnComplete" {
+                    return sent;
+                }
+                if kind == "TurnLines" {
+                    assert_eq!(guest.received(1).await, ["start turn-1"]);
+                    let steer =
+                        json!({"type": "TurnSteer", "turnId": "turn-1", "steerId": "steer-1", "prompt": "use pnpm"});
+                    socket.send(Message::text(steer.to_string())).await.expect("steer");
+                    assert_eq!(guest.received(2).await, ["start turn-1", "steer steer-1"]);
+                    guest.sends(json!({"type": "TurnSteerDelivered", "turnId": "turn-1", "steerId": "steer-1"}));
+                    guest.sends(
+                        json!({"type": "TurnEnd", "turnId": "turn-1", "reason": "Completed", "lastLineSeq": 1, "detail": ""}),
+                    );
+                }
+            }
+        };
+        let serving = serve(
+            &mut host.channel,
+            &url,
+            Duration::from_millis(10),
+            &host.usage,
+            &commands,
+            &mut new.received,
+            &host.config,
+            &host.dir,
+            &host.updates,
+        );
+        let sent = tokio::select! {
+            _ = serving => panic!("serving ended before the turn completed"),
+            sent = control_plane => sent,
+        };
+        assert_eq!(
+            sent,
+            ["TurnRepositoryReady", "TurnLines", "TurnSteerDelivered", "TurnComplete"]
+        );
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_handover_after_serving_ended_settles_a_box_whose_snapshot_answer_is_lost() {
         use crate::lifecycle::tests::{Boot, Harness};

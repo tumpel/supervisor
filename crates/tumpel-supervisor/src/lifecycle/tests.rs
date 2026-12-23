@@ -57,7 +57,6 @@ pub(crate) enum Harness {
     HangsCloning,
     Gated,
     RefusesClone,
-    Steered,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -134,7 +133,41 @@ fn note(log: &Log, event: String) {
     log.lock().expect("log").push(event);
 }
 
+pub(crate) struct GuestLink {
+    received: tokio::sync::watch::Sender<Vec<String>>,
+    frames: tokio::sync::broadcast::Sender<GuestMessage>,
+}
+
+impl Default for GuestLink {
+    fn default() -> Self {
+        Self {
+            received: tokio::sync::watch::Sender::default(),
+            frames: tokio::sync::broadcast::Sender::new(16),
+        }
+    }
+}
+
+impl GuestLink {
+    pub(crate) fn sends(&self, frame: serde_json::Value) {
+        self.frames.send(message(frame)).expect("a guest in a box");
+    }
+
+    pub(crate) async fn received(&self, inputs: usize) -> Vec<String> {
+        let mut received = self.received.subscribe();
+        let seen = tokio::time::timeout(
+            Duration::from_secs(5),
+            received.wait_for(|received| received.len() >= inputs),
+        )
+        .await
+        .expect("the guest receives its inputs within five seconds")
+        .expect("an open link");
+        seen.to_vec()
+    }
+}
+
 struct MemoryGuest {
+    link: Arc<GuestLink>,
+    frames: tokio::sync::broadcast::Receiver<GuestMessage>,
     harness: Harness,
     log: Log,
     drive: PathBuf,
@@ -206,17 +239,6 @@ impl MemoryGuest {
                 "detail": "the host cancelled the turn", "credentialFile": "refreshed"
             })));
         }
-        if let GuestInput::ChannelTurnSteer(steer) = input {
-            note(&self.log, format!("steer {}", *steer.steer_id));
-            self.pending.push_back(message(json!({
-                "type": "TurnSteerDelivered", "turnId": *steer.turn_id, "steerId": *steer.steer_id
-            })));
-            if steer.prompt.as_str() == "finish" {
-                self.pending.push_back(message(json!({
-                    "type": "TurnEnd", "turnId": *steer.turn_id, "reason": "Completed", "lastLineSeq": self.lines, "detail": ""
-                })));
-            }
-        }
         let GuestInput::GuestTurnStart(start) = input else {
             return;
         };
@@ -251,9 +273,7 @@ impl MemoryGuest {
             | Harness::SlowLine
             | Harness::Gated => start.prompt.lines().collect(),
             Harness::StallsAfterFirstLine => start.prompt.lines().take(1).collect(),
-            Harness::HangsCloning | Harness::Quota | Harness::RefusesClone | Harness::Silent | Harness::Steered => {
-                Vec::new()
-            }
+            Harness::HangsCloning | Harness::Quota | Harness::RefusesClone | Harness::Silent => Vec::new(),
         };
         for text in texts {
             self.lines += 1;
@@ -307,17 +327,20 @@ impl MemoryGuest {
 
 impl Guest for MemoryGuest {
     fn send(&mut self, input: &GuestInput) -> impl Future<Output = Result<(), String>> + Send {
+        let received = match input {
+            GuestInput::GuestTurnStart(start) => Some(format!("start {}", *start.turn_id)),
+            GuestInput::ChannelTurnSteer(steer) => Some(format!("steer {}", *steer.steer_id)),
+            _ => None,
+        };
+        self.link.received.send_modify(|inputs| inputs.extend(received));
         self.send_now(input);
         std::future::ready(Ok(()))
     }
 
     async fn receive(&mut self) -> Result<GuestMessage, String> {
         let cloning = matches!(self.pending.front(), Some(GuestMessage::GuestTurnRepositoryReady(_)));
-        if let (true, Harness::SlowClone | Harness::Steered, Some(ready_at)) = (cloning, self.harness, self.ready_at) {
+        if let (true, Harness::SlowClone, Some(ready_at)) = (cloning, self.harness, self.ready_at) {
             tokio::time::sleep_until(ready_at).await;
-        }
-        if cloning && self.harness == Harness::Steered {
-            note(&self.log, "repository ready".to_string());
         }
         let later_line = matches!(self.pending.front(), Some(GuestMessage::GuestTurnLine(line)) if line.line_seq.0 > 1);
         if let (true, Harness::SlowLine) = (later_line, self.harness) {
@@ -333,8 +356,12 @@ impl Guest for MemoryGuest {
         if let Some(message) = self.pending.pop_front() {
             return Ok(message);
         }
-        ended(self.ended.subscribe(), self.session.clone()).await;
-        Err("the box's Firecracker process ended, so the guest connection closed".to_string())
+        tokio::select! {
+            Ok(frame) = self.frames.recv() => Ok(frame),
+            () = ended(self.ended.subscribe(), self.session.clone()) => {
+                Err("the box's Firecracker process ended, so the guest connection closed".to_string())
+            }
+        }
     }
 
     fn between_frames(&self) -> bool {
@@ -372,6 +399,7 @@ fn restored(archive: &[u8]) -> Files {
 }
 
 struct MemoryMachine {
+    link: Arc<GuestLink>,
     harness: Harness,
     boot: Boot,
     session: String,
@@ -391,6 +419,8 @@ struct MemoryMachine {
 impl MemoryMachine {
     fn guest(&self) -> MemoryGuest {
         MemoryGuest {
+            link: Arc::clone(&self.link),
+            frames: self.link.frames.subscribe(),
             harness: self.harness,
             log: Arc::clone(&self.log),
             drive: self.drive.clone(),
@@ -593,6 +623,7 @@ impl Machine for MemoryMachine {
 
 #[derive(Clone)]
 struct MemoryVmm {
+    link: Arc<GuestLink>,
     harness: Harness,
     boot: Boot,
     staging: PathBuf,
@@ -657,6 +688,7 @@ impl Vmm for MemoryVmm {
         };
         self.sizes.lock().expect("sizes").insert(session_id.to_string(), size);
         Ok(MemoryMachine {
+            link: Arc::clone(&self.link),
             harness: self.harness,
             boot: self.boot,
             session: session_id.to_string(),
@@ -1444,6 +1476,7 @@ fn host_on(
 fn memory_vmm(staging: PathBuf, harness: Harness, boot: Boot) -> MemoryVmm {
     std::fs::create_dir_all(&staging).expect("the staging directory is created");
     MemoryVmm {
+        link: Arc::default(),
         harness,
         boot,
         staging,
@@ -1910,8 +1943,8 @@ impl Host {
         self.send(Command::Turn(Box::new(turn)));
     }
 
-    fn steer(&self, turn_id: &str, steer_id: &str, prompt: &str) {
-        let steer = json!({ "type": "TurnSteer", "turnId": turn_id, "steerId": steer_id, "prompt": prompt });
+    pub(crate) fn steer(&self, turn_id: &str, steer_id: &str) {
+        let steer = json!({ "type": "TurnSteer", "turnId": turn_id, "steerId": steer_id, "prompt": "use pnpm" });
         self.commands
             .send(Input::Steer(serde_json::from_value(steer).expect("a steer")))
             .expect("the lifecycle reads its steers");
@@ -2046,6 +2079,10 @@ impl Host {
 
     pub(crate) fn log(&self) -> Vec<String> {
         std::mem::take(&mut *self.log.lock().expect("log"))
+    }
+
+    pub(crate) fn guest(&self) -> Arc<GuestLink> {
+        Arc::clone(&self.vmm.link)
     }
 
     pub(crate) fn line_gate(&self) -> Arc<tokio::sync::Semaphore> {
@@ -4304,63 +4341,29 @@ async fn a_turn_with_tools_is_handed_to_the_new_supervisor_without_restarting_it
 }
 
 #[tokio::test(start_paused = true)]
-async fn steers_sent_during_boot_reach_the_guest_once_the_repository_is_ready_and_are_reported_before_the_end() {
-    let mut host = host("steers-during-boot", 1, Harness::Steered, Boot::Slow);
+async fn steers_sent_during_boot_wait_for_the_repository_and_are_reported_delivered_before_the_turn_ends() {
+    let mut host = host("steers-during-boot", 1, Harness::HangsCloning, Boot::Slow);
+    host.turn_seconds = NonZeroU32::new(30).expect("thirty seconds");
+    let guest = host.guest();
     host.turn("turn-1", "session-1", "one", Vec::new());
-    host.steer("turn-0", "steer-0", "for no turn of this host");
-    host.steer("turn-1", "steer-1", "go on");
-    host.steer("turn-1", "steer-1", "go on");
-    host.steer("turn-1", "steer-2", "finish");
-    assert_eq!(
-        host.settle_until("complete 0").await,
-        [
-            "claim turn-1",
-            "delivered steer-1",
-            "delivered steer-1",
-            "delivered steer-2",
-            "complete 0"
-        ]
-    );
-    assert_eq!(
-        host.log(),
-        [
-            "boot session-1 on tumpel0",
-            "repository ready",
-            "steer steer-1",
-            "steer steer-1",
-            "steer steer-2",
-            "reconnect session-1",
-            "pause session-1"
-        ]
-    );
-}
+    host.steer("turn-0", "steer-0");
+    host.steer("turn-1", "steer-1");
+    host.steer("turn-1", "steer-1");
+    assert_eq!(host.settle(SLOW_BOOT + SETTLE).await, ["claim turn-1"]);
+    assert_eq!(guest.received(1).await, ["start turn-1"]);
 
-#[tokio::test(start_paused = true)]
-async fn a_steer_that_waits_during_a_handover_reaches_the_guest_when_the_control_plane_sends_it_again() {
-    let mut old = host("steer-handover", 1, Harness::Steered, Boot::Works);
-    old.turn("turn-1", "session-1", "one", Vec::new());
-    old.steer("turn-1", "steer-1", "finish");
-    assert_eq!(old.settle_until("claim turn-1").await, ["claim turn-1"]);
-    tokio::time::sleep(SLOW_CLONE / 2).await;
-    let mut new = old.hand_over().await;
-    new.steer("turn-1", "steer-1", "finish");
+    guest.sends(json!({ "type": "TurnRepositoryReady", "turnId": "turn-1" }));
+    guest.sends(json!({ "type": "TurnLine", "turnId": "turn-1", "lineSeq": 1, "text": "working" }));
+    assert_eq!(host.settle(SETTLE).await, ["line 1 working"]);
     assert_eq!(
-        new.settle_until("complete 0").await,
-        ["delivered steer-1", "complete 0"]
+        guest.received(3).await,
+        ["start turn-1", "steer steer-1", "steer steer-1"]
     );
-    assert_eq!(
-        new.log(),
-        [
-            "boot session-1 on tumpel0",
-            "hand over session-1",
-            "reattach session-1 on tumpel0",
-            "keep boxes [0] and stop the rest",
-            "repository ready",
-            "steer steer-1",
-            "reconnect session-1",
-            "pause session-1"
-        ]
-    );
+
+    guest.sends(json!({ "type": "TurnSteerDelivered", "turnId": "turn-1", "steerId": "steer-1" }));
+    guest
+        .sends(json!({ "type": "TurnEnd", "turnId": "turn-1", "reason": "Completed", "lastLineSeq": 1, "detail": "" }));
+    assert_eq!(host.settle(SETTLE).await, ["delivered steer-1", "complete 1"]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -4396,10 +4399,12 @@ async fn a_claim_names_takes_steers_only_for_claude_code_in_a_box_whose_guest_is
         let mut turn = host.box_turn(turn_id, session_id, "one", Vec::new(), 300);
         turn.image = image;
         host.send(Command::Turn(Box::new(turn)));
-        let claim = loop {
-            if let ChannelHostMessage::TurnClaim(claim) = host.received.recv().await.expect("an open channel").message {
-                break claim;
-            }
+        let next = tokio::time::timeout(Duration::from_secs(5), host.received.recv())
+            .await
+            .expect("a message within five seconds")
+            .expect("an open channel");
+        let ChannelHostMessage::TurnClaim(claim) = next.message else {
+            panic!("{turn_id} was not claimed first");
         };
         assert_eq!((claim.turn_id.as_str(), claim.takes_steers), (turn_id, takes));
         host.settle_until_starts(end).await;
@@ -7419,6 +7424,7 @@ fn host_in_slice(name: &str, boot: Boot, slice: &Path) -> Host {
     let staging = staging(name);
     std::fs::create_dir_all(&staging).expect("the staging directory is created");
     let vmm = MemoryVmm {
+        link: Arc::default(),
         harness: Harness::Echo,
         boot,
         staging,
@@ -8778,6 +8784,7 @@ async fn fresh_start_without_boxes_json_still_reconciles_suspended_json() {
     }
     std::fs::remove_file(old.overlay("session-2")).expect("losing session-2 overlay");
     let vmm = MemoryVmm {
+        link: Arc::default(),
         log: Arc::default(),
         ..old.vmm.clone()
     };
