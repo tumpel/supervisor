@@ -1986,6 +1986,47 @@ fn a_shell_turn_prints_the_setup_error_and_never_runs_it() {
 }
 
 #[test]
+fn a_setup_error_read_after_the_exit_reaches_the_turn_while_a_background_process_holds_standard_error() {
+    let root = tempfile::tempdir().expect("a scratch directory");
+    shell(
+        root.path(),
+        r"git init --quiet source
+        git -C source -c user.name=box -c user.email=box@acme.test commit --quiet --allow-empty -m start
+        git clone --quiet source workspace
+        touch workspace/.git/tumpel-prebuilt
+        echo '#!/bin/sh' > setup
+        echo 'sleep 60 &' >> setup
+        echo '(sleep 1; echo denied >&2) &' >> setup
+        echo 'exit 1' >> setup
+        chmod +x setup",
+    );
+    let mut guest = shell_state_in(&root.path().join("workspace"), 2, forwarder());
+    guest.setup_program = root.path().join("setup");
+    guest.constraints_file = root.path().join("constraints.md");
+    let mut turn = start("m", &json!([]), &json!([]));
+    turn.prompt = "echo built".to_string().try_into().expect("a prompt");
+    let (mut host, peer) = std::os::unix::net::UnixStream::pair().expect("a host connection");
+    let began = std::time::Instant::now();
+
+    let reason = turn_reason(&mut guest, "exec sh", &turn, &mut host);
+
+    assert_eq!(reason, GuestTurnEndReason::Completed);
+    assert!(began.elapsed() < Duration::from_secs(30), "{:?}", began.elapsed());
+    let lines: Vec<String> = host_frames(host, peer)
+        .into_iter()
+        .filter_map(|frame| match frame {
+            tumpel_protocol::types::GuestMessage::TurnLine(line) => Some(line.text.as_str().to_string()),
+            _ => None,
+        })
+        .collect();
+    let [notice, built] = lines.as_slice() else {
+        panic!("{lines:?}");
+    };
+    assert!(notice.ends_with("reported: denied"), "{notice}");
+    assert_eq!(built, "built");
+}
+
+#[test]
 fn a_cancel_stops_the_setup_commands_and_leaves_them_for_the_next_turn() {
     let root = tempfile::tempdir().expect("a scratch directory");
     shell(

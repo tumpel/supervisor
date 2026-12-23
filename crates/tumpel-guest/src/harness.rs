@@ -56,6 +56,7 @@ const DRIVE: &str = "/rom/overlay";
 const OVERLAY_UPPER: &str = "/rom/overlay/upper";
 const CONSTRAINTS_FILE: &str = "/etc/claude-code/CLAUDE.md";
 pub const STDERR_TAIL: usize = 4096;
+const STDERR_CLOSE_LIMIT: Duration = Duration::from_secs(5);
 
 enum Output {
     Line(String),
@@ -157,6 +158,7 @@ struct Harness {
     output: Receiver<Output>,
     sender: mpsc::Sender<Output>,
     stderr: Arc<Mutex<VecDeque<u8>>>,
+    stderr_closed: Receiver<()>,
     launch: Launch,
     stop_signal: libc::c_int,
 }
@@ -353,6 +355,9 @@ impl Harness {
     }
 
     fn stderr_tail(&self) -> String {
+        if self.stderr_closed.recv_timeout(STDERR_CLOSE_LIMIT) == Err(mpsc::RecvTimeoutError::Timeout) {
+            eprintln!("tumpel-guest: a process still holds standard error after {STDERR_CLOSE_LIMIT:?}, so the error holds what was read by then");
+        }
         let tail = self.stderr.lock().map(|tail| tail.iter().copied().collect::<Vec<u8>>());
         String::from_utf8_lossy(&tail.unwrap_or_default()).trim().to_string()
     }
@@ -453,8 +458,10 @@ fn spawn_waiter(pid: libc::pid_t, sender: mpsc::Sender<Output>) {
     });
 }
 
-fn spawn_tail(mut stream: impl Read + Send + 'static, tail: Arc<Mutex<VecDeque<u8>>>) {
+fn spawn_tail(mut stream: impl Read + Send + 'static, tail: Arc<Mutex<VecDeque<u8>>>) -> Receiver<()> {
+    let (open, closed) = mpsc::channel();
     std::thread::spawn(move || {
+        let _open = open;
         let mut buffer = [0u8; 1024];
         while let Ok(read) = stream.read(&mut buffer) {
             if read == 0 {
@@ -466,6 +473,7 @@ fn spawn_tail(mut stream: impl Read + Send + 'static, tail: Arc<Mutex<VecDeque<u
             tail.drain(..excess);
         }
     });
+    closed
 }
 
 fn user_message(prompt: &str) -> String {
@@ -1277,13 +1285,14 @@ impl GuestState {
         }
         spawn_reader(stdout, sender.clone());
         let tail = Arc::new(Mutex::new(VecDeque::with_capacity(STDERR_TAIL)));
-        spawn_tail(stderr, Arc::clone(&tail));
+        let stderr_closed = spawn_tail(stderr, Arc::clone(&tail));
         Ok(Harness {
             child,
             stdin,
             output,
             sender,
             stderr: tail,
+            stderr_closed,
             launch: launch(&self.keys, start),
             stop_signal: libc::SIGKILL,
         })
