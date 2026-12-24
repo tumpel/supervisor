@@ -1359,6 +1359,16 @@ impl FirecrackerBox {
         Ok(())
     }
 
+    async fn configure(&self) -> Result<(), String> {
+        self.call(
+            "PUT",
+            "/machine-config",
+            &json!({ "vcpu_count": self.vcpus, "mem_size_mib": self.memory_mib, "huge_pages": "Transparent" }),
+        )
+        .await?;
+        record_memory(&self.dir, self.memory_mib)
+    }
+
     async fn connect(&self) -> Result<(VsockGuest, GuestHello), String> {
         let mut stream = UnixStream::connect(self.vsock())
             .await
@@ -1501,13 +1511,7 @@ impl Machine for FirecrackerBox {
         self.spawn().await?;
         let ready = UnixListener::bind(self.ready_socket())
             .map_err(|error| format!("listening on {}: {error}", self.ready_socket().display()))?;
-        self.call(
-            "PUT",
-            "/machine-config",
-            &json!({ "vcpu_count": self.vcpus, "mem_size_mib": self.memory_mib }),
-        )
-        .await?;
-        record_memory(&self.dir, self.memory_mib)?;
+        self.configure().await?;
         self.call(
             "PUT",
             "/boot-source",

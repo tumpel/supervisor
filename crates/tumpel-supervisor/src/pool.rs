@@ -290,8 +290,9 @@ impl TapPool {
 
     #[must_use]
     pub fn size(&self, memory_mib: Option<NonZeroU32>, disk_mib: Option<NonZeroU32>) -> Size {
+        let memory_mib = memory_mib.unwrap_or(self.box_size.memory_mib);
         Size {
-            memory_mib: memory_mib.unwrap_or(self.box_size.memory_mib),
+            memory_mib: memory_mib.saturating_add(memory_mib.get() % 2),
             disk_mib: disk_mib.unwrap_or(self.box_size.disk_mib),
         }
     }
@@ -405,7 +406,7 @@ impl TapPool {
         } else {
             self.budget_mib
         };
-        boxes_for_budget(budget_mib, self.box_size.memory_mib, self.devices)
+        boxes_for_budget(budget_mib, self.size(None, None).memory_mib, self.devices)
     }
 }
 
@@ -461,6 +462,16 @@ mod tests {
         );
         assert!(pool.claim(memory(1024), ROOMY).is_ok());
         assert_eq!(taps.len(), 8);
+    }
+
+    #[test]
+    fn an_odd_memory_size_takes_the_next_even_one_for_a_box_and_for_the_capacity() {
+        let pool = TapPool::new(8191, memory(4095));
+        assert_eq!(pool.size(NonZeroU32::new(513), None), memory(514));
+        assert_eq!(pool.size(NonZeroU32::new(65_535), None), memory(65_536));
+        assert_eq!(pool.size(NonZeroU32::new(65_536), None), memory(65_536));
+        assert_eq!(pool.size(None, None), memory(4096));
+        assert_eq!(pool.capacity().get(), 1);
     }
 
     #[test]

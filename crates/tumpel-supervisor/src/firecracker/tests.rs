@@ -14,8 +14,8 @@ use tumpel_guest::encode;
 use tumpel_protocol::types::{EntityId, GuestMessage, SupervisorHandoverBox, SupervisorHandoverMachine};
 
 use super::{
-    adopt, alive, booted_memory, end_child, keep_tail, memory_controller, own_uid, pin, record_memory, scope_args,
-    take, Firecracker, KvmAccess, Owner, Process, Records, Taken, API_ANSWER, KVM,
+    adopt, alive, booted_memory, end_child, keep_tail, memory_controller, own_uid, pin, record_memory, recorded_memory,
+    scope_args, take, Firecracker, KvmAccess, Owner, Process, Records, Taken, API_ANSWER, KVM,
 };
 use crate::lifecycle::{Guest, Machine, Vmm};
 use crate::pool::{Disk, Size, TapPool};
@@ -422,6 +422,40 @@ fn booted_memory_reads_mem_size_mib_from_the_firecracker_api_of_a_running_box() 
         .join()
         .expect("the server")
         .starts_with("GET /machine-config HTTP/1.1\r\n"));
+}
+
+#[tokio::test]
+async fn a_box_of_an_odd_size_gets_large_pages_and_the_memory_the_host_records_and_holds() {
+    let data = std::env::temp_dir().join(format!("tumpel-large-pages-{}", std::process::id()));
+    let vmm = firecracker_on(data.clone());
+    let mut pool = TapPool::new(8192, BOX);
+    let size = pool.size(NonZeroU32::new(1025), None);
+    let tap = pool.claim(size, ROOMY).expect("tap");
+    let session = "session-1".try_into().expect("session id");
+    let machine = vmm.machine(&session, &tap).expect("a box");
+    std::fs::create_dir_all(&machine.dir).expect("the box directory");
+    let listener = std::os::unix::net::UnixListener::bind(machine.api_socket()).expect("the API socket");
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("a connection");
+        let mut request = [0u8; 512];
+        let read = stream.read(&mut request).expect("the request");
+        stream.write_all(b"HTTP/1.1 204 \r\n\r\n").expect("the answer");
+        String::from_utf8_lossy(&request[..read]).into_owned()
+    });
+
+    machine.configure().await.expect("Firecracker takes the machine config");
+
+    let request = server.join().expect("the server");
+    let recorded = recorded_memory(&machine.dir);
+    std::fs::remove_dir_all(&data).expect("removing the test data");
+    let (head, body) = request.split_once("\r\n\r\n").expect("a request with a body");
+    assert!(head.starts_with("PUT /machine-config HTTP/1.1\r\n"), "{head}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(body).expect("a JSON body"),
+        json!({ "vcpu_count": 1, "mem_size_mib": 1026, "huge_pages": "Transparent" })
+    );
+    assert_eq!(recorded, Ok(NonZeroU32::new(1026)));
+    assert_eq!(pool.held_mib(), 1026);
 }
 
 #[test]
