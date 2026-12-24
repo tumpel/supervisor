@@ -4,6 +4,7 @@ mod forwarder;
 mod harness;
 mod memory;
 mod repository;
+mod resolver;
 mod setup;
 mod tools;
 mod usage;
@@ -199,6 +200,7 @@ fn config() -> Result<GuestHarness, String> {
 }
 
 fn serve() -> Result<(), String> {
+    resolver::restore(Path::new(resolver::IMAGE), Path::new(resolver::BOX))?;
     let memory = Memory::guard(Path::new(PROC), Path::new(CGROUPS), Path::new(KERNEL_LOG))?;
     let guest = GuestState::new(config()?, memory, forwarder::Forwarder::start()?)?;
     let listener = listen(GUEST_PORT)?;
