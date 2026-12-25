@@ -736,4 +736,42 @@ mod tests {
             b"example-value"
         );
     }
+
+    #[test]
+    fn masks_changed_files_that_a_mount_made_during_the_turn_hides() {
+        let upper = tempfile::tempdir().expect("upper directory");
+        let merged = tempfile::tempdir().expect("root with the mount over var/lib/docker");
+        let hidden = upper.path().join("var/lib/docker");
+        let mounted = merged.path().join("var/lib/docker");
+        std::fs::create_dir_all(hidden.join("image/vfs")).expect("directory on the box disk");
+        std::fs::create_dir_all(&mounted).expect("directory in the mount");
+        std::fs::write(hidden.join("image/vfs/repositories.json"), b"example-value").expect("file only on the disk");
+        std::fs::write(hidden.join("engine-id"), b"example-value").expect("file on the disk");
+        std::fs::write(mounted.join("engine-id"), b"example-value").expect("file in the mount");
+        let grant = serde_json::from_value(json!({
+            "credentialHandoverId": "grant-1",
+            "expiresAt": "2026-11-14T12:00:00+01:00",
+            "connectors": [],
+            "variables": [{"name": "DATABASE_URL", "value": "example-value"}]
+        }))
+        .expect("grant");
+        let redaction = CredentialRedaction::new(&grant, None).expect("redaction");
+        let began = Timespec { tv_sec: 0, tv_nsec: 0 };
+
+        let scanned = redaction.mask_changed(upper.path(), merged.path(), &merged.path().join("workspace"), began);
+
+        assert_eq!(scanned, Ok(()));
+        for (file, content) in [
+            (hidden.join("image/vfs/repositories.json"), "*************"),
+            (hidden.join("engine-id"), "*************"),
+            (mounted.join("engine-id"), "example-value"),
+        ] {
+            assert_eq!(
+                std::fs::read_to_string(&file).expect("file"),
+                content,
+                "{}",
+                file.display()
+            );
+        }
+    }
 }
