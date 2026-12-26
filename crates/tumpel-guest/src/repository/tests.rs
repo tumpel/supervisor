@@ -998,7 +998,7 @@ fn a_turn_on_an_emptied_index_rebuilds_it_and_its_snapshot_holds_the_work() {
 }
 
 #[test]
-fn a_restore_that_fails_keeps_its_work_and_the_next_restore_applies_it_once() {
+fn a_restore_that_fails_keeps_its_work_in_the_next_snapshot_and_the_next_restore_applies_it_once() {
     let root = scratch("work-snapshot-retry");
     let environment = box_environment(&root, None, false);
     let source = public_repository(&root, &environment);
@@ -1054,7 +1054,25 @@ fn a_restore_that_fails_keeps_its_work_and_the_next_restore_applies_it_once() {
         std::fs::read_to_string(fresh.join("ADDED.md")).expect("the staged setup file is kept"),
         "made by postStartCommand\n"
     );
-    std::fs::write(&unstaged, patch).expect("the unstaged patch is mended");
+    let next = root.join("snapshot/snapshot-2");
+    tumpel_guest::snapshot::work(
+        &tumpel_guest::snapshot::Work {
+            workspace: &fresh,
+            state: &upper.join("var/lib/tumpel"),
+            home: &root,
+            state_paths: &[],
+            environment: &environment,
+            limit: LIMIT,
+        },
+        &next,
+    )
+    .expect("the failed turn's Work tar is written");
+    let upper = root.join("next-upper");
+    tar::Archive::new(std::fs::File::open(&next).expect("the tar opens"))
+        .unpack(&upper)
+        .expect("the tar unpacks");
+    let restored = upper.join("var/lib/tumpel/work");
+    std::fs::write(restored.join("unstaged.patch"), patch).expect("the unstaged patch is mended");
     super::restore(&fresh, &restored, &environment, &confinement, LIMIT).expect("the work restores");
 
     for args in [&["diff", "--cached"][..], &["diff"][..]] {
@@ -1073,6 +1091,108 @@ fn a_restore_that_fails_keeps_its_work_and_the_next_restore_applies_it_once() {
         "a tab in the name\n"
     );
     assert!(!restored.exists());
+}
+
+#[test]
+fn a_work_snapshot_of_an_unfinished_merge_restores_its_conflicts_and_the_merge_can_be_committed() {
+    let root = scratch("work-snapshot-merge");
+    let environment = box_environment(&root, None, false);
+    let source = public_repository(&root, &environment);
+    std::fs::write(source.join("ours.md"), "base\n").expect("a file is written");
+    std::fs::create_dir(source.join("notes")).expect("a directory is created");
+    std::fs::write(source.join("notes/ours.md"), "base\n").expect("a file is written");
+    std::fs::write(source.join("their file.md"), "base\n").expect("a file is written");
+    git(&source, &environment, &["add", "."]);
+    git(&source, &environment, &["commit", "--quiet", "-m", "feat: base"]);
+    let url = source.display().to_string();
+    let work = root.join("workspace");
+    prepare(&work, &url, &environment, LIMIT).expect("the repository clones");
+    git(&work, &environment, &["switch", "--quiet", "-c", "unpushed"]);
+    std::fs::write(work.join("README.md"), "theirs\n").expect("a file is written");
+    std::fs::write(work.join("their file.md"), "theirs\n").expect("a file is written");
+    std::fs::write(work.join("merged.md"), "theirs\n").expect("a file is written");
+    git(&work, &environment, &["rm", "--quiet", "-r", "ours.md", "notes"]);
+    git(&work, &environment, &["add", "--all"]);
+    git(&work, &environment, &["commit", "--quiet", "-m", "feat: theirs"]);
+    git(&work, &environment, &["switch", "--quiet", "-c", "ticket", "HEAD~1"]);
+    std::fs::write(work.join("README.md"), "ours\n").expect("a file is written");
+    std::fs::write(work.join("ours.md"), "ours\n").expect("a file is written");
+    std::fs::write(work.join("notes/ours.md"), "ours\n").expect("a file is written");
+    std::fs::remove_file(work.join("their file.md")).expect("a file is removed");
+    git(&work, &environment, &["commit", "--quiet", "--all", "-m", "feat: ours"]);
+    let merge = Command::new("git")
+        .args(["merge", "--quiet", "unpushed"])
+        .current_dir(&work)
+        .env_clear()
+        .envs(environment.iter().map(|(name, value)| (name, value)))
+        .output()
+        .expect("git runs");
+    assert_eq!(merge.status.code(), Some(1), "{merge:?}");
+    std::fs::remove_file(work.join("ours.md")).expect("the agent removes a conflicted file");
+    std::fs::remove_dir_all(work.join("notes")).expect("the agent removes a directory with a conflicted file");
+    std::fs::write(work.join("notes"), "a file now\n").expect("the agent writes a file in its place");
+    let state = root.join("state");
+    std::fs::create_dir_all(&state).expect("the state directory is created");
+    let file = root.join("snapshot/snapshot-1");
+    tumpel_guest::snapshot::work(
+        &tumpel_guest::snapshot::Work {
+            workspace: &work,
+            state: &state,
+            home: &root,
+            state_paths: &[],
+            environment: &environment,
+            limit: LIMIT,
+        },
+        &file,
+    )
+    .expect("the Work tar is written");
+    let upper = root.join("upper");
+    tar::Archive::new(std::fs::File::open(&file).expect("the tar opens"))
+        .unpack(&upper)
+        .expect("the tar unpacks");
+    let fresh = root.join("fresh");
+    prepare(&fresh, &url, &environment, LIMIT).expect("a fresh clone");
+    let confinement = Confinement::Score {
+        score: c"/proc/self/oom_score_adj".to_owned(),
+    };
+
+    super::restore(
+        &fresh,
+        &upper.join("var/lib/tumpel/work"),
+        &environment,
+        &confinement,
+        LIMIT,
+    )
+    .expect("the work restores");
+
+    assert_eq!(
+        String::from_utf8_lossy(&git(&fresh, &environment, &["status", "--porcelain"]).stdout),
+        "UU README.md\nA  merged.md\nUD notes/ours.md\nUD ours.md\nDU \"their file.md\"\n?? notes\n"
+    );
+    for args in [&["ls-files", "--stage"][..], &["diff"][..], &["diff", "--cached"][..]] {
+        assert_eq!(
+            text(&git(&fresh, &environment, args)),
+            text(&git(&work, &environment, args)),
+            "git {args:?}"
+        );
+    }
+    for (name, content) in [
+        ("README.md", "<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> unpushed\n"),
+        ("their file.md", "theirs\n"),
+        ("notes", "a file now\n"),
+    ] {
+        assert_eq!(
+            std::fs::read_to_string(fresh.join(name)).expect("a restored file"),
+            content
+        );
+    }
+    assert!(!fresh.join("ours.md").exists());
+    git(&fresh, &environment, &["add", "--all"]);
+    git(&fresh, &environment, &["commit", "--quiet", "--no-edit"]);
+    assert_eq!(
+        text(&git(&fresh, &environment, &["rev-parse", "HEAD^1", "HEAD^2"])),
+        text(&git(&work, &environment, &["rev-parse", "ticket", "unpushed"]))
+    );
 }
 
 #[test]
