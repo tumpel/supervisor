@@ -109,7 +109,11 @@ pub fn responds(protocol: &GuestHarnessProtocol, line: &str) -> bool {
     };
     let field = |pointer: &str| value.pointer(pointer).and_then(Value::as_str);
     match protocol {
-        GuestHarnessProtocol::ClaudeStreamJson => field("/type") == Some("assistant"),
+        GuestHarnessProtocol::ClaudeStreamJson => match field("/type") {
+            Some("assistant") => true,
+            Some("system") => field("/subtype") == Some("status") && field("/status") == Some("compacting"),
+            _ => false,
+        },
         GuestHarnessProtocol::CodexExecJson => {
             matches!(field("/type"), Some("item.started" | "item.completed"))
                 && matches!(
@@ -678,6 +682,11 @@ mod tests {
                 false,
             ),
             (GuestHarnessProtocol::ClaudeStreamJson, r#"{"type":"assistant"}"#, true),
+            (
+                GuestHarnessProtocol::ClaudeStreamJson,
+                r#"{"type":"system","subtype":"status","status":"compacting","compact_output_chars":0}"#,
+                true,
+            ),
             (CODEX, r#"{"type":"thread.started","thread_id":"t"}"#, false),
             (CODEX, r#"{"type":"turn.started"}"#, false),
             (
