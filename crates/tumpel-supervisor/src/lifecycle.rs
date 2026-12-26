@@ -4719,17 +4719,15 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         }
         self.load_suspended(suspended_record, suspended_changed, &handed_sessions)?;
         self.runner.standing.write(|boxes| *boxes = standing)?;
-        if recorded {
-            for (record, tap) in failed.into_values() {
-                self.settle_lost(&record, tap)?;
-                if self.stuck.contains_key(record.session_id.as_str()) {
-                    claimed.extend(u8::try_from(record.tap_index).ok());
-                    sessions.push(record.session_id);
-                }
+        for (record, tap) in failed.into_values() {
+            self.settle_lost(&record, tap)?;
+            if self.stuck.contains_key(record.session_id.as_str()) {
+                claimed.extend(u8::try_from(record.tap_index).ok());
+                sessions.push(record.session_id);
             }
-            sessions.extend(self.suspended.values().map(|disk| disk.session_id.clone()));
-            self.runner.vmm.remove_leftovers(&claimed, &sessions)?;
         }
+        sessions.extend(self.suspended.values().map(|disk| disk.session_id.clone()));
+        self.runner.vmm.remove_leftovers(&claimed, &sessions)?;
         self.ensure_evict_reserve();
         self.publish();
         Ok(())

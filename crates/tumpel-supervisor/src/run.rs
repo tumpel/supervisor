@@ -3771,8 +3771,8 @@ mod tests {
 
             let record = new
                 .overlay("session-3")
-                .parent()
-                .and_then(Path::parent)
+                .ancestors()
+                .nth(3)
                 .expect("the staging directory")
                 .join("suspended.json");
             while std::fs::read_to_string(&record)
