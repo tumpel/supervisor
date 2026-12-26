@@ -135,7 +135,11 @@ pub fn responds(protocol: &GuestHarnessProtocol, line: &str) -> bool {
             field("/type") == Some("message_start") && field("/message/role") == Some("assistant")
         }
         GuestHarnessProtocol::PromptOnStdin => matches!(field("/type"), Some("text" | "reasoning" | "tool_use")),
-        GuestHarnessProtocol::AntigravityStreamJson => field("/event") == Some("result"),
+        GuestHarnessProtocol::AntigravityStreamJson => match field("/event") {
+            Some("step_update") => matches!(field("/step_update/step_type"), Some("agent_response" | "tool")),
+            Some("result") => true,
+            _ => false,
+        },
         GuestHarnessProtocol::ShellLines | GuestHarnessProtocol::Unrecognised(_) => true,
     }
 }
@@ -725,8 +729,23 @@ mod tests {
             ),
             (
                 GuestHarnessProtocol::AntigravityStreamJson,
-                r#"{"event":"user"}"#,
+                r#"{"event":"step_update","step_update":{"conversation_id":"c","step_index":0,"state":"DONE","step_type":"user_input"}}"#,
                 false,
+            ),
+            (
+                GuestHarnessProtocol::AntigravityStreamJson,
+                r#"{"event":"step_update","step_update":{"conversation_id":"c","step_index":1,"state":"DONE","step_type":"system_message","duration_seconds":0.000787793}}"#,
+                false,
+            ),
+            (
+                GuestHarnessProtocol::AntigravityStreamJson,
+                r#"{"event":"step_update","step_update":{"conversation_id":"c","step_index":2,"state":"DONE","step_type":"agent_response","duration_seconds":11.434540323,"usage":{"input_tokens":11195,"output_tokens":1470,"thinking_tokens":1291,"cache_read_tokens":0,"total_tokens":12665}}}"#,
+                true,
+            ),
+            (
+                GuestHarnessProtocol::AntigravityStreamJson,
+                r#"{"event":"step_update","step_update":{"conversation_id":"c","step_index":3,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"ls"}}}}"#,
+                true,
             ),
             (
                 GuestHarnessProtocol::AntigravityStreamJson,
