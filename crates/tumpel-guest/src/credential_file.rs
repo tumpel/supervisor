@@ -6,7 +6,7 @@ use std::io::{self, Read, Write};
 use std::ops::Range;
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{FileExt, OpenOptionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -344,13 +344,12 @@ impl Patterns {
                     checked => checked
                         .map_err(|error| format!("checking changed credential file {}: {error}", path.display()))?,
                 };
-                let inode = (metadata.st_dev, metadata.st_ino);
                 match FileType::from_raw_mode(metadata.st_mode) {
                     FileType::Directory => pending.push(relative),
                     FileType::RegularFile
                         if (i128::from(metadata.st_ctime), i128::from(metadata.st_ctime_nsec))
                             >= (i128::from(began.tv_sec), i128::from(began.tv_nsec))
-                            && (metadata.st_nlink == 1 || !masked.contains(&inode)) =>
+                            && (metadata.st_nlink == 1 || !masked.contains(&(metadata.st_dev, metadata.st_ino))) =>
                     {
                         let opened = openat2(
                             &fd,
@@ -367,12 +366,13 @@ impl Patterns {
                         };
                         let file = File::from(file);
                         let mask_error = |error| format!("masking credentials in {}: {error}", path.display());
-                        if !file.metadata().map_err(mask_error)?.is_file() {
+                        let opened = file.metadata().map_err(mask_error)?;
+                        if !opened.is_file() {
                             continue;
                         }
                         self.mask_file(&file, &mut buffer, &stars).map_err(mask_error)?;
-                        if metadata.st_nlink > 1 {
-                            masked.insert(inode);
+                        if opened.nlink() > 1 {
+                            masked.insert((opened.dev(), opened.ino()));
                         }
                     }
                     _ => {}
@@ -506,7 +506,7 @@ fn collect_strings(
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixListener;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, Ordering};
