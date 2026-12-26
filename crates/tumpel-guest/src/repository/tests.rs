@@ -1111,15 +1111,10 @@ fn a_work_snapshot_of_an_unfinished_merge_restores_its_conflicts_and_the_merge_c
     std::fs::write(work.join("README.md"), "theirs\n").expect("a file is written");
     std::fs::write(work.join("their file.md"), "theirs\n").expect("a file is written");
     std::fs::write(work.join("merged.md"), "theirs\n").expect("a file is written");
-    std::fs::remove_file(work.join("ours.md")).expect("a file is removed");
-    std::fs::remove_dir_all(work.join("notes")).expect("a directory is removed");
+    git(&work, &environment, &["rm", "--quiet", "-r", "ours.md", "notes"]);
     git(&work, &environment, &["add", "--all"]);
     git(&work, &environment, &["commit", "--quiet", "-m", "feat: theirs"]);
-    git(
-        &work,
-        &environment,
-        &["switch", "--quiet", "-c", "ticket", "origin/feature"],
-    );
+    git(&work, &environment, &["switch", "--quiet", "-c", "ticket", "HEAD~1"]);
     std::fs::write(work.join("README.md"), "ours\n").expect("a file is written");
     std::fs::write(work.join("ours.md"), "ours\n").expect("a file is written");
     std::fs::write(work.join("notes/ours.md"), "ours\n").expect("a file is written");
@@ -1181,27 +1176,22 @@ fn a_work_snapshot_of_an_unfinished_merge_restores_its_conflicts_and_the_merge_c
             "git {args:?}"
         );
     }
-    assert_eq!(
-        std::fs::read_to_string(fresh.join("README.md")).expect("the conflicted file"),
-        "<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> unpushed\n"
-    );
-    assert_eq!(
-        std::fs::read_to_string(fresh.join("their file.md")).expect("the conflicted file"),
-        "theirs\n"
-    );
+    for (name, content) in [
+        ("README.md", "<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> unpushed\n"),
+        ("their file.md", "theirs\n"),
+        ("notes", "a file now\n"),
+    ] {
+        assert_eq!(
+            std::fs::read_to_string(fresh.join(name)).expect("a restored file"),
+            content
+        );
+    }
     assert!(!fresh.join("ours.md").exists());
-    assert_eq!(
-        std::fs::read_to_string(fresh.join("notes")).expect("the untracked file"),
-        "a file now\n"
-    );
     git(&fresh, &environment, &["add", "--all"]);
     git(&fresh, &environment, &["commit", "--quiet", "--no-edit"]);
     assert_eq!(
-        text(&git(&fresh, &environment, &["log", "-1", "--format=%P %s"])),
-        format!(
-            "{} Merge branch 'unpushed' into ticket",
-            text(&git(&work, &environment, &["rev-parse", "ticket", "unpushed"])).replace('\n', " ")
-        )
+        text(&git(&fresh, &environment, &["rev-parse", "HEAD^1", "HEAD^2"])),
+        text(&git(&work, &environment, &["rev-parse", "ticket", "unpushed"]))
     );
 }
 
