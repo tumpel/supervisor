@@ -6,12 +6,13 @@ use std::io::{self, Read, Write};
 use std::ops::Range;
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{FileExt, OpenOptionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use aho_corasick::AhoCorasick;
 use rustix::fs::{openat2, statat, AtFlags, Dir, FileType, Mode, OFlags, ResolveFlags, CWD};
+use rustix::io::Errno;
 use rustix::time::Timespec;
 use serde::de::IgnoredAny;
 use serde::Deserialize;
@@ -315,15 +316,18 @@ impl Patterns {
                     merged_directory.display()
                 )
             };
-            let fd = openat2(
+            let opened = openat2(
                 CWD,
                 &upper_directory,
                 OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
                 Mode::empty(),
                 ResolveFlags::NO_SYMLINKS,
             )
-            .map_err(scan_error)?;
-            let mut entries = Dir::read_from(&fd).map_err(scan_error)?;
+            .and_then(|fd| Dir::read_from(&fd).map(|entries| (fd, entries)));
+            let (fd, mut entries) = match opened {
+                Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) if directory != Path::new("") => continue,
+                opened => opened.map_err(scan_error)?,
+            };
             for entry in &mut entries {
                 let entry = entry.map_err(scan_error)?;
                 let name = entry.file_name();
@@ -335,25 +339,41 @@ impl Patterns {
                 if path.starts_with(work) {
                     continue;
                 }
-                let metadata = statat(&fd, name, AtFlags::SYMLINK_NOFOLLOW)
-                    .map_err(|error| format!("checking changed credential file {}: {error}", path.display()))?;
+                let metadata = match statat(&fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+                    Err(Errno::NOENT) => continue,
+                    checked => checked
+                        .map_err(|error| format!("checking changed credential file {}: {error}", path.display()))?,
+                };
                 match FileType::from_raw_mode(metadata.st_mode) {
                     FileType::Directory => pending.push(relative),
                     FileType::RegularFile
                         if (i128::from(metadata.st_ctime), i128::from(metadata.st_ctime_nsec))
                             >= (i128::from(began.tv_sec), i128::from(began.tv_nsec))
-                            && (metadata.st_nlink == 1 || masked.insert((metadata.st_dev, metadata.st_ino))) =>
+                            && (metadata.st_nlink == 1 || !masked.contains(&(metadata.st_dev, metadata.st_ino))) =>
                     {
-                        let file = openat2(
-                            CWD,
-                            &path,
+                        let opened = openat2(
+                            &fd,
+                            name,
                             OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
                             Mode::empty(),
                             ResolveFlags::NO_SYMLINKS,
-                        )
-                        .map_err(|error| format!("opening changed credential file {}: {error}", path.display()))?;
-                        self.mask_file(&File::from(file), &mut buffer, &stars)
-                            .map_err(|error| format!("masking credentials in {}: {error}", path.display()))?;
+                        );
+                        let file = match opened {
+                            Err(Errno::NOENT | Errno::NXIO | Errno::LOOP) => continue,
+                            opened => opened.map_err(|error| {
+                                format!("opening changed credential file {}: {error}", path.display())
+                            })?,
+                        };
+                        let file = File::from(file);
+                        let mask_error = |error| format!("masking credentials in {}: {error}", path.display());
+                        let opened = file.metadata().map_err(mask_error)?;
+                        if !opened.is_file() {
+                            continue;
+                        }
+                        self.mask_file(&file, &mut buffer, &stars).map_err(mask_error)?;
+                        if opened.nlink() > 1 {
+                            masked.insert((opened.dev(), opened.ino()));
+                        }
                     }
                     _ => {}
                 }
@@ -485,11 +505,15 @@ fn collect_strings(
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::collections::BTreeSet;
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
     use super::*;
+    use rustix::fs::{renameat_with, RenameFlags};
     use rustix::time::{clock_gettime, ClockId};
 
     fn scratch(name: &str) -> PathBuf {
@@ -735,5 +759,96 @@ mod tests {
             std::fs::read(work.join("file")).expect("working file"),
             b"example-value"
         );
+    }
+
+    #[test]
+    fn masks_changed_files_that_a_mount_made_during_the_turn_hides() {
+        let upper = tempfile::tempdir().expect("upper directory");
+        let merged = tempfile::tempdir().expect("root with the mount over var/lib/docker");
+        let hidden = upper.path().join("var/lib/docker");
+        let mounted = merged.path().join("var/lib/docker");
+        std::fs::create_dir_all(hidden.join("image/vfs")).expect("directory on the box disk");
+        std::fs::create_dir_all(&mounted).expect("directory in the mount");
+        std::fs::write(hidden.join("image/vfs/repositories.json"), b"example-value").expect("file only on the disk");
+        std::fs::write(hidden.join("engine-id"), b"example-value").expect("file on the disk");
+        std::fs::write(mounted.join("engine-id"), b"example-value").expect("file in the mount");
+        let grant = serde_json::from_value(json!({
+            "credentialHandoverId": "grant-1",
+            "expiresAt": "2026-11-14T12:00:00+01:00",
+            "connectors": [],
+            "variables": [{"name": "DATABASE_URL", "value": "example-value"}]
+        }))
+        .expect("grant");
+        let redaction = CredentialRedaction::new(&grant, None).expect("redaction");
+        let began = Timespec { tv_sec: 0, tv_nsec: 0 };
+
+        let scanned = redaction.mask_changed(upper.path(), merged.path(), &merged.path().join("workspace"), began);
+
+        assert_eq!(scanned, Ok(()));
+        for (file, content) in [
+            (hidden.join("image/vfs/repositories.json"), "*************"),
+            (hidden.join("engine-id"), "*************"),
+            (mounted.join("engine-id"), "example-value"),
+        ] {
+            assert_eq!(
+                std::fs::read_to_string(&file).expect("file"),
+                content,
+                "{}",
+                file.display()
+            );
+        }
+    }
+
+    #[test]
+    fn skips_only_what_disappears_during_the_scan() {
+        let grant = serde_json::from_value(json!({
+            "credentialHandoverId": "grant-1",
+            "expiresAt": "2026-11-14T12:00:00+01:00",
+            "connectors": [],
+            "variables": [{"name": "DATABASE_URL", "value": "example-value"}]
+        }))
+        .expect("grant");
+        let redaction = CredentialRedaction::new(&grant, None).expect("redaction");
+        let disk = tempfile::tempdir().expect("upper directory");
+        let scan = |upper: &Path| {
+            let began = Timespec { tv_sec: 0, tv_nsec: 0 };
+            redaction.mask_changed(upper, upper, &upper.join("workspace"), began)
+        };
+        let at = |name: &str| disk.path().join(name);
+        for directory in ["directory", "linked-directory"] {
+            std::fs::create_dir(at(directory)).expect("directory");
+        }
+        for file in ["no-directory", "file", "linked-file"] {
+            std::fs::write(at(file), b"example-value").expect("file");
+        }
+        for link in ["link-to-directory", "link-to-file"] {
+            std::os::unix::fs::symlink("nowhere", at(link)).expect("link");
+        }
+        let _socket = UnixListener::bind(at("no-file")).expect("something that is no file");
+        let scanned = AtomicBool::new(false);
+
+        let failures: BTreeSet<String> = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !scanned.load(Ordering::Relaxed) {
+                    std::fs::create_dir(at("deleted")).expect("directory");
+                    std::fs::write(at("deleted/file"), b"example-value").expect("file");
+                    std::fs::remove_dir_all(at("deleted")).expect("directory and file deleted");
+                    for (seen, replacement) in [
+                        ("directory", "no-directory"),
+                        ("linked-directory", "link-to-directory"),
+                        ("file", "no-file"),
+                        ("linked-file", "link-to-file"),
+                    ] {
+                        renameat_with(CWD, at(seen), CWD, at(replacement), RenameFlags::EXCHANGE).expect("replaced");
+                    }
+                }
+            });
+            let failures = (0..20_000).filter_map(|_| scan(disk.path()).err()).collect();
+            scanned.store(true, Ordering::Relaxed);
+            failures
+        });
+
+        assert_eq!(failures, BTreeSet::new());
+        assert!(scan(&disk.path().join("missing")).is_err());
     }
 }
