@@ -345,8 +345,8 @@ impl Patterns {
                             && (metadata.st_nlink == 1 || masked.insert((metadata.st_dev, metadata.st_ino))) =>
                     {
                         let file = openat2(
-                            CWD,
-                            &path,
+                            &fd,
+                            name,
                             OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
                             Mode::empty(),
                             ResolveFlags::NO_SYMLINKS,
