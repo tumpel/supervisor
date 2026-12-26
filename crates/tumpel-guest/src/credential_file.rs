@@ -485,8 +485,11 @@ fn collect_strings(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::unix::net::UnixListener;
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
     use super::*;
@@ -773,5 +776,47 @@ mod tests {
                 file.display()
             );
         }
+    }
+
+    #[test]
+    fn skips_only_what_disappears_during_the_scan() {
+        let grant = serde_json::from_value(json!({
+            "credentialHandoverId": "grant-1",
+            "expiresAt": "2026-11-14T12:00:00+01:00",
+            "connectors": [],
+            "variables": [{"name": "DATABASE_URL", "value": "example-value"}]
+        }))
+        .expect("grant");
+        let redaction = CredentialRedaction::new(&grant, None).expect("redaction");
+        let disk = tempfile::tempdir().expect("upper directory");
+        let scan = |upper: &Path| {
+            let began = Timespec { tv_sec: 0, tv_nsec: 0 };
+            redaction.mask_changed(upper, upper, &upper.join("workspace"), began)
+        };
+        let layer = disk.path().join("layer");
+        let state = disk.path().join("state");
+        let scanned = AtomicBool::new(false);
+
+        let failures: BTreeSet<String> = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !scanned.load(Ordering::Relaxed) {
+                    std::fs::create_dir_all(layer.join("diff")).expect("directory");
+                    std::fs::write(&state, b"example-value").expect("file");
+                    std::fs::remove_dir_all(&layer).expect("directory removed");
+                    std::fs::remove_file(&state).expect("file removed");
+                    std::fs::write(&layer, b"").expect("no directory in its place");
+                    let socket = UnixListener::bind(&state).expect("no file in its place");
+                    std::fs::remove_file(&layer).expect("place cleared");
+                    std::fs::remove_file(&state).expect("place cleared");
+                    drop(socket);
+                }
+            });
+            let failures = (0..20_000).filter_map(|_| scan(disk.path()).err()).collect();
+            scanned.store(true, Ordering::Relaxed);
+            failures
+        });
+
+        assert_eq!(failures, BTreeSet::new());
+        assert!(scan(&disk.path().join("missing")).is_err());
     }
 }
