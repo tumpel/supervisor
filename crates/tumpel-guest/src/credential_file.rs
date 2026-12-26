@@ -509,6 +509,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
+    use rustix::fs::{renameat_with, RenameFlags};
     use rustix::time::{clock_gettime, ClockId};
 
     fn scratch(name: &str) -> PathBuf {
@@ -809,23 +810,33 @@ mod tests {
             let began = Timespec { tv_sec: 0, tv_nsec: 0 };
             redaction.mask_changed(upper, upper, &upper.join("workspace"), began)
         };
-        let layer = disk.path().join("layer");
-        let state = disk.path().join("state");
-        let device = disk.path().join("device");
+        let at = |name: &str| disk.path().join(name);
+        for directory in ["directory", "linked-directory"] {
+            std::fs::create_dir(at(directory)).expect("directory");
+        }
+        for file in ["no-directory", "file", "linked-file"] {
+            std::fs::write(at(file), b"example-value").expect("file");
+        }
+        for link in ["link-to-directory", "link-to-file"] {
+            std::os::unix::fs::symlink("nowhere", at(link)).expect("link");
+        }
+        let _socket = UnixListener::bind(at("no-file")).expect("something that is no file");
         let scanned = AtomicBool::new(false);
 
         let failures: BTreeSet<String> = std::thread::scope(|scope| {
             scope.spawn(|| {
                 while !scanned.load(Ordering::Relaxed) {
-                    std::fs::create_dir_all(layer.join("diff")).expect("directory");
-                    std::fs::remove_dir_all(&layer).expect("directory removed");
-                    std::fs::write(&layer, b"").expect("no directory in its place");
-                    std::fs::remove_file(&layer).expect("place cleared");
-                    std::fs::write(&state, b"example-value").expect("file");
-                    let socket = UnixListener::bind(&device).expect("something that is no file");
-                    std::fs::rename(&device, &state).expect("no file in its place");
-                    std::fs::remove_file(&state).expect("place cleared");
-                    drop(socket);
+                    std::fs::create_dir(at("deleted")).expect("directory");
+                    std::fs::write(at("deleted/file"), b"example-value").expect("file");
+                    std::fs::remove_dir_all(at("deleted")).expect("directory and file deleted");
+                    for (seen, replacement) in [
+                        ("directory", "no-directory"),
+                        ("linked-directory", "link-to-directory"),
+                        ("file", "no-file"),
+                        ("linked-file", "link-to-file"),
+                    ] {
+                        renameat_with(CWD, at(seen), CWD, at(replacement), RenameFlags::EXCHANGE).expect("replaced");
+                    }
                 }
             });
             let failures = (0..20_000).filter_map(|_| scan(disk.path()).err()).collect();
