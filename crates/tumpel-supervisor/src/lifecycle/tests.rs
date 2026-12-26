@@ -670,6 +670,10 @@ impl Upper for Mounted {
 }
 
 impl MemoryVmm {
+    fn session_dir(&self, session: &str) -> PathBuf {
+        self.staging.join("sessions").join(session)
+    }
+
     fn end(&self, session: &str) {
         self.ended.send_modify(|ended| {
             ended.insert(session.to_string());
@@ -693,7 +697,7 @@ impl Vmm for MemoryVmm {
             boot: self.boot,
             session: session_id.to_string(),
             tap: tap.device(),
-            drive: self.staging.join(&**session_id).join(OVERLAY_DRIVE),
+            drive: self.session_dir(session_id).join(OVERLAY_DRIVE),
             drives: Arc::clone(&self.drives),
             log: Arc::clone(&self.log),
             hands: Arc::clone(&self.hands),
@@ -865,7 +869,7 @@ impl Vmm for MemoryVmm {
     }
 
     fn staging(&self, session_id: &EntityId) -> Result<PathBuf, String> {
-        Ok(self.staging.join(&**session_id))
+        Ok(self.session_dir(session_id))
     }
 
     fn image_cache(&self) -> PathBuf {
@@ -1979,7 +1983,7 @@ impl Host {
     }
 
     pub(crate) fn overlay(&self, session_id: &str) -> PathBuf {
-        self.vmm.staging.join(session_id).join(OVERLAY_DRIVE)
+        self.vmm.session_dir(session_id).join(OVERLAY_DRIVE)
     }
 
     pub(crate) fn free_disk_handle(&self) -> Arc<Mutex<Result<u64, String>>> {
@@ -3223,7 +3227,7 @@ async fn a_box_on_another_host_downloads_the_chunks_its_cache_lacks() {
         ["claim turn-2", "line 1 two", "complete 1"]
     );
     assert_eq!(second.log()[0], "restore session-1 root/turn-1");
-    let left: Vec<_> = std::fs::read_dir(second.vmm.staging.join("session-1"))
+    let left: Vec<_> = std::fs::read_dir(second.vmm.session_dir("session-1"))
         .expect("the box disk directory")
         .map(|entry| entry.expect("an entry").file_name())
         .collect();
@@ -3297,13 +3301,13 @@ async fn a_restore_missing_a_chunk_fails_the_turn_snapshot_unreadable() {
             && seen[1].contains("snapshot-1 (seq 1) of session session-1"),
         "{seen:?}"
     );
-    assert!(!second.vmm.staging.join("session-1").exists());
+    assert!(!second.vmm.session_dir("session-1").exists());
 }
 
 #[tokio::test]
 async fn a_failed_wake_preserves_the_retained_overlay_until_an_explicit_discard() {
     let mut host = host("retained-boot-failure", 1, Harness::Echo, Boot::FailsBind);
-    let session = host.vmm.staging.join("session-1");
+    let session = host.vmm.session_dir("session-1");
     std::fs::create_dir_all(&session).expect("the retained session directory");
     let overlay = session.join(OVERLAY_DRIVE);
     std::fs::write(&overlay, b"retained").expect("the retained overlay");
@@ -3336,7 +3340,7 @@ async fn a_failed_wake_preserves_the_retained_overlay_until_an_explicit_discard(
 #[tokio::test]
 async fn a_retained_overlay_wakes_without_downloading_an_offered_snapshot() {
     let mut host = host("retained-skips-snapshot", 1, Harness::Echo, Boot::Works);
-    let session = host.vmm.staging.join("session-1");
+    let session = host.vmm.session_dir("session-1");
     std::fs::create_dir_all(&session).expect("the retained session directory");
     let overlay = session.join(OVERLAY_DRIVE);
     std::fs::write(&overlay, b"retained").expect("the retained overlay");
@@ -3364,6 +3368,36 @@ async fn a_retained_overlay_wakes_without_downloading_an_offered_snapshot() {
         ["boot session-1 on tumpel0", "reconnect session-1", "pause session-1"]
     );
     assert_eq!(std::fs::read(&overlay).expect("the retained overlay"), b"retained");
+}
+
+#[tokio::test]
+async fn a_machine_enrolled_again_restores_the_offered_snapshot_instead_of_booting_a_disk_it_kept() {
+    let mut elsewhere = host("enrolled-again-elsewhere", 1, Harness::Echo, Boot::Works);
+    elsewhere.turn("turn-1", "session-1", "one", Vec::new());
+    elsewhere.settle(SETTLE).await;
+    let newer = elsewhere.snapshot("session-1");
+    assert_eq!(elsewhere.settle_until("snapshot done").await, ["snapshot done"]);
+
+    let vmm = memory_vmm(staging("enrolled-again"), Harness::Echo, Boot::Works);
+    std::fs::create_dir_all(vmm.session_dir("session-1")).expect("the session directory");
+    std::fs::write(vmm.session_dir("session-1").join(OVERLAY_DRIVE), b"older work").expect("the old disk");
+    let store = elsewhere.store.clone();
+    let mut enrolled_again = start_host(vmm, store, 1, settings(), 120, None, Some(55), None, false);
+
+    enrolled_again.turn("turn-2", "session-1", "two", vec![newer]);
+    assert_eq!(
+        enrolled_again.settle(SETTLE).await,
+        ["claim turn-2", "line 1 two", "complete 1"]
+    );
+    assert_eq!(
+        enrolled_again.log(),
+        [
+            "restore session-1 root/turn-1",
+            "boot session-1 on tumpel0",
+            "reconnect session-1",
+            "pause session-1"
+        ]
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -3410,7 +3444,7 @@ async fn a_refused_claim_stops_a_cold_turn_while_its_restore_root_is_held() {
     assert_eq!(handover.boxes, []);
     hold.1.notify_one();
     assert!(second.log().is_empty(), "the cancelled restore never starts a VM");
-    assert!(!second.vmm.staging.join("session-1").exists());
+    assert!(!second.vmm.session_dir("session-1").exists());
     assert!(
         second.received.try_recv().is_err(),
         "the channel owns the terminal failure"
@@ -4131,15 +4165,7 @@ async fn a_failed_adoption_whose_disk_cleanup_fails_stays_stuck_without_aborting
         .lock()
         .expect("failed reattaches")
         .insert("session-2".to_string());
-    let disk = old.vmm.staging.join("session-2");
-    if disk.exists() {
-        std::fs::remove_dir_all(&disk).expect("the old disk fixture goes");
-    }
-    std::fs::write(&disk, b"a file where the disk directory goes").expect("an undeletable disk fixture");
-    let leftovers = old.vmm.staging.join("sessions");
-    std::fs::create_dir_all(&leftovers).expect("the sessions fixture");
-    let leftover = leftovers.join("session-2");
-    std::fs::write(&leftover, b"a file where the session directory goes").expect("an undeletable leftover fixture");
+    let disk = undeletable_disk(&old, "session-2");
     let box_dir = old.vmm.staging.join(format!("box{}", standing.boxes[1].tap_index));
     std::fs::write(&box_dir, b"a file where the box directory goes").expect("an undeletable box fixture");
 
@@ -4158,7 +4184,7 @@ async fn a_failed_adoption_whose_disk_cleanup_fails_stays_stuck_without_aborting
         "the adopted and stuck boxes stay recorded"
     );
     assert!(
-        leftover.exists() && box_dir.exists(),
+        disk.exists() && box_dir.exists(),
         "startup keeps both directories of the stuck box"
     );
 
@@ -4172,6 +4198,16 @@ async fn a_failed_adoption_whose_disk_cleanup_fails_stays_stuck_without_aborting
     );
 }
 
+fn undeletable_disk(host: &Host, session: &str) -> PathBuf {
+    let disk = host.vmm.session_dir(session);
+    if disk.exists() {
+        std::fs::remove_dir_all(&disk).expect("the old disk fixture goes");
+    }
+    std::fs::create_dir_all(host.vmm.staging.join("sessions")).expect("the sessions directory");
+    std::fs::write(&disk, b"a file where the disk directory goes").expect("an undeletable disk fixture");
+    disk
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_box_missing_at_startup_stays_stuck_when_its_disk_cannot_be_freed() {
     let mut old = host("stuck-startup-without-reattach", 2, Harness::Echo, Boot::Works);
@@ -4180,11 +4216,7 @@ async fn a_box_missing_at_startup_stays_stuck_when_its_disk_cannot_be_freed() {
     old.runner.abort();
     let standing = old.standing();
     old.lose_recorded_size("session-1");
-    let disk = old.vmm.staging.join("session-1");
-    if disk.exists() {
-        std::fs::remove_dir_all(&disk).expect("the old disk fixture goes");
-    }
-    std::fs::write(&disk, b"a file where the disk directory goes").expect("an undeletable disk fixture");
+    let disk = undeletable_disk(&old, "session-1");
     let box_dir = old.vmm.staging.join("box0");
     std::fs::write(&box_dir, b"a file where the box directory goes").expect("an undeletable box fixture");
 
@@ -4235,7 +4267,7 @@ async fn a_box_whose_disk_cannot_be_freed_keeps_its_tap_record_and_heartbeat() {
     host.settle_until("complete 1").await;
     host.snapshot("session-1");
     assert_eq!(host.settle_until("snapshot done").await, ["snapshot done"]);
-    let dir = host.vmm.staging.join("session-1");
+    let dir = host.vmm.session_dir("session-1");
     std::fs::remove_dir_all(&dir).expect("the disk directory goes");
     std::fs::write(&dir, b"a file where the disk directory goes").expect("a file");
 
@@ -5622,7 +5654,7 @@ async fn a_snapshotted_box_idle_for_the_offered_idle_time_is_stopped_and_answers
         ["box gone session-1 box-session-1"]
     );
     assert_eq!(host.log(), ["stop session-1"]);
-    assert!(!host.vmm.staging.join("session-1").exists());
+    assert!(!host.vmm.session_dir("session-1").exists());
 
     host.turn("turn-2", "session-1", "two", vec![first]);
     assert_eq!(host.settle(SETTLE).await, ["claim turn-2", "line 1 two", "complete 1"]);
@@ -6397,13 +6429,13 @@ async fn a_teardown_after_the_snapshot_stops_a_clean_box_and_the_next_turn_boots
             "stop session-1"
         ]
     );
-    assert!(!host.vmm.staging.join("session-1").exists());
-    std::fs::create_dir_all(host.vmm.staging.join("session-1")).expect("a disk a lost box left");
+    assert!(!host.vmm.session_dir("session-1").exists());
+    std::fs::create_dir_all(host.vmm.session_dir("session-1")).expect("a disk a lost box left");
 
     host.teardown("session-1");
     assert_eq!(host.settle(SETTLE).await, ["box gone session-1 box-session-1"]);
     assert_eq!(host.log(), Vec::<String>::new());
-    assert!(!host.vmm.staging.join("session-1").exists());
+    assert!(!host.vmm.session_dir("session-1").exists());
 
     host.turn("turn-2", "session-1", "two", vec![first]);
     assert_eq!(host.settle(SETTLE).await, ["claim turn-2", "line 1 two", "complete 1"]);
@@ -6814,7 +6846,7 @@ async fn a_snapshot_cancelled_while_opening_the_upper_holds_its_disk_charge_unti
     );
 
     release.send(()).expect("the worker waits");
-    let scratch = host.vmm.staging.join("session-1/snapshot-00000001");
+    let scratch = host.vmm.session_dir("session-1").join("snapshot-00000001");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while scratch.exists() {
         if tokio::time::Instant::now() >= deadline {
@@ -6902,7 +6934,7 @@ fn stuck_archive(name: &str) -> PathBuf {
     let session = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../target/lifecycle-tests")
         .join(name)
-        .join("session-1");
+        .join("sessions/session-1");
     std::fs::create_dir_all(&session).expect("session staging");
     let archive = session.join("restore.tar");
     let made = std::process::Command::new("mkfifo")
@@ -7080,7 +7112,7 @@ async fn a_stuck_reassembly_outlasts_the_boot_budget_then_fails_with_its_size() 
             && seen[0].contains("bytes in"),
         "{seen:?}"
     );
-    assert!(!host.vmm.staging.join("session-1").exists());
+    assert!(!host.vmm.session_dir("session-1").exists());
 }
 
 #[tokio::test]
@@ -7101,11 +7133,7 @@ async fn a_restore_that_outlasts_the_dispatch_credential_fails_dispatch_credenti
 #[tokio::test]
 async fn a_box_disk_that_cannot_be_deleted_stops_the_box_runner_with_disk_not_freed() {
     let host = host("disk-not-freed", 1, Harness::Echo, Boot::Works);
-    std::fs::write(
-        host.vmm.staging.join("session-1"),
-        b"a file where the disk directory goes",
-    )
-    .expect("a file");
+    undeletable_disk(&host, "session-1");
 
     host.teardown("session-1");
 
@@ -8417,8 +8445,8 @@ async fn restart_keeps_surviving_suspended_disks_and_reports_lost_ones_as_box_go
         vec!["session-1".to_string(), "session-2".to_string()]
     );
 
-    let kept_leftover = old.vmm.staging.join("sessions/session-1/overlay.ext4");
-    let orphan_leftover = old.vmm.staging.join("sessions/orphan/overlay.ext4");
+    let kept_leftover = old.overlay("session-1");
+    let orphan_leftover = old.overlay("orphan");
     for path in [&kept_leftover, &orphan_leftover] {
         std::fs::create_dir_all(path.parent().expect("dir")).expect("dir");
         std::fs::write(path, vec![3u8; 4096]).expect("leftover");
@@ -8445,7 +8473,7 @@ async fn restart_keeps_surviving_suspended_disks_and_reports_lost_ones_as_box_go
         "remove_leftovers still deletes unrecorded orphan directories"
     );
     assert!(
-        !crashed_before_outbox.vmm.staging.join("session-2").exists(),
+        !crashed_before_outbox.vmm.session_dir("session-2").exists(),
         "the lost suspended session directory is cleared"
     );
 
@@ -8532,15 +8560,8 @@ async fn upgrading_without_suspended_json_tracks_evidenced_disks_drops_orphans_a
     let handover = old.ask_handover().await.expect("handover");
 
     let retained_overlay = old.overlay("session-suspended");
-    let retained_in_sessions = old.vmm.staging.join("sessions/session-suspended/overlay.ext4");
     let orphan_overlay = old.overlay("orphan");
-    let orphan_in_sessions = old.vmm.staging.join("sessions/orphan/overlay.ext4");
-    for (path, fill) in [
-        (&retained_overlay, 9u8),
-        (&retained_in_sessions, 9u8),
-        (&orphan_overlay, 7u8),
-        (&orphan_in_sessions, 7u8),
-    ] {
+    for (path, fill) in [(&retained_overlay, 9u8), (&orphan_overlay, 7u8)] {
         std::fs::create_dir_all(path.parent().expect("overlay dir")).expect("overlay dir");
         std::fs::write(path, vec![fill; 4096]).expect("overlay");
     }
@@ -8558,11 +8579,11 @@ async fn upgrading_without_suspended_json_tracks_evidenced_disks_drops_orphans_a
         "upgrading with an existing retained overlay emits no BoxGone"
     );
     assert!(
-        retained_in_sessions.exists(),
+        retained_overlay.exists(),
         "remove_leftovers keeps the retained overlay evidenced by channel.json"
     );
     assert!(
-        !orphan_in_sessions.exists(),
+        !orphan_overlay.exists(),
         "remove_leftovers deletes a nonempty orphan overlay without suspend evidence"
     );
     assert_eq!(
@@ -8596,7 +8617,6 @@ async fn upgrading_without_suspended_json_tracks_evidenced_disks_drops_orphans_a
     );
 
     std::fs::remove_file(&retained_overlay).expect("losing adopted overlay before restart");
-    std::fs::remove_file(&retained_in_sessions).expect("losing adopted session overlay before restart");
     let standing = upgraded.standing();
     upgraded.runner.abort();
     let mut after_loss = upgraded.crashed(standing, false);
@@ -8694,9 +8714,6 @@ async fn a_mid_turn_crash_after_wake_drops_the_stale_suspended_record_and_emits_
     let standing = old.standing();
     assert_eq!(standing.boxes.len(), 1);
     assert_eq!(standing.boxes[0].box_id.as_str(), "box-session-1-woken");
-    let crashed_leftover = old.vmm.staging.join("sessions/session-1/overlay.ext4");
-    std::fs::create_dir_all(crashed_leftover.parent().expect("sessions dir")).expect("sessions dir");
-    std::fs::write(&crashed_leftover, vec![6u8; 4096]).expect("crashed overlay");
 
     old.runner.abort();
     let mut restarted = old.crashed(standing, false);
@@ -8709,7 +8726,7 @@ async fn a_mid_turn_crash_after_wake_drops_the_stale_suspended_record_and_emits_
     assert_eq!(seen[1], "box gone session-1 box-session-1-woken");
     assert_eq!(restarted.holdings.borrow().suspended_drives, Vec::<String>::new());
     assert!(
-        !crashed_leftover.exists(),
+        !overlay.exists(),
         "remove_leftovers deletes the crashed box's overlay instead of keeping it as suspended"
     );
 }
