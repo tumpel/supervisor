@@ -1,4 +1,4 @@
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
@@ -17,6 +17,9 @@ pub const BUNDLE: &str = "commits.bundle";
 pub const STAGED: &str = "staged.patch";
 pub const UNSTAGED: &str = "unstaged.patch";
 pub const UNTRACKED: &str = "untracked";
+pub const UNMERGED: &str = "unmerged";
+pub const MERGE: &str = "merge";
+const MERGE_HEAD: &str = "MERGE_HEAD";
 const HOME: &str = "root";
 const DEFAULT_BRANCH: &str = "origin/HEAD";
 
@@ -160,6 +163,47 @@ fn words<'a>(text: &[&'a str]) -> Vec<&'a OsStr> {
     text.iter().map(|word| OsStr::new(*word)).collect()
 }
 
+pub fn unmerged_paths(entries: &[u8]) -> Vec<&OsStr> {
+    let mut paths: Vec<&OsStr> = entries
+        .split(|byte| *byte == 0)
+        .filter_map(|entry| entry.splitn(2, |byte| *byte == b'\t').nth(1))
+        .map(OsStr::from_bytes)
+        .collect();
+    paths.dedup();
+    paths
+}
+
+fn merge_heads(workspace: &Path) -> Result<String, Failure> {
+    let path = workspace.join(".git").join(MERGE_HEAD);
+    match std::fs::read_to_string(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        read => read.map_err(|error| Failure {
+            reason: GuestSnapshotFailureReason::WorkUnreadable,
+            detail: format!("reading {}: {error}", path.display()),
+        }),
+    }
+}
+
+fn append_merge(
+    tar: &mut tar::Builder<File>,
+    workspace: &Path,
+    conflicted: &[&OsStr],
+    root: &Path,
+) -> Result<(), Failure> {
+    let contents = conflicted
+        .iter()
+        .map(|path| (workspace.join(path), root.join(UNTRACKED).join(path)));
+    let state = [MERGE_HEAD, "MERGE_MODE", "MERGE_MSG"]
+        .map(|name| (workspace.join(".git").join(name), root.join(MERGE).join(name)));
+    for (source, name) in contents.chain(state) {
+        match tar.append_path_with_name(source, name) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            appended => appended.map_err(|error| unwritable(format!("writing the Work tar: {error}")))?,
+        }
+    }
+    Ok(())
+}
+
 fn append_work(
     tar: &mut tar::Builder<File>,
     work: &Work,
@@ -183,18 +227,37 @@ fn append_work(
     let git = |args: &[&OsStr]| git_with(args, [Stdio::null(), Stdio::piped()]);
     let commit = git(&words(&["rev-parse", "HEAD"]))?;
     let branch = git(&words(&["branch", "--show-current"]))?;
-    let listed = git(&words(&["rev-list", "--boundary", "HEAD", "--not", DEFAULT_BRANCH]))?;
+    let range = format!("HEAD\n{}--not\n{DEFAULT_BRANCH}\n", merge_heads(work.workspace)?);
+    let revisions: Vec<&OsStr> = range.lines().map(OsStr::new).collect();
+    let listed = git(&[&words(&["rev-list", "--boundary"])[..], &revisions].concat())?;
     let (needed, ahead): (Vec<&[u8]>, Vec<&[u8]>) = listed
         .split_inclusive(|byte| *byte == b'\n')
         .partition(|line| line.starts_with(b"-"));
-    let staged = git(&words(&["diff", "--cached", "--binary", "--no-color", "--no-ext-diff"]))?;
-    let unstaged = git(&words(&["diff", "--binary", "--no-color", "--no-ext-diff"]))?;
+    let unmerged = git(&words(&["ls-files", "--unmerged", "-z"]))?;
+    let conflicted = unmerged_paths(&unmerged);
+    let excluded: Vec<OsString> = conflicted
+        .iter()
+        .map(|path| [OsStr::new(":(exclude,literal)"), path].into_iter().collect())
+        .collect();
+    let diff = |args: &[&str]| {
+        let mut args = words(args);
+        args.extend(words(&["--binary", "--no-color", "--no-ext-diff", "--", "."]));
+        args.extend(excluded.iter().map(OsString::as_os_str));
+        git(&args)
+    };
+    let staged = diff(&["diff", "--cached"])?;
+    let unstaged = diff(&["diff"])?;
     let untracked = git(&words(&["ls-files", "--others", "--exclude-standard", "-z"]))?;
     let mut head = [commit.trim_ascii(), branch.trim_ascii()].join(&b"\n"[..]);
     head.push(b'\n');
     let root = Path::new(STATE).join(WORK);
     let tar_failed = |error: std::io::Error| unwritable(format!("writing the Work tar: {error}"));
-    for (name, bytes) in [(HEAD, &head), (STAGED, &staged), (UNSTAGED, &unstaged)] {
+    for (name, bytes) in [
+        (HEAD, &head),
+        (STAGED, &staged),
+        (UNSTAGED, &unstaged),
+        (UNMERGED, &unmerged),
+    ] {
         let mut header = tar::Header::new_gnu();
         header.set_size(bytes.len() as u64);
         header.set_mode(0o644);
@@ -202,15 +265,8 @@ fn append_work(
             .map_err(tar_failed)?;
     }
     if !ahead.is_empty() {
-        git(&words(&[
-            "rev-list",
-            "--objects",
-            "--quiet",
-            "--exclude-promisor-objects",
-            "HEAD",
-            "--not",
-            DEFAULT_BRANCH,
-        ]))?;
+        let own = ["rev-list", "--objects", "--quiet", "--exclude-promisor-objects"];
+        git(&[&words(&own)[..], &revisions].concat())?;
         let format = git(&words(&["rev-parse", "--show-object-format"]))?;
         let header = [
             &b"# v3 git bundle\n@object-format="[..],
@@ -223,9 +279,9 @@ fn append_work(
         .concat();
         let bundle_failed = |error: std::io::Error| unwritable(format!("writing {}: {error}", bundle.path().display()));
         bundle.as_file().write_all(&header).map_err(bundle_failed)?;
-        let (range, mut range_writer) = std::io::pipe().map_err(bundle_failed)?;
-        write!(range_writer, "HEAD\n^{DEFAULT_BRANCH}\n").map_err(bundle_failed)?;
-        drop(range_writer);
+        let (packed, mut packed_writer) = std::io::pipe().map_err(bundle_failed)?;
+        packed_writer.write_all(range.as_bytes()).map_err(bundle_failed)?;
+        drop(packed_writer);
         let pack = bundle.as_file().try_clone().map_err(bundle_failed)?;
         git_with(
             &words(&[
@@ -236,7 +292,7 @@ fn append_work(
                 "--delta-base-offset",
                 "--missing=allow-any",
             ]),
-            [range.into(), pack.into()],
+            [packed.into(), pack.into()],
         )?;
         tar.append_path_with_name(bundle.path(), root.join(BUNDLE))
             .map_err(tar_failed)?;
@@ -246,7 +302,7 @@ fn append_work(
         tar.append_path_with_name(work.workspace.join(path), root.join(UNTRACKED).join(path))
             .map_err(tar_failed)?;
     }
-    Ok(())
+    append_merge(tar, work.workspace, &conflicted, &root)
 }
 
 pub fn layer(upper: &Path, file: &Path, environment: &[(String, String)], limit: Duration) -> Result<Written, Failure> {

@@ -227,9 +227,10 @@ pub fn restore(
     };
     git(at)?;
     git(&["reset", "--quiet", "--hard"])?;
-    let output = |args: &[&OsStr]| {
+    let output = |args: &[&OsStr], input: Option<&Path>| {
         let task = Task {
             fix: GIT_FIX,
+            input,
             capture: true,
         };
         run(dir, "git", args, &task, environment, confinement, limit).map_err(|failure| failure.detail)
@@ -239,19 +240,15 @@ pub fn restore(
     let numstat = if size.len() == 0 {
         Vec::new()
     } else {
-        output(&[
-            OsStr::new("apply"),
-            OsStr::new("--numstat"),
-            OsStr::new("-z"),
-            staged.as_os_str(),
-        ])?
+        let numstat = ["apply", "--numstat", "-z"].map(OsStr::new);
+        output(&[&numstat[..], &[staged.as_os_str()]].concat(), None)?
     };
     let paths = numstat_paths(&numstat)?;
     let collisions = if paths.is_empty() {
         Vec::new()
     } else {
         let listed = ["--literal-pathspecs", "ls-files", "-z", "--others", "--"].map(OsStr::new);
-        output(&[&listed[..], &paths].concat())?
+        output(&[&listed[..], &paths].concat(), None)?
     };
     let collisions: Vec<&OsStr> = collisions
         .split(|byte| *byte == 0)
@@ -260,7 +257,7 @@ pub fn restore(
         .collect();
     let aside = dir.join(SET_ASIDE);
     move_paths(dir, &aside, &collisions)?;
-    if let Err(error) = apply_work(dir, work, &git) {
+    if let Err(error) = apply_work(dir, work, &git, &output) {
         git(&["reset", "--quiet"])
             .and_then(|()| move_paths(&aside, dir, &collisions))
             .map_err(|undo| format!("{error}; putting the setup files back: {undo}"))?;
@@ -284,8 +281,15 @@ pub fn restore(
     std::fs::remove_dir_all(&done).map_err(|error| format!("removing {}: {error}", done.display()))
 }
 
-fn apply_work(dir: &Path, work: &Path, git: &dyn Fn(&[&str]) -> Result<(), String>) -> Result<(), String> {
-    use tumpel_guest::snapshot::{STAGED, UNSTAGED, UNTRACKED};
+type Output<'a> = &'a dyn Fn(&[&OsStr], Option<&Path>) -> Result<Vec<u8>, String>;
+
+fn apply_work(
+    dir: &Path,
+    work: &Path,
+    git: &dyn Fn(&[&str]) -> Result<(), String>,
+    output: Output,
+) -> Result<(), String> {
+    use tumpel_guest::snapshot::{MERGE, STAGED, UNSTAGED, UNTRACKED};
     for (patch, index) in [(STAGED, true), (UNSTAGED, false)] {
         let patch = work.join(patch);
         let size = std::fs::metadata(&patch).map_err(|error| format!("reading {}: {error}", patch.display()))?;
@@ -299,7 +303,25 @@ fn apply_work(dir: &Path, work: &Path, git: &dyn Fn(&[&str]) -> Result<(), Strin
             git(&["apply", patch.as_str()])?;
         }
     }
-    copy_tree(&work.join(UNTRACKED), dir)
+    unmerge(work, output)?;
+    copy_tree(&work.join(UNTRACKED), dir)?;
+    copy_tree(&work.join(MERGE), &dir.join(".git"))
+}
+
+fn unmerge(work: &Path, output: Output) -> Result<(), String> {
+    use tumpel_guest::snapshot::{unmerged_paths, UNMERGED};
+    let stages = work.join(UNMERGED);
+    let entries = match std::fs::read(&stages) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        read => read.map_err(|error| format!("reading {}: {error}", stages.display()))?,
+    };
+    let paths = unmerged_paths(&entries);
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let remove = ["--literal-pathspecs", "rm", "--force", "--ignore-unmatch", "--"].map(OsStr::new);
+    output(&[&remove[..], &paths].concat(), None)?;
+    output(&["update-index", "-z", "--index-info"].map(OsStr::new), Some(&stages)).map(drop)
 }
 
 fn numstat_paths(numstat: &[u8]) -> Result<Vec<&OsStr>, String> {
@@ -371,6 +393,7 @@ fn copy_tree(from: &Path, to: &Path) -> Result<(), String> {
 
 struct Task<'a> {
     fix: &'a str,
+    input: Option<&'a Path>,
     capture: bool,
 }
 
@@ -385,6 +408,7 @@ fn git(
 ) -> Result<(), CloneFailure> {
     let task = Task {
         fix: GIT_FIX,
+        input: None,
         capture: false,
     };
     run(dir, "git", args, &task, environment, confinement, limit).map(drop)
@@ -399,6 +423,7 @@ pub fn git_output(
 ) -> Result<String, CloneFailure> {
     let task = Task {
         fix: GIT_FIX,
+        input: None,
         capture: true,
     };
     let stdout = run(dir, "git", args, &task, environment, confinement, limit)?;
@@ -426,6 +451,11 @@ fn run<S: AsRef<OsStr>>(
         .map(|arg| arg.as_ref().to_string_lossy())
         .collect::<Vec<_>>()
         .join(" ");
+    let input = task.input.map_or(Ok(Stdio::null()), |path| {
+        std::fs::File::open(path)
+            .map(Stdio::from)
+            .map_err(|error| failure(Other, format!("reading {}: {error}", path.display())))
+    })?;
     let mut command = Command::new(program);
     confinement.apply(&mut command);
     let child = command
@@ -434,7 +464,7 @@ fn run<S: AsRef<OsStr>>(
         .env_clear()
         .envs(environment.iter().map(|(name, value)| (name, value)))
         .process_group(0)
-        .stdin(Stdio::null())
+        .stdin(input)
         .stdout(if task.capture { Stdio::piped() } else { Stdio::null() })
         .stderr(Stdio::piped())
         .spawn()
