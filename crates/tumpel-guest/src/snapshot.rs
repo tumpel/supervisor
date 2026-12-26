@@ -320,6 +320,8 @@ pub fn layer(upper: &Path, file: &Path, environment: &[(String, String)], limit:
             file.as_os_str(),
             OsStr::new("-comp"),
             OsStr::new("zstd"),
+            OsStr::new("-Xcompression-level"),
+            OsStr::new("1"),
             OsStr::new("-xattrs"),
             OsStr::new("-noappend"),
             OsStr::new("-quiet"),
