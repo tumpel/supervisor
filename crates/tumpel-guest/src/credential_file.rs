@@ -325,7 +325,7 @@ impl Patterns {
             )
             .and_then(|fd| Dir::read_from(&fd).map(|entries| (fd, entries)));
             let (fd, mut entries) = match opened {
-                Err(Errno::NOENT) if directory != Path::new("") => continue,
+                Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) if directory != Path::new("") => continue,
                 opened => opened.map_err(scan_error)?,
             };
             for entry in &mut entries {
@@ -360,13 +360,17 @@ impl Patterns {
                             ResolveFlags::NO_SYMLINKS,
                         );
                         let file = match opened {
-                            Err(Errno::NOENT) => continue,
+                            Err(Errno::NOENT | Errno::NXIO | Errno::LOOP) => continue,
                             opened => opened.map_err(|error| {
                                 format!("opening changed credential file {}: {error}", path.display())
                             })?,
                         };
-                        self.mask_file(&File::from(file), &mut buffer, &stars)
-                            .map_err(|error| format!("masking credentials in {}: {error}", path.display()))?;
+                        let file = File::from(file);
+                        let mask_error = |error| format!("masking credentials in {}: {error}", path.display());
+                        if !file.metadata().map_err(mask_error)?.is_file() {
+                            continue;
+                        }
+                        self.mask_file(&file, &mut buffer, &stars).map_err(mask_error)?;
                         if metadata.st_nlink > 1 {
                             masked.insert(inode);
                         }
