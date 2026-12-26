@@ -1099,6 +1099,8 @@ fn a_work_snapshot_of_an_unfinished_merge_restores_its_conflicts_and_the_merge_c
     let environment = box_environment(&root, None, false);
     let source = public_repository(&root, &environment);
     std::fs::write(source.join("ours.md"), "base\n").expect("a file is written");
+    std::fs::create_dir(source.join("notes")).expect("a directory is created");
+    std::fs::write(source.join("notes/ours.md"), "base\n").expect("a file is written");
     std::fs::write(source.join("their file.md"), "base\n").expect("a file is written");
     git(&source, &environment, &["add", "."]);
     git(&source, &environment, &["commit", "--quiet", "-m", "feat: base"]);
@@ -1110,6 +1112,7 @@ fn a_work_snapshot_of_an_unfinished_merge_restores_its_conflicts_and_the_merge_c
     std::fs::write(work.join("their file.md"), "theirs\n").expect("a file is written");
     std::fs::write(work.join("merged.md"), "theirs\n").expect("a file is written");
     std::fs::remove_file(work.join("ours.md")).expect("a file is removed");
+    std::fs::remove_dir_all(work.join("notes")).expect("a directory is removed");
     git(&work, &environment, &["add", "--all"]);
     git(&work, &environment, &["commit", "--quiet", "-m", "feat: theirs"]);
     git(
@@ -1119,6 +1122,7 @@ fn a_work_snapshot_of_an_unfinished_merge_restores_its_conflicts_and_the_merge_c
     );
     std::fs::write(work.join("README.md"), "ours\n").expect("a file is written");
     std::fs::write(work.join("ours.md"), "ours\n").expect("a file is written");
+    std::fs::write(work.join("notes/ours.md"), "ours\n").expect("a file is written");
     std::fs::remove_file(work.join("their file.md")).expect("a file is removed");
     git(&work, &environment, &["commit", "--quiet", "--all", "-m", "feat: ours"]);
     let merge = Command::new("git")
@@ -1130,6 +1134,8 @@ fn a_work_snapshot_of_an_unfinished_merge_restores_its_conflicts_and_the_merge_c
         .expect("git runs");
     assert_eq!(merge.status.code(), Some(1), "{merge:?}");
     std::fs::remove_file(work.join("ours.md")).expect("the agent removes a conflicted file");
+    std::fs::remove_dir_all(work.join("notes")).expect("the agent removes a directory with a conflicted file");
+    std::fs::write(work.join("notes"), "a file now\n").expect("the agent writes a file in its place");
     let state = root.join("state");
     std::fs::create_dir_all(&state).expect("the state directory is created");
     let file = root.join("snapshot/snapshot-1");
@@ -1166,7 +1172,7 @@ fn a_work_snapshot_of_an_unfinished_merge_restores_its_conflicts_and_the_merge_c
 
     assert_eq!(
         String::from_utf8_lossy(&git(&fresh, &environment, &["status", "--porcelain"]).stdout),
-        "UU README.md\nA  merged.md\nUD ours.md\nDU \"their file.md\"\n"
+        "UU README.md\nA  merged.md\nUD notes/ours.md\nUD ours.md\nDU \"their file.md\"\n?? notes\n"
     );
     for args in [&["ls-files", "--stage"][..], &["diff"][..], &["diff", "--cached"][..]] {
         assert_eq!(
@@ -1184,6 +1190,10 @@ fn a_work_snapshot_of_an_unfinished_merge_restores_its_conflicts_and_the_merge_c
         "theirs\n"
     );
     assert!(!fresh.join("ours.md").exists());
+    assert_eq!(
+        std::fs::read_to_string(fresh.join("notes")).expect("the untracked file"),
+        "a file now\n"
+    );
     git(&fresh, &environment, &["add", "--all"]);
     git(&fresh, &environment, &["commit", "--quiet", "--no-edit"]);
     assert_eq!(

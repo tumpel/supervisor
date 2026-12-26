@@ -1,4 +1,4 @@
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
 use std::fs::File;
 use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
@@ -190,6 +190,7 @@ fn append_merge(
     conflicted: &[&OsStr],
     root: &Path,
 ) -> Result<(), Failure> {
+    use std::io::ErrorKind;
     let contents = conflicted
         .iter()
         .map(|path| (workspace.join(path), root.join(UNTRACKED).join(path)));
@@ -197,7 +198,7 @@ fn append_merge(
         .map(|name| (workspace.join(".git").join(name), root.join(MERGE).join(name)));
     for (source, name) in contents.chain(state) {
         match tar.append_path_with_name(source, name) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
             appended => appended.map_err(|error| unwritable(format!("writing the Work tar: {error}")))?,
         }
     }
@@ -235,18 +236,22 @@ fn append_work(
         .partition(|line| line.starts_with(b"-"));
     let unmerged = git(&words(&["ls-files", "--unmerged", "-z"]))?;
     let conflicted = unmerged_paths(&unmerged);
-    let excluded: Vec<OsString> = conflicted
-        .iter()
-        .map(|path| [OsStr::new(":(exclude,literal)"), path].into_iter().collect())
-        .collect();
-    let diff = |args: &[&str]| {
-        let mut args = words(args);
-        args.extend(words(&["--binary", "--no-color", "--no-ext-diff", "--", "."]));
-        args.extend(excluded.iter().map(OsString::as_os_str));
-        git(&args)
-    };
-    let staged = diff(&["diff", "--cached"])?;
-    let unstaged = diff(&["diff"])?;
+    let staged = git(&words(&[
+        "diff",
+        "--cached",
+        "--diff-filter=u",
+        "--binary",
+        "--no-color",
+        "--no-ext-diff",
+    ]))?;
+    let unstaged = git(&words(&[
+        "diff",
+        "-0",
+        "--diff-filter=u",
+        "--binary",
+        "--no-color",
+        "--no-ext-diff",
+    ]))?;
     let untracked = git(&words(&["ls-files", "--others", "--exclude-standard", "-z"]))?;
     let mut head = [commit.trim_ascii(), branch.trim_ascii()].join(&b"\n"[..]);
     head.push(b'\n');
