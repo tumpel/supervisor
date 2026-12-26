@@ -12,6 +12,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use aho_corasick::AhoCorasick;
 use rustix::fs::{openat2, statat, AtFlags, Dir, FileType, Mode, OFlags, ResolveFlags, CWD};
+use rustix::io::Errno;
 use rustix::time::Timespec;
 use serde::de::IgnoredAny;
 use serde::Deserialize;
@@ -315,15 +316,18 @@ impl Patterns {
                     merged_directory.display()
                 )
             };
-            let fd = openat2(
+            let opened = openat2(
                 CWD,
                 &upper_directory,
                 OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
                 Mode::empty(),
                 ResolveFlags::NO_SYMLINKS,
             )
-            .map_err(scan_error)?;
-            let mut entries = Dir::read_from(&fd).map_err(scan_error)?;
+            .and_then(|fd| Dir::read_from(&fd).map(|entries| (fd, entries)));
+            let (fd, mut entries) = match opened {
+                Err(Errno::NOENT) if directory != Path::new("") => continue,
+                opened => opened.map_err(scan_error)?,
+            };
             for entry in &mut entries {
                 let entry = entry.map_err(scan_error)?;
                 let name = entry.file_name();
@@ -335,25 +339,37 @@ impl Patterns {
                 if path.starts_with(work) {
                     continue;
                 }
-                let metadata = statat(&fd, name, AtFlags::SYMLINK_NOFOLLOW)
-                    .map_err(|error| format!("checking changed credential file {}: {error}", path.display()))?;
+                let metadata = match statat(&fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+                    Err(Errno::NOENT) => continue,
+                    checked => checked
+                        .map_err(|error| format!("checking changed credential file {}: {error}", path.display()))?,
+                };
+                let inode = (metadata.st_dev, metadata.st_ino);
                 match FileType::from_raw_mode(metadata.st_mode) {
                     FileType::Directory => pending.push(relative),
                     FileType::RegularFile
                         if (i128::from(metadata.st_ctime), i128::from(metadata.st_ctime_nsec))
                             >= (i128::from(began.tv_sec), i128::from(began.tv_nsec))
-                            && (metadata.st_nlink == 1 || masked.insert((metadata.st_dev, metadata.st_ino))) =>
+                            && (metadata.st_nlink == 1 || !masked.contains(&inode)) =>
                     {
-                        let file = openat2(
+                        let opened = openat2(
                             &fd,
                             name,
                             OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
                             Mode::empty(),
                             ResolveFlags::NO_SYMLINKS,
-                        )
-                        .map_err(|error| format!("opening changed credential file {}: {error}", path.display()))?;
+                        );
+                        let file = match opened {
+                            Err(Errno::NOENT) => continue,
+                            opened => opened.map_err(|error| {
+                                format!("opening changed credential file {}: {error}", path.display())
+                            })?,
+                        };
                         self.mask_file(&File::from(file), &mut buffer, &stars)
                             .map_err(|error| format!("masking credentials in {}: {error}", path.display()))?;
+                        if metadata.st_nlink > 1 {
+                            masked.insert(inode);
+                        }
                     }
                     _ => {}
                 }
@@ -795,18 +811,19 @@ mod tests {
         };
         let layer = disk.path().join("layer");
         let state = disk.path().join("state");
+        let device = disk.path().join("device");
         let scanned = AtomicBool::new(false);
 
         let failures: BTreeSet<String> = std::thread::scope(|scope| {
             scope.spawn(|| {
                 while !scanned.load(Ordering::Relaxed) {
                     std::fs::create_dir_all(layer.join("diff")).expect("directory");
-                    std::fs::write(&state, b"example-value").expect("file");
                     std::fs::remove_dir_all(&layer).expect("directory removed");
-                    std::fs::remove_file(&state).expect("file removed");
                     std::fs::write(&layer, b"").expect("no directory in its place");
-                    let socket = UnixListener::bind(&state).expect("no file in its place");
                     std::fs::remove_file(&layer).expect("place cleared");
+                    std::fs::write(&state, b"example-value").expect("file");
+                    let socket = UnixListener::bind(&device).expect("something that is no file");
+                    std::fs::rename(&device, &state).expect("no file in its place");
                     std::fs::remove_file(&state).expect("place cleared");
                     drop(socket);
                 }
