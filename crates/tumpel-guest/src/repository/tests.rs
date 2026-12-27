@@ -1094,7 +1094,7 @@ fn a_restore_that_fails_keeps_its_work_in_the_next_snapshot_and_the_next_restore
 }
 
 #[test]
-fn a_work_snapshot_restores_the_unpushed_commits_of_every_local_branch() {
+fn a_work_snapshot_restores_the_unpushed_commits_of_every_local_branch_and_every_stash() {
     let root = scratch("work-snapshot-branches");
     let environment = box_environment(&root, None, false);
     let source = public_repository(&root, &environment);
@@ -1110,6 +1110,10 @@ fn a_work_snapshot_restores_the_unpushed_commits_of_every_local_branch() {
     git(&work, &environment, &["add", "FIRST.md"]);
     git(&work, &environment, &["commit", "--quiet", "-m", "feat: on first"]);
     git(&work, &environment, &["switch", "--quiet", "-c", "second", "HEAD~1"]);
+    for message in ["older", "newer"] {
+        std::fs::write(work.join("README.md"), format!("{message}\n")).expect("a file is written");
+        git(&work, &environment, &["stash", "push", "--quiet", "-m", message]);
+    }
     let state = root.join("state");
     std::fs::create_dir_all(&state).expect("the state directory is created");
     let file = root.join("snapshot/snapshot-1");
@@ -1146,6 +1150,7 @@ fn a_work_snapshot_restores_the_unpushed_commits_of_every_local_branch() {
 
     for args in [
         &["for-each-ref", "refs/heads"][..],
+        &["stash", "list", "--format=%H %gs"][..],
         &["branch", "--show-current"][..],
         &["status", "--porcelain"][..],
     ] {
@@ -1159,9 +1164,15 @@ fn a_work_snapshot_restores_the_unpushed_commits_of_every_local_branch() {
         text(&git(
             &fresh,
             &environment,
-            &["show", "trunk:TRUNK.md", "first:FIRST.md"]
+            &[
+                "show",
+                "trunk:TRUNK.md",
+                "first:FIRST.md",
+                "stash@{1}:README.md",
+                "stash@{0}:README.md"
+            ]
         )),
-        "on trunk\non first"
+        "on trunk\non first\nolder\nnewer"
     );
 }
 
