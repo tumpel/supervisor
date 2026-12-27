@@ -30,12 +30,13 @@ jobs:
         run: |
           code=true
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
-            changed=$(git diff --name-only HEAD^1 HEAD)
-            grep -qvE '^(docs?/.*|.*\.md|LICENSE|\.github/ISSUE_TEMPLATE/.*)$' <<<"$changed" || code=false
+            changed=$(git diff --no-renames --name-only HEAD^1 HEAD)
+            grep -qvE '^(.*\.md|docs?/.*\.(png|svg)|LICENSE)$' <<<"$changed" || code=false
           fi
           echo "code=$code" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/setup-node@v7
+      - if: steps.changes.outputs.code == 'true'
+        uses: actions/setup-node@v7
         with:
           node-version: 24
 
@@ -46,13 +47,15 @@ jobs:
       - if: steps.changes.outputs.code == 'true'
         uses: Swatinem/rust-cache@v2
 
-      - uses: extractions/setup-just@v4
+      - if: steps.changes.outputs.code == 'true'
+        uses: extractions/setup-just@v4
 
-      - run: just install
+      - if: steps.changes.outputs.code == 'true'
+        run: just install
 
       - if: steps.changes.outputs.code == 'false'
-        name: Run Biome and the comments and secrets checks
-        run: just lint
+        name: Run the secrets check
+        run: node npm-scripts/secrets-check.mjs
 
       - if: steps.changes.outputs.code == 'true'
         name: Run lint, check release pins and check Rust formatting
