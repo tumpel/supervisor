@@ -204,7 +204,7 @@ pub fn restore(
     confinement: &Confinement,
     limit: Duration,
 ) -> Result<(), String> {
-    use tumpel_guest::snapshot::{BUNDLE, HEAD, STAGED};
+    use tumpel_guest::snapshot::{BUNDLE, HEAD, REFS, STAGED};
     let head = match std::fs::read_to_string(work.join(HEAD)) {
         Ok(head) => head,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -220,13 +220,6 @@ pub fn restore(
         let bundle = bundle.display().to_string();
         git(&["bundle", "unbundle", bundle.as_str()])?;
     }
-    let at: &[&str] = if branch.is_empty() {
-        &["checkout", "--quiet", "--force", "--detach", commit]
-    } else {
-        &["checkout", "--quiet", "--force", "-B", branch, commit]
-    };
-    git(at)?;
-    git(&["reset", "--quiet", "--hard"])?;
     let output = |args: &[&OsStr], input: Option<&Path>| {
         let task = Task {
             fix: GIT_FIX,
@@ -235,6 +228,17 @@ pub fn restore(
         };
         run(dir, "git", args, &task, environment, confinement, limit).map_err(|failure| failure.detail)
     };
+    let refs = work.join(REFS);
+    if refs.exists() {
+        output(&["update-ref", "--stdin"].map(OsStr::new), Some(&refs))?;
+    }
+    let at: &[&str] = if branch.is_empty() {
+        &["checkout", "--quiet", "--force", "--detach", commit]
+    } else {
+        &["checkout", "--quiet", "--force", "-B", branch, commit]
+    };
+    git(at)?;
+    git(&["reset", "--quiet", "--hard"])?;
     let staged = work.join(STAGED);
     let size = std::fs::metadata(&staged).map_err(|error| format!("reading {}: {error}", staged.display()))?;
     let numstat = if size.len() == 0 {
@@ -289,7 +293,7 @@ fn apply_work(
     git: &dyn Fn(&[&str]) -> Result<(), String>,
     output: Output,
 ) -> Result<(), String> {
-    use tumpel_guest::snapshot::{MERGE, STAGED, UNSTAGED, UNTRACKED};
+    use tumpel_guest::snapshot::{GIT_STATE, STAGED, UNSTAGED, UNTRACKED};
     for (patch, index) in [(STAGED, true), (UNSTAGED, false)] {
         let patch = work.join(patch);
         let size = std::fs::metadata(&patch).map_err(|error| format!("reading {}: {error}", patch.display()))?;
@@ -305,7 +309,7 @@ fn apply_work(
     }
     unmerge(work, output)?;
     copy_tree(&work.join(UNTRACKED), dir)?;
-    copy_tree(&work.join(MERGE), &dir.join(".git"))
+    copy_tree(&work.join(GIT_STATE), &dir.join(".git"))
 }
 
 fn unmerge(work: &Path, output: Output) -> Result<(), String> {

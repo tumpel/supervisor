@@ -1094,6 +1094,89 @@ fn a_restore_that_fails_keeps_its_work_in_the_next_snapshot_and_the_next_restore
 }
 
 #[test]
+fn a_work_snapshot_restores_the_unpushed_commits_of_every_local_branch_and_every_stash() {
+    let root = scratch("work-snapshot-branches");
+    let environment = box_environment(&root, None, false);
+    let source = public_repository(&root, &environment);
+    git(&source, &environment, &["switch", "--quiet", "trunk"]);
+    let url = source.display().to_string();
+    let work = root.join("workspace");
+    prepare(&work, &url, &environment, LIMIT).expect("the repository clones");
+    std::fs::write(work.join("TRUNK.md"), "on trunk\n").expect("a file is written");
+    git(&work, &environment, &["add", "TRUNK.md"]);
+    git(&work, &environment, &["commit", "--quiet", "-m", "feat: on trunk"]);
+    git(&work, &environment, &["switch", "--quiet", "-c", "first", "HEAD~1"]);
+    std::fs::write(work.join("FIRST.md"), "on first\n").expect("a file is written");
+    git(&work, &environment, &["add", "FIRST.md"]);
+    git(&work, &environment, &["commit", "--quiet", "-m", "feat: on first"]);
+    git(&work, &environment, &["switch", "--quiet", "-c", "second", "HEAD~1"]);
+    for message in ["older", "newer"] {
+        std::fs::write(work.join("README.md"), format!("{message}\n")).expect("a file is written");
+        git(&work, &environment, &["stash", "push", "--quiet", "-m", message]);
+    }
+    let state = root.join("state");
+    std::fs::create_dir_all(&state).expect("the state directory is created");
+    let file = root.join("snapshot/snapshot-1");
+    tumpel_guest::snapshot::work(
+        &tumpel_guest::snapshot::Work {
+            workspace: &work,
+            state: &state,
+            home: &root,
+            state_paths: &[],
+            environment: &environment,
+            limit: LIMIT,
+        },
+        &file,
+    )
+    .expect("the Work tar is written");
+    let upper = root.join("upper");
+    tar::Archive::new(std::fs::File::open(&file).expect("the tar opens"))
+        .unpack(&upper)
+        .expect("the tar unpacks");
+    let fresh = root.join("fresh");
+    prepare(&fresh, &url, &environment, LIMIT).expect("a fresh clone");
+    let confinement = Confinement::Score {
+        score: c"/proc/self/oom_score_adj".to_owned(),
+    };
+
+    super::restore(
+        &fresh,
+        &upper.join("var/lib/tumpel/work"),
+        &environment,
+        &confinement,
+        LIMIT,
+    )
+    .expect("the work restores");
+
+    for args in [
+        &["for-each-ref", "refs/heads"][..],
+        &["stash", "list", "--format=%H %gs"][..],
+        &["branch", "--show-current"][..],
+        &["status", "--porcelain"][..],
+    ] {
+        assert_eq!(
+            text(&git(&fresh, &environment, args)),
+            text(&git(&work, &environment, args)),
+            "git {args:?}"
+        );
+    }
+    assert_eq!(
+        text(&git(
+            &fresh,
+            &environment,
+            &[
+                "show",
+                "trunk:TRUNK.md",
+                "first:FIRST.md",
+                "stash@{1}:README.md",
+                "stash@{0}:README.md"
+            ]
+        )),
+        "on trunk\non first\nolder\nnewer"
+    );
+}
+
+#[test]
 fn a_work_snapshot_of_an_unfinished_merge_restores_its_conflicts_and_the_merge_can_be_committed() {
     let root = scratch("work-snapshot-merge");
     let environment = box_environment(&root, None, false);
