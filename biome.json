@@ -7,7 +7,7 @@
   },
   "files": {
     "ignoreUnknown": true,
-    "includes": ["**", "!**/*.md", "!target", "!typespec/channel-wire"]
+    "includes": ["**", "!**/*.md", "!doc/**/*.svg", "!target", "!typespec/channel-wire"]
   },
   "formatter": {
     "enabled": true,
