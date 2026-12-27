@@ -204,7 +204,7 @@ pub fn restore(
     confinement: &Confinement,
     limit: Duration,
 ) -> Result<(), String> {
-    use tumpel_guest::snapshot::{BUNDLE, HEAD, STAGED};
+    use tumpel_guest::snapshot::{BRANCHES, BUNDLE, HEAD, STAGED};
     let head = match std::fs::read_to_string(work.join(HEAD)) {
         Ok(head) => head,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -220,13 +220,6 @@ pub fn restore(
         let bundle = bundle.display().to_string();
         git(&["bundle", "unbundle", bundle.as_str()])?;
     }
-    let at: &[&str] = if branch.is_empty() {
-        &["checkout", "--quiet", "--force", "--detach", commit]
-    } else {
-        &["checkout", "--quiet", "--force", "-B", branch, commit]
-    };
-    git(at)?;
-    git(&["reset", "--quiet", "--hard"])?;
     let output = |args: &[&OsStr], input: Option<&Path>| {
         let task = Task {
             fix: GIT_FIX,
@@ -235,6 +228,17 @@ pub fn restore(
         };
         run(dir, "git", args, &task, environment, confinement, limit).map_err(|failure| failure.detail)
     };
+    let branches = work.join(BRANCHES);
+    if branches.exists() {
+        output(&["update-ref", "--stdin"].map(OsStr::new), Some(&branches))?;
+    }
+    let at: &[&str] = if branch.is_empty() {
+        &["checkout", "--quiet", "--force", "--detach", commit]
+    } else {
+        &["checkout", "--quiet", "--force", "-B", branch, commit]
+    };
+    git(at)?;
+    git(&["reset", "--quiet", "--hard"])?;
     let staged = work.join(STAGED);
     let size = std::fs::metadata(&staged).map_err(|error| format!("reading {}: {error}", staged.display()))?;
     let numstat = if size.len() == 0 {

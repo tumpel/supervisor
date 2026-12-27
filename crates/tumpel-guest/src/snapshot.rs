@@ -14,6 +14,7 @@ pub const STATE: &str = "var/lib/tumpel";
 pub const WORK: &str = "work";
 pub const HEAD: &str = "head";
 pub const BUNDLE: &str = "commits.bundle";
+pub const BRANCHES: &str = "branches";
 pub const STAGED: &str = "staged.patch";
 pub const UNSTAGED: &str = "unstaged.patch";
 pub const UNTRACKED: &str = "untracked";
@@ -228,7 +229,19 @@ fn append_work(
     let git = |args: &[&OsStr]| git_with(args, [Stdio::null(), Stdio::piped()]);
     let commit = git(&words(&["rev-parse", "HEAD"]))?;
     let branch = git(&words(&["branch", "--show-current"]))?;
-    let range = format!("HEAD\n{}--not\n{DEFAULT_BRANCH}\n", merge_heads(work.workspace)?);
+    let branches = git(&words(&[
+        "for-each-ref",
+        "--no-merged",
+        DEFAULT_BRANCH,
+        "--format=update %(refname) %(objectname)",
+        "refs/heads",
+    ]))?;
+    let tips: String = String::from_utf8_lossy(&branches)
+        .lines()
+        .filter_map(|line| line.rsplit_once(' '))
+        .flat_map(|(_, tip)| [tip, "\n"])
+        .collect();
+    let range = format!("HEAD\n{tips}{}--not\n{DEFAULT_BRANCH}\n", merge_heads(work.workspace)?);
     let revisions: Vec<&OsStr> = range.lines().map(OsStr::new).collect();
     let listed = git(&[&words(&["rev-list", "--boundary"])[..], &revisions].concat())?;
     let (needed, ahead): (Vec<&[u8]>, Vec<&[u8]>) = listed
@@ -236,22 +249,10 @@ fn append_work(
         .partition(|line| line.starts_with(b"-"));
     let unmerged = git(&words(&["ls-files", "--unmerged", "-z"]))?;
     let conflicted = unmerged_paths(&unmerged);
-    let staged = git(&words(&[
-        "diff",
-        "--cached",
-        "--diff-filter=u",
-        "--binary",
-        "--no-color",
-        "--no-ext-diff",
-    ]))?;
-    let unstaged = git(&words(&[
-        "diff",
-        "-0",
-        "--diff-filter=u",
-        "--binary",
-        "--no-color",
-        "--no-ext-diff",
-    ]))?;
+    let options = ["diff", "--diff-filter=u", "--binary", "--no-color", "--no-ext-diff"];
+    let diff = |side: &str| git(&words(&[&options[..], &[side]].concat()));
+    let staged = diff("--cached")?;
+    let unstaged = diff("-0")?;
     let untracked = git(&words(&["ls-files", "--others", "--exclude-standard", "-z"]))?;
     let mut head = [commit.trim_ascii(), branch.trim_ascii()].join(&b"\n"[..]);
     head.push(b'\n');
@@ -259,6 +260,7 @@ fn append_work(
     let tar_failed = |error: std::io::Error| unwritable(format!("writing the Work tar: {error}"));
     for (name, bytes) in [
         (HEAD, &head),
+        (BRANCHES, &branches),
         (STAGED, &staged),
         (UNSTAGED, &unstaged),
         (UNMERGED, &unmerged),
