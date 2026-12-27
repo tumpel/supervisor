@@ -14,12 +14,12 @@ pub const STATE: &str = "var/lib/tumpel";
 pub const WORK: &str = "work";
 pub const HEAD: &str = "head";
 pub const BUNDLE: &str = "commits.bundle";
-pub const BRANCHES: &str = "branches";
+pub const REFS: &str = "refs";
 pub const STAGED: &str = "staged.patch";
 pub const UNSTAGED: &str = "unstaged.patch";
 pub const UNTRACKED: &str = "untracked";
 pub const UNMERGED: &str = "unmerged";
-pub const MERGE: &str = "merge";
+pub const GIT_STATE: &str = "merge";
 const MERGE_HEAD: &str = "MERGE_HEAD";
 const HOME: &str = "root";
 const DEFAULT_BRANCH: &str = "origin/HEAD";
@@ -185,7 +185,7 @@ fn merge_heads(workspace: &Path) -> Result<String, Failure> {
     }
 }
 
-fn append_merge(
+fn append_git_state(
     tar: &mut tar::Builder<File>,
     workspace: &Path,
     conflicted: &[&OsStr],
@@ -195,8 +195,8 @@ fn append_merge(
     let contents = conflicted
         .iter()
         .map(|path| (workspace.join(path), root.join(UNTRACKED).join(path)));
-    let state = [MERGE_HEAD, "MERGE_MODE", "MERGE_MSG"]
-        .map(|name| (workspace.join(".git").join(name), root.join(MERGE).join(name)));
+    let state = [MERGE_HEAD, "MERGE_MODE", "MERGE_MSG", "logs/refs/stash"]
+        .map(|name| (workspace.join(".git").join(name), root.join(GIT_STATE).join(name)));
     for (source, name) in contents.chain(state) {
         match tar.append_path_with_name(source, name) {
             Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
@@ -229,17 +229,19 @@ fn append_work(
     let git = |args: &[&OsStr]| git_with(args, [Stdio::null(), Stdio::piped()]);
     let commit = git(&words(&["rev-parse", "HEAD"]))?;
     let branch = git(&words(&["branch", "--show-current"]))?;
-    let branches = git(&words(&[
+    let refs = git(&words(&[
         "for-each-ref",
         "--no-merged",
         DEFAULT_BRANCH,
         "--format=update %(refname) %(objectname)",
         "refs/heads",
+        "refs/stash",
     ]))?;
-    let tips: String = String::from_utf8_lossy(&branches)
+    let stashes = git(&words(&["stash", "list", "--format=%H"]))?;
+    let tips: String = String::from_utf8_lossy(&[refs.as_slice(), &stashes].concat())
         .lines()
-        .filter_map(|line| line.rsplit_once(' '))
-        .flat_map(|(_, tip)| [tip, "\n"])
+        .filter_map(|line| line.rsplit(' ').next())
+        .flat_map(|tip| [tip, "\n"])
         .collect();
     let range = format!("HEAD\n{tips}{}--not\n{DEFAULT_BRANCH}\n", merge_heads(work.workspace)?);
     let revisions: Vec<&OsStr> = range.lines().map(OsStr::new).collect();
@@ -260,7 +262,7 @@ fn append_work(
     let tar_failed = |error: std::io::Error| unwritable(format!("writing the Work tar: {error}"));
     for (name, bytes) in [
         (HEAD, &head),
-        (BRANCHES, &branches),
+        (REFS, &refs),
         (STAGED, &staged),
         (UNSTAGED, &unstaged),
         (UNMERGED, &unmerged),
@@ -309,7 +311,7 @@ fn append_work(
         tar.append_path_with_name(work.workspace.join(path), root.join(UNTRACKED).join(path))
             .map_err(tar_failed)?;
     }
-    append_merge(tar, work.workspace, &conflicted, &root)
+    append_git_state(tar, work.workspace, &conflicted, &root)
 }
 
 pub fn layer(upper: &Path, file: &Path, environment: &[(String, String)], limit: Duration) -> Result<Written, Failure> {
