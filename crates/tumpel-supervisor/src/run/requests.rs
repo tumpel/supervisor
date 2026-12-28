@@ -388,8 +388,6 @@ impl Requests {
             Ok(stream) => stream,
             Err(reason) => return Ok(Some(dropped(false, reason))),
         };
-        let mut unanswered = usage.unanswered.clone();
-        unanswered.mark_unchanged();
         let (mut sink, mut source) = stream.split();
         eprintln!("connected to {}", self.orders_url);
         let mut heard = Instant::now();
@@ -456,7 +454,6 @@ impl Requests {
                         Err(refused) => Some(ended(refused, progressed)?),
                     }
                 }
-                Ok(()) = unanswered.changed() => Some(dropped(progressed, unanswered.borrow().clone())),
                 _ = tick.tick() => {
                     if heard.elapsed() >= HEARTBEAT_DEADLINE {
                         Some(dropped(progressed, format!("the connection for orders was silent for {} seconds", HEARTBEAT_DEADLINE.as_secs())))

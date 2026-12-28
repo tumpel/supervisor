@@ -178,15 +178,15 @@ async fn a_stop_ends_the_harness_of_a_turn_that_came_from_the_line() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn an_unanswered_question_is_asked_ten_times_and_again_after_the_next_welcome() {
+async fn an_unanswered_question_is_asked_until_an_answer_and_afresh_after_a_welcome() {
     let mut host = host("line-unanswered", 1, Harness::Echo, Boot::Works);
     host.welcome(64);
     host.order(&start("turn-1", "session-1", "one"));
     let asks = "asks session-1 turn-1";
     assert_eq!(host.settle(Duration::from_secs(30)).await, [asks]);
-    assert!(!host.unanswered.has_changed().expect("a running lifecycle"));
-    assert_eq!(host.settle(Duration::from_hours(1)).await, [asks; 9]);
-    assert!(host.unanswered.has_changed().expect("a running lifecycle"));
+    let again = host.settle(Duration::from_hours(1)).await;
+    assert!(again.len() > 10, "{again:?}");
+    assert!(again.iter().all(|seen| seen == asks), "{again:?}");
     assert_eq!(*host.turns.borrow(), ids(&["turn-1"]));
 
     host.welcome(64);
@@ -198,4 +198,64 @@ async fn an_unanswered_question_is_asked_ten_times_and_again_after_the_next_welc
     assert_eq!(host.settle(Duration::from_hours(1)).await, Vec::<String>::new());
     assert!(host.orders.line.is_empty());
     assert!(host.turns.borrow().is_empty());
+}
+
+fn started_on(vmm: MemoryVmm) -> Host {
+    start_host(vmm, MemoryStore::default(), 1, settings(), 120, None, None, None, false)
+}
+
+#[tokio::test]
+async fn a_start_with_one_bad_row_fails_that_turn_and_asks_for_the_others() {
+    let vmm = memory_vmm(staging("line-bad-row"), Harness::Echo, Boot::Works);
+    let before = crate::line::tests::orders(&vmm.staging);
+    before.answer(order(&start("turn-1", "session-1", "one")));
+    before.answer(order(&start("turn-2", "session-1", "two")));
+    rusqlite::Connection::open(vmm.staging.join(crate::line::FILE))
+        .and_then(|store| store.execute("UPDATE line SET turn_start = '{' WHERE turn_id = 'turn-1'", ()))
+        .expect("a bad row");
+
+    let mut host = started_on(vmm);
+
+    let seen = host.settle(SETTLE).await;
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert!(
+        seen[0].starts_with("failed StorageFailed: this host could not read turn turn-1 back from its line"),
+        "{seen:?}"
+    );
+    assert!(host.orders.line.check().is_ok(), "the bad row left the disk");
+    host.welcome(64);
+    assert_eq!(host.settle(SETTLE).await, ["asks session-1 turn-2"]);
+}
+
+#[tokio::test]
+async fn a_start_with_a_damaged_line_fails_every_turn_it_can_read_and_takes_new_ones() {
+    use std::os::unix::fs::FileExt;
+    let vmm = memory_vmm(staging("line-damaged"), Harness::Echo, Boot::Works);
+    let before = crate::line::tests::orders(&vmm.staging);
+    for number in 1..=12 {
+        before.answer(order(&start(&format!("turn-{number}"), "session-1", &"a".repeat(3000))));
+    }
+    let path = vmm.staging.join(crate::line::FILE);
+    let file = std::fs::OpenOptions::new().write(true).open(&path).expect("the line");
+    let last_page = file.metadata().expect("its size").len() - 4096;
+    file.write_all_at(&[0xff; 4096], last_page).expect("a damaged page");
+
+    let mut host = started_on(vmm);
+
+    let seen = host.settle(SETTLE).await;
+    assert!((5..12).contains(&seen.len()), "{seen:?}");
+    for (index, failed) in seen.iter().enumerate() {
+        let named = format!(
+            "failed StorageFailed: this host could not read turn turn-{} back",
+            index + 1
+        );
+        assert!(failed.starts_with(&named), "{seen:?}");
+    }
+    assert!(path.with_extension("db.damaged").exists());
+    host.welcome(64);
+    assert_eq!(
+        host.order(&start("turn-13", "session-2", "thirteen"))["type"],
+        "OrderTaken"
+    );
+    assert_eq!(host.settle(SETTLE).await, ["asks session-2 turn-13"]);
 }

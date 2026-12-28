@@ -25,6 +25,12 @@ pub struct Head {
     pub disk_mib: Option<NonZeroU32>,
 }
 
+struct Row {
+    number: i64,
+    turn_id: Option<EntityId>,
+    start: Result<ChannelTurnStart, String>,
+}
+
 #[derive(Clone)]
 pub struct Line {
     path: PathBuf,
@@ -37,6 +43,35 @@ fn waiting_turn(start: &ChannelTurnStart) -> ChannelWaitingTurn {
         prompt: start.prompt.clone(),
         turn_id: start.turn_id.clone(),
     }
+}
+
+fn read_row(row: &rusqlite::Row) -> rusqlite::Result<Row> {
+    let start = row.get::<_, String>(2).map_err(|error| error.to_string());
+    Ok(Row {
+        number: row.get(0)?,
+        turn_id: row.get::<_, String>(1).ok().and_then(|id| id.try_into().ok()),
+        start: start.and_then(|start| serde_json::from_str(&start).map_err(|error| error.to_string())),
+    })
+}
+
+fn turn_lost(out: &Out, turn_id: Option<&EntityId>, cause: &str) {
+    let Some(turn_id) = turn_id else {
+        eprintln!("tumpel-supervisor: LineTurnLost: a waiting turn without a readable id is lost: {cause}");
+        return;
+    };
+    eprintln!(
+        "tumpel-supervisor: LineTurnLost: this supervisor fails waiting turn {}: {cause}",
+        **turn_id
+    );
+    turn_failed(
+        out,
+        turn_id,
+        TurnFailureReason::StorageFailed,
+        format!(
+            "this host could not read turn {} back from its line of waiting turns, so its harness never started: {cause}; send the turn again",
+            **turn_id
+        ),
+    );
 }
 
 fn characters(start: &ChannelTurnStart) -> usize {
@@ -58,29 +93,83 @@ impl Line {
     fn open(&self) -> rusqlite::Result<Connection> {
         let store = Connection::open(&self.path)?;
         store.execute_batch(
-            "CREATE TABLE IF NOT EXISTS line (number INTEGER PRIMARY KEY, turn_start TEXT NOT NULL) STRICT",
+            "CREATE TABLE IF NOT EXISTS line (number INTEGER PRIMARY KEY, turn_id TEXT NOT NULL, turn_start TEXT NOT NULL) STRICT",
         )?;
         Ok(store)
     }
 
-    fn stored(&self) -> anyhow::Result<BTreeMap<i64, ChannelTurnStart>> {
-        let store = self.open()?;
-        let mut turns = store.prepare("SELECT number, turn_start FROM line")?;
-        let rows = turns.query_map((), |row| Ok((row.get(0)?, row.get::<_, String>(1)?)))?;
-        rows.map(|row| {
-            let (number, start) = row?;
-            Ok((number, serde_json::from_str(&start)?))
-        })
-        .collect()
+    fn stored(&self, rows: &mut Vec<Row>) -> Result<(), String> {
+        let damaged = |error: rusqlite::Error| format!("{} is damaged: {error}", self.path.display());
+        let store = self.open().map_err(damaged)?;
+        let mut turns = store
+            .prepare("SELECT number, turn_id, turn_start FROM line")
+            .map_err(damaged)?;
+        for row in turns.query_map((), read_row).map_err(damaged)? {
+            rows.push(row.map_err(damaged)?);
+        }
+        let checked: String = store
+            .query_row("PRAGMA quick_check(1)", (), |row| row.get(0))
+            .map_err(damaged)?;
+        if checked == "ok" {
+            return Ok(());
+        }
+        Err(format!("{} is damaged: {checked}", self.path.display()))
     }
 
-    pub fn load(&self) -> Result<(), String> {
-        if self.path.exists() {
-            *self.places() = self
-                .stored()
-                .map_err(|error| format!("reading {}: {error:#}", self.path.display()))?;
+    pub fn load(&self, out: &Out) {
+        if !self.path.exists() {
+            return;
         }
-        Ok(())
+        let mut rows = Vec::new();
+        if let Err(cause) = self.stored(&mut rows) {
+            self.move_aside(&cause);
+            for row in rows {
+                turn_lost(out, row.turn_id.as_ref(), &cause);
+            }
+            return;
+        }
+        let mut lost = Vec::new();
+        for row in rows {
+            match row.start {
+                Ok(start) => {
+                    self.places().insert(row.number, start);
+                }
+                Err(cause) => {
+                    turn_lost(out, row.turn_id.as_ref(), &cause);
+                    lost.push(row.number);
+                }
+            }
+        }
+        if let Err(error) = self.delete(&lost) {
+            eprintln!("tumpel-supervisor: writing {}: {error}", self.path.display());
+        }
+    }
+
+    fn move_aside(&self, cause: &str) {
+        let aside = self.path.with_extension("db.damaged");
+        eprintln!(
+            "tumpel-supervisor: LineLost: {cause}; this supervisor moves the file to {} and starts with an empty line",
+            aside.display()
+        );
+        if let Err(error) = std::fs::rename(&self.path, &aside) {
+            eprintln!(
+                "tumpel-supervisor: moving {} failed: {error}; delete it by hand",
+                self.path.display()
+            );
+        }
+    }
+
+    pub fn check(&self) -> Result<&'static str, String> {
+        if !self.path.exists() {
+            return Ok("no saved line");
+        }
+        let mut rows = Vec::new();
+        self.stored(&mut rows)?;
+        for row in rows {
+            row.start
+                .map_err(|error| format!("waiting turn {} has an invalid record: {error}", row.number))?;
+        }
+        Ok("waiting turns decoded")
     }
 
     fn add(&self, start: ChannelTurnStart) -> anyhow::Result<()> {
@@ -90,8 +179,8 @@ impl Line {
         }
         let number = places.last_key_value().map_or(1, |(last, _)| last + 1);
         self.open()?.execute(
-            "INSERT INTO line (number, turn_start) VALUES (?1, ?2)",
-            (number, serde_json::to_string(&start)?),
+            "INSERT INTO line (number, turn_id, turn_start) VALUES (?1, ?2, ?3)",
+            (number, start.turn_id.as_str(), serde_json::to_string(&start)?),
         )?;
         places.insert(number, start);
         Ok(())

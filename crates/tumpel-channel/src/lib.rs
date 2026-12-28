@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::time::{Duration, Instant};
@@ -31,6 +31,7 @@ pub const TURN_LINES_MAX_LINES: usize = 200;
 pub const TURN_LINES_MAX_BYTES: usize = 256_000;
 pub const TURN_LINES_WAIT: Duration = Duration::from_secs(2);
 pub const STORE_FAILED_CLOSES: u32 = 10;
+pub const UNANSWERED_QUESTIONS: usize = 10;
 
 pub const UPDATE_REQUIRED: &str =
     "the control plane sent something this supervisor doesn't recognise; update the supervisor";
@@ -165,6 +166,13 @@ fn pack_answer(message: &ChannelControlMessage) -> Option<v56::types::ChannelCon
 
 fn is_turn_lines(message: &Value) -> bool {
     message.get("type").and_then(Value::as_str) == Some("TurnLines")
+}
+
+fn question(message: &Value) -> Option<EntityId> {
+    if message["type"] != "TurnReady" {
+        return None;
+    }
+    message["waiting"][0]["turnId"].as_str()?.try_into().ok()
 }
 
 fn to_value(message: &ChannelHostMessage) -> Result<Value, ChannelError> {
@@ -457,6 +465,8 @@ pub struct HostChannel<S: Store, K: Signer> {
     unstored: Option<(Sequence, u32)>,
     messages: Option<Messages>,
     sessions: HashMap<String, String>,
+    questions: BTreeMap<i64, EntityId>,
+    unanswered: Option<EntityId>,
 }
 
 fn snapshot_done(message: &Value) -> Option<EntityId> {
@@ -528,6 +538,8 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
             unstored: None,
             messages: None,
             sessions: HashMap::new(),
+            questions: BTreeMap::new(),
+            unanswered: None,
         }
     }
 
@@ -549,6 +561,8 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
     pub fn connect(&mut self) {
         self.phase = Phase::AwaitingChallenge;
         self.progressed = false;
+        self.questions.clear();
+        self.unanswered = None;
     }
 
     pub fn disconnect(&mut self) {
@@ -595,10 +609,15 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
         match message {
             ChannelHostMessage::TurnLines(lines) => self.store_lines(lines)?,
             message => {
-                let asks = matches!(message, ChannelHostMessage::TurnReady(_));
                 let message = to_value(&message)?;
-                if asks && self.state.unacked.iter().any(|frame| frame.message == message) {
-                    return Ok(());
+                if let Some(turn_id) = question(&message) {
+                    if self.state.unacked.iter().any(|frame| frame.message == message) {
+                        return Ok(());
+                    }
+                    if self.questions.values().filter(|asked| **asked == turn_id).count() >= UNANSWERED_QUESTIONS {
+                        self.unanswered = Some(turn_id);
+                        return Ok(());
+                    }
                 }
                 self.push(message);
             }
@@ -669,11 +688,8 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
                 .is_some_and(|started| now.saturating_duration_since(started) < TURN_LINES_WAIT)
     }
 
-    fn wire(&self, frame: &ChannelStoredHostFrame) -> Result<String, ChannelError> {
-        let mut sent = ChannelStoredHostFrame {
-            ack: Sequence(self.state.received.0),
-            ..frame.clone()
-        };
+    fn wire(&self, mut sent: ChannelStoredHostFrame) -> Result<String, ChannelError> {
+        sent.ack = Sequence(self.state.received.0);
         if self.version < NOT_STOPPED_PROTOCOL
             && sent.message.get("type").and_then(Value::as_str) == Some("BoxTeardownFailed")
             && sent.message.get("reason").and_then(Value::as_str) == Some("BoxNotStopped")
@@ -692,15 +708,29 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
         if self.holding_lines(now) {
             return Ok(());
         }
-        let due: Vec<(i64, String)> = self
-            .unsent()
-            .map(|frame| Ok((frame.seq.0, self.wire(frame)?)))
-            .collect::<Result<_, ChannelError>>()?;
-        for (seq, text) in due {
-            port.send(text)?;
+        self.transmit(self.unsent().cloned().collect(), port)
+    }
+
+    fn transmit(&mut self, frames: Vec<ChannelStoredHostFrame>, port: &mut impl Port) -> Result<(), ChannelError> {
+        for frame in frames {
+            let (seq, question) = (frame.seq.0, question(&frame.message));
+            port.send(self.wire(frame)?)?;
             self.sealed = self.sealed.max(seq);
+            if let Some(turn_id) = question {
+                self.questions.insert(seq, turn_id);
+            }
         }
         Ok(())
+    }
+
+    #[must_use]
+    pub fn unanswered(&self) -> Option<String> {
+        self.unanswered.as_ref().map(|turn_id| {
+            format!(
+                "the control plane did not answer whether turn {} may run, {UNANSWERED_QUESTIONS} times",
+                **turn_id
+            )
+        })
     }
 
     #[must_use]
@@ -717,19 +747,18 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
         if self.phase != Phase::Open {
             return Ok(());
         }
-        let waiting: Vec<(i64, String)> = self
+        let mut waiting: Vec<ChannelStoredHostFrame> = self
             .state
             .unacked
             .iter()
             .filter(|own| own.seq.0 >= from)
             .take(budget.saturating_add(1))
-            .map(|frame| Ok((frame.seq.0, self.wire(frame)?)))
-            .collect::<Result<_, ChannelError>>()?;
-        for (seq, text) in waiting.iter().take(budget) {
-            port.send(text.clone())?;
-            self.sealed = self.sealed.max(*seq);
-        }
-        self.withheld = waiting.get(budget).map(|(seq, _)| *seq);
+            .cloned()
+            .collect();
+        let withheld = waiting.get(budget).map(|frame| frame.seq.0);
+        waiting.truncate(budget);
+        self.transmit(waiting, port)?;
+        self.withheld = withheld;
         Ok(())
     }
 
@@ -1091,6 +1120,12 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
             }
             ChannelControlMessage::TurnWithdrawn(withdrawn) => {
                 self.offered.retain(|offered| *offered != withdrawn.turn_id);
+            }
+            ChannelControlMessage::TurnGo(go) => {
+                self.questions.retain(|_, asked| *asked != go.offer.turn_id);
+            }
+            ChannelControlMessage::TurnNotWanted(not_wanted) => {
+                self.questions.retain(|_, asked| !not_wanted.turn_ids.contains(asked));
             }
             _ => {}
         }

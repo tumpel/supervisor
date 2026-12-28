@@ -61,10 +61,31 @@ fn the_line_reads_back_in_order_after_a_restart_with_each_turn_once() {
         .expect("the turns leave the disk");
 
     let new = Line::new(state.join(FILE));
-    new.load().expect("the line reads back");
+    new.load(&unbounded_channel().0);
 
     let left: Vec<String> = (3..=12).map(|number| format!("turn-{number}")).collect();
     assert_eq!(waiting(&new, "session-1"), left);
+}
+
+#[test]
+fn the_check_before_an_update_refuses_a_line_this_version_cannot_read() {
+    let state = state("check");
+    let orders = orders(&state);
+    assert!(orders.line.check().is_ok());
+    answer(&orders, &start("turn-1", "session-1", "one"));
+    assert!(orders.line.check().is_ok());
+
+    orders
+        .line
+        .open()
+        .and_then(|store| store.execute("UPDATE line SET turn_start = '{'", ()))
+        .expect("a bad row");
+
+    let refused = orders.line.check().expect_err("a bad row is refused");
+    assert!(refused.starts_with("waiting turn 1 has an invalid record"), "{refused}");
+    std::fs::write(state.join(FILE), "no database").expect("a damaged file");
+    let refused = orders.line.check().expect_err("a damaged file is refused");
+    assert!(refused.contains("is damaged"), "{refused}");
 }
 
 #[test]

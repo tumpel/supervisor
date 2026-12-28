@@ -242,7 +242,6 @@ struct Usage {
     claude_setups: watch::Receiver<Vec<EntityId>>,
     turns: watch::Receiver<Vec<EntityId>>,
     deteriorated: watch::Receiver<bool>,
-    unanswered: watch::Receiver<String>,
     kvm_refused: watch::Receiver<Option<String>>,
     holdings: watch::Receiver<Held>,
     guests: watch::Receiver<Vec<BoxGuest>>,
@@ -602,7 +601,6 @@ fn start_boxes<V: Vmm<Machine: Machine<Guest: Sync> + Sync>>(
         claude_setups: lifecycle.claude_setups(),
         turns: lifecycle.turns(),
         deteriorated: lifecycle.deteriorated(),
-        unanswered: lifecycle.unanswered(),
         kvm_refused: lifecycle.kvm_refused(),
         holdings: lifecycle.holdings(),
         guests: lifecycle.guests(),
@@ -1572,8 +1570,6 @@ async fn session(
         Ok(stream) => stream,
         Err(reason) => return Ok(dropped(false, reason)),
     };
-    let mut unanswered = usage.unanswered.clone();
-    unanswered.mark_unchanged();
     let (mut sink, mut source) = stream.split();
     channel.connect();
     let mut outbox = Outbox::default();
@@ -1635,20 +1631,19 @@ async fn session(
                 Some(Ok(_)) => None,
             },
             Some(message) = from_box.recv() => store_frame(channel, message, &mut outbox, commands).err().map(Err),
-            Ok(()) = unanswered.changed() => Some(Ok(dropped(channel.progressed(), unanswered.borrow().clone()))),
             _ = tick.tick() => {
                 let now = chrono::Utc::now();
                 if last_received.elapsed() >= HEARTBEAT_DEADLINE {
                     Some(Ok(dropped(channel.progressed(), format!("nothing arrived for {} seconds", HEARTBEAT_DEADLINE.as_secs()))))
+                } else if let Some(reason) = channel.unanswered() {
+                    Some(Ok(dropped(channel.progressed(), reason)))
                 } else if channel.phase() == Phase::Open && last_beat.elapsed() >= heartbeat {
                     last_beat = Instant::now();
                     beat(channel, usage, from_box, limit.health(now), &mut outbox, commands).err().map(Err)
                 } else if channel.phase() == Phase::Open && channel.withholding() && !limit.paused(now) {
                     channel.release(limit.release_budget(TICK), &mut outbox).err().map(|error| Err(store_lost(&error)))
-                } else if channel.phase() == Phase::Open {
-                    channel.transmit_due(Instant::now(), &mut outbox).err().map(|error| Err(store_lost(&error)))
                 } else {
-                    None
+                    channel.transmit_due(Instant::now(), &mut outbox).err().map(|error| Err(store_lost(&error)))
                 }
             }
         };
@@ -1713,7 +1708,6 @@ mod tests {
             claude_setups: watch::channel(Vec::new()).1,
             turns: watch::channel(Vec::new()).1,
             deteriorated: watch::channel(false).1,
-            unanswered: watch::channel(String::new()).1,
             kvm_refused: watch::channel(None).1,
             holdings: watch::channel(Held::default()).1,
             guests: watch::channel(Vec::new()).1,
