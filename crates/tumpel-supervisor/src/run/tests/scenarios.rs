@@ -214,9 +214,9 @@ async fn a_turn_offered_on_a_fresh_box_after_idle_ended_its_sessions_box_restore
     .expect("the scenario ends within its bound");
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn an_order_is_answered_at_once_and_its_turn_runs_on_the_one_answer_to_its_question() {
-    tokio::time::timeout(Duration::from_hours(24), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         let mut lifecycle = host_on_socket("run-scenario-line", 1, Harness::Echo, Boot::Works);
         let mut host = host("scenario-line");
         host.usage.orders = lifecycle.orders.clone();
@@ -255,9 +255,9 @@ async fn an_order_is_answered_at_once_and_its_turn_runs_on_the_one_answer_to_its
     .expect("the scenario ends within its bound");
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_stopped_waiting_turn_has_its_end_stored_before_it_leaves_the_line() {
-    tokio::time::timeout(Duration::from_hours(24), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         let mut lifecycle = host_on_socket("run-scenario-line-stop", 1, Harness::Echo, Boot::Works);
         let mut host = host("scenario-line-stop");
         host.usage.orders = lifecycle.orders.clone();
