@@ -13,6 +13,7 @@ mod images;
 mod install;
 pub mod layers;
 mod lifecycle;
+mod line;
 mod persona_files;
 mod pool;
 mod pressure;
@@ -39,6 +40,7 @@ pub use lifecycle::{
     BoxTurn, Budgets, Command, Guest, Input, Lifecycle, Machine, Outgoing, Settings, SnapshotOrder, Startup, Taken,
     TeardownOrder, Vmm,
 };
+pub use line::Line;
 pub use pool::{Disk, PoolExhausted, Size, Tap, TapPool};
 pub use report::report;
 pub use run::{run, Failure, RunFailure, Stopped};

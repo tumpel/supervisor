@@ -25,6 +25,7 @@ hostname.workspace = true
 libc.workspace = true
 reqwest = { workspace = true, features = ["stream"] }
 ring.workspace = true
+rusqlite.workspace = true
 rustix = { workspace = true, features = ["net"] }
 semver.workspace = true
 serde.workspace = true

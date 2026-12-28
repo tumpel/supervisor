@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fmt;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::time::{Duration, Instant};
@@ -9,11 +10,12 @@ use serde_json::Value;
 use tumpel_protocol::frozen::{v43, v56};
 use tumpel_protocol::types::{
     ChannelBoxHold, ChannelControlEnvelope, ChannelControlFrame, ChannelControlMessage, ChannelFrameRateLimited,
-    ChannelHello, ChannelHelloType, ChannelHostHeartbeat, ChannelHostHeartbeatType, ChannelHostMessage,
-    ChannelProtocol, ChannelSnapshotDone, ChannelSnapshotDoneType, ChannelSnapshotFailed, ChannelSnapshotFailedType,
-    ChannelStoredHostFrame, ChannelStoredHostFrameType, ChannelTurnFailed, ChannelTurnFailedType, ChannelTurnLines,
-    ChannelTurnSteer, ChannelWelcome, Detail, EntityId, GuestProtocol, GuestProtocolRange, HostDiskRoom,
-    HostReportedHealth, HostUsage, MetricBatch, Sequence, SupervisorChannelState, TurnFailureReason,
+    ChannelHello, ChannelHelloType, ChannelHostEnvelope, ChannelHostHeartbeat, ChannelHostHeartbeatType,
+    ChannelHostMessage, ChannelOrder, ChannelProtocol, ChannelSnapshotDone, ChannelSnapshotDoneType,
+    ChannelSnapshotFailed, ChannelSnapshotFailedType, ChannelStoredHostFrame, ChannelStoredHostFrameType,
+    ChannelTurnFailed, ChannelTurnFailedType, ChannelTurnLines, ChannelTurnOffer, ChannelTurnSteer, ChannelWelcome,
+    Detail, EntityId, GuestProtocol, GuestProtocolRange, HostDiskRoom, HostReportedHealth, HostUsage, MetricBatch,
+    Sequence, SupervisorChannelState, TurnFailureReason,
 };
 
 pub const HEARTBEAT_DEADLINE: Duration = Duration::from_secs(30);
@@ -25,6 +27,7 @@ pub const TURN_LINES_MAX_LINES: usize = 200;
 pub const TURN_LINES_MAX_BYTES: usize = 256_000;
 pub const TURN_LINES_WAIT: Duration = Duration::from_secs(2);
 pub const STORE_FAILED_CLOSES: u32 = 10;
+pub const UNANSWERED_QUESTIONS: u32 = 10;
 
 pub const UPDATE_REQUIRED: &str =
     "the control plane sent something this supervisor doesn't recognise; update the supervisor";
@@ -124,13 +127,15 @@ fn snapshot_failed(message: &Value, detail: &str) -> Result<Value, ChannelError>
 
 fn understood(message: &ChannelControlMessage) -> bool {
     use tumpel_protocol::types::{BoxRetention, ChannelBootImage, ClaudeSetupHarness, Harness};
+    let offer_understood = |offer: &ChannelTurnOffer| {
+        !matches!(offer.harness, Harness::Unrecognised(_))
+            && !matches!(offer.box_retention, Some(BoxRetention::Unrecognised(_)))
+            && !matches!(offer.image, ChannelBootImage::Unrecognised(_))
+    };
     match message {
         ChannelControlMessage::Unrecognised(_) => false,
-        ChannelControlMessage::TurnOffer(offer) => {
-            !matches!(offer.harness, Harness::Unrecognised(_))
-                && !matches!(offer.box_retention, Some(BoxRetention::Unrecognised(_)))
-                && !matches!(offer.image, ChannelBootImage::Unrecognised(_))
-        }
+        ChannelControlMessage::TurnOffer(offer) => offer_understood(offer),
+        ChannelControlMessage::TurnGo(go) => offer_understood(&go.offer),
         ChannelControlMessage::ClaudeSetupBoxOffer(offer) => {
             !matches!(offer.harness, Some(ClaudeSetupHarness::Unrecognised(_)))
                 && !matches!(offer.image, ChannelBootImage::Unrecognised(_))
@@ -157,6 +162,13 @@ fn pack_answer(message: &ChannelControlMessage) -> Option<v56::types::ChannelCon
 
 fn is_turn_lines(message: &Value) -> bool {
     message.get("type").and_then(Value::as_str) == Some("TurnLines")
+}
+
+fn question(message: &Value) -> Option<EntityId> {
+    if message["type"] != "TurnReady" {
+        return None;
+    }
+    message["waiting"][0]["turnId"].as_str()?.try_into().ok()
 }
 
 fn to_value(message: &ChannelHostMessage) -> Result<Value, ChannelError> {
@@ -311,7 +323,7 @@ impl RateLimit {
     }
 }
 
-pub const CHANNEL_VERSION: u16 = 63;
+pub const CHANNEL_VERSION: u16 = 64;
 pub const GUEST_PROTOCOL_VERSION: u16 = 24;
 const TOOL_OFFER_PROTOCOL: u16 = 49;
 const DETERIORATED_PROTOCOL: u16 = 50;
@@ -412,6 +424,7 @@ pub enum Event {
     Heartbeat,
     ReleasePublished,
     TurnSteer(ChannelTurnSteer),
+    Order(Box<ChannelOrder>),
     FrameRefused {
         seq: i64,
         reason: String,
@@ -445,6 +458,7 @@ pub struct HostChannel<S: Store, K: Signer> {
     accepted: Vec<EntityId>,
     failed: Vec<EntityId>,
     unstored: Option<(Sequence, u32)>,
+    questions: HashMap<EntityId, u32>,
 }
 
 fn snapshot_done(message: &Value) -> Option<EntityId> {
@@ -514,6 +528,7 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
             sealed,
             batch_started: None,
             unstored: None,
+            questions: HashMap::new(),
         }
     }
 
@@ -535,6 +550,8 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
     pub fn connect(&mut self) {
         self.phase = Phase::AwaitingChallenge;
         self.progressed = false;
+        let resent = self.state.unacked.iter().filter_map(|frame| question(&frame.message));
+        self.questions = resent.map(|turn_id| (turn_id, 1)).collect();
     }
 
     pub fn disconnect(&mut self) {
@@ -577,10 +594,41 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
     pub fn send(&mut self, message: ChannelHostMessage, port: &mut impl Port) -> Result<(), ChannelError> {
         match message {
             ChannelHostMessage::TurnLines(lines) => self.store_lines(lines)?,
-            message => self.push(to_value(&message)?),
+            message => {
+                let message = to_value(&message)?;
+                match question(&message) {
+                    Some(turn_id) => self.ask(turn_id, message),
+                    None => self.push(message),
+                }
+            }
         }
         self.store.save(&self.state)?;
         self.transmit_due(Instant::now(), port)
+    }
+
+    /// # Errors
+    /// Fails when the port refuses the answer.
+    pub fn answer(&self, answer: &ChannelHostEnvelope, port: &mut impl Port) -> Result<(), ChannelError> {
+        port.send(serde_json::to_string(answer).map_err(|error| protocol(format!("encoding an answer: {error}")))?)
+    }
+
+    fn ask(&mut self, turn_id: EntityId, message: Value) {
+        let mut unacked = self.state.unacked.iter_mut();
+        if let Some(asked) = unacked.find(|frame| question(&frame.message).as_ref() == Some(&turn_id)) {
+            asked.message = message;
+            return;
+        }
+        let asked = self.questions.entry(turn_id).or_default();
+        *asked += 1;
+        if *asked <= UNANSWERED_QUESTIONS {
+            self.push(message);
+        }
+    }
+
+    #[must_use]
+    pub fn unanswered(&self) -> Option<&EntityId> {
+        let mut questions = self.questions.iter();
+        questions.find_map(|(turn_id, asked)| (*asked > UNANSWERED_QUESTIONS).then_some(turn_id))
     }
 
     fn push(&mut self, message: Value) {
@@ -867,6 +915,7 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
             (Phase::AwaitingWelcome | Phase::Open, ChannelControlEnvelope::Heartbeat(_)) => Ok(Event::Heartbeat),
             (Phase::Open, ChannelControlEnvelope::ReleasePublished(_)) => Ok(Event::ReleasePublished),
             (Phase::Open, ChannelControlEnvelope::TurnSteer(steer)) => Ok(Event::TurnSteer(steer)),
+            (Phase::Open, ChannelControlEnvelope::Order(order)) => Ok(Event::Order(Box::new(order))),
             (Phase::Open, ChannelControlEnvelope::FrameRefused(refused)) => {
                 self.refused(&refused.seq, String::from(refused.reason))
             }
@@ -1057,6 +1106,12 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
             ChannelControlMessage::TurnWithdrawn(withdrawn) => {
                 self.offered.retain(|offered| *offered != withdrawn.turn_id);
             }
+            ChannelControlMessage::TurnGo(go) => {
+                self.questions.remove(&go.offer.turn_id);
+            }
+            ChannelControlMessage::TurnNotWanted(not_wanted) => {
+                self.questions.retain(|asked, _| !not_wanted.turn_ids.contains(asked));
+            }
             _ => {}
         }
         Ok(Event::Message(Box::new(frame.message)))
@@ -1134,6 +1189,7 @@ fn kind(envelope: &ChannelControlEnvelope) -> &'static str {
         ChannelControlEnvelope::Heartbeat(_) => "Heartbeat",
         ChannelControlEnvelope::ReleasePublished(_) => "ReleasePublished",
         ChannelControlEnvelope::TurnSteer(_) => "TurnSteer",
+        ChannelControlEnvelope::Order(_) => "Order",
         ChannelControlEnvelope::FrameRefused(_) => "FrameRefused",
         ChannelControlEnvelope::FrameRateLimited(_) => "FrameRateLimited",
         ChannelControlEnvelope::Ack(_) => "Ack",

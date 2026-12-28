@@ -32,6 +32,7 @@ use crate::dir;
 use crate::exchange::{current_id, rewire, v56, Answer, Answers, Cancels};
 use crate::firecracker::{OVERLAY_DRIVE, PREBUILD_LAYER};
 use crate::images::ImageOrder;
+use crate::line::{Line, Orders};
 use crate::pool::{Disk, Held, Size, Tally, Tap, TapPool};
 use crate::pressure::Reading;
 use crate::snapshot::{decode_layout, decode_root, Base, Entry, Ext4Upper, Kind, Layout, Place, Scan, Stored, Upper};
@@ -39,6 +40,7 @@ use crate::store::{HttpStore, Store, TransferError};
 use crate::telemetry::BoxGuest;
 use crate::test_http::{backed_off, Fault, ObjectServer, Seen, BUCKET};
 
+mod line;
 mod scenarios;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1057,6 +1059,10 @@ const CHECKOUT_DIGEST: &str = "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788
 fn describe(message: ChannelHostMessage) -> Option<String> {
     Some(match message {
         ChannelHostMessage::TurnClaim(claim) => format!("claim {}", *claim.turn_id),
+        ChannelHostMessage::TurnReady(ready) => {
+            let waiting: Vec<&str> = ready.waiting.iter().map(|turn| turn.turn_id.as_str()).collect();
+            format!("asks {} {}", *ready.session_id, waiting.join(" "))
+        }
         ChannelHostMessage::Unrecognised(message) => match wire(&message) {
             v56::ChannelHostMessage::SnapshotDone(_) => "snapshot done".to_string(),
             _ => return None,
@@ -1113,6 +1119,7 @@ fn describe(message: ChannelHostMessage) -> Option<String> {
 
 pub(crate) struct Host {
     pub(crate) commands: UnboundedSender<Input>,
+    pub(crate) orders: Orders,
     pub(crate) cancels: Cancels,
     pub(crate) received: UnboundedReceiver<Outgoing>,
     pub(crate) store: MemoryStore,
@@ -1515,6 +1522,9 @@ fn start_host(
     let log = Arc::clone(&vmm.log);
     let images = vmm.staging.join("images");
     let (out, from_lifecycle) = unbounded_channel();
+    let line = Line::new(vmm.staging.join(crate::line::FILE));
+    let unread = line.load(&out);
+    line.forget(&unread).expect("the unreadable turns leave the line");
     let mut lifecycle = Lifecycle::new(
         vmm.clone(),
         store.clone(),
@@ -1522,6 +1532,7 @@ fn start_host(
         TapPool::new(u64::from(capacity) * 4096, BOX),
         out,
         vmm.staging.join("boxes.json"),
+        line,
     );
     let answering = Arc::new(AtomicBool::new(true));
     let accepting = Arc::new(AtomicBool::new(true));
@@ -1549,6 +1560,7 @@ fn start_host(
     let deteriorated = lifecycle.deteriorated();
     let kvm_refused = lifecycle.kvm_refused();
     let cancels = lifecycle.cancels();
+    let orders = lifecycle.orders();
     let staging = lifecycle.staging();
     if let Some(protocol) = welcome {
         commands
@@ -1558,6 +1570,7 @@ fn start_host(
     let runner = tokio::spawn(lifecycle.run(from_host));
     Host {
         commands,
+        orders,
         cancels,
         received,
         store,
@@ -1619,6 +1632,7 @@ pub(crate) fn quota_lifecycle(
         TapPool::new(4096, BOX),
         out,
         dir.join("boxes.json"),
+        Line::new(dir.join(crate::line::FILE)),
     );
     lifecycle.start(None).expect("the lifecycle starts");
     lifecycle
@@ -1938,6 +1952,7 @@ impl Host {
             box_retention: BoxRetention::Auto,
             persona_id: "persona-1".try_into().expect("persona id"),
             persona_name: "Builder".try_into().expect("persona name"),
+            joined_turn_ids: Vec::new(),
         }
     }
 
@@ -7243,6 +7258,7 @@ fn a_crash_before_a_suspend_is_saved_keeps_the_disk_and_reports_the_suspension_o
                 TapPool::new(4096, size),
                 out,
                 data.join("boxes.json"),
+                Line::new(data.join(crate::line::FILE)),
             );
             lifecycle
                 .start(Some(Startup {
@@ -7918,7 +7934,6 @@ async fn the_victim_is_the_auto_box_idle_longest_then_the_largest_running_turn()
             turn_id: EntityId::try_from(format!("turn-{session}")).expect("id"),
             box_id: EntityId::try_from(session).expect("id"),
             memory_mib: NonZeroU32::new(mib).expect("a positive size"),
-            steers: unbounded_channel().0,
         };
         let slot = Slot {
             busy: true,

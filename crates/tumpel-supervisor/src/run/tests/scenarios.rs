@@ -21,7 +21,7 @@ fn offer(
         "image": image,
         "gitAuthorName": "Tumpel Agent", "gitAuthorEmail": "agent@tumpel.invalid",
         "boxRetention": "Auto", "lastLineSeq": 0, "turnSeconds": 3600, "idleSeconds": 300,
-        "snapshots": snapshots, "personaFiles": [], "tools": [],
+        "snapshots": snapshots, "prebuildLayers": [], "personaFiles": [], "tools": [],
         "personaId": "persona-1", "personaName": "Builder"
     })
 }
@@ -208,4 +208,158 @@ async fn a_turn_offered_on_a_fresh_box_after_idle_ended_its_sessions_box_restore
     })
     .await
     .expect("the scenario ends within its bound");
+}
+
+#[tokio::test]
+async fn an_order_is_answered_at_once_and_its_turn_runs_on_the_one_answer_to_its_question() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let mut lifecycle = host_on_socket("run-scenario-line", 1, Harness::Echo, Boot::Works);
+        let mut host = host("scenario-line");
+        host.usage.orders = lifecycle.orders.clone();
+        let image = lifecycle.cached_image(&GuestHarnessProtocol::ShellLines).download;
+        let go = json!({
+            "type": "TurnGo", "joinedTurnIds": ["turn-1"],
+            "offer": offer(&image, "turn-1", "session-1", "one", &json!([]))
+        });
+        let store = lifecycle.store.clone();
+        let (listener, url) = listening().await;
+        let (answer, ready, read) = served(&mut host, &mut lifecycle, &url, async {
+            let mut peer = Peer::welcome_on(64, &listener, store, None).await;
+            let answer = peer
+                .order(&crate::line::tests::start("turn-1", "session-1", "one"))
+                .await;
+            let ready = peer.until("TurnReady").await;
+            peer.send(&go).await;
+            peer.send(&go).await;
+            let read = peer.until("TurnComplete").await;
+            (peer, (answer, ready, read))
+        })
+        .await;
+
+        assert_eq!(answer, json!({"type": "OrderTaken", "orderId": "order-1"}));
+        assert_eq!(
+            ready.last().expect("TurnReady")["message"],
+            json!({
+                "type": "TurnReady", "sessionId": "session-1",
+                "waiting": [{"turnId": "turn-1", "prompt": "one"}]
+            })
+        );
+        assert_eq!(completed(&read), ["turn-1"]);
+        assert!(!kinds(&read).contains(&"TurnClaim"), "{read:?}");
+    })
+    .await
+    .expect("the scenario ends within its bound");
+}
+
+#[tokio::test]
+async fn a_stopped_waiting_turn_has_its_end_stored_before_it_leaves_the_line() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let mut lifecycle = host_on_socket("run-scenario-line-stop", 1, Harness::Echo, Boot::Works);
+        let mut host = host("scenario-line-stop");
+        host.usage.orders = lifecycle.orders.clone();
+        let store = lifecycle.store.clone();
+        let (listener, url) = listening().await;
+        let (failed, answer) = served(&mut host, &mut lifecycle, &url, async {
+            let mut peer = Peer::welcome_on(64, &listener, store, None).await;
+            peer.order(&crate::line::tests::start("turn-1", "session-1", "one"))
+                .await;
+            peer.until("TurnReady").await;
+            let failed = peer.order(&json!({"type": "TurnStop", "turnIds": ["turn-1"]})).await;
+            let answer = peer.socket.next().await.expect("the host stays connected");
+            let answer = answer.expect("an answer").to_text().expect("a text answer").to_string();
+            (peer, (failed, answer))
+        })
+        .await;
+
+        assert_eq!(failed["message"]["type"], "TurnFailed", "{failed}");
+        assert_eq!(failed["message"]["reason"], "Cancelled", "{failed}");
+        assert!(answer.contains("OrderTaken"), "{answer}");
+        assert!(host
+            .channel
+            .state()
+            .unacked
+            .iter()
+            .any(|frame| frame.message == failed["message"]));
+        assert!(lifecycle.orders.line.is_empty());
+    })
+    .await
+    .expect("the scenario ends within its bound");
+}
+
+#[tokio::test]
+async fn ten_questions_without_an_answer_lead_to_a_new_connection_and_a_new_question() {
+    let mut lifecycle = host_on_socket("run-scenario-unanswered", 1, Harness::Echo, Boot::Works);
+    let mut host = host("scenario-unanswered");
+    host.usage.orders = lifecycle.orders.clone();
+    let store = lifecycle.store.clone();
+    let (listener, url) = listening().await;
+    let (commands, from_run) = unbounded_channel();
+    tokio::spawn(boxes(
+        host.dir.clone(),
+        lifecycle.answers.clone(),
+        lifecycle.cancels.clone(),
+        from_run,
+        lifecycle.commands.clone(),
+    ));
+    let control_plane = async {
+        let mut peer = Peer::welcome_on(64, &listener, store.clone(), None).await;
+        peer.order(&crate::line::tests::start("turn-1", "session-1", "one"))
+            .await;
+        let mut asked = 0;
+        for _ in 0..10 {
+            let ready = peer.until("TurnReady").await;
+            let [ready] = &ready[..] else {
+                panic!("only questions arrive: {ready:?}");
+            };
+            asked = ready["seq"].as_i64().expect("a seq");
+            peer.ack(&ready["seq"]).await;
+            let beat = json!({"type": "Heartbeat", "sentAt": chrono::Utc::now().to_rfc3339()});
+            peer.socket
+                .send(Message::text(beat.to_string()))
+                .await
+                .expect("a heartbeat");
+            peer.order(&json!({"type": "LineRead", "turnIds": ["turn-1"]})).await;
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(61)).await;
+            tokio::time::resume();
+        }
+        while let Some(Ok(message)) = peer.socket.next().await {
+            assert!(
+                !message.to_text().unwrap_or_default().contains("TurnReady"),
+                "{message}"
+            );
+        }
+        let mut peer = Peer::welcome_on(64, &listener, store, None).await;
+        let ready = peer.until("TurnReady").await;
+        (asked, ready)
+    };
+    let serving = Box::pin(serve(
+        &mut host.channel,
+        &url,
+        Duration::from_secs(30),
+        &host.usage,
+        &commands,
+        &mut lifecycle.received,
+        &host.config,
+        &host.dir,
+        &host.updates,
+    ));
+
+    let (asked, ready) = tokio::time::timeout(Duration::from_mins(15), async {
+        tokio::select! {
+            _ = serving => panic!("the host stops serving"),
+            seen = control_plane => seen,
+        }
+    })
+    .await
+    .expect("the scenario ends within its bound");
+
+    let [ready] = &ready[..] else {
+        panic!("only the new question arrives: {ready:?}");
+    };
+    assert!(ready["seq"].as_i64().expect("a seq") > asked, "{ready}");
+    assert_eq!(
+        ready["message"]["waiting"],
+        json!([{"turnId": "turn-1", "prompt": "one"}])
+    );
 }

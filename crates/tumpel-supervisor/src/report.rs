@@ -6,11 +6,12 @@ use tokio::time::Instant;
 use tumpel_guest::setup_output::{redacted, strip_ansi};
 use tumpel_protocol::types::SupervisorHandover;
 
+use crate::line::Line;
 use crate::pressure::{swapped_in_pages, Reading};
 use crate::run::start;
 use crate::update::{BOXES_FILE, HANDOVER_FILE};
 use crate::usage::PROC;
-use crate::{dir, firecracker, guest_drive, lifecycle};
+use crate::{dir, firecracker, guest_drive, lifecycle, line};
 
 pub(crate) const CHANNEL_PROTOCOL_LINE: &str = "PASS channel protocol ";
 
@@ -45,6 +46,7 @@ fn write_report(mut out: impl Write) -> io::Result<bool> {
         ),
         (BOXES_FILE, read_boxes(&state.join(BOXES_FILE))),
         (HANDOVER_FILE, read_boxes(&state.join(HANDOVER_FILE))),
+        (line::FILE, Line::new(state.join(line::FILE)).check()),
         ("guest drive", guest_drive::check()),
         (
             "image cache",

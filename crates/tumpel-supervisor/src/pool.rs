@@ -352,6 +352,18 @@ impl TapPool {
         Ok(Tap { index, size })
     }
 
+    pub fn claim_from_line(&mut self, size: Size, disk: Disk) -> Result<Tap, PoolExhausted> {
+        if self.held_mib + u64::from(size.memory_mib.get()) > self.budget_mib {
+            return Err(PoolExhausted::Memory {
+                boxes: self.held.len(),
+                held_mib: self.held_mib,
+                budget_mib: self.budget_mib,
+                requested_mib: size.memory_mib,
+            });
+        }
+        self.claim(size, disk)
+    }
+
     pub fn slice_caps_memory(&mut self, slice: String) {
         self.slice = Some(slice);
     }

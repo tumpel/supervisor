@@ -419,6 +419,7 @@ async fn a_live_pre_slice_box_adopted_at_start_keeps_the_memory_budget() {
         pool,
         out,
         data.join("boxes.json"),
+        crate::line::Line::new(data.join(crate::line::FILE)),
     );
     lifecycle
         .start(Some(Startup {
@@ -481,6 +482,7 @@ async fn a_live_pre_slice_box_adopted_at_start_keeps_the_memory_budget() {
             box_retention: BoxRetention::Auto,
             persona_id: "persona-1".try_into().expect("persona id"),
             persona_name: "Builder".try_into().expect("persona name"),
+            joined_turn_ids: Vec::new(),
         }))))
         .expect("the lifecycle reads its inputs");
     let failed = loop {
@@ -613,6 +615,7 @@ async fn an_oom_kill_in_one_box_scope_notes_the_slice_count_in_that_turn_and_the
         pool,
         out,
         data.join("boxes.json"),
+        crate::line::Line::new(data.join(crate::line::FILE)),
     );
     lifecycle
         .start(Some(Startup {
