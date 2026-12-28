@@ -40,6 +40,7 @@ pub use lifecycle::{
     BoxTurn, Budgets, Command, Guest, Input, Lifecycle, Machine, Outgoing, Settings, SnapshotOrder, Startup, Taken,
     TeardownOrder, Vmm,
 };
+pub use line::Line;
 pub use pool::{Disk, PoolExhausted, Size, Tap, TapPool};
 pub use report::report;
 pub use run::{run, Failure, RunFailure, Stopped};
