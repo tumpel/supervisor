@@ -1523,7 +1523,7 @@ fn start_host(
     let images = vmm.staging.join("images");
     let (out, from_lifecycle) = unbounded_channel();
     let line = Line::new(vmm.staging.join(crate::line::FILE));
-    let unread = line.load(&out).expect("the line reads");
+    let unread = line.load(&out);
     line.forget(&unread).expect("the unreadable turns leave the line");
     let mut lifecycle = Lifecycle::new(
         vmm.clone(),
