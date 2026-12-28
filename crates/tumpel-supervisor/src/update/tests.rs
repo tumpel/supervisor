@@ -1,7 +1,9 @@
+use std::collections::HashMap;
 use std::future::Future;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
@@ -12,11 +14,12 @@ use tumpel_protocol::types::{
 };
 
 use super::{
-    announced_release, named, refresh_unit, sha256_hex, version_refusal, Layout, Limits, Outcome, Release, Source,
-    Updater, REFUSAL_FILE,
+    announced_release, named, refresh_unit, sha256_hex, version_refusal, HttpSource, Layout, Limits, Outcome, Release,
+    Source, Updater, REFUSAL_FILE,
 };
 use crate::install::supervisor_unit_text;
 use crate::pool::memory_cap_mib;
+use crate::test_http::{ObjectServer, BUCKET};
 
 const OLD_BINARY: &str = "#!/bin/sh\necho old supervisor\n";
 const RELEASE_VERSION: &str = "v0.3.0";
@@ -102,12 +105,12 @@ fn limits() -> Limits {
     }
 }
 
-struct Run {
-    updater: Updater<FakeSource>,
+struct Run<S: Source> {
+    updater: Updater<S>,
     events: UnboundedReceiver<crate::lifecycle::Outgoing>,
 }
 
-fn updater(layout: &Layout, source: FakeSource, limits: Limits) -> Run {
+fn updater<S: Source>(layout: &Layout, source: S, limits: Limits) -> Run<S> {
     let (out, events) = unbounded_channel();
     let running = digest(&sha256_hex(OLD_BINARY.as_bytes()));
     Run {
@@ -382,7 +385,27 @@ async fn a_refused_binary_is_never_downloaded_again() {
 #[tokio::test]
 async fn a_release_notice_replaces_the_binary_at_once_on_a_host_with_a_running_box() {
     let layout = layout("notice");
-    let mut run = updater(&layout, FakeSource::binary(&good_script()), limits());
+    let objects = Arc::new(Mutex::new(HashMap::new()));
+    let server = ObjectServer::start(Arc::clone(&objects)).await;
+    let source = HttpSource::new(&server.base).expect("a client");
+    let manifest = serde_json::json!({
+        "releaseVersion": RELEASE_VERSION,
+        "channelProtocolVersion": tumpel_channel::CHANNEL_VERSION,
+        "supervisors": [{
+            "architecture": source.architecture,
+            "sha256": sha256_hex(good_script().as_bytes()),
+            "downloadUrl": format!("{}/supervisor", server.base),
+            "supervisorVersion": "0.4.0"
+        }]
+    });
+    objects.lock().expect("objects").extend([
+        (
+            format!("{BUCKET}/v1/releases/current"),
+            manifest.to_string().into_bytes(),
+        ),
+        (format!("{BUCKET}/supervisor"), good_script().into_bytes()),
+    ]);
+    let mut run = updater(&layout, source, limits());
     assert_eq!(run.updater.announced().await, Outcome::Restart);
     assert_eq!(
         seen(&mut run.events),
@@ -542,12 +565,18 @@ async fn an_update_goes_only_to_a_newer_supervisor_version() {
 }
 
 #[tokio::test]
-async fn a_closed_updater_swaps_nothing() {
+async fn an_updater_closed_while_it_fetches_a_release_swaps_nothing() {
     let layout = layout("closed");
     let mut run = updater(&layout, FakeSource::binary(&good_script()), limits());
+    let notice = run.updater.announced();
+    tokio::pin!(notice);
+    tokio::select! {
+        outcome = &mut notice => panic!("the update ended before the updater closed: {outcome:?}"),
+        _ = run.events.recv() => {}
+    }
     run.updater.close();
+    assert_eq!(notice.await, Outcome::Busy);
     assert_eq!(run.updater.now().await, Outcome::Busy);
-    assert_eq!(run.updater.announced().await, Outcome::Busy);
     assert_eq!(text(&layout.binary), OLD_BINARY);
-    assert_eq!(seen(&mut run.events), vec![]);
+    assert_eq!(seen(&mut run.events), [Seen::Step(SupervisorUpdatePhase::DryRunning)]);
 }
