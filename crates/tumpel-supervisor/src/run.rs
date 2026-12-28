@@ -2959,7 +2959,7 @@ mod tests {
                 let mut peer = Peer::welcome(&listener, store, None).await;
                 let complete = peer.until("TurnComplete").await;
                 peer.ack(&complete.last().expect("TurnComplete")["seq"]).await;
-                peer.hang_up().await;
+                (peer, ())
             })
             .await;
 
@@ -2995,8 +2995,7 @@ mod tests {
             let read = served(&mut host, &mut new, &url, async {
                 let mut peer = Peer::welcome(&listener, store, None).await;
                 let read = peer.until("BoxGone").await;
-                peer.hang_up().await;
-                read
+                (peer, read)
             })
             .await;
             assert_eq!(kinds(&read), ["TurnFailed", "BoxGone"]);
@@ -3233,12 +3232,8 @@ mod tests {
             }
         }
 
-        async fn hang_up(mut self) {
-            let (ended, holding_the_clock) = std::sync::mpsc::channel::<()>();
-            tokio::task::spawn_blocking(move || holding_the_clock.recv());
+        async fn hang_up(&mut self) {
             self.socket.close(None).await.expect("close");
-            while self.socket.next().await.is_some() {}
-            drop(ended);
         }
     }
 
@@ -3253,7 +3248,7 @@ mod tests {
         host: &mut Wired,
         lifecycle: &mut crate::lifecycle::tests::Host,
         url: &str,
-        peer: impl std::future::Future<Output = T>,
+        peer: impl std::future::Future<Output = (Peer, T)>,
     ) -> T {
         assert!(
             store_unsent(&mut host.channel, &mut lifecycle.received, &lifecycle.commands).is_ok(),
@@ -3279,7 +3274,11 @@ mod tests {
             &mut limit,
         ));
         let began = tokio::time::Instant::now();
-        let (_, answer) = tokio::join!(serving, peer);
+        let (_, (_peer, answer)) = tokio::join!(serving, async {
+            let (mut peer, answer) = peer.await;
+            peer.hang_up().await;
+            (peer, answer)
+        });
         let took = began.elapsed();
         assert!(
             took < Duration::from_mins(1),
@@ -3329,8 +3328,7 @@ mod tests {
             let last = read.last().expect("the answer").clone();
             let before = last["seq"].as_i64().expect("a seq") - 1;
             peer.ack(&json!(before)).await;
-            peer.hang_up().await;
-            last
+            (peer, last)
         })
         .await
     }
@@ -3361,8 +3359,7 @@ mod tests {
                 read.extend(peer.until("BoxGone").await);
                 peer.ack(&read.last().expect("the decoy's BoxGone")["seq"]).await;
                 let hello = peer.hello.clone();
-                peer.hang_up().await;
-                (hello, read)
+                (peer, (hello, read))
             })
             .await;
             assert_eq!(hello["received"], received);
@@ -3386,8 +3383,7 @@ mod tests {
                 let mut peer = Peer::welcome(&listener, store, None).await;
                 peer.send(&teardown).await;
                 let gone = peer.until("BoxGone").await;
-                peer.hang_up().await;
-                gone
+                (peer, gone)
             })
             .await;
             assert_eq!(kinds(&gone), ["BoxGone"]);
@@ -3400,7 +3396,7 @@ mod tests {
             served(&mut host, &mut new, &url, async {
                 let mut peer = Peer::welcome(&listener, store, None).await;
                 peer.until("TurnComplete").await;
-                peer.hang_up().await;
+                (peer, ())
             })
             .await;
             assert_eq!(new.log()[0], "boot session-2 on tumpel0");
@@ -3432,8 +3428,7 @@ mod tests {
                 peer.ack(&done["seq"]).await;
                 peer.send(&teardown).await;
                 read.extend(peer.until("BoxTeardownFailed").await);
-                peer.hang_up().await;
-                read
+                (peer, read)
             })
             .await;
             assert_eq!(kinds(&read), ["SnapshotDone", "BoxTeardownFailed"]);
@@ -3467,8 +3462,7 @@ mod tests {
                 peer.ack(&failed["seq"]).await;
                 peer.send(&teardown).await;
                 read.extend(peer.until("BoxTeardownFailed").await);
-                peer.hang_up().await;
-                read
+                (peer, read)
             })
             .await;
             assert_eq!(kinds(&read), ["SnapshotFailed", "BoxTeardownFailed"]);
@@ -3511,7 +3505,7 @@ mod tests {
                 let mut peer = Peer::welcome(&listener, store, None).await;
                 let read = peer.until("TurnComplete").await;
                 peer.ack(&read.last().expect("the turn's end")["seq"]).await;
-                peer.hang_up().await;
+                (peer, ())
             });
             turned.await;
             let (commands, _lost_with_the_process) = unbounded_channel();
@@ -3534,9 +3528,9 @@ mod tests {
                 peer.send(&request).await;
                 let received = peer.next - 1;
                 peer.hang_up().await;
-                received
+                (peer, received)
             };
-            let (ended, received) = tokio::join!(serving, peer);
+            let (ended, (_peer, received)) = tokio::join!(serving, peer);
             assert!(matches!(ended, Ok(Ended::Dropped { .. })));
             let saved = std::fs::read_to_string(host.dir.join(CHANNEL_FILE)).expect("channel.json");
             let saved: serde_json::Value = serde_json::from_str(&saved).expect("channel.json reads back");
@@ -3554,8 +3548,7 @@ mod tests {
                 peer.send(&request).await;
                 let read = peer.until("SnapshotDone").await;
                 let hello = peer.hello.clone();
-                peer.hang_up().await;
-                (hello, read)
+                (peer, (hello, read))
             })
             .await;
             assert_eq!(hello["received"], json!(received));
@@ -3766,8 +3759,7 @@ mod tests {
                 peer.ack(&done.last().expect("SnapshotDone")["seq"]).await;
                 peer.send(&suspend).await;
                 let suspended = peer.until("BoxSuspended").await;
-                peer.hang_up().await;
-                suspended
+                (peer, suspended)
             })
             .await;
 
@@ -3834,7 +3826,7 @@ mod tests {
                     let suspended = peer.until("BoxSuspended").await;
                     peer.ack(&suspended.last().expect("BoxSuspended")["seq"]).await;
                 }
-                peer.hang_up().await;
+                (peer, ())
             })
             .await;
 
@@ -3872,8 +3864,7 @@ mod tests {
                 let read = peer.until("BoxSuspended").await;
                 peer.ack(&read[0]["seq"]).await;
                 let hello = peer.hello.clone();
-                peer.hang_up().await;
-                (hello, read)
+                (peer, (hello, read))
             })
             .await;
 
@@ -3922,8 +3913,7 @@ mod tests {
                 let mut peer = Peer::welcome(&listener, store, None).await;
                 let read = peer.until("BoxSuspended").await;
                 let hello = peer.hello.clone();
-                peer.hang_up().await;
-                (hello, read)
+                (peer, (hello, read))
             })
             .await;
 
@@ -4010,8 +4000,7 @@ mod tests {
                 peer.ack(&second.last().expect("evicted 2")["seq"]).await;
                 commands.send(reading(2, 10_000)).expect("disk cleared");
                 tokio::time::sleep(Duration::from_millis(100)).await;
-                peer.hang_up().await;
-                (first, second)
+                (peer, (first, second))
             })
             .await;
 
