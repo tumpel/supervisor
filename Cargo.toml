@@ -29,6 +29,7 @@ quote = "1.0.47"
 regress = "0.12.0"
 reqwest = { version = "0.13.4", features = ["json"] }
 ring = "0.17.14"
+rusqlite = { version = "0.44.0", default-features = false, features = ["bundled"] }
 rustix = { version = "1.1.6", features = ["process"] }
 schemars = "0.8.22"
 semver = "1.0.28"

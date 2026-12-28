@@ -3948,7 +3948,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             ..Held::default()
         });
         let suspended_path = standing.with_file_name(SUSPENDED_FILE);
-        let line = Line::new(standing.with_file_name(line::DIR));
+        let line = Line::new(standing.with_file_name(line::FILE));
         Self {
             runner: Runner {
                 layers,

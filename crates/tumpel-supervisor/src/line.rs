@@ -1,9 +1,9 @@
 use std::collections::{BTreeMap, HashMap};
-use std::fs::File;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use rusqlite::Connection;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tumpel_protocol::types::{
     ChannelHostEnvelope, ChannelHostOrder, ChannelLineTurns, ChannelLineTurnsType, ChannelOrder, ChannelOrderRefusal,
@@ -12,12 +12,11 @@ use tumpel_protocol::types::{
 };
 
 use crate::bounded::reported;
-use crate::dir;
 use crate::exchange::Cancels;
 use crate::lifecycle::{turn_failed, Out};
 use crate::pool::mib;
 
-pub const DIR: &str = "line";
+pub const FILE: &str = "line.db";
 const PROMPT_CHARACTERS: usize = 100_000;
 
 struct Place {
@@ -33,8 +32,8 @@ pub struct Head {
 
 #[derive(Clone)]
 pub struct Line {
-    dir: PathBuf,
-    places: Arc<Mutex<BTreeMap<u64, Place>>>,
+    path: PathBuf,
+    places: Arc<Mutex<BTreeMap<i64, Place>>>,
 }
 
 fn waiting_turn(start: &ChannelTurnStart) -> ChannelWaitingTurn {
@@ -50,41 +49,42 @@ fn characters(start: &ChannelTurnStart) -> usize {
 }
 
 impl Line {
-    pub fn new(dir: PathBuf) -> Self {
+    pub fn new(path: PathBuf) -> Self {
         Self {
-            dir,
+            path,
             places: Arc::default(),
         }
     }
 
-    fn places(&self) -> MutexGuard<'_, BTreeMap<u64, Place>> {
+    fn places(&self) -> MutexGuard<'_, BTreeMap<i64, Place>> {
         self.places.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn file(&self, number: u64) -> PathBuf {
-        self.dir.join(format!("{number:012}.json"))
+    fn open(&self) -> rusqlite::Result<Connection> {
+        let store = Connection::open(&self.path)?;
+        store.execute_batch(
+            "CREATE TABLE IF NOT EXISTS line (number INTEGER PRIMARY KEY, turn_start TEXT NOT NULL) STRICT",
+        )?;
+        Ok(store)
+    }
+
+    fn stored(&self) -> anyhow::Result<BTreeMap<i64, Place>> {
+        let store = self.open()?;
+        let mut turns = store.prepare("SELECT number, turn_start FROM line")?;
+        let rows = turns.query_map((), |row| Ok((row.get(0)?, row.get::<_, String>(1)?)))?;
+        rows.map(|row| {
+            let (number, start) = row?;
+            let start = serde_json::from_str(&start)?;
+            Ok((number, Place { start, runs_in: None }))
+        })
+        .collect()
     }
 
     pub fn load(&self) -> Result<(), String> {
-        let unreadable = |error: std::io::Error| format!("reading {}: {error}", self.dir.display());
-        let entries = match std::fs::read_dir(&self.dir) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            entries => entries.map_err(unreadable)?,
-        };
-        let mut places = self.places();
-        for entry in entries {
-            let path = entry.map_err(unreadable)?.path();
-            if path.extension().is_none_or(|extension| extension != "json") {
-                continue;
-            }
-            let number = path
-                .file_stem()
-                .and_then(|stem| stem.to_str())
-                .and_then(|stem| stem.parse().ok())
-                .ok_or_else(|| format!("{} is no turn of the line; move it out of there", path.display()))?;
-            if let Some(start) = dir::read_json(&path, "TurnStart").map_err(|error| format!("{error:#}"))? {
-                places.insert(number, Place { start, runs_in: None });
-            }
+        if self.path.exists() {
+            *self.places() = self
+                .stored()
+                .map_err(|error| format!("reading {}: {error:#}", self.path.display()))?;
         }
         Ok(())
     }
@@ -95,26 +95,37 @@ impl Line {
             return Ok(());
         }
         let number = places.last_key_value().map_or(1, |(last, _)| last + 1);
-        dir::ensure_dir(&self.dir)?;
-        dir::write_json(&self.file(number), &start)?;
-        File::open(&self.dir)?.sync_all()?;
+        self.open()?.execute(
+            "INSERT INTO line (number, turn_start) VALUES (?1, ?2)",
+            (number, serde_json::to_string(&start)?),
+        )?;
         places.insert(number, Place { start, runs_in: None });
         Ok(())
     }
 
     fn remove(&self, gone: impl Fn(&Place) -> bool) -> Result<(), String> {
         let mut places = self.places();
-        let numbers: Vec<u64> = places
+        let numbers: Vec<i64> = places
             .iter()
             .filter(|(_, place)| gone(place))
             .map(|(number, _)| *number)
             .collect();
-        for number in numbers {
-            let path = self.file(number);
-            std::fs::remove_file(&path).map_err(|error| format!("removing {}: {error}", path.display()))?;
-            places.remove(&number);
+        if numbers.is_empty() {
+            return Ok(());
         }
+        self.delete(&numbers)
+            .map_err(|error| format!("writing {}: {error}", self.path.display()))?;
+        places.retain(|number, _| !numbers.contains(number));
         Ok(())
+    }
+
+    fn delete(&self, numbers: &[i64]) -> rusqlite::Result<()> {
+        let mut store = self.open()?;
+        let all = store.transaction()?;
+        for number in numbers {
+            all.execute("DELETE FROM line WHERE number = ?1", [number])?;
+        }
+        all.commit()
     }
 
     pub fn leave(&self, turn_ids: &[EntityId]) -> Result<(), String> {

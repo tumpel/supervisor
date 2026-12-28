@@ -2,12 +2,12 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc::unbounded_channel;
 use tumpel_protocol::types::{ChannelOrder, EntityId};
 
-use super::{Harnesses, Line, Orders, DIR};
+use super::{Harnesses, Line, Orders, FILE};
 use crate::exchange::Cancels;
 
 pub(crate) fn orders(state: &std::path::Path) -> Orders {
     Orders {
-        line: Line::new(state.join(DIR)),
+        line: Line::new(state.join(FILE)),
         harnesses: Harnesses::default(),
         cancels: Cancels::default(),
         out: unbounded_channel().0,
@@ -62,7 +62,7 @@ fn the_line_reads_back_in_order_after_a_restart_with_each_turn_once() {
         .expect("the started turns leave the disk");
     old.line.go(&id("turn-3"), &[id("turn-3")]);
 
-    let new = Line::new(state.join(DIR));
+    let new = Line::new(state.join(FILE));
     new.load().expect("the line reads back");
 
     let left: Vec<String> = (3..=12).map(|number| format!("turn-{number}")).collect();
@@ -85,7 +85,7 @@ fn one_question_holds_as_many_prompts_as_fit_one_prompt() {
 #[test]
 fn a_line_that_cannot_be_written_refuses_the_turn() {
     let state = state("unwritable");
-    std::fs::write(state.join(DIR), "").expect("a file in the way of the folder");
+    std::fs::create_dir_all(state.join(FILE)).expect("a folder in the way of the database");
 
     let refused = answer(&orders(&state), &start("turn-1", "session-1", "one"));
 
