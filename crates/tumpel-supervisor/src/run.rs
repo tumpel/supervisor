@@ -39,8 +39,8 @@ use crate::fd_store;
 use crate::firecracker::{Firecracker, BOX_SLICE};
 use crate::guest_drive;
 use crate::lifecycle::{
-    turn_failed, Abandoned, BoxTurn, Budgets, Command, Input, Lifecycle, Out, Outgoing, Settings, SetupCommand,
-    SetupOrder, SnapshotOrder, Startup, Taken, TeardownOrder, Vmm,
+    turn_failed, Abandoned, BoxTurn, Budgets, Command, Input, Lifecycle, Machine, Out, Outgoing, Settings,
+    SetupCommand, SetupOrder, SnapshotOrder, Startup, Taken, TeardownOrder, Vmm,
 };
 use crate::pool::{memory_budget_mib, memory_cap_mib, mib, Held, Size, Tally, TapPool};
 use crate::pressure::{swapped_in_pages, Reading, SAMPLE};
@@ -519,7 +519,11 @@ async fn launch(runtime: &SupervisorRuntime, boxes: Boxes) -> Result<Launched, F
     start_boxes(Firecracker::new(runtime), runtime, boxes)
 }
 
-fn start_boxes<V: Vmm>(vmm: V, runtime: &SupervisorRuntime, boxes_to_run: Boxes) -> Result<Launched, Failure> {
+fn start_boxes<V: Vmm<Machine: Machine<Guest: Sync> + Sync>>(
+    vmm: V,
+    runtime: &SupervisorRuntime,
+    boxes_to_run: Boxes,
+) -> Result<Launched, Failure> {
     let Boxes {
         pool,
         store,

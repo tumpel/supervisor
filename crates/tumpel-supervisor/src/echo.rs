@@ -16,8 +16,8 @@ use tumpel_protocol::types::{
 
 use crate::boot::{Boot, BootOrder};
 use crate::bounded::bounded;
-use crate::firecracker::{remove_leftovers, session_dir, ScannedBoxes, OVERLAY_DRIVE};
-use crate::lifecycle::{Guest, Machine, RestoreRecord, Unstopped, Vmm};
+use crate::firecracker::{remove_leftovers, session_dir, OVERLAY_DRIVE};
+use crate::lifecycle::{Guest, Machine, RestoreRecord, ScannedBoxes, Unstopped, Vmm};
 use crate::pool::{Disk, Size, Tap, TapPool};
 use crate::snapshot::Ext4Upper;
 use crate::usage::HostStats;
@@ -178,8 +178,11 @@ impl Machine for EchoMachine {
             .and_then(|()| std::fs::write(&drive, "echo"))
             .map_err(|error| format!("writing {}: {error}", drive.display()))?;
         let hello = GuestHello {
-            harness: boot.harness().harness.clone(),
-            harness_version: boot.harness().harness_version.clone(),
+            harness: bounded("the harness of the echo", boot.harness().harness.to_string())?,
+            harness_version: bounded(
+                "the harness version of the echo",
+                boot.harness().harness_version.to_string(),
+            )?,
             last_line_seq: Sequence(0),
             protocol_version: guest_protocol().ok_or("this supervisor names no guest protocol")?,
             type_: GuestHelloType::GuestHello,
