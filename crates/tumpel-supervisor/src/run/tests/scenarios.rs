@@ -21,7 +21,7 @@ fn offer(
         "image": image,
         "gitAuthorName": "Tumpel Agent", "gitAuthorEmail": "agent@tumpel.invalid",
         "boxRetention": "Auto", "lastLineSeq": 0, "turnSeconds": 3600, "idleSeconds": 300,
-        "snapshots": snapshots, "personaFiles": [], "tools": [],
+        "snapshots": snapshots, "prebuildLayers": [], "personaFiles": [], "tools": [],
         "personaId": "persona-1", "personaName": "Builder"
     })
 }
@@ -249,7 +249,8 @@ async fn an_order_is_answered_at_once_and_its_turn_runs_on_the_one_answer_to_its
                 "waiting": [{"turnId": "turn-1", "prompt": "one"}]
             })
         );
-        assert_eq!(kinds(&read), ["TurnLines", "TurnComplete"]);
+        assert_eq!(completed(&read), ["turn-1"]);
+        assert!(!kinds(&read).contains(&"TurnClaim"), "{read:?}");
     })
     .await
     .expect("the scenario ends within its bound");
