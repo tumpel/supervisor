@@ -2424,3 +2424,85 @@ fn a_welcome_hold_without_idle_seconds_is_refused_on_57_and_accepted_on_58() {
         Ok(Event::Welcomed(Some(holds))) if holds.len() == 1
     ));
 }
+
+fn ready() -> ChannelHostMessage {
+    serde_json::from_value(
+        json!({"type": "TurnReady", "sessionId": "session-1", "waiting": [{"turnId": "turn-1", "prompt": "one"}]}),
+    )
+    .expect("a TurnReady")
+}
+
+fn ack_all(channel: &mut HostChannel<Disk, Recorder>, wire: &mut Wire) -> usize {
+    let sent = sent_frames(wire);
+    if let Some((seq, _)) = sent.last() {
+        let ack = json!({"type": "Ack", "seq": seq});
+        channel.receive(&ack.to_string()).expect("ack");
+    }
+    sent.len()
+}
+
+fn ask(channel: &mut HostChannel<Disk, Recorder>, wire: &mut Wire, times: usize) -> usize {
+    (0..times)
+        .map(|_| {
+            channel.send(ready(), wire).expect("send");
+            ack_all(channel, wire)
+        })
+        .sum()
+}
+
+#[test]
+fn ten_sent_questions_without_an_answer_name_the_turn_until_the_next_connection() {
+    let mut channel = channel(&Disk::default(), &Recorder::default());
+    let mut wire = Wire::default();
+    open_at(&mut channel, &mut wire, 64);
+
+    assert_eq!(ask(&mut channel, &mut wire, 10), 10);
+    assert_eq!(channel.unanswered(), None);
+    assert_eq!(ask(&mut channel, &mut wire, 1), 0);
+    let unanswered = channel.unanswered().expect("the limit is reached");
+    assert!(unanswered.contains("turn turn-1 may run, 10 times"), "{unanswered}");
+
+    channel.disconnect();
+    open_at(&mut channel, &mut wire, 64);
+    assert_eq!(channel.unanswered(), None);
+    assert_eq!(ask(&mut channel, &mut wire, 10), 10);
+    assert_eq!(channel.unanswered(), None);
+}
+
+#[test]
+fn a_question_that_is_repeated_before_its_ack_or_held_back_counts_once() {
+    let mut channel = channel(&Disk::default(), &Recorder::default());
+    let mut wire = Wire::default();
+    open_at(&mut channel, &mut wire, 64);
+    for _ in 0..20 {
+        channel.send(ready(), &mut wire).expect("send");
+    }
+    let [(seq, _)] = sent_frames(&mut wire).try_into().expect("one question goes out");
+    let limited = json!({"type": "FrameRateLimited", "seq": seq, "reason": "host host-1 sent more than 600 frames a minute", "framesPerMinute": 600, "retryAfter": "2026-11-21T11:01:00Z"});
+    channel.receive(&limited.to_string()).expect("the limit");
+    for _ in 0..20 {
+        channel.send(ready(), &mut wire).expect("send");
+    }
+    channel.release(usize::MAX, &mut wire).expect("release");
+    assert_eq!(ack_all(&mut channel, &mut wire), 1);
+
+    assert_eq!(ask(&mut channel, &mut wire, 9), 9);
+    assert_eq!(channel.unanswered(), None);
+    assert_eq!(ask(&mut channel, &mut wire, 1), 0);
+    assert!(channel.unanswered().is_some());
+}
+
+#[test]
+fn an_answer_starts_the_count_of_questions_over() {
+    let mut channel = channel(&Disk::default(), &Recorder::default());
+    let mut wire = Wire::default();
+    open_at(&mut channel, &mut wire, 64);
+    assert_eq!(ask(&mut channel, &mut wire, 10), 10);
+
+    let answer =
+        json!({"type": "Frame", "seq": 1, "ack": 10, "message": {"type": "TurnNotWanted", "turnIds": ["turn-1"]}});
+    channel.receive(&answer.to_string()).expect("the answer");
+
+    assert_eq!(ask(&mut channel, &mut wire, 10), 10);
+    assert_eq!(channel.unanswered(), None);
+}

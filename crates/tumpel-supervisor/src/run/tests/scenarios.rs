@@ -294,50 +294,78 @@ async fn a_stopped_waiting_turn_has_its_end_stored_before_it_leaves_the_line() {
 
 #[tokio::test]
 async fn ten_questions_without_an_answer_lead_to_a_new_connection_and_a_new_question() {
-    tokio::time::timeout(Duration::from_mins(12), async {
-        let mut lifecycle = host_on_socket("run-scenario-unanswered", 1, Harness::Echo, Boot::Works);
-        let mut host = host("scenario-unanswered");
-        host.usage.orders = lifecycle.orders.clone();
-        host.usage.unanswered = lifecycle.unanswered.clone();
-        let store = lifecycle.store.clone();
-        let (listener, url) = listening().await;
-        served(&mut host, &mut lifecycle, &url, async {
-            let mut peer = Peer::welcome_on(64, &listener, store, None).await;
-            peer.order(&crate::line::tests::start("turn-1", "session-1", "one"))
-                .await;
+    let mut lifecycle = host_on_socket("run-scenario-unanswered", 1, Harness::Echo, Boot::Works);
+    let mut host = host("scenario-unanswered");
+    host.usage.orders = lifecycle.orders.clone();
+    let store = lifecycle.store.clone();
+    let (listener, url) = listening().await;
+    let (commands, from_run) = unbounded_channel();
+    tokio::spawn(boxes(
+        host.dir.clone(),
+        lifecycle.answers.clone(),
+        lifecycle.cancels.clone(),
+        from_run,
+        lifecycle.commands.clone(),
+    ));
+    let control_plane = async {
+        let mut peer = Peer::welcome_on(64, &listener, store.clone(), None).await;
+        peer.order(&crate::line::tests::start("turn-1", "session-1", "one"))
+            .await;
+        let mut asked = 0;
+        for _ in 0..10 {
             let ready = peer.until("TurnReady").await;
-            peer.ack(&ready.last().expect("TurnReady")["seq"]).await;
+            let [ready] = &ready[..] else {
+                panic!("only questions arrive: {ready:?}");
+            };
+            asked = ready["seq"].as_i64().expect("a seq");
+            peer.ack(&ready["seq"]).await;
+            let beat = json!({"type": "Heartbeat", "sentAt": chrono::Utc::now().to_rfc3339()});
+            peer.socket
+                .send(Message::text(beat.to_string()))
+                .await
+                .expect("a heartbeat");
+            peer.order(&json!({"type": "LineRead", "turnIds": ["turn-1"]})).await;
             tokio::time::pause();
-            for _ in 0..10 {
-                tokio::time::advance(Duration::from_secs(61)).await;
-                for _ in 0..20 {
-                    tokio::task::yield_now().await;
-                }
-            }
+            tokio::time::advance(Duration::from_secs(61)).await;
             tokio::time::resume();
-            while let Some(Ok(_)) = peer.socket.next().await {}
-        })
-        .await;
-        assert!(
-            lifecycle.unanswered.borrow().contains("turn turn-1 may run, 10 times"),
-            "{}",
-            *lifecycle.unanswered.borrow()
-        );
+        }
+        while let Some(Ok(message)) = peer.socket.next().await {
+            assert!(
+                !message.to_text().unwrap_or_default().contains("TurnReady"),
+                "{message}"
+            );
+        }
+        let mut peer = Peer::welcome_on(64, &listener, store, None).await;
+        let ready = peer.until("TurnReady").await;
+        (asked, ready)
+    };
+    let serving = Box::pin(serve(
+        &mut host.channel,
+        &url,
+        Duration::from_secs(30),
+        &host.usage,
+        &commands,
+        &mut lifecycle.received,
+        &host.config,
+        &host.dir,
+        &host.updates,
+    ));
 
-        let store = lifecycle.store.clone();
-        let ready = served(&mut host, &mut lifecycle, &url, async {
-            let mut peer = Peer::welcome_on(64, &listener, store, None).await;
-            let ready = peer.until("TurnReady").await;
-            peer.hang_up().await;
-            ready
-        })
-        .await;
-
-        assert_eq!(
-            ready.last().expect("TurnReady")["message"]["waiting"],
-            json!([{"turnId": "turn-1", "prompt": "one"}])
-        );
+    let (asked, ready) = tokio::time::timeout(Duration::from_mins(15), async {
+        tokio::select! {
+            _ = serving => panic!("the host stops serving"),
+            seen = control_plane => seen,
+        }
     })
     .await
     .expect("the scenario ends within its bound");
+
+    let [ready] = &ready[..] else {
+        panic!("only the new question arrives: {ready:?}");
+    };
+    assert!(ready["seq"].as_i64().expect("a seq") > asked, "{ready}");
+    assert_eq!(
+        ready["message"]["waiting"],
+        json!([{"turnId": "turn-1", "prompt": "one"}])
+    );
 }

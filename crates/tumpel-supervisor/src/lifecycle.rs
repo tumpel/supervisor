@@ -87,7 +87,6 @@ const CONTROL_PLANE_LIFECYCLE_PROTOCOL: u16 = 58;
 const PREBUILD_DIGEST_PROTOCOL: u16 = 59;
 const LINE_PROTOCOL: u16 = 64;
 const GO_WAIT: Duration = Duration::from_secs(30);
-const GO_TRIES: u32 = 10;
 const SNAPSHOT_CAPTURE_GUEST_PROTOCOL: u32 = 20;
 const OPTIONAL_MODEL_GUEST_PROTOCOL: u32 = 23;
 const STEER_GUEST_PROTOCOL: u32 = 24;
@@ -1020,7 +1019,6 @@ struct Asked {
     turn_id: EntityId,
     tap: Option<Tap>,
     backoff: Backoff,
-    tries: u32,
     again: AbortHandle,
 }
 
@@ -3931,7 +3929,6 @@ pub struct Lifecycle<V: Vmm, S: Store> {
     exit_waits: u64,
     health: Health,
     deteriorated: watch::Sender<bool>,
-    unanswered: watch::Sender<String>,
 }
 
 impl<V: Vmm, S: Store> Lifecycle<V, S> {
@@ -4005,7 +4002,6 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             exit_waits: 0,
             health: Health::Healthy,
             deteriorated: watch::Sender::new(false),
-            unanswered: watch::Sender::new(String::new()),
         }
     }
 
@@ -4017,11 +4013,6 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
     #[must_use]
     pub fn deteriorated(&self) -> watch::Receiver<bool> {
         self.deteriorated.subscribe()
-    }
-
-    #[must_use]
-    pub fn unanswered(&self) -> watch::Receiver<String> {
-        self.unanswered.subscribe()
     }
 
     #[must_use]
@@ -4689,7 +4680,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
     /// Fails when the record of running boxes cannot be written, a box this supervisor did not take over cannot be stopped or the files of an ended box cannot be deleted.
     pub fn start(&mut self, taken: Option<Startup>) -> Result<(), String> {
         let recorded = taken.is_some();
-        self.runner.line.load()?;
+        self.runner.line.load(&self.runner.out);
         let (suspended_record, suspended_changed) = self.read_suspended()?;
         let suspended_boxes: BTreeSet<(String, String)> = suspended_record
             .disks
@@ -5382,7 +5373,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 };
                 Some(tap)
             };
-            self.ask(session, tap, Backoff::default(), 1);
+            self.ask(session, tap, Backoff::default());
         }
         Ok(())
     }
@@ -5425,7 +5416,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             .map(|(_, session, order)| (session.clone(), order))
     }
 
-    fn ask(&mut self, session: String, tap: Option<Tap>, mut backoff: Backoff, tries: u32) {
+    fn ask(&mut self, session: String, tap: Option<Tap>, mut backoff: Backoff) {
         let waiting = self.runner.line.of_session(&session);
         let Some(first) = waiting.first() else {
             if let Some(tap) = tap {
@@ -5457,7 +5448,6 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 turn_id,
                 tap,
                 backoff,
-                tries,
                 again,
             },
         );
@@ -5469,15 +5459,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         let Some(asked) = self.asked.remove(&session) else {
             return;
         };
-        if asked.tries == GO_TRIES {
-            self.unanswered.send_replace(format!(
-                "the control plane did not answer whether turn {} may run, {GO_TRIES} times",
-                *asked.turn_id
-            ));
-            self.asked.insert(session, asked);
-            return;
-        }
-        self.ask(session, asked.tap, asked.backoff, asked.tries + 1);
+        self.ask(session, asked.tap, asked.backoff);
     }
 
     fn stop_asking(&mut self, session: &str) {
@@ -5491,17 +5473,16 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
     }
 
     async fn go(&mut self, turn: Box<BoxTurn>) -> Result<(), String> {
-        let session = turn.session_id.to_string();
-        let refuses = self.refusal().is_some();
-        let asked = self.asked.get_mut(&session);
-        if refuses {
-            if let Some(asked) = asked {
-                asked.tries = 0;
-            }
+        if self.refusal().is_some() {
             return Ok(());
         }
+        let session = turn.session_id.to_string();
         if !self.runner.line.waits(&turn.turn_id) {
-            if asked.is_some_and(|asked| asked.turn_id == turn.turn_id) {
+            if self
+                .asked
+                .get(&session)
+                .is_some_and(|asked| asked.turn_id == turn.turn_id)
+            {
                 self.stop_asking(&session);
             }
             return Ok(());
