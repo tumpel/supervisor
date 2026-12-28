@@ -1574,6 +1574,75 @@ mod tests {
 
     mod scenarios;
 
+    fn hunt(name: &str, scenario: fn()) {
+        let began = Instant::now();
+        let (mut runs, mut failed) = (0, 0);
+        while began.elapsed() < Duration::from_secs(60) {
+            runs += 1;
+            failed += i32::from(std::panic::catch_unwind(scenario).is_err());
+        }
+        eprintln!("== {name}: {failed} of {runs} runs failed");
+        panic!("measured");
+    }
+
+    #[test]
+    fn hunt_0() {
+        hunt(
+            "a_host_stopped_before_its_end_frames_are_saved_reports_the_box_once_after_a_crash_and_never_adopts_it",
+            a_host_stopped_before_its_end_frames_are_saved_reports_the_box_once_after_a_crash_and_never_adopts_it,
+        );
+    }
+
+    #[test]
+    fn hunt_1() {
+        hunt(
+            "a_snapshot_done_unacked_across_a_restart_marks_the_off_box_clean_on_the_ack_of_its_resend",
+            a_snapshot_done_unacked_across_a_restart_marks_the_off_box_clean_on_the_ack_of_its_resend,
+        );
+    }
+
+    #[test]
+    fn hunt_2() {
+        hunt(
+            "a_request_repeated_after_a_restart_for_another_box_associates_nothing",
+            a_request_repeated_after_a_restart_for_another_box_associates_nothing,
+        );
+    }
+
+    #[test]
+    fn hunt_3() {
+        hunt(
+            "a_snapshot_failed_unacked_across_a_restart_is_retired_by_its_ack_and_leaves_the_box_dirty",
+            a_snapshot_failed_unacked_across_a_restart_is_retired_by_its_ack_and_leaves_the_box_dirty,
+        );
+    }
+
+    #[test]
+    fn hunt_4() {
+        hunt(
+            "a_request_received_before_a_crash_and_sent_again_runs_and_is_answered",
+            a_request_received_before_a_crash_and_sent_again_runs_and_is_answered,
+        );
+    }
+
+    #[test]
+    fn hunt_5() {
+        hunt("scenarios::a_host_back_after_eighteen_minutes_offline_reports_nothing_received_or_held_and_runs_the_turns_resent_from_its_hello", scenarios::a_host_back_after_eighteen_minutes_offline_reports_nothing_received_or_held_and_runs_the_turns_resent_from_its_hello);
+    }
+
+    #[test]
+    fn hunt_6() {
+        hunt(
+            "scenarios::a_turn_offered_after_idle_suspended_its_sessions_box_wakes_the_box_and_completes",
+            scenarios::a_turn_offered_after_idle_suspended_its_sessions_box_wakes_the_box_and_completes,
+        );
+    }
+
+    #[test]
+    fn hunt_7() {
+        hunt("scenarios::a_turn_offered_on_a_fresh_box_after_idle_ended_its_sessions_box_restores_the_snapshot_and_completes", scenarios::a_turn_offered_on_a_fresh_box_after_idle_ended_its_sessions_box_restores_the_snapshot_and_completes);
+    }
+
     struct Wired {
         release_lookup: std::net::TcpListener,
         channel: Channel,
@@ -1587,7 +1656,11 @@ mod tests {
     fn host(name: &str) -> Wired {
         let release_lookup = std::net::TcpListener::bind("127.0.0.1:0").expect("a release lookup that never answers");
         let port = release_lookup.local_addr().expect("address").port();
-        let dir = std::env::temp_dir().join(format!("tumpel-run-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "tumpel-run-{name}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
         std::fs::create_dir_all(&dir).expect("the state directory is created");
         let pkcs8 = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).expect("a host key");
         let key = HostKey(Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).expect("the host key parses"));
@@ -3278,7 +3351,9 @@ mod tests {
             &host.updates,
             &mut limit,
         ));
+        let began = tokio::time::Instant::now();
         let (_, answer) = tokio::join!(serving, peer);
+        eprintln!("== fake {}", began.elapsed().as_millis());
         answer
     }
 
