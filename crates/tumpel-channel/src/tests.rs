@@ -2452,7 +2452,7 @@ fn ask(channel: &mut HostChannel<Disk, Recorder>, wire: &mut Wire, times: usize)
 }
 
 fn unanswered(channel: &HostChannel<Disk, Recorder>) -> Option<&str> {
-    channel.unanswered().map(|turn_id| turn_id.as_str())
+    channel.unanswered().map(EntityId::as_str)
 }
 
 #[test]
@@ -2464,7 +2464,7 @@ fn ten_questions_without_an_answer_name_the_turn_until_the_next_connection() {
     assert_eq!(ask(&mut channel, &mut wire, 10), 10);
     assert_eq!(unanswered(&channel), None);
     channel.send(ready(1), &mut wire).expect("send");
-    assert!(sent_frames(&mut wire).is_empty());
+    assert_eq!(sent_frames(&mut wire), Vec::<(i64, Value)>::new());
     assert_eq!(unanswered(&channel), Some("turn-1"));
 
     channel.disconnect();

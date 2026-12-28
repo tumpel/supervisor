@@ -17,10 +17,11 @@ use tokio_tungstenite::tungstenite::Message;
 use tumpel_protocol::types::SupervisorCheckReport;
 
 const BINARY: &str = env!("CARGO_BIN_EXE_tumpel-supervisor");
-const CHECKS: [&str; 7] = [
+const CHECKS: [&str; 8] = [
     "startup",
     "boxes.json",
     "handover.json",
+    "line.db",
     "guest drive",
     "image cache",
     "Firecracker",
@@ -144,6 +145,7 @@ fn a_failed_local_check_still_reports_the_other_checks() {
     for (file, failed) in [
         ("state/boxes.json", "boxes.json"),
         ("state/handover.json", "handover.json"),
+        ("state/line.db", "line.db"),
         ("images", "image cache"),
         ("firecracker", "Firecracker"),
     ] {
@@ -151,7 +153,7 @@ fn a_failed_local_check_still_reports_the_other_checks() {
         match file {
             "firecracker" => fs::remove_file(host.root.join(file)).expect("remove Firecracker"),
             "images" => fs::remove_dir(host.root.join(file)).expect("remove image cache"),
-            _ => fs::write(host.root.join(file), b"{").expect("corrupt JSON"),
+            _ => fs::write(host.root.join(file), b"{ no record").expect("corrupt record"),
         }
         let before = contents(&host.root).expect("read initial state");
         let output = host.command(Path::new(BINARY)).output().expect("report exits");
@@ -236,10 +238,16 @@ async fn explicit_check_still_dials_for_a_challenge_and_prints_a_supervisor_chec
 
 #[tokio::test]
 async fn startup_io_failures_exit_for_systemd_restart_before_consuming_a_handover() {
-    for (case, detail) in [
-        ("candidate", "removing"),
-        ("unit", "writing"),
-        ("reload", "systemctl --user daemon-reload exited with exit status: 23"),
+    for (case, detail, reload, code) in [
+        ("candidate", "removing", 23, 1),
+        ("unit", "writing", 23, 1),
+        (
+            "reload",
+            "systemctl --user daemon-reload exited with exit status: 23",
+            23,
+            1,
+        ),
+        ("line", "unable to open database file", 0, 4),
     ] {
         let host = Host::new(case, "http://127.0.0.1:9").expect("test host");
         let binary = host.root.join("supervisor");
@@ -254,13 +262,14 @@ async fn startup_io_failures_exit_for_systemd_restart_before_consuming_a_handove
         let systemctl = host.root.join("systemctl");
         fs::write(
             &systemctl,
-            "#!/bin/sh\n[ \"$*\" = '--user daemon-reload' ] || exit 24\nexit 23\n",
+            format!("#!/bin/sh\n[ \"$*\" = '--user daemon-reload' ] || exit 24\nexit {reload}\n"),
         )
         .expect("fixture user manager");
         fs::set_permissions(&systemctl, fs::Permissions::from_mode(0o755)).expect("fixture user manager is executable");
         match case {
             "candidate" => fs::create_dir(host.root.join("supervisor.candidate")).expect("obstruct candidate cleanup"),
             "unit" => fs::create_dir(unit_dir.join("tumpel-supervisor.service.part")).expect("obstruct unit write"),
+            "line" => fs::create_dir(host.root.join("state/line.db")).expect("obstruct the line"),
             _ => {}
         }
         let handover = host.root.join("state/handover.json");
@@ -277,7 +286,7 @@ async fn startup_io_failures_exit_for_systemd_restart_before_consuming_a_handove
                 .expect("startup exits")
                 .expect("supervisor output");
             let log = String::from_utf8(output.stderr).expect("supervisor log");
-            assert_eq!(output.status.code(), Some(1), "{case}, {start} start: {log}");
+            assert_eq!(output.status.code(), Some(code), "{case}, {start} start: {log}");
             assert!(log.contains(detail), "{case}, {start} start: {log}");
             assert!(
                 log.contains("systemd restarts the supervisor"),

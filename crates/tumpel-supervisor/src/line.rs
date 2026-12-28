@@ -97,6 +97,7 @@ fn characters(start: &ChannelTurnStart) -> usize {
 }
 
 impl Line {
+    #[must_use]
     pub fn new(path: PathBuf) -> Self {
         Self {
             path,
@@ -142,7 +143,7 @@ impl Line {
         })
     }
 
-    pub fn load(&self, out: &Out) -> Result<Unread, String> {
+    pub(crate) fn load(&self, out: &Out) -> Result<Unread, String> {
         let Stored { rows, damage } = self.stored()?;
         if let Some(cause) = damage {
             for row in rows {
@@ -165,7 +166,7 @@ impl Line {
         Ok(Unread::Rows(unread))
     }
 
-    pub fn forget(&self, unread: &Unread) -> Result<(), String> {
+    pub(crate) fn forget(&self, unread: &Unread) -> Result<(), String> {
         match unread {
             Unread::Rows(numbers) => self.delete(numbers),
             Unread::File => {
@@ -180,7 +181,7 @@ impl Line {
         }
     }
 
-    pub fn check(&self) -> Result<&'static str, String> {
+    pub(crate) fn check(&self) -> Result<&'static str, String> {
         let Stored { rows, damage } = self.stored()?;
         if let Some(cause) = damage {
             return Err(cause);
@@ -206,7 +207,7 @@ impl Line {
         Ok(())
     }
 
-    pub fn leave(&self, turn_ids: &[EntityId]) -> Result<(), String> {
+    pub(crate) fn leave(&self, turn_ids: &[EntityId]) -> Result<(), String> {
         let mut places = self.places();
         let numbers: Vec<i64> = places
             .iter()
@@ -233,15 +234,15 @@ impl Line {
         delete().map_err(|error: rusqlite::Error| format!("writing {}: {error}", self.path.display()))
     }
 
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.places().is_empty()
     }
 
-    pub fn waits(&self, turn_id: &EntityId) -> bool {
+    pub(crate) fn waits(&self, turn_id: &EntityId) -> bool {
         self.places().values().any(|start| start.turn_id == *turn_id)
     }
 
-    pub fn heads(&self) -> Vec<Head> {
+    pub(crate) fn heads(&self) -> Vec<Head> {
         let places = self.places();
         let mut heads: Vec<Head> = Vec::new();
         for start in places.values() {
@@ -257,7 +258,7 @@ impl Line {
         heads
     }
 
-    pub fn of_session(&self, session: &str) -> Vec<ChannelWaitingTurn> {
+    pub(crate) fn of_session(&self, session: &str) -> Vec<ChannelWaitingTurn> {
         let mut room = PROMPT_CHARACTERS;
         self.places()
             .values()

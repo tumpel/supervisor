@@ -12,8 +12,8 @@ use tumpel_protocol::types::{
 };
 use tumpel_supervisor::{
     restored_descriptors, sha256_file, take_notify_socket, Answer, Answers, BootOrder, BoxTurn, Budgets, Command,
-    Ext4Upper, Firecracker, HttpStore, ImageOrder, Input, Lifecycle, Outgoing, Settings, Size, SnapshotOrder, Startup,
-    Store, Taken, TapPool, TeardownOrder, TransferError, Upper,
+    Ext4Upper, Firecracker, HttpStore, ImageOrder, Input, Lifecycle, Line, Outgoing, Settings, Size, SnapshotOrder,
+    Startup, Store, Taken, TapPool, TeardownOrder, TransferError, Upper,
 };
 
 const BOX: Size = Size {
@@ -174,6 +174,7 @@ async fn a_shell_box_runs_a_turn_pauses_resumes_warm_and_its_drive_reads_back() 
         TapPool::new(4096, BOX),
         out,
         data.join("boxes.json"),
+        Line::new(data.join("line.db")),
     );
     let answers = lifecycle.answers();
     let (commands, from_test) = unbounded_channel();
@@ -322,6 +323,7 @@ async fn crashing_supervisor() {
         TapPool::new(4096, BOX),
         out,
         data.join("boxes.json"),
+        Line::new(data.join("line.db")),
     );
     lifecycle.start(None).expect("the crashing supervisor starts");
     let answers = lifecycle.answers();
@@ -395,6 +397,7 @@ async fn a_supervisor_started_after_a_crash_takes_over_a_box_mid_turn_and_runs_i
         TapPool::new(4096, BOX),
         out,
         standing.clone(),
+        Line::new(data.join("line.db")),
     );
     taker
         .start(Some(Startup {
@@ -833,6 +836,7 @@ async fn an_ext4_base_box_outlives_the_switch_to_a_squashfs_base_and_a_handover_
         TapPool::new(1024, size),
         out,
         standing.clone(),
+        Line::new(data.join("line.db")),
     );
     let answers = first.answers();
     let (commands, from_test) = unbounded_channel();
@@ -915,6 +919,7 @@ async fn an_ext4_base_box_outlives_the_switch_to_a_squashfs_base_and_a_handover_
         TapPool::new(1024, size),
         out,
         standing.clone(),
+        Line::new(data.join("line.db")),
     );
     second
         .start(Some(Startup {
@@ -1116,6 +1121,7 @@ async fn a_layered_box_reads_its_retained_file_and_prebuild_layer_on_wake_and_st
         TapPool::new(1024, size),
         out,
         standing.clone(),
+        Line::new(data.join("line.db")),
     );
     let mut warm = lifecycle.warm();
     let answers = lifecycle.answers();
