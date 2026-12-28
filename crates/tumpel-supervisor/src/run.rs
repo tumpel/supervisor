@@ -1576,7 +1576,7 @@ mod tests {
 
     thread_local! {
         static MARKS: std::cell::RefCell<Vec<(Instant, tokio::time::Instant, String)>> = const { std::cell::RefCell::new(Vec::new()) };
-        static TUNED: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
+        static HOLD: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
     }
 
     fn mark(label: impl Into<String>) {
@@ -3147,7 +3147,6 @@ mod tests {
         ) -> Self {
             let (stream, _) = listener.accept().await.expect("connection");
             mark("accepted");
-            stream.set_nodelay(TUNED.get().0).expect("nodelay");
             let mut socket = tokio_tungstenite::accept_async(stream).await.expect("websocket");
             let challenge = json!({"type": "Challenge", "nonce": "n".repeat(43)});
             socket
@@ -3234,9 +3233,6 @@ mod tests {
                         wire["seq"].to_string()
                     }
                 ));
-                if TUNED.get().1 {
-                    self.socket.get_ref().set_quickack(true).expect("quickack");
-                }
                 if wire["type"] != "Frame" {
                     continue;
                 }
@@ -3253,8 +3249,12 @@ mod tests {
         }
 
         async fn hang_up(mut self) {
+            mark("hanging up");
             self.socket.close(None).await.expect("close");
-            while self.socket.next().await.is_some() {}
+            mark("sent Close");
+            while let Some(last) = self.socket.next().await {
+                mark(format!("read {last:?} while hanging up"));
+            }
             mark("hung up");
         }
     }
@@ -3295,7 +3295,22 @@ mod tests {
             &host.updates,
             &mut limit,
         ));
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let clock = HOLD
+            .get()
+            .then(|| tokio::task::spawn_blocking(move || held.recv_timeout(Duration::from_secs(20))));
+        let serving = async {
+            let ended = serving.await;
+            mark("session ended");
+            ended
+        };
+        let began = Instant::now();
         let (_, answer) = tokio::join!(serving, peer);
+        drop(release);
+        if let Some(clock) = clock {
+            let outcome = clock.await.expect("the clock hold ends");
+            eprintln!("== held the clock {:?} {outcome:?}", began.elapsed());
+        }
         answer
     }
 

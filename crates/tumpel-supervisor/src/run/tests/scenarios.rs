@@ -252,7 +252,8 @@ fn measured(name: &str) -> Run {
         })
 }
 
-fn hunt(name: &str) {
+fn hunt(name: &str, hold: bool) {
+    HOLD.set(hold);
     let began = std::time::Instant::now();
     let (mut runs, mut failed) = (0, 0);
     let mut fakes = Vec::new();
@@ -271,7 +272,7 @@ fn hunt(name: &str) {
     }
     fakes.sort();
     eprintln!(
-        "== {name}: {failed} of {runs} runs failed, median fake {:?}",
+        "== {name} hold {hold}: {failed} of {runs} runs failed, median fake {:?}",
         fakes[fakes.len() / 2]
     );
     panic!("measured");
@@ -279,30 +280,30 @@ fn hunt(name: &str) {
 
 #[test]
 fn hunt_one() {
-    hunt("hunt-one");
+    hunt("hunt-one", false);
 }
 
 #[test]
 fn hunt_two() {
-    hunt("hunt-two");
+    hunt("hunt-two", false);
 }
 
 #[test]
 fn hunt_three() {
-    hunt("hunt-three");
+    hunt("hunt-three", false);
 }
 
 #[test]
 fn hunt_four() {
-    hunt("hunt-four");
+    hunt("hunt-four", true);
 }
 
 #[test]
 fn hunt_five() {
-    hunt("hunt-five");
+    hunt("hunt-five", true);
 }
 
 #[test]
 fn hunt_six() {
-    hunt("hunt-six");
+    hunt("hunt-six", true);
 }
