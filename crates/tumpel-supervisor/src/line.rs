@@ -39,7 +39,7 @@ struct Stored {
 #[derive(Debug)]
 pub enum Unread {
     Rows(Vec<i64>),
-    File,
+    File(String),
 }
 
 #[derive(Clone)]
@@ -57,9 +57,18 @@ fn waiting_turn(start: &ChannelTurnStart) -> ChannelWaitingTurn {
 }
 
 fn is_damage(error: &rusqlite::Error) -> bool {
-    matches!(
+    !matches!(
         error.sqlite_error_code(),
-        Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
+        Some(
+            ErrorCode::DatabaseBusy
+                | ErrorCode::DatabaseLocked
+                | ErrorCode::FileLockingProtocolFailed
+                | ErrorCode::SystemIoFailure
+                | ErrorCode::CannotOpen
+                | ErrorCode::PermissionDenied
+                | ErrorCode::OutOfMemory
+                | ErrorCode::DiskFull
+        )
     )
 }
 
@@ -112,7 +121,7 @@ impl Line {
     fn open(&self) -> rusqlite::Result<Connection> {
         let store = Connection::open(&self.path)?;
         store.execute_batch(
-            "CREATE TABLE IF NOT EXISTS line (number INTEGER PRIMARY KEY, turn_id TEXT NOT NULL, turn_start TEXT NOT NULL) STRICT",
+            "PRAGMA synchronous = EXTRA; CREATE TABLE IF NOT EXISTS line (number INTEGER PRIMARY KEY, turn_id TEXT NOT NULL, turn_start TEXT NOT NULL) STRICT",
         )?;
         Ok(store)
     }
@@ -122,6 +131,9 @@ impl Line {
         let mut turns = store.prepare("SELECT number, turn_id, turn_start FROM line")?;
         for row in turns.query_map((), read_row)? {
             rows.push(row?);
+        }
+        if store.is_readonly("main")? {
+            return Ok("SQLite can only read it".to_string());
         }
         store.query_row("PRAGMA quick_check(1)", (), |row| row.get(0))
     }
@@ -149,7 +161,7 @@ impl Line {
             for row in rows {
                 turn_lost(out, row.turn_id.as_ref(), &cause);
             }
-            return Ok(Unread::File);
+            return Ok(Unread::File(cause));
         }
         let mut unread = Vec::new();
         for row in rows {
@@ -169,22 +181,24 @@ impl Line {
     pub(crate) fn forget(&self, unread: &Unread) -> Result<(), String> {
         match unread {
             Unread::Rows(numbers) => self.delete(numbers),
-            Unread::File => {
-                let aside = self.path.with_extension("db.damaged");
-                eprintln!(
-                    "tumpel-supervisor: LineLost: this supervisor moves its damaged line of waiting turns to {} and starts with an empty one",
-                    aside.display()
-                );
-                std::fs::rename(&self.path, &aside)
-                    .map_err(|error| format!("moving {} to {}: {error}", self.path.display(), aside.display()))
-            }
+            Unread::File(cause) => self.set_aside(cause),
         }
+    }
+
+    fn set_aside(&self, cause: &str) -> Result<(), String> {
+        let aside = self.path.with_extension("db.damaged");
+        eprintln!(
+            "tumpel-supervisor: LineLost: {cause}; this supervisor moves its line of waiting turns to {} and goes on with an empty one",
+            aside.display()
+        );
+        std::fs::rename(&self.path, &aside)
+            .map_err(|error| format!("moving {} to {}: {error}", self.path.display(), aside.display()))
     }
 
     pub(crate) fn check(&self) -> Result<&'static str, String> {
         let Stored { rows, damage } = self.stored()?;
-        if let Some(cause) = damage {
-            return Err(cause);
+        if damage.is_some() {
+            return Ok("the file is damaged, so a start sets it aside");
         }
         for row in rows {
             row.start
@@ -198,13 +212,25 @@ impl Line {
         if places.values().any(|waiting| waiting.turn_id == start.turn_id) {
             return Ok(());
         }
+        let text = serde_json::to_string(&start)?;
+        let number = match self.insert(&start.turn_id, &text) {
+            Err(error) if places.is_empty() && is_damage(&error) => {
+                self.set_aside(&error.to_string()).map_err(anyhow::Error::msg)?;
+                self.insert(&start.turn_id, &text)?
+            }
+            inserted => inserted?,
+        };
+        places.insert(number, start);
+        Ok(())
+    }
+
+    fn insert(&self, turn_id: &EntityId, turn_start: &str) -> rusqlite::Result<i64> {
         let store = self.open()?;
         store.execute(
             "INSERT INTO line (turn_id, turn_start) VALUES (?1, ?2)",
-            (start.turn_id.as_str(), serde_json::to_string(&start)?),
+            (turn_id.as_str(), turn_start),
         )?;
-        places.insert(store.last_insert_rowid(), start);
-        Ok(())
+        Ok(store.last_insert_rowid())
     }
 
     pub(crate) fn leave(&self, turn_ids: &[EntityId]) -> Result<(), String> {
