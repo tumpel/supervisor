@@ -1138,6 +1138,7 @@ pub(crate) struct Host {
     guests: tokio::sync::watch::Receiver<Vec<BoxGuest>>,
     deteriorated: tokio::sync::watch::Receiver<bool>,
     pub(crate) kvm_refused: tokio::sync::watch::Receiver<Option<String>>,
+    pub(crate) unanswered: tokio::sync::watch::Receiver<String>,
     pub(crate) runner: tokio::task::JoinHandle<Result<(), String>>,
     staging: Tally,
     answering: Arc<AtomicBool>,
@@ -1555,6 +1556,7 @@ fn start_host(
     let guests = lifecycle.guests();
     let deteriorated = lifecycle.deteriorated();
     let kvm_refused = lifecycle.kvm_refused();
+    let unanswered = lifecycle.unanswered();
     let cancels = lifecycle.cancels();
     let orders = lifecycle.orders();
     let staging = lifecycle.staging();
@@ -1585,6 +1587,7 @@ fn start_host(
         guests,
         deteriorated,
         kvm_refused,
+        unanswered,
         runner,
         staging,
         answering,

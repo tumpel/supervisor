@@ -3931,6 +3931,7 @@ pub struct Lifecycle<V: Vmm, S: Store> {
     exit_waits: u64,
     health: Health,
     deteriorated: watch::Sender<bool>,
+    unanswered: watch::Sender<String>,
 }
 
 impl<V: Vmm, S: Store> Lifecycle<V, S> {
@@ -4004,6 +4005,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             exit_waits: 0,
             health: Health::Healthy,
             deteriorated: watch::Sender::new(false),
+            unanswered: watch::Sender::new(String::new()),
         }
     }
 
@@ -4015,6 +4017,11 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
     #[must_use]
     pub fn deteriorated(&self) -> watch::Receiver<bool> {
         self.deteriorated.subscribe()
+    }
+
+    #[must_use]
+    pub fn unanswered(&self) -> watch::Receiver<String> {
+        self.unanswered.subscribe()
     }
 
     #[must_use]
@@ -5463,10 +5470,10 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             return;
         };
         if asked.tries == GO_TRIES {
-            eprintln!(
-                "tumpel-supervisor: the control plane did not answer whether turn {} may run, {GO_TRIES} times; the turn stays in the line and this host asks again after the next connection",
+            self.unanswered.send_replace(format!(
+                "the control plane did not answer whether turn {} may run, {GO_TRIES} times",
                 *asked.turn_id
-            );
+            ));
             self.asked.insert(session, asked);
             return;
         }

@@ -184,7 +184,9 @@ async fn an_unanswered_question_is_asked_ten_times_and_again_after_the_next_welc
     host.order(&start("turn-1", "session-1", "one"));
     let asks = "asks session-1 turn-1";
     assert_eq!(host.settle(Duration::from_secs(30)).await, [asks]);
+    assert!(!host.unanswered.has_changed().expect("a running lifecycle"));
     assert_eq!(host.settle(Duration::from_hours(1)).await, [asks; 9]);
+    assert!(host.unanswered.has_changed().expect("a running lifecycle"));
     assert_eq!(*host.turns.borrow(), ids(&["turn-1"]));
 
     host.welcome(64);

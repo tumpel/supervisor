@@ -290,3 +290,53 @@ async fn a_stopped_waiting_turn_has_its_end_stored_before_it_leaves_the_line() {
     .await
     .expect("the scenario ends within its bound");
 }
+
+#[tokio::test]
+async fn ten_questions_without_an_answer_lead_to_a_new_connection_and_a_new_question() {
+    tokio::time::timeout(Duration::from_mins(12), async {
+        let mut lifecycle = host_on_socket("run-scenario-unanswered", 1, Harness::Echo, Boot::Works);
+        let mut host = host("scenario-unanswered");
+        host.usage.orders = lifecycle.orders.clone();
+        host.usage.unanswered = lifecycle.unanswered.clone();
+        let store = lifecycle.store.clone();
+        let (listener, url) = listening().await;
+        served(&mut host, &mut lifecycle, &url, async {
+            let mut peer = Peer::welcome_on(64, &listener, store, None).await;
+            peer.order(&crate::line::tests::start("turn-1", "session-1", "one"))
+                .await;
+            let ready = peer.until("TurnReady").await;
+            peer.ack(&ready.last().expect("TurnReady")["seq"]).await;
+            tokio::time::pause();
+            for _ in 0..10 {
+                tokio::time::advance(Duration::from_secs(61)).await;
+                for _ in 0..20 {
+                    tokio::task::yield_now().await;
+                }
+            }
+            tokio::time::resume();
+            while let Some(Ok(_)) = peer.socket.next().await {}
+        })
+        .await;
+        assert!(
+            lifecycle.unanswered.borrow().contains("turn turn-1 may run, 10 times"),
+            "{}",
+            *lifecycle.unanswered.borrow()
+        );
+
+        let store = lifecycle.store.clone();
+        let ready = served(&mut host, &mut lifecycle, &url, async {
+            let mut peer = Peer::welcome_on(64, &listener, store, None).await;
+            let ready = peer.until("TurnReady").await;
+            peer.hang_up().await;
+            ready
+        })
+        .await;
+
+        assert_eq!(
+            ready.last().expect("TurnReady")["message"]["waiting"],
+            json!([{"turnId": "turn-1", "prompt": "one"}])
+        );
+    })
+    .await
+    .expect("the scenario ends within its bound");
+}
