@@ -33,13 +33,14 @@ use tumpel_protocol::types::{
 use crate::boot::BootOrder;
 use crate::bounded;
 use crate::dir::{self, ChannelFile, CHANNEL_FILE, CONFIG_FILE, KEY_FILE, RUNTIME_FILE};
+use crate::echo::{self, Echo};
 use crate::exchange::{v56, Answer, Answers, Cancels};
 use crate::fd_store;
 use crate::firecracker::{Firecracker, BOX_SLICE};
 use crate::guest_drive;
 use crate::lifecycle::{
-    turn_failed, Abandoned, BoxTurn, Budgets, Command, Input, Lifecycle, Out, Outgoing, Settings, SetupCommand,
-    SetupOrder, SnapshotOrder, Startup, Taken, TeardownOrder, Vmm,
+    turn_failed, Abandoned, BoxTurn, Budgets, Command, Input, Lifecycle, Machine, Out, Outgoing, Settings,
+    SetupCommand, SetupOrder, SnapshotOrder, Startup, Taken, TeardownOrder, Vmm,
 };
 use crate::pool::{memory_budget_mib, memory_cap_mib, mib, Held, Size, Tally, TapPool};
 use crate::pressure::{swapped_in_pages, Reading, SAMPLE};
@@ -115,11 +116,12 @@ type BoxRunner = JoinHandle<Result<(), String>>;
 struct Updates {
     updater: Arc<Updater<HttpSource>>,
     restart: UnboundedSender<()>,
+    echo: bool,
 }
 
 impl Updates {
     fn welcomed(&self) {
-        if self.updater.first_online() {
+        if self.updater.first_online() && !self.echo {
             tokio::spawn(async {
                 if let Err(error) = systemctl(&["reset-failed", dir::SUPERVISOR_UNIT]).await {
                     eprintln!("tumpel-supervisor: {error}; systemd keeps its restart counter");
@@ -237,13 +239,17 @@ struct Usage {
     staging: Tally,
     data_dir: PathBuf,
     telemetry: Telemetry,
+    echo: bool,
 }
 
 impl Usage {
     fn sample(&self) -> Result<tumpel_channel::Usage, Failure> {
         let held = self.holdings.borrow().clone();
-        let stats = usage::sample(*self.warm.borrow(), &self.data_dir, self.staging.mib(), &held)
+        let mut stats = usage::sample(*self.warm.borrow(), &self.data_dir, self.staging.mib(), &held)
             .map_err(|error| fail(SupervisorFailure::UsageUnreadable, format!("{error:#}")))?;
+        if self.echo {
+            echo::report_room(&mut stats);
+        }
         self.telemetry.host(&stats, *self.running.borrow());
         self.telemetry.guests(&self.guests.borrow());
         Ok(tumpel_channel::Usage {
@@ -490,12 +496,7 @@ async fn boxes(
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "run hands the box runner each piece it built separately"
-)]
-fn start_boxes(
-    runtime: &SupervisorRuntime,
+struct Boxes {
     pool: TapPool,
     store: HttpStore,
     received: UnboundedReceiver<BoxCommand>,
@@ -503,7 +504,36 @@ fn start_boxes(
     telemetry: Telemetry,
     taken: Option<Startup>,
     standing: PathBuf,
-) -> Result<(Usage, BoxRunner, UnboundedSender<Input>), Failure> {
+    echo: bool,
+}
+
+type Launched = (Usage, BoxRunner, UnboundedSender<Input>);
+
+async fn launch(runtime: &SupervisorRuntime, boxes: Boxes) -> Result<Launched, Failure> {
+    if boxes.echo {
+        return start_boxes(Echo::new(PathBuf::from(&*runtime.data_dir)), runtime, boxes);
+    }
+    guest_drive::write(Path::new(&*runtime.image_cache_dir))
+        .await
+        .map_err(|error| fail(SupervisorFailure::GuestDriveUnwritable, error))?;
+    start_boxes(Firecracker::new(runtime), runtime, boxes)
+}
+
+fn start_boxes<V: Vmm<Machine: Machine<Guest: Sync> + Sync>>(
+    vmm: V,
+    runtime: &SupervisorRuntime,
+    boxes_to_run: Boxes,
+) -> Result<Launched, Failure> {
+    let Boxes {
+        pool,
+        store,
+        received,
+        out,
+        telemetry,
+        taken,
+        standing,
+        echo,
+    } = boxes_to_run;
     let unreadable = |error: anyhow::Error| fail(SupervisorFailure::UsageUnreadable, format!("{error:#}"));
     usage::prepare_data_dir(Path::new(&*runtime.data_dir)).map_err(unreadable)?;
     let settings = Settings {
@@ -511,7 +541,7 @@ fn start_boxes(
         layer_cache_mib: runtime.layer_cache_mib,
     };
     let box_capacity = pool.capacity();
-    let mut lifecycle = Lifecycle::new(Firecracker::new(runtime), store, settings, pool, out, standing);
+    let mut lifecycle = Lifecycle::new(vmm, store, settings, pool, out, standing);
     lifecycle
         .start(taken)
         .map_err(|error| fail(SupervisorFailure::NotEnrolled, error))?;
@@ -529,6 +559,7 @@ fn start_boxes(
         staging: lifecycle.staging(),
         data_dir: PathBuf::from(&*runtime.data_dir),
         telemetry,
+        echo,
     };
     let answers = lifecycle.answers();
     let cancels = lifecycle.cancels();
@@ -1032,10 +1063,32 @@ pub(crate) async fn box_pool(layout: &Layout, box_size: Size, box_capacity: NonZ
     Ok(pool)
 }
 
+async fn prepare(echo: bool) -> Result<(Started, TapPool), RunFailure> {
+    if !echo {
+        let started = start().map_err(stop_if_refused)?;
+        started.layout.clear_candidate().map_err(RunFailure::Startup)?;
+        let pool = box_pool(&started.layout, started.box_size, started.runtime.box_capacity).await?;
+        return Ok((started, pool));
+    }
+    let unusable = |detail: String| fail(SupervisorFailure::NotEnrolled, detail);
+    if std::env::var_os("TUMPEL_SUPERVISOR_DIR").is_none() {
+        return Err(unusable(
+            "run --echo needs a state directory of its own; set TUMPEL_SUPERVISOR_DIR to the directory you enrolled the echo with".to_string(),
+        )
+        .into());
+    }
+    let mut started = start()?;
+    let data_dir = dir::supervisor_dir().join("data").display().to_string();
+    started.runtime.data_dir = bounded::bounded("the echo's data directory", data_dir).map_err(unusable)?;
+    let pool = echo::pool(started.box_size);
+    Ok((started, pool))
+}
+
 pub async fn run(
     telemetry: Telemetry,
     handed: bool,
     received: BTreeMap<String, OwnedFd>,
+    echo: bool,
 ) -> Result<Stopped, RunFailure> {
     let mut terminated = signal(SignalKind::terminate()).map_err(|error| {
         fail(
@@ -1044,25 +1097,21 @@ pub async fn run(
         )
     })?;
     let (out, mut from_box) = unbounded_channel();
-    let started = start().map_err(stop_if_refused)?;
-    started.layout.clear_candidate().map_err(RunFailure::Startup)?;
-    let pool = box_pool(&started.layout, started.box_size, started.runtime.box_capacity).await?;
-    let taken = taken(&started.layout, &out, handed, received)?;
+    let (started, pool) = prepare(echo).await?;
+    let taken = taken(&started.layout, &out, handed || echo, received)?;
     let dir = dir::supervisor_dir();
-    guest_drive::write(Path::new(&*started.runtime.image_cache_dir))
-        .await
-        .map_err(|error| fail(SupervisorFailure::GuestDriveUnwritable, error))?;
     let (commands, received) = unbounded_channel();
-    let (usage, mut runner, lifecycle) = start_boxes(
-        &started.runtime,
+    let boxes = Boxes {
         pool,
-        started.store,
+        store: started.store,
         received,
-        out.clone(),
+        out: out.clone(),
         telemetry,
         taken,
-        started.layout.boxes(),
-    )?;
+        standing: started.layout.boxes(),
+        echo,
+    };
+    let (usage, mut runner, lifecycle) = launch(&started.runtime, boxes).await?;
     let (url, config) = (started.url, started.config);
     let heartbeat = Duration::from_secs(u64::from(started.runtime.heartbeat_interval_seconds.get()));
     let mut channel = HostChannel::new(
@@ -1085,7 +1134,11 @@ pub async fn run(
             out.clone(),
         )),
         restart,
+        echo,
     };
+    if echo {
+        updates.updater.close();
+    }
     let mut serving = Box::pin(
         serve(
             &mut channel,
@@ -1102,7 +1155,7 @@ pub async fn run(
     );
     let exit = tokio::select! {
         served = &mut serving => served,
-        Err(failure) = readings(Path::new(PROC), Path::new(&*started.runtime.data_dir), &lifecycle) => Err(failure),
+        Err(failure) = readings(Path::new(PROC), Path::new(&*started.runtime.data_dir), &lifecycle), if !echo => Err(failure),
         Some(()) = restarted.recv() => Ok(Stopped::Updated),
         Some(()) = terminated.recv() => Ok(Stopped::Terminated),
         ended = &mut runner => Err(boxes_stopped(ended)),
@@ -1121,7 +1174,11 @@ pub async fn run(
         }
     }
     abandon_unkept(&commands, &exit).await;
-    let exit = stop_unkept(exit, &started.runtime);
+    let exit = if echo {
+        exit
+    } else {
+        stop_unkept(exit, &started.runtime)
+    };
     store_unsent(&mut channel, &mut from_box, &lifecycle)?;
     exit.map_err(Into::into)
 }
@@ -1561,6 +1618,7 @@ mod tests {
             staging: Tally::default(),
             data_dir: dir.clone(),
             telemetry: Telemetry::new(16),
+            echo: false,
         };
         let layout = Layout::new(dir.join("tumpel-supervisor"), dir.clone(), dir.join("unit"));
         let updater = Updater::new(
@@ -1581,6 +1639,7 @@ mod tests {
             updates: Updates {
                 updater: Arc::new(updater),
                 restart: unbounded_channel().0,
+                echo: false,
             },
             layout,
             dir,

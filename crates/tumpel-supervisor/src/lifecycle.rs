@@ -245,6 +245,9 @@ pub(crate) async fn end_box<M: Machine>(
 pub trait Vmm: Send + Sync + 'static {
     type Machine: Machine;
     type Upper: crate::snapshot::Upper;
+    fn imageless(&self, _order: &BootOrder) -> Result<Option<Boot>, String> {
+        Ok(None)
+    }
     fn machine(&self, session_id: &EntityId, tap: &Tap) -> Result<Self::Machine, String>;
     fn reattach(
         &self,
@@ -1683,6 +1686,14 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             );
         };
         let fetch = async {
+            let imageless = self.vmm.imageless(&turn.image).map_err(|detail| images::Refusal {
+                reason: TurnFailureReason::BoxBootFailed,
+                detail,
+            })?;
+            if let Some(boot) = imageless {
+                let hold = self.holds.hold_boot(&boot);
+                return Ok((boot, hold));
+            }
             let booted = self.boot(&turn.image, deadline, fetching).await?;
             if !retained {
                 self.attach_prebuild(turn, deadline).await?;

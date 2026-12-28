@@ -417,7 +417,7 @@ fn create_private_file(path: &Path) -> std::io::Result<std::fs::File> {
         .open(path)
 }
 
-fn session_dir(data: &Path, session_id: &EntityId) -> Result<PathBuf, String> {
+pub(crate) fn session_dir(data: &Path, session_id: &EntityId) -> Result<PathBuf, String> {
     if !session_id
         .chars()
         .all(|character| character.is_ascii_alphanumeric() || character == '-' || character == '_')

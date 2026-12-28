@@ -48,6 +48,9 @@ enum Command {
         update_binary: Option<PathBuf>,
         #[arg(long, hide = true)]
         handover: bool,
+        /// Echo each prompt back as its transcript instead of starting boxes. Needs a `TUMPEL_SUPERVISOR_DIR` of its own.
+        #[arg(long)]
+        echo: bool,
     },
     /// Check that this binary starts on this host the way `run` does and reaches the channel's Challenge, then print a `SupervisorCheckReport`.
     Check,
@@ -122,6 +125,7 @@ fn main() -> ExitCode {
         Command::Run {
             update_binary: _,
             handover,
+            echo,
         } => {
             let telemetry = match install_telemetry() {
                 Ok(telemetry) => telemetry,
@@ -130,7 +134,7 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            match runtime.block_on(run(telemetry, handover, received)) {
+            match runtime.block_on(run(telemetry, handover, received, echo)) {
                 Ok(Stopped::Revoked | Stopped::Terminated) => ExitCode::SUCCESS,
                 Ok(Stopped::Updated) => {
                     eprintln!("tumpel-supervisor: exiting so systemd starts the new binary, which takes the running boxes over");
