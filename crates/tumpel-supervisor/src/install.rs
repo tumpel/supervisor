@@ -11,6 +11,7 @@ use crate::dir::{self, CONFIG_FILE, RUNTIME_FILE, SUPERVISOR_UNIT};
 use crate::enrol;
 use crate::firecracker::{self, KVM};
 use crate::pool::TAP_POOL;
+use crate::update::Limits;
 
 const FIRECRACKER_ARCHIVE_URL: &str =
     "https://github.com/firecracker-microvm/firecracker/releases/download/v1.18.0/firecracker-v1.18.0-x86_64.tgz";
@@ -73,7 +74,15 @@ fn has_digest(path: &Path, expected: &str) -> Result<bool> {
 }
 
 async fn fetch(url: &str, expected: &str) -> Result<Vec<u8>> {
-    let response = reqwest::get(url).await.with_context(|| format!("downloading {url}"))?;
+    let client = reqwest::Client::builder()
+        .timeout(Limits::HOST.download)
+        .build()
+        .context("building the download client")?;
+    let response = client
+        .get(url)
+        .send()
+        .await
+        .with_context(|| format!("downloading {url}"))?;
     if !response.status().is_success() {
         bail!(
             "downloading {url} answered {}; check the pinned URL in install.rs",

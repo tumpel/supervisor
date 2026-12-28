@@ -6,7 +6,7 @@
     case $line in path=*) path=${line#path=} ;; esac
   done
   owner=$(printf '%s' "${path%%/*}" | tr '[:upper:]' '[:lower:]')
-  answer=$(curl -sS -g --path-as-is --noproxy '*' -w ' %{http_code}' "$TUMPEL_GITHUB_URL/$owner/token")
+  answer=$(curl -sS -g --max-time 15 --path-as-is --noproxy '*' -w ' %{http_code}' "$TUMPEL_GITHUB_URL/$owner/token")
   case $answer in
     *' 200')
       printf 'username=x-access-token\npassword=%s\n' "${answer% 200}"

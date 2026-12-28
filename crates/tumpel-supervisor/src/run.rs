@@ -51,6 +51,7 @@ use crate::usage::{self, PROC};
 const TICK: Duration = Duration::from_millis(500);
 const UNIT_RELOAD: Duration = Duration::from_secs(30);
 const CONNECT_DEADLINE: Duration = Duration::from_secs(10);
+pub(crate) const SEND_DEADLINE: Duration = Duration::from_secs(10);
 
 #[derive(Debug)]
 pub struct Failure {
@@ -1466,7 +1467,7 @@ async fn session(
                             Ok(Event::None | Event::Heartbeat) => None,
                             Err(ChannelError::Protocol(reason)) => {
                                 let close = CloseFrame { code: CloseCode::from(ChannelCloseCode::PROTOCOL_ERROR), reason: reason.chars().take(120).collect::<String>().into() };
-                                let _ = sink.send(Message::Close(Some(close))).await;
+                                let _ = tokio::time::timeout(SEND_DEADLINE, sink.send(Message::Close(Some(close)))).await;
                                 Some(Ok(dropped(channel.progressed(), reason)))
                             }
                             Err(error) => Some(Err(fail(SupervisorFailure::ChannelStateLost, error.to_string()))),
@@ -1497,9 +1498,13 @@ async fn session(
             return ended;
         }
         for text in outbox.0.drain(..) {
-            if let Err(error) = sink.send(Message::Text(text.into())).await {
+            let sent = match tokio::time::timeout(SEND_DEADLINE, sink.send(Message::Text(text.into()))).await {
+                Ok(sent) => sent.map_err(|error| format!("sending failed: {error}")),
+                Err(_) => Err(format!("sending timed out after {}s", SEND_DEADLINE.as_secs())),
+            };
+            if let Err(reason) = sent {
                 channel.disconnect();
-                return Ok(dropped(channel.progressed(), format!("sending failed: {error}")));
+                return Ok(dropped(channel.progressed(), reason));
             }
         }
     }
@@ -1996,6 +2001,54 @@ mod tests {
         };
         assert_eq!(heartbeat["health"], "Deteriorated");
         assert_eq!(heartbeat["healthDetail"], "cannot open /dev/kvm");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_send_the_control_plane_never_reads_drops_the_connection_and_keeps_every_line() {
+        const BATCHES: usize = 32;
+        let mut host = host("send-timeout");
+        let (commands, _boxes) = unbounded_channel();
+        let (out, mut from_box) = unbounded_channel();
+        let line = "x".repeat(200_000);
+        for batch in 0..BATCHES {
+            let lines = json!({"type": "TurnLines", "turnId": "turn-1", "firstLineSeq": batch + 1, "lines": [line]});
+            let message = ChannelHostMessage::TurnLines(serde_json::from_value(lines).expect("turn lines"));
+            assert!(out.send(Outgoing { message, saved: None }).is_ok());
+        }
+        let socket = tokio::net::TcpSocket::new_v4().expect("a socket");
+        socket.set_recv_buffer_size(4096).expect("a small receive buffer");
+        socket
+            .bind("127.0.0.1:0".parse().expect("a loopback address"))
+            .expect("the socket binds");
+        let listener = socket.listen(1).expect("listener");
+        let url = format!("ws://{}", listener.local_addr().expect("address"));
+        let control_plane = async {
+            let mut socket = greeted(&listener).await;
+            let welcome = json!({"type": "Welcome", "hostId": "host-1", "protocolVersion": 55});
+            socket.send(Message::text(welcome.to_string())).await.expect("welcome");
+            std::future::pending::<()>().await;
+            drop(socket);
+        };
+        let mut limit = RateLimit::default();
+        let serving = Box::pin(session(
+            &mut host.channel,
+            &url,
+            Duration::from_secs(30),
+            &host.usage,
+            &commands,
+            &mut from_box,
+            &host.updates,
+            &mut limit,
+        ));
+        let ended = tokio::select! {
+            ended = serving => ended,
+            () = control_plane => panic!("the control plane never ends"),
+        };
+        let Ok(Ended::Dropped { reason, .. }) = ended else {
+            panic!("the connection drops");
+        };
+        assert_eq!(reason, "sending timed out after 10s");
+        assert_eq!(host.channel.state().unacked.len(), BATCHES);
     }
 
     #[tokio::test]

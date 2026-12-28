@@ -5,7 +5,7 @@ use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
 use tumpel_protocol::types::{ChannelControlEnvelope, SupervisorCheckReport};
 
-use crate::run::start;
+use crate::run::{start, SEND_DEADLINE};
 
 const CHANNEL_DIAL: Duration = Duration::from_secs(20);
 const CHALLENGE: Duration = Duration::from_secs(10);
@@ -38,7 +38,7 @@ async fn challenge(url: &str) -> Result<(), String> {
     })
     .await
     .map_err(|_| format!("{url} sent no Challenge within {} s", CHALLENGE.as_secs()))??;
-    let _ = stream.send(Message::Close(None)).await;
+    let _ = timeout(SEND_DEADLINE, stream.send(Message::Close(None))).await;
     Ok(())
 }
 
