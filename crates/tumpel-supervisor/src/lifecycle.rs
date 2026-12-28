@@ -5199,7 +5199,6 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                         turn_id: turn.turn_id,
                         box_id: live.box_id.clone(),
                         memory_mib: live.tap.memory_mib(),
-                        steers: unbounded_channel().0,
                     },
                     async move { runner.recover(live).await },
                 );
