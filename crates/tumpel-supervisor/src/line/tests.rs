@@ -87,7 +87,7 @@ fn a_turn_that_cannot_be_read_fails_at_every_start_until_the_line_forgets_it() {
         let line = Line::new(state.join(FILE));
         let load = || {
             let (out, mut sent) = unbounded_channel();
-            let unread = line.load(&out).expect("the line reads");
+            let unread = line.load(&out);
             (unread, std::iter::from_fn(|| sent.try_recv().ok()).count())
         };
 
@@ -101,67 +101,32 @@ fn a_turn_that_cannot_be_read_fails_at_every_start_until_the_line_forgets_it() {
 }
 
 #[test]
-fn a_line_with_one_damaged_byte_in_its_head_passes_the_check_and_a_start_sets_it_aside() {
-    for (name, damaged) in [("format", 5), ("version", 3), ("table", b'x')] {
+fn a_file_that_is_no_working_line_passes_the_check_and_a_start_sets_it_aside() {
+    for name in ["format", "version", "table", "folder"] {
         let state = state(name);
         answer(&orders(&state), &start("turn-1", "session-1", "one"));
-        let head = std::fs::read(state.join(FILE)).expect("the line");
-        let at = match name {
-            "format" => 47,
-            "version" => 18,
-            _ => head
-                .windows(10)
-                .position(|text| text == b"turn_start")
-                .expect("the column in the table definition"),
-        };
-        overwrite(&state, at, &[damaged]);
+        let path = state.join(FILE);
+        let head = std::fs::read(&path).expect("the line");
+        let column = head.windows(10).position(|text| text == b"turn_start");
+        match name {
+            "format" => overwrite(&state, 47, &[5]),
+            "version" => overwrite(&state, 18, &[3]),
+            "table" => overwrite(&state, column.expect("the column in the table definition"), b"x"),
+            _ => {
+                std::fs::remove_file(&path).expect("the line goes");
+                std::fs::create_dir(&path).expect("a folder in its place");
+            }
+        }
         let started = orders(&state);
 
         assert!(started.line.check().is_ok(), "{name}");
-        let unread = started.line.load(&unbounded_channel().0).expect("a start goes on");
+        let unread = started.line.load(&unbounded_channel().0);
         started.line.forget(&unread).expect("the file moves");
 
         assert!(state.join("line.db.damaged").exists(), "{name}");
         let taken = answer(&started, &start("turn-2", "session-1", "two"));
         assert_eq!(taken["type"], "OrderTaken", "{name}: {taken}");
     }
-}
-
-#[test]
-fn a_line_that_breaks_while_it_is_empty_still_takes_the_next_turn() {
-    let state = state("breaks");
-    let orders = orders(&state);
-    answer(&orders, &start("turn-1", "session-1", "one"));
-    std::fs::write(state.join(FILE), "no database").expect("a damaged file");
-    let refused = answer(&orders, &start("turn-2", "session-1", "two"));
-    assert_eq!(
-        refused["reason"], "LineNotStored",
-        "turn-1 still waits in that file: {refused}"
-    );
-    orders.line.places().clear();
-
-    let taken = answer(&orders, &start("turn-2", "session-1", "two"));
-
-    assert_eq!(taken["type"], "OrderTaken", "{taken}");
-    assert_eq!(waiting(&orders.line, "session-1"), ["turn-2"]);
-}
-
-#[test]
-fn a_locked_line_keeps_its_turns_and_reads_back_at_the_next_try() {
-    let state = state("locked");
-    answer(&orders(&state), &start("turn-1", "session-1", "one"));
-    let other = Connection::open(state.join(FILE)).expect("the line");
-    other.execute_batch("BEGIN EXCLUSIVE").expect("the lock");
-    let (out, mut sent) = unbounded_channel();
-    let line = Line::new(state.join(FILE));
-
-    let locked = line.load(&out).expect_err("a locked line does not read");
-
-    assert!(locked.contains("database is locked"), "{locked}");
-    other.execute_batch("COMMIT").expect("the lock goes");
-    line.load(&out).expect("the line reads");
-    assert_eq!(waiting(&line, "session-1"), ["turn-1"]);
-    assert!(sent.try_recv().is_err(), "no turn fails");
 }
 
 #[test]
@@ -178,7 +143,7 @@ fn the_line_reads_back_in_order_after_a_restart_with_each_turn_once() {
         .expect("the turns leave the disk");
 
     let new = Line::new(state.join(FILE));
-    new.load(&unbounded_channel().0).expect("the line reads");
+    new.load(&unbounded_channel().0);
 
     let left: Vec<String> = (3..=12).map(|number| format!("turn-{number}")).collect();
     assert_eq!(waiting(&new, "session-1"), left);

@@ -872,13 +872,6 @@ fn read_handover(layout: &Layout, out: &Out, handed: bool) -> Option<SupervisorH
     }
 }
 
-fn line_kept(detail: &str) -> Failure {
-    fail(
-        SupervisorFailure::ChannelStateLost,
-        format!("{detail}; the waiting turns stay on disk and systemd restarts the supervisor, which tries again"),
-    )
-}
-
 fn store_lost(error: &ChannelError) -> Failure {
     fail(SupervisorFailure::ChannelStateLost, error.to_string())
 }
@@ -1143,7 +1136,7 @@ pub async fn run(
     let (out, mut from_box) = unbounded_channel();
     let (started, pool) = prepare(echo).await?;
     let line = Line::new(started.layout.boxes().with_file_name(line::FILE));
-    let unread = line.load(&out).map_err(|error| line_kept(&error))?;
+    let unread = line.load(&out);
     let taken = taken(&started.layout, &out, handed || echo, received)?;
     let dir = dir::supervisor_dir();
     let (commands, received) = unbounded_channel();
@@ -1169,7 +1162,9 @@ pub async fn run(
         env!("TUMPEL_RELEASE_VERSION").to_string(),
     );
     store_unsent(&mut channel, &mut from_box, &lifecycle)?;
-    line.forget(&unread).map_err(|error| line_kept(&error))?;
+    if let Err(error) = line.forget(&unread) {
+        eprintln!("tumpel-supervisor: {error}; the next start reports the unreadable turns again");
+    }
     let (restart, mut restarted) = unbounded_channel();
     let updates = Updates {
         updater: Arc::new(Updater::new(
