@@ -153,10 +153,11 @@ async fn a_turn_offered_after_idle_suspended_its_sessions_box_wakes_the_box_and_
     .expect("the scenario ends within its bound");
 }
 
-async fn fresh_box(name: &str) -> Result<(), tokio::time::error::Elapsed> {
+#[tokio::test(start_paused = true)]
+async fn a_turn_offered_on_a_fresh_box_after_idle_ended_its_sessions_box_restores_the_snapshot_and_completes() {
     tokio::time::timeout(Duration::from_hours(24), async {
-        let mut lifecycle = host_on_socket(&format!("run-{name}"), 1, Harness::Echo, Boot::Works);
-        let mut host = host(name);
+        let mut lifecycle = host_on_socket("run-scenario-idle-gone", 1, Harness::Echo, Boot::Works);
+        let mut host = host("scenario-idle-gone");
         let image = lifecycle.cached_image(&GuestHarnessProtocol::ShellLines).download;
         let request = lifecycle.snapshot_request(1, "session-1", 60);
         let download = json!([{
@@ -181,7 +182,6 @@ async fn fresh_box(name: &str) -> Result<(), tokio::time::error::Elapsed> {
         .await;
 
         tokio::time::sleep(Duration::from_mins(6)).await;
-        mark("idled");
 
         let store = lifecycle.store.clone();
         let (listener, url) = listening().await;
@@ -211,102 +211,5 @@ async fn fresh_box(name: &str) -> Result<(), tokio::time::error::Elapsed> {
         assert!(started[1].starts_with("boot session-1"), "{log:?}");
     })
     .await
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_turn_offered_on_a_fresh_box_after_idle_ended_its_sessions_box_restores_the_snapshot_and_completes() {
-    fresh_box("scenario-idle-gone")
-        .await
-        .expect("the scenario ends within its bound");
-}
-
-struct Run {
-    fake: Duration,
-    real: Duration,
-    elapsed: bool,
-    steps: Vec<(Duration, Duration, String)>,
-}
-
-fn measured(name: &str) -> Run {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .start_paused(true)
-        .build()
-        .expect("a runtime")
-        .block_on(async {
-            MARKS.take();
-            mark("start");
-            let ended = fresh_box(name).await;
-            mark("end");
-            let steps: Vec<_> = MARKS
-                .take()
-                .windows(2)
-                .map(|pair| (pair[1].0 - pair[0].0, pair[1].1 - pair[0].1, pair[1].2.clone()))
-                .collect();
-            Run {
-                fake: steps.iter().map(|step| step.1).sum(),
-                real: steps.iter().map(|step| step.0).sum(),
-                elapsed: ended.is_err(),
-                steps,
-            }
-        })
-}
-
-fn hunt(name: &str, variant: u8) {
-    VARIANT.set(variant);
-    let began = std::time::Instant::now();
-    let (mut runs, mut failed) = (0, 0_u32);
-    let mut fakes = Vec::new();
-    while began.elapsed() < Duration::from_secs(if variant == 1 { 30 } else { 75 }) && failed < 5 {
-        runs += 1;
-        eprintln!("-- run {runs}");
-        let run = measured(name);
-        fakes.push(run.fake);
-        failed += u32::from(run.elapsed);
-        if run.elapsed || runs == 1 {
-            eprintln!(
-                "== elapsed {} run {runs}: fake {:?} real {:?}",
-                run.elapsed, run.fake, run.real
-            );
-            for (real, fake, label) in &run.steps {
-                eprintln!("      real {real:.3?} fake {fake:.3?} until {label}");
-            }
-        }
-    }
-    fakes.sort();
-    eprintln!(
-        "== {name} variant {variant}: {failed} of {runs} runs failed, median fake {:?}",
-        fakes[fakes.len() / 2]
-    );
-    panic!("measured");
-}
-
-#[test]
-fn hunt_one() {
-    hunt("hunt-one", 1);
-}
-
-#[test]
-fn hunt_two() {
-    hunt("hunt-two", 0);
-}
-
-#[test]
-fn hunt_three() {
-    hunt("hunt-three", 2);
-}
-
-#[test]
-fn hunt_four() {
-    hunt("hunt-four", 2);
-}
-
-#[test]
-fn hunt_five() {
-    hunt("hunt-five", 2);
-}
-
-#[test]
-fn hunt_six() {
-    hunt("hunt-six", 2);
+    .expect("the scenario ends within its bound");
 }
