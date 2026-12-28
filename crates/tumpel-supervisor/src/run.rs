@@ -1143,6 +1143,30 @@ async fn prepare(echo: bool) -> Result<(Started, TapPool), RunFailure> {
     Ok((started, pool))
 }
 
+fn open_channel(
+    state: SupervisorChannelState,
+    pair: Ed25519KeyPair,
+    config: &SupervisorConfig,
+    dir: &Path,
+    running: Vec<(EntityId, EntityId)>,
+) -> Result<Channel, Failure> {
+    let mut channel = HostChannel::new(
+        state,
+        ChannelFile(dir.join(CHANNEL_FILE)),
+        HostKey(pair),
+        config.host_id.clone(),
+        env!("TUMPEL_RELEASE_VERSION").to_string(),
+    );
+    for (turn_id, session_id) in running {
+        channel.belongs(&turn_id, &session_id);
+    }
+    let waiting = Messages::load(&dir.join(line::FILE)).map_err(|error| store_lost(&error))?;
+    if !waiting.is_empty() {
+        channel.sign_requests(waiting).map_err(|error| store_lost(&error))?;
+    }
+    Ok(channel)
+}
+
 pub async fn run(
     telemetry: Telemetry,
     handed: bool,
@@ -1174,20 +1198,7 @@ pub async fn run(
     let (usage, mut runner, lifecycle) = launch(&started.runtime, boxes).await?;
     let (url, config) = (started.url, started.config);
     let heartbeat = Duration::from_secs(u64::from(started.runtime.heartbeat_interval_seconds.get()));
-    let mut channel = HostChannel::new(
-        started.state,
-        ChannelFile(dir.join(CHANNEL_FILE)),
-        HostKey(started.pair),
-        config.host_id.clone(),
-        env!("TUMPEL_RELEASE_VERSION").to_string(),
-    );
-    for (turn_id, session_id) in running {
-        channel.belongs(&turn_id, &session_id);
-    }
-    let waiting = Messages::load(&dir.join(line::FILE)).map_err(|error| store_lost(&error))?;
-    if !waiting.is_empty() {
-        channel.sign_requests(waiting).map_err(|error| store_lost(&error))?;
-    }
+    let mut channel = open_channel(started.state, started.pair, &config, &dir, running)?;
     let mut requests = Requests::new(&config)?;
     store_unsent(&mut channel, &mut from_box, &lifecycle)?;
     let (restart, mut restarted) = unbounded_channel();

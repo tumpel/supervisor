@@ -5772,7 +5772,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 self.stop_asking(&session);
             } else if let Some(asked) = self.asked.remove(&session) {
                 asked.again.abort();
-                self.ask(session, asked.tap, Backoff::default(), 1);
+                self.ask(session, asked.tap, Backoff::default());
             }
         }
         Ok(())

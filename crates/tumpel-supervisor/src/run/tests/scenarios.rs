@@ -349,6 +349,7 @@ async fn ten_questions_without_an_answer_lead_to_a_new_connection_and_a_new_ques
         &host.config,
         &host.dir,
         &host.updates,
+        None,
     ));
 
     let (asked, ready) = tokio::time::timeout(Duration::from_mins(15), async {
