@@ -5488,6 +5488,26 @@ async fn a_silent_prebuild_setup_turn_runs_past_the_first_output_deadline_to_its
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_silent_prebuild_setup_turn_handed_over_while_it_clones_still_has_no_first_output_deadline() {
+    let mut old = host("handover-silent-setup", 1, Harness::HangsCloning, Boot::Works);
+    old.turn_seconds = NonZeroU32::new(30).expect("thirty seconds");
+    let guest = old.guest();
+    let mut turn = old.box_turn("turn-1", "session-1", "setup", Vec::new(), 300);
+    turn.prebuild_commit_sha = Some("0123456789abcdef0123456789abcdef01234567".into());
+    old.send(Command::Turn(Box::new(turn)));
+    assert_eq!(old.settle(SETTLE).await, ["claim turn-1"]);
+    let mut new = old.hand_over().await;
+    guest.sends(json!({ "type": "TurnRepositoryReady", "turnId": "turn-1" }));
+    assert_eq!(
+        new.settle(2 * settings().budgets.first_line).await,
+        Vec::<String>::new()
+    );
+    guest
+        .sends(json!({ "type": "TurnEnd", "turnId": "turn-1", "reason": "Completed", "lastLineSeq": 0, "detail": "" }));
+    assert_eq!(new.settle(SETTLE).await, ["complete 0"]);
+}
+
 #[tokio::test]
 async fn a_refused_clone_reaches_the_channel_with_its_cause_after_the_claim() {
     let mut host = host("refuses-clone", 1, Harness::RefusesClone, Boot::Works);

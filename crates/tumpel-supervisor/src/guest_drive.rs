@@ -3,13 +3,10 @@ use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::time::Duration;
 
 use ring::digest::{digest, SHA256};
 
 use crate::snapshot::hex;
-
-const WRITE_TIME: Duration = Duration::from_secs(60);
 
 #[cfg(guest_drive)]
 const DRIVE: Option<&[u8]> = Some(include_bytes!(env!("TUMPEL_GUEST_DRIVE_PATH")));
@@ -81,14 +78,11 @@ pub async fn write(images: &Path) -> Result<(), String> {
     };
     let images = images.to_path_buf();
     let fix = "make imageCacheDir in runtime.json a writable directory with room for the drive";
-    match tokio::time::timeout(WRITE_TIME, tokio::task::spawn_blocking(move || place(&images, drive))).await {
-        Ok(Ok(placed)) => placed.map(|_| ()).map_err(|error| format!("{error}; {fix}")),
-        Ok(Err(error)) => Err(format!("the guest drive writer stopped: {error}")),
-        Err(_) => Err(format!(
-            "writing the guest drive took longer than {}s; {fix}",
-            WRITE_TIME.as_secs()
-        )),
-    }
+    tokio::task::spawn_blocking(move || place(&images, drive))
+        .await
+        .map_err(|error| format!("the guest drive writer stopped: {error}"))?
+        .map(|_| ())
+        .map_err(|error| format!("{error}; {fix}"))
 }
 
 pub fn path(images: &Path) -> Result<PathBuf, String> {

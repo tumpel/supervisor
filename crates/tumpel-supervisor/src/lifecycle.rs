@@ -62,7 +62,6 @@ use crate::snapshot::{
 };
 use crate::store::{counted, transfer, GaveUp, Store, TransferError, Unrenewable};
 use crate::telemetry::{self, BoxGuest, Phase};
-use crate::update::Idle;
 
 pub(crate) mod setup;
 
@@ -841,7 +840,6 @@ struct Follow {
     first_line: Instant,
     repository_ready: bool,
     seen_line: bool,
-    setup: bool,
     error: Option<(TurnFailureReason, String)>,
     steers: UnboundedReceiver<ChannelTurnSteer>,
 }
@@ -880,7 +878,6 @@ impl Left {
             first_line: now + self.first_line,
             repository_ready: self.repository_ready,
             seen_line: self.seen_line,
-            setup: false,
             error: self.error,
             steers,
         }
@@ -2580,8 +2577,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
             end,
             first_line: end,
             repository_ready: false,
-            seen_line: false,
-            setup: turn.prebuild_commit_sha.is_some(),
+            seen_line: turn.prebuild_commit_sha.is_some(),
             error: None,
             steers,
         };
@@ -2975,7 +2971,6 @@ impl<V: Vmm, S: Store> Runner<V, S> {
                     if ready.turn_id == *turn_id && !state.repository_ready =>
                 {
                     state.repository_ready = true;
-                    state.seen_line |= state.setup;
                     if let Some(phase) = cloning.take() {
                         telemetry::reached(&phase);
                     }
@@ -3794,38 +3789,6 @@ pub enum Input {
     Reading(Reading),
 }
 
-#[derive(Clone)]
-pub struct IdleGate {
-    boxes: watch::Receiver<u32>,
-    busy: watch::Receiver<u32>,
-}
-
-impl IdleGate {
-    #[must_use]
-    pub fn new(boxes: watch::Receiver<u32>, busy: watch::Receiver<u32>) -> Self {
-        Self { boxes, busy }
-    }
-}
-
-impl Idle for IdleGate {
-    fn boxes(&self) -> u32 {
-        *self.boxes.borrow()
-    }
-
-    fn busy(&self) -> u32 {
-        *self.busy.borrow()
-    }
-
-    fn settled(&self) -> impl Future<Output = ()> + Send {
-        let mut busy = self.busy.clone();
-        async move {
-            if busy.wait_for(|running| *running == 0).await.is_err() {
-                std::future::pending::<()>().await;
-            }
-        }
-    }
-}
-
 #[expect(
     clippy::expect_used,
     reason = "every slot key is the to_string of the EntityId of the command, handover or event that made the slot"
@@ -3898,7 +3861,6 @@ pub struct Lifecycle<V: Vmm, S: Store> {
     finished: Option<UnboundedReceiver<Event<V::Machine>>>,
     warm: watch::Sender<u32>,
     boxes: watch::Sender<u32>,
-    busy: watch::Sender<u32>,
     sessions: watch::Sender<Vec<EntityId>>,
     claude_setups: watch::Sender<Vec<EntityId>>,
     turns: watch::Sender<Vec<EntityId>>,
@@ -3968,7 +3930,6 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             finished: Some(finished),
             warm: watch::Sender::new(0),
             boxes: watch::Sender::new(0),
-            busy: watch::Sender::new(0),
             sessions: watch::Sender::new(Vec::new()),
             claude_setups: watch::Sender::new(Vec::new()),
             turns: watch::Sender::new(Vec::new()),
@@ -4006,11 +3967,6 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
     #[must_use]
     pub fn boxes(&self) -> watch::Receiver<u32> {
         self.boxes.subscribe()
-    }
-
-    #[must_use]
-    pub fn busy(&self) -> watch::Receiver<u32> {
-        self.busy.subscribe()
     }
 
     #[must_use]
@@ -4221,7 +4177,6 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         self.warm.send_replace(u32::try_from(warm).unwrap_or(u32::MAX));
         let boxes = self.slots.len() + self.setups.len();
         self.boxes.send_replace(u32::try_from(boxes).unwrap_or(u32::MAX));
-        self.busy.send_replace(u32::try_from(boxes - warm).unwrap_or(u32::MAX));
         self.sessions
             .send_replace(self.held_sessions().map(|session| held_session(session)).collect());
         self.claude_setups.send_replace(
