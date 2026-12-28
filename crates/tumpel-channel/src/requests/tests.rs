@@ -27,6 +27,8 @@ impl Port for Disk {
     }
 }
 
+const NONE: [(i64, Value); 0] = [];
+
 type Channel = HostChannel<Disk, Disk>;
 
 fn database(name: &str) -> PathBuf {
@@ -97,7 +99,7 @@ fn a_session_sends_its_next_message_after_the_one_before_is_stored_and_others_do
     let first = due(&mut channel, now);
     assert_eq!(first[0], (1, lines("turn-1", 1, &["one", "two"])));
     assert_eq!(first[1], (3, gone("session-2")));
-    assert!(due(&mut channel, now).is_empty());
+    assert_eq!(due(&mut channel, now), NONE);
 
     channel.stored(1).expect("the lines leave the disk");
     assert_eq!(due(&mut channel, now), [(2, gone("session-1"))]);
@@ -107,7 +109,7 @@ fn a_session_sends_its_next_message_after_the_one_before_is_stored_and_others_do
 fn lines_wait_two_seconds_for_more_and_never_change_once_they_were_sent() {
     let mut channel = signed(&database("lines"));
     send(&mut channel, &lines("turn-1", 1, &["one"]));
-    assert!(due(&mut channel, Instant::now()).is_empty());
+    assert_eq!(due(&mut channel, Instant::now()), NONE);
 
     let later = Instant::now() + Duration::from_secs(3);
     assert_eq!(due(&mut channel, later), [(1, lines("turn-1", 1, &["one"]))]);
@@ -126,7 +128,7 @@ fn the_tenth_failed_try_gives_the_connection_up_and_the_message_starts_again_aft
     for tried in 1..=10 {
         assert_eq!(due(&mut channel, now).len(), 1, "try {tried}");
         assert_eq!(channel.try_failed(1, now, u16::MAX), tried == 10);
-        assert!(due(&mut channel, now).is_empty());
+        assert_eq!(due(&mut channel, now), NONE);
         now += Duration::from_secs(30);
     }
 
@@ -144,7 +146,7 @@ fn messages_survive_a_restart_and_move_between_the_two_ways_in_order() {
     send(&mut old, &gone("session-1"));
     old.sign_requests(Messages::load(&path).expect("an empty database"))
         .expect("the frames become messages");
-    assert!(old.state().unacked.is_empty());
+    assert_eq!(old.state().unacked.len(), 0);
     drop(old);
 
     let mut new = signed(&path);

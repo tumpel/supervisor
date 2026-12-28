@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::num::NonZeroU32;
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use chrono::{DateTime, FixedOffset, SecondsFormat, Utc};
 use ring::digest::{digest, SHA256};
@@ -53,7 +53,7 @@ pub fn known(message: ChannelControlMessage) -> Option<ChannelControlMessage> {
 
 struct Message {
     session: String,
-    message: Value,
+    content: Value,
     stored_at: Instant,
     sending: bool,
     tries: u32,
@@ -64,8 +64,8 @@ struct Message {
 impl Message {
     fn open(&self, now: Instant) -> bool {
         self.due.is_none()
-            && is_turn_lines(&self.message)
-            && !batch_full(&self.message)
+            && is_turn_lines(&self.content)
+            && !batch_full(&self.content)
             && now.saturating_duration_since(self.stored_at) < TURN_LINES_WAIT
     }
 }
@@ -113,13 +113,13 @@ impl Messages {
     }
 
     pub(crate) fn waiting(&self) -> impl Iterator<Item = &Value> {
-        self.waiting.values().map(|waiting| &waiting.message)
+        self.waiting.values().map(|waiting| &waiting.content)
     }
 
     fn hold(&mut self, number: i64, session: String, message: Value, due: Option<Instant>) {
         let waiting = Message {
             session,
-            message,
+            content: message,
             stored_at: Instant::now(),
             sending: false,
             tries: 0,
@@ -146,13 +146,13 @@ impl Messages {
         let Some((number, last)) = last.filter(|(_, last)| last.due.is_none()) else {
             return Ok(false);
         };
-        if !append_lines(&mut last.message, lines) {
+        if !append_lines(&mut last.content, lines) {
             return Ok(false);
         }
         self.store
             .execute(
                 "UPDATE messages SET message = ?2 WHERE number = ?1",
-                (number, last.message.to_string()),
+                (number, last.content.to_string()),
             )
             .map_err(unwritten)?;
         Ok(true)
@@ -165,7 +165,7 @@ impl Messages {
         Ok(self
             .waiting
             .remove(&number)
-            .map_or(Value::Null, |waiting| waiting.message))
+            .map_or(Value::Null, |waiting| waiting.content))
     }
 
     fn due(&mut self, now: Instant) -> Vec<(i64, String)> {
@@ -187,7 +187,7 @@ impl Messages {
             }
             waiting.sending = true;
             waiting.due = Some(now);
-            due.push((number, waiting.message.to_string()));
+            due.push((number, waiting.content.to_string()));
         }
         due
     }

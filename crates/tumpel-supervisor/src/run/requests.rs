@@ -465,7 +465,7 @@ impl Requests {
                         let made = reported;
                         let body = report(channel, usage, from_box, &mut outbox, commands)?;
                         reports.push(self.post(channel, "heartbeat", body).map(move |answer| (made, answer)));
-                        send(&mut sink, Message::Ping(Vec::new().into())).await.err().map(|reason| dropped(progressed, reason))
+                        send(&mut sink, Message::Ping(Vec::<u8>::new().into())).await.err().map(|reason| dropped(progressed, reason))
                     } else {
                         None
                     }
