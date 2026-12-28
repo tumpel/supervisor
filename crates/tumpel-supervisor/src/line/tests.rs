@@ -1,3 +1,7 @@
+use std::os::unix::fs::FileExt;
+use std::path::Path;
+
+use rusqlite::Connection;
 use serde_json::{json, Value};
 use tokio::sync::mpsc::unbounded_channel;
 use tumpel_protocol::types::{ChannelOrder, EntityId};
@@ -5,7 +9,7 @@ use tumpel_protocol::types::{ChannelOrder, EntityId};
 use super::{Harnesses, Line, Orders, FILE};
 use crate::exchange::Cancels;
 
-pub(crate) fn orders(state: &std::path::Path) -> Orders {
+pub(crate) fn orders(state: &Path) -> Orders {
     Orders {
         line: Line::new(state.join(FILE)),
         harnesses: Harnesses::default(),
@@ -47,6 +51,71 @@ fn waiting(line: &Line, session: &str) -> Vec<String> {
         .collect()
 }
 
+pub(crate) fn spoil_first_row(state: &Path) {
+    let changed = Connection::open(state.join(FILE))
+        .and_then(|store| store.execute("UPDATE line SET turn_start = '{' WHERE number = 1", ()))
+        .expect("the line takes a bad row");
+    assert_eq!(changed, 1);
+}
+
+pub(crate) fn spoil_last_page(state: &Path) {
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(state.join(FILE))
+        .expect("the line");
+    let last_page = file.metadata().expect("its size").len() - 4096;
+    file.write_all_at(&[0xff; 4096], last_page).expect("a damaged page");
+}
+
+#[test]
+fn a_turn_that_cannot_be_read_fails_at_every_start_until_the_line_forgets_it() {
+    for (name, spoil) in [
+        ("bad-row", spoil_first_row as fn(&Path)),
+        ("bad-page", spoil_last_page as fn(&Path)),
+    ] {
+        let state = state(name);
+        let before = orders(&state);
+        for number in 1..=12 {
+            answer(
+                &before,
+                &start(&format!("turn-{number}"), "session-1", &"a".repeat(3000)),
+            );
+        }
+        spoil(&state);
+        let line = Line::new(state.join(FILE));
+        let load = || {
+            let (out, mut sent) = unbounded_channel();
+            let unread = line.load(&out).expect("the line reads");
+            (unread, std::iter::from_fn(|| sent.try_recv().ok()).count())
+        };
+
+        let (_, failed) = load();
+        assert!(failed > 0, "{name}");
+        let (unread, again) = load();
+        assert_eq!(again, failed, "{name}");
+        line.forget(&unread).expect("the line forgets them");
+        assert_eq!(load().1, 0, "{name}");
+    }
+}
+
+#[test]
+fn a_locked_line_keeps_its_turns_and_reads_back_at_the_next_try() {
+    let state = state("locked");
+    answer(&orders(&state), &start("turn-1", "session-1", "one"));
+    let other = Connection::open(state.join(FILE)).expect("the line");
+    other.execute_batch("BEGIN EXCLUSIVE").expect("the lock");
+    let (out, mut sent) = unbounded_channel();
+    let line = Line::new(state.join(FILE));
+
+    let locked = line.load(&out).expect_err("a locked line does not read");
+
+    assert!(locked.contains("database is locked"), "{locked}");
+    other.execute_batch("COMMIT").expect("the lock goes");
+    line.load(&out).expect("the line reads");
+    assert_eq!(waiting(&line, "session-1"), ["turn-1"]);
+    assert!(sent.try_recv().is_err(), "no turn fails");
+}
+
 #[test]
 fn the_line_reads_back_in_order_after_a_restart_with_each_turn_once() {
     let state = state("restart");
@@ -61,7 +130,7 @@ fn the_line_reads_back_in_order_after_a_restart_with_each_turn_once() {
         .expect("the turns leave the disk");
 
     let new = Line::new(state.join(FILE));
-    new.load(&unbounded_channel().0);
+    new.load(&unbounded_channel().0).expect("the line reads");
 
     let left: Vec<String> = (3..=12).map(|number| format!("turn-{number}")).collect();
     assert_eq!(waiting(&new, "session-1"), left);
@@ -75,11 +144,7 @@ fn the_check_before_an_update_refuses_a_line_this_version_cannot_read() {
     answer(&orders, &start("turn-1", "session-1", "one"));
     assert!(orders.line.check().is_ok());
 
-    orders
-        .line
-        .open()
-        .and_then(|store| store.execute("UPDATE line SET turn_start = '{'", ()))
-        .expect("a bad row");
+    spoil_first_row(&state);
 
     let refused = orders.line.check().expect_err("a bad row is refused");
     assert!(refused.starts_with("waiting turn 1 has an invalid record"), "{refused}");

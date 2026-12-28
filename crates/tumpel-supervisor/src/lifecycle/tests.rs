@@ -32,7 +32,7 @@ use crate::dir;
 use crate::exchange::{current_id, rewire, v56, Answer, Answers, Cancels};
 use crate::firecracker::{OVERLAY_DRIVE, PREBUILD_LAYER};
 use crate::images::ImageOrder;
-use crate::line::Orders;
+use crate::line::{Line, Orders};
 use crate::pool::{Disk, Held, Size, Tally, Tap, TapPool};
 use crate::pressure::Reading;
 use crate::snapshot::{decode_layout, decode_root, Base, Entry, Ext4Upper, Kind, Layout, Place, Scan, Stored, Upper};
@@ -1522,6 +1522,9 @@ fn start_host(
     let log = Arc::clone(&vmm.log);
     let images = vmm.staging.join("images");
     let (out, from_lifecycle) = unbounded_channel();
+    let line = Line::new(vmm.staging.join(crate::line::FILE));
+    let unread = line.load(&out).expect("the line reads");
+    line.forget(&unread).expect("the unreadable turns leave the line");
     let mut lifecycle = Lifecycle::new(
         vmm.clone(),
         store.clone(),
@@ -1529,6 +1532,7 @@ fn start_host(
         TapPool::new(u64::from(capacity) * 4096, BOX),
         out,
         vmm.staging.join("boxes.json"),
+        line,
     );
     let answering = Arc::new(AtomicBool::new(true));
     let accepting = Arc::new(AtomicBool::new(true));
@@ -1628,6 +1632,7 @@ pub(crate) fn quota_lifecycle(
         TapPool::new(4096, BOX),
         out,
         dir.join("boxes.json"),
+        Line::new(dir.join(crate::line::FILE)),
     );
     lifecycle.start(None).expect("the lifecycle starts");
     lifecycle
@@ -7253,6 +7258,7 @@ fn a_crash_before_a_suspend_is_saved_keeps_the_disk_and_reports_the_suspension_o
                 TapPool::new(4096, size),
                 out,
                 data.join("boxes.json"),
+                Line::new(data.join(crate::line::FILE)),
             );
             lifecycle
                 .start(Some(Startup {

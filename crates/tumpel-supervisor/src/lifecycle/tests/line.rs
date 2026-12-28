@@ -210,9 +210,7 @@ async fn a_start_with_one_bad_row_fails_that_turn_and_asks_for_the_others() {
     let before = crate::line::tests::orders(&vmm.staging);
     before.answer(order(&start("turn-1", "session-1", "one")));
     before.answer(order(&start("turn-2", "session-1", "two")));
-    rusqlite::Connection::open(vmm.staging.join(crate::line::FILE))
-        .and_then(|store| store.execute("UPDATE line SET turn_start = '{' WHERE turn_id = 'turn-1'", ()))
-        .expect("a bad row");
+    crate::line::tests::spoil_first_row(&vmm.staging);
 
     let mut host = started_on(vmm);
 
@@ -229,16 +227,13 @@ async fn a_start_with_one_bad_row_fails_that_turn_and_asks_for_the_others() {
 
 #[tokio::test]
 async fn a_start_with_a_damaged_line_fails_every_turn_it_can_read_and_takes_new_ones() {
-    use std::os::unix::fs::FileExt;
     let vmm = memory_vmm(staging("line-damaged"), Harness::Echo, Boot::Works);
     let before = crate::line::tests::orders(&vmm.staging);
     for number in 1..=12 {
         before.answer(order(&start(&format!("turn-{number}"), "session-1", &"a".repeat(3000))));
     }
-    let path = vmm.staging.join(crate::line::FILE);
-    let file = std::fs::OpenOptions::new().write(true).open(&path).expect("the line");
-    let last_page = file.metadata().expect("its size").len() - 4096;
-    file.write_all_at(&[0xff; 4096], last_page).expect("a damaged page");
+    crate::line::tests::spoil_last_page(&vmm.staging);
+    let aside = vmm.staging.join("line.db.damaged");
 
     let mut host = started_on(vmm);
 
@@ -251,7 +246,7 @@ async fn a_start_with_a_damaged_line_fails_every_turn_it_can_read_and_takes_new_
         );
         assert!(failed.starts_with(&named), "{seen:?}");
     }
-    assert!(path.with_extension("db.damaged").exists());
+    assert!(aside.exists());
     host.welcome(64);
     assert_eq!(
         host.order(&start("turn-13", "session-2", "thirteen"))["type"],
