@@ -433,7 +433,11 @@ fn turn(offer: ChannelTurnOffer) -> Result<Box<(ChannelTurnOffer, BootOrder)>, S
     Ok(Box::new((offer, image)))
 }
 
-fn box_turn(files_dir: &Path, offer: ChannelTurnOffer, image: BootOrder) -> Box<BoxTurn> {
+fn box_turn(
+    files_dir: &Path,
+    (offer, image): (ChannelTurnOffer, BootOrder),
+    joined_turn_ids: Vec<EntityId>,
+) -> Box<BoxTurn> {
     Box::new(BoxTurn {
         turn_id: offer.turn_id,
         session_id: offer.session_id,
@@ -460,6 +464,7 @@ fn box_turn(files_dir: &Path, offer: ChannelTurnOffer, image: BootOrder) -> Box<
         box_retention: offer.box_retention.unwrap_or(BoxRetention::Warm),
         persona_id: offer.persona_id,
         persona_name: offer.persona_name,
+        joined_turn_ids,
     })
 }
 
@@ -472,14 +477,8 @@ async fn boxes(
 ) {
     while let Some(command) = commands.recv().await {
         let input = match command {
-            BoxCommand::Turn(turn) => {
-                let (offer, image) = *turn;
-                Input::Command(Command::Turn(box_turn(&files_dir, offer, image)))
-            }
-            BoxCommand::Go(turn, joined) => {
-                let (offer, image) = *turn;
-                Input::Go(box_turn(&files_dir, offer, image), joined)
-            }
+            BoxCommand::Turn(turn) => Input::Command(Command::Turn(box_turn(&files_dir, *turn, Vec::new()))),
+            BoxCommand::Go(turn, joined) => Input::Go(box_turn(&files_dir, *turn, joined)),
             BoxCommand::NotWanted(turn_ids) => Input::NotWanted(turn_ids),
             BoxCommand::LineChanged => Input::LineChanged,
             BoxCommand::Snapshot(order) => Input::Command(Command::Snapshot(order)),

@@ -317,6 +317,7 @@ pub struct BoxTurn {
     pub box_retention: BoxRetention,
     pub persona_id: EntityId,
     pub persona_name: DisplayName,
+    pub joined_turn_ids: Vec<EntityId>,
 }
 
 pub struct SnapshotOrder {
@@ -1749,7 +1750,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
     }
 
     fn claim(&self, turn: &BoxTurn, retained: bool, guest_protocol: Option<NonZeroU32>) -> Claiming {
-        if self.line.runs(&turn.turn_id) {
+        if !turn.joined_turn_ids.is_empty() {
             return Claiming {
                 asking: Asking {
                     answers: self.answers.clone(),
@@ -2714,11 +2715,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         let followed = match answer {
             Some(Answer::Claimed(_)) => {
                 live.take_policy(turn);
-                let recorded = self
-                    .standing
-                    .put(&live, Some(&turn.turn_id))
-                    .and_then(|()| self.line.started(&turn.turn_id));
-                match (recorded, start) {
+                match (self.standing.put(&live, Some(&turn.turn_id)), start) {
                     (Err(error), _) => Followed::Ended(Err(Failure::turn(
                         TurnFailureReason::BoxBootFailed,
                         format!(
@@ -3840,7 +3837,7 @@ pub enum Input {
     RetiredStored(EntityId, EntityId),
     Reading(Reading),
     LineChanged,
-    Go(Box<BoxTurn>, Vec<EntityId>),
+    Go(Box<BoxTurn>),
     NotWanted(Vec<EntityId>),
 }
 
@@ -4329,7 +4326,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                     }
                     Some(Input::Reading(reading)) => self.observe(reading)?,
                     Some(Input::LineChanged) => {}
-                    Some(Input::Go(turn, joined)) => self.go(turn, &joined).await?,
+                    Some(Input::Go(turn)) => self.go(turn).await?,
                     Some(Input::NotWanted(turn_ids)) => self.not_wanted(&turn_ids)?,
                     None => break,
                 },
@@ -4387,7 +4384,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
     }
 
     fn refuse_turn(&self, turn_id: &EntityId, reason: TurnFailureReason, why: &str) {
-        if self.runner.line.wait_again(turn_id) {
+        if self.runner.line.waits(turn_id) {
             return;
         }
         let then = match reason {
@@ -5306,6 +5303,13 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                     self.prune(&session);
                     return Ok(());
                 }
+                if !turn.joined_turn_ids.is_empty() {
+                    if !self.runner.line.waits(&turn.turn_id) {
+                        self.prune(&session);
+                        return Ok(());
+                    }
+                    self.runner.line.leave(&turn.joined_turn_ids)?;
+                }
                 let turn_id = turn.turn_id.clone();
                 self.start_turn(session, *turn).await.inspect_err(|error| {
                     turn_failed(
@@ -5342,8 +5346,6 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         if self.mode != Mode::TakingTurns || (line.is_empty() && self.asked.is_empty()) {
             return Ok(());
         }
-        let held: Vec<EntityId> = self.slots.values().flat_map(Slot::turns).collect();
-        line.forget_ended(&held)?;
         let mut left: Vec<String> = self.asked.keys().cloned().collect();
         left.retain(|session| line.of_session(session).is_empty());
         for session in left {
@@ -5481,29 +5483,24 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         }
     }
 
-    async fn go(&mut self, turn: Box<BoxTurn>, joined: &[EntityId]) -> Result<(), String> {
+    async fn go(&mut self, turn: Box<BoxTurn>) -> Result<(), String> {
         let session = turn.session_id.to_string();
         let refuses = self.refusal().is_some();
-        let Some(asked) = self.asked.get_mut(&session) else {
-            return Ok(());
-        };
+        let asked = self.asked.get_mut(&session);
         if refuses {
-            asked.tries = 0;
+            if let Some(asked) = asked {
+                asked.tries = 0;
+            }
             return Ok(());
         }
         if !self.runner.line.waits(&turn.turn_id) {
-            if asked.turn_id == turn.turn_id {
+            if asked.is_some_and(|asked| asked.turn_id == turn.turn_id) {
                 self.stop_asking(&session);
             }
             return Ok(());
         }
-        if let Some(tap) = asked.tap.take() {
-            self.pool.release(tap);
-        }
-        self.runner.line.go(&turn.turn_id, joined);
-        let started = self.command(Command::Turn(turn)).await;
         self.stop_asking(&session);
-        started
+        self.command(Command::Turn(turn)).await
     }
 
     fn not_wanted(&mut self, turn_ids: &[EntityId]) -> Result<(), String> {
@@ -5786,7 +5783,12 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         }
         let asked: Vec<String> = self.asked.keys().cloned().collect();
         for session in asked {
-            self.stop_asking(&session);
+            if protocol < LINE_PROTOCOL {
+                self.stop_asking(&session);
+            } else if let Some(asked) = self.asked.remove(&session) {
+                asked.again.abort();
+                self.ask(session, asked.tap, Backoff::default(), 1);
+            }
         }
         Ok(())
     }
@@ -5815,6 +5817,13 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 .iter()
                 .any(|(session, box_id)| session == hold.session_id.as_str() && *box_id == hold.box_id)
             {
+                if hold
+                    .turn
+                    .as_ref()
+                    .is_some_and(|turn| self.runner.line.waits(&turn.turn_id))
+                {
+                    continue;
+                }
                 if self
                     .suspended
                     .get(hold.session_id.as_str())

@@ -19,11 +19,6 @@ use crate::pool::mib;
 pub const FILE: &str = "line.db";
 const PROMPT_CHARACTERS: usize = 100_000;
 
-struct Place {
-    start: ChannelTurnStart,
-    runs_in: Option<EntityId>,
-}
-
 pub struct Head {
     pub session_id: EntityId,
     pub memory_mib: Option<NonZeroU32>,
@@ -33,7 +28,7 @@ pub struct Head {
 #[derive(Clone)]
 pub struct Line {
     path: PathBuf,
-    places: Arc<Mutex<BTreeMap<i64, Place>>>,
+    places: Arc<Mutex<BTreeMap<i64, ChannelTurnStart>>>,
 }
 
 fn waiting_turn(start: &ChannelTurnStart) -> ChannelWaitingTurn {
@@ -56,7 +51,7 @@ impl Line {
         }
     }
 
-    fn places(&self) -> MutexGuard<'_, BTreeMap<i64, Place>> {
+    fn places(&self) -> MutexGuard<'_, BTreeMap<i64, ChannelTurnStart>> {
         self.places.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -68,14 +63,13 @@ impl Line {
         Ok(store)
     }
 
-    fn stored(&self) -> anyhow::Result<BTreeMap<i64, Place>> {
+    fn stored(&self) -> anyhow::Result<BTreeMap<i64, ChannelTurnStart>> {
         let store = self.open()?;
         let mut turns = store.prepare("SELECT number, turn_start FROM line")?;
         let rows = turns.query_map((), |row| Ok((row.get(0)?, row.get::<_, String>(1)?)))?;
         rows.map(|row| {
             let (number, start) = row?;
-            let start = serde_json::from_str(&start)?;
-            Ok((number, Place { start, runs_in: None }))
+            Ok((number, serde_json::from_str(&start)?))
         })
         .collect()
     }
@@ -91,7 +85,7 @@ impl Line {
 
     fn add(&self, start: ChannelTurnStart) -> anyhow::Result<()> {
         let mut places = self.places();
-        if places.values().any(|place| place.start.turn_id == start.turn_id) {
+        if places.values().any(|waiting| waiting.turn_id == start.turn_id) {
             return Ok(());
         }
         let number = places.last_key_value().map_or(1, |(last, _)| last + 1);
@@ -99,15 +93,15 @@ impl Line {
             "INSERT INTO line (number, turn_start) VALUES (?1, ?2)",
             (number, serde_json::to_string(&start)?),
         )?;
-        places.insert(number, Place { start, runs_in: None });
+        places.insert(number, start);
         Ok(())
     }
 
-    fn remove(&self, gone: impl Fn(&Place) -> bool) -> Result<(), String> {
+    pub fn leave(&self, turn_ids: &[EntityId]) -> Result<(), String> {
         let mut places = self.places();
         let numbers: Vec<i64> = places
             .iter()
-            .filter(|(_, place)| gone(place))
+            .filter(|(_, start)| turn_ids.contains(&start.turn_id))
             .map(|(number, _)| *number)
             .collect();
         if numbers.is_empty() {
@@ -128,64 +122,25 @@ impl Line {
         all.commit()
     }
 
-    pub fn leave(&self, turn_ids: &[EntityId]) -> Result<(), String> {
-        self.remove(|place| place.runs_in.is_none() && turn_ids.contains(&place.start.turn_id))
-    }
-
-    pub fn started(&self, turn_id: &EntityId) -> Result<(), String> {
-        self.remove(|place| place.runs_in.as_ref() == Some(turn_id))
-    }
-
-    pub fn forget_ended(&self, held: &[EntityId]) -> Result<(), String> {
-        self.remove(|place| place.runs_in.as_ref().is_some_and(|turn_id| !held.contains(turn_id)))
-    }
-
     pub fn is_empty(&self) -> bool {
         self.places().is_empty()
     }
 
     pub fn waits(&self, turn_id: &EntityId) -> bool {
-        self.places()
-            .values()
-            .any(|place| place.runs_in.is_none() && place.start.turn_id == *turn_id)
-    }
-
-    pub fn runs(&self, turn_id: &EntityId) -> bool {
-        self.places()
-            .values()
-            .any(|place| place.runs_in.as_ref() == Some(turn_id))
-    }
-
-    pub fn go(&self, turn_id: &EntityId, joined: &[EntityId]) {
-        for place in self.places().values_mut() {
-            if place.start.turn_id == *turn_id || joined.contains(&place.start.turn_id) {
-                place.runs_in = Some(turn_id.clone());
-            }
-        }
-    }
-
-    pub fn wait_again(&self, turn_id: &EntityId) -> bool {
-        let mut waits = false;
-        for place in self.places().values_mut() {
-            if place.runs_in.as_ref() == Some(turn_id) {
-                place.runs_in = None;
-                waits = true;
-            }
-        }
-        waits
+        self.places().values().any(|start| start.turn_id == *turn_id)
     }
 
     pub fn heads(&self) -> Vec<Head> {
         let places = self.places();
         let mut heads: Vec<Head> = Vec::new();
-        for place in places.values().filter(|place| place.runs_in.is_none()) {
-            if heads.iter().any(|head| head.session_id == place.start.session_id) {
+        for start in places.values() {
+            if heads.iter().any(|head| head.session_id == start.session_id) {
                 continue;
             }
             heads.push(Head {
-                session_id: place.start.session_id.clone(),
-                memory_mib: mib(place.start.box_memory_mib.into()),
-                disk_mib: mib(place.start.box_disk_mib.into()),
+                session_id: start.session_id.clone(),
+                memory_mib: mib(start.box_memory_mib.into()),
+                disk_mib: mib(start.box_disk_mib.into()),
             });
         }
         heads
@@ -195,22 +150,22 @@ impl Line {
         let mut room = PROMPT_CHARACTERS;
         self.places()
             .values()
-            .filter(|place| place.runs_in.is_none() && place.start.session_id.as_str() == session)
+            .filter(|start| start.session_id.as_str() == session)
             .enumerate()
-            .take_while(|(index, place)| {
-                let left = room.checked_sub(characters(&place.start));
+            .take_while(|(index, start)| {
+                let left = room.checked_sub(characters(start));
                 room = left.unwrap_or(0);
                 *index == 0 || left.is_some()
             })
-            .map(|(_, place)| waiting_turn(&place.start))
+            .map(|(_, start)| waiting_turn(start))
             .collect()
     }
 
     fn read(&self, turn_ids: &[EntityId]) -> Vec<ChannelWaitingTurn> {
         self.places()
             .values()
-            .filter(|place| place.runs_in.is_none() && turn_ids.contains(&place.start.turn_id))
-            .map(|place| waiting_turn(&place.start))
+            .filter(|start| turn_ids.contains(&start.turn_id))
+            .map(waiting_turn)
             .collect()
     }
 }
@@ -341,10 +296,7 @@ impl Orders {
     fn stop(&self, turn_ids: &[EntityId]) -> Result<(), Refusal> {
         let waited = turn_ids.iter().any(|turn_id| self.line.waits(turn_id));
         self.line.leave(turn_ids).map_err(|error| not_stored(&error))?;
-        let running: Vec<&EntityId> = turn_ids
-            .iter()
-            .filter(|turn_id| self.harnesses.runs(turn_id) || self.line.runs(turn_id))
-            .collect();
+        let running: Vec<&EntityId> = turn_ids.iter().filter(|turn_id| self.harnesses.runs(turn_id)).collect();
         if !waited && running.is_empty() {
             return Err(not_running());
         }

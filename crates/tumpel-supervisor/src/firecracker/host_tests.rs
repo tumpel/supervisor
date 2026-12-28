@@ -481,6 +481,7 @@ async fn a_live_pre_slice_box_adopted_at_start_keeps_the_memory_budget() {
             box_retention: BoxRetention::Auto,
             persona_id: "persona-1".try_into().expect("persona id"),
             persona_name: "Builder".try_into().expect("persona name"),
+            joined_turn_ids: Vec::new(),
         }))))
         .expect("the lifecycle reads its inputs");
     let failed = loop {

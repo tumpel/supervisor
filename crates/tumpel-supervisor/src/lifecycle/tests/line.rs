@@ -13,9 +13,10 @@ impl Host {
     }
 
     fn go(&self, turn_id: &str, session_id: &str, prompt: &str, joined: &[&str]) {
-        let turn = self.box_turn(turn_id, session_id, prompt, Vec::new(), 300);
+        let mut turn = self.box_turn(turn_id, session_id, prompt, Vec::new(), 300);
+        turn.joined_turn_ids = ids(joined);
         self.commands
-            .send(Input::Go(Box::new(turn), ids(joined)))
+            .send(Input::Go(Box::new(turn)))
             .expect("the lifecycle reads the answer");
     }
 }
@@ -85,6 +86,80 @@ async fn a_stopped_waiting_turn_reads_cancelled_and_leaves_the_line() {
     host.welcome(64);
     assert_eq!(host.settle(SETTLE).await, Vec::<String>::new());
     assert_eq!(host.order(&stop)["reason"], "NotRunning");
+}
+
+#[tokio::test]
+async fn a_stop_that_overtakes_the_answer_keeps_the_turn_from_starting() {
+    let mut host = host("line-overtaken", 1, Harness::Echo, Boot::Works);
+    host.welcome(64);
+    host.order(&start("turn-1", "session-1", "one"));
+    assert_eq!(host.settle(SETTLE).await, ["asks session-1 turn-1"]);
+
+    host.order(&json!({ "type": "TurnStop", "turnIds": ["turn-1"] }));
+    host.go("turn-1", "session-1", "one", &["turn-1"]);
+
+    let seen = host.settle(SETTLE).await;
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert!(seen[0].starts_with("failed Cancelled"), "{seen:?}");
+    assert_eq!(host.log(), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_repeated_answer_leaves_a_later_prompt_in_the_line_for_the_next_turn() {
+    let mut host = host("line-behind", 1, Harness::Echo, Boot::Works);
+    host.welcome(64);
+    host.order(&start("turn-1", "session-1", "one"));
+    assert_eq!(host.settle(SETTLE).await, ["asks session-1 turn-1"]);
+    host.order(&start("turn-2", "session-1", "two"));
+
+    host.go("turn-1", "session-1", "one", &["turn-1"]);
+    host.go("turn-1", "session-1", "one", &["turn-1"]);
+
+    assert_eq!(
+        host.settle(SETTLE).await,
+        ["line 1 one", "complete 1", "asks session-1 turn-2"]
+    );
+}
+
+#[tokio::test]
+async fn a_turn_leaves_the_line_before_its_box_boots() {
+    let mut host = host("line-boots", 1, Harness::Echo, Boot::Hangs);
+    host.welcome(64);
+    host.order(&start("turn-1", "session-1", "one"));
+    host.settle(SETTLE).await;
+
+    host.go("turn-1", "session-1", "one", &["turn-1"]);
+    host.settle(SETTLE).await;
+
+    assert!(host.orders.line.is_empty());
+    assert_eq!(*host.turns.borrow(), ids(&["turn-1"]));
+}
+
+#[tokio::test]
+async fn a_welcome_that_holds_the_box_of_a_waiting_turn_gets_no_box_gone_for_it() {
+    let mut host = host("line-held", 1, Harness::Echo, Boot::Works);
+    host.order(&start("turn-1", "session-1", "one"));
+    let hold = |turn_id: &str, session_id: &str| {
+        serde_json::from_value(json!({
+            "sessionId": session_id, "boxId": format!("box-{session_id}"), "snapshotCurrent": true,
+            "turn": { "turnId": turn_id, "deadline": "2026-12-29T05:00:00Z", "cancelPending": false }
+        }))
+        .expect("a hold")
+    };
+
+    host.commands
+        .send(Input::Welcomed(
+            64,
+            Some(vec![hold("turn-1", "session-1"), hold("turn-2", "session-2")]),
+        ))
+        .expect("the lifecycle reads its welcome");
+
+    assert_eq!(
+        host.settle(SETTLE).await,
+        ["box gone session-2 box-session-2", "asks session-1 turn-1"]
+    );
+    host.go("turn-1", "session-1", "one", &["turn-1"]);
+    assert_eq!(host.settle(SETTLE).await, ["line 1 one", "complete 1"]);
 }
 
 #[tokio::test]

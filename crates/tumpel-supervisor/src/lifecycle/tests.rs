@@ -1947,6 +1947,7 @@ impl Host {
             box_retention: BoxRetention::Auto,
             persona_id: "persona-1".try_into().expect("persona id"),
             persona_name: "Builder".try_into().expect("persona name"),
+            joined_turn_ids: Vec::new(),
         }
     }
 

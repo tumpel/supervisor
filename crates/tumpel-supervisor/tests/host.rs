@@ -78,6 +78,7 @@ fn turn(image: &GuestImageManifest, turn_id: &str, prompt: &str, last_line_seq: 
         box_retention: BoxRetention::Auto,
         persona_id: "persona-1".try_into().expect("persona id"),
         persona_name: "Builder".try_into().expect("persona name"),
+        joined_turn_ids: Vec::new(),
     })))
 }
 
@@ -580,6 +581,7 @@ fn layered_turn(
         box_retention: BoxRetention::Auto,
         persona_id: "persona-1".try_into().expect("persona id"),
         persona_name: "Builder".try_into().expect("persona name"),
+        joined_turn_ids: Vec::new(),
     })))
 }
 

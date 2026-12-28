@@ -56,11 +56,9 @@ fn the_line_reads_back_in_order_after_a_restart_with_each_turn_once() {
         assert_eq!(answer(&old, &start)["type"], "OrderTaken");
         assert_eq!(answer(&old, &start)["type"], "OrderTaken");
     }
-    old.line.go(&id("turn-1"), &[id("turn-1"), id("turn-2")]);
     old.line
-        .started(&id("turn-1"))
-        .expect("the started turns leave the disk");
-    old.line.go(&id("turn-3"), &[id("turn-3")]);
+        .leave(&[id("turn-1"), id("turn-2")])
+        .expect("the turns leave the disk");
 
     let new = Line::new(state.join(FILE));
     new.load().expect("the line reads back");
