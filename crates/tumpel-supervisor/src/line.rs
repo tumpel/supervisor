@@ -262,6 +262,15 @@ impl Orders {
                     .into(),
                 );
             }
+            ChannelHostOrder::SnapshotRequest(_)
+            | ChannelHostOrder::BoxTeardown(_)
+            | ChannelHostOrder::BoxDiscard(_)
+            | ChannelHostOrder::BoxSuspend(_)
+            | ChannelHostOrder::SnapshotNotStored(_)
+            | ChannelHostOrder::ClaudeSetupBoxOffer(_)
+            | ChannelHostOrder::ClaudeSetupBoxCode(_)
+            | ChannelHostOrder::ClaudeSetupBoxDiscard(_)
+            | ChannelHostOrder::ReleasePublished(_) => Ok(()),
             ChannelHostOrder::Unrecognised(_) => {
                 tumpel_channel::update_required();
                 return None;

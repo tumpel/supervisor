@@ -69,8 +69,8 @@ pub fn memory_budget_mib(total_mib: u64) -> u64 {
 }
 
 #[must_use]
-pub fn oversubscribed_memory_budget_mib(budget_mib: u64) -> u64 {
-    budget_mib.saturating_mul(100 + MAX_MEMORY_OVERSUBSCRIPTION_PERCENT) / 100
+pub fn oversubscribed_memory_budget_mib(budget_mib: u64, percent: u64) -> u64 {
+    budget_mib.saturating_mul(100 + percent) / 100
 }
 
 fn boxes_for_budget(budget_mib: u64, box_memory_mib: NonZeroU32, max_devices: u8) -> NonZeroU32 {
@@ -82,7 +82,7 @@ fn boxes_for_budget(budget_mib: u64, box_memory_mib: NonZeroU32, max_devices: u8
 #[must_use]
 pub fn default_box_capacity(total_mib: u64, box_memory_mib: NonZeroU32) -> NonZeroU32 {
     boxes_for_budget(
-        oversubscribed_memory_budget_mib(memory_budget_mib(total_mib)),
+        oversubscribed_memory_budget_mib(memory_budget_mib(total_mib), MAX_MEMORY_OVERSUBSCRIPTION_PERCENT),
         box_memory_mib,
         TAP_POOL,
     )
@@ -262,6 +262,7 @@ pub struct TapPool {
     held: BTreeSet<u8>,
     devices: u8,
     budget_mib: u64,
+    oversubscription_percent: u64,
     box_size: Size,
     held_mib: u64,
     reserved_disk: Tally,
@@ -276,6 +277,7 @@ impl TapPool {
             held: BTreeSet::new(),
             devices: TAP_POOL,
             budget_mib,
+            oversubscription_percent: 0,
             box_size,
             held_mib: 0,
             reserved_disk: Tally::default(),
@@ -353,15 +355,20 @@ impl TapPool {
     }
 
     pub fn claim_from_line(&mut self, size: Size, disk: Disk) -> Result<Tap, PoolExhausted> {
-        if self.held_mib + u64::from(size.memory_mib.get()) > self.budget_mib {
+        let budget_mib = oversubscribed_memory_budget_mib(self.budget_mib, self.oversubscription_percent);
+        if self.held_mib + u64::from(size.memory_mib.get()) > budget_mib {
             return Err(PoolExhausted::Memory {
                 boxes: self.held.len(),
                 held_mib: self.held_mib,
-                budget_mib: self.budget_mib,
+                budget_mib,
                 requested_mib: size.memory_mib,
             });
         }
         self.claim(size, disk)
+    }
+
+    pub fn oversubscribe(&mut self, percent: i32) {
+        self.oversubscription_percent = percent.unsigned_abs().into();
     }
 
     pub fn slice_caps_memory(&mut self, slice: String) {
@@ -414,7 +421,7 @@ impl TapPool {
     #[must_use]
     pub fn capacity(&self) -> NonZeroU32 {
         let budget_mib = if self.slice.is_some() {
-            oversubscribed_memory_budget_mib(self.budget_mib)
+            oversubscribed_memory_budget_mib(self.budget_mib, MAX_MEMORY_OVERSUBSCRIPTION_PERCENT)
         } else {
             self.budget_mib
         };

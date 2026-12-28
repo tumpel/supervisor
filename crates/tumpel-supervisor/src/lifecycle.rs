@@ -3837,6 +3837,7 @@ pub enum Input {
     RetiredStored(EntityId, EntityId),
     Reading(Reading),
     LineChanged,
+    Oversubscribed(i32),
     Go(Box<BoxTurn>),
     NotWanted(Vec<EntityId>),
 }
@@ -4333,6 +4334,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                     }
                     Some(Input::Reading(reading)) => self.observe(reading)?,
                     Some(Input::LineChanged) => {}
+                    Some(Input::Oversubscribed(percent)) => self.pool.oversubscribe(percent),
                     Some(Input::Go(turn)) => self.go(turn).await?,
                     Some(Input::NotWanted(turn_ids)) => self.not_wanted(&turn_ids)?,
                     None => break,
@@ -5636,8 +5638,6 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         running: Running,
         task: impl Future<Output = Outcome<V::Machine>> + Send + 'static,
     ) {
-        self.slots.entry(session.clone()).or_default();
-        self.publish();
         let events = self.events.clone();
         let named = session.clone();
         let handle = tokio::spawn(async move {
@@ -5649,6 +5649,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             });
         });
         self.slots.entry(session).or_default().task = Some((running, handle));
+        self.publish();
     }
 
     async fn refuse_stuck(&mut self, session: &str, turn: &BoxTurn, root: &tracing::Span) -> Result<bool, String> {

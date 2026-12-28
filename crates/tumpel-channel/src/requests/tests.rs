@@ -63,7 +63,7 @@ fn lines(turn_id: &str, first: u64, lines: &[&str]) -> Value {
 }
 
 fn gone(session_id: &str) -> Value {
-    json!({ "type": "BoxGone", "sessionId": session_id, "boxId": "box-1", "goneAt": "2026-12-28T12:00:00Z" })
+    json!({ "type": "BoxGone", "sessionId": session_id, "boxId": "box-1" })
 }
 
 fn due(channel: &mut Channel, now: Instant) -> Vec<(i64, Value)> {
@@ -97,7 +97,7 @@ fn a_session_sends_its_next_message_after_the_one_before_is_stored_and_others_do
     let first = due(&mut channel, now);
     assert_eq!(first[0], (1, lines("turn-1", 1, &["one", "two"])));
     assert_eq!(first[1], (3, gone("session-2")));
-    assert_eq!(due(&mut channel, now), []);
+    assert!(due(&mut channel, now).is_empty());
 
     channel.stored(1).expect("the lines leave the disk");
     assert_eq!(due(&mut channel, now), [(2, gone("session-1"))]);
@@ -107,7 +107,7 @@ fn a_session_sends_its_next_message_after_the_one_before_is_stored_and_others_do
 fn lines_wait_two_seconds_for_more_and_never_change_once_they_were_sent() {
     let mut channel = signed(&database("lines"));
     send(&mut channel, &lines("turn-1", 1, &["one"]));
-    assert_eq!(due(&mut channel, Instant::now()), []);
+    assert!(due(&mut channel, Instant::now()).is_empty());
 
     let later = Instant::now() + Duration::from_secs(3);
     assert_eq!(due(&mut channel, later), [(1, lines("turn-1", 1, &["one"]))]);
@@ -126,7 +126,7 @@ fn the_tenth_failed_try_gives_the_connection_up_and_the_message_starts_again_aft
     for tried in 1..=10 {
         assert_eq!(due(&mut channel, now).len(), 1, "try {tried}");
         assert_eq!(channel.try_failed(1, now, u16::MAX), tried == 10);
-        assert_eq!(due(&mut channel, now), []);
+        assert!(due(&mut channel, now).is_empty());
         now += Duration::from_secs(30);
     }
 
@@ -144,7 +144,7 @@ fn messages_survive_a_restart_and_move_between_the_two_ways_in_order() {
     send(&mut old, &gone("session-1"));
     old.sign_requests(Messages::load(&path).expect("an empty database"))
         .expect("the frames become messages");
-    assert_eq!(old.state().unacked, []);
+    assert!(old.state().unacked.is_empty());
     drop(old);
 
     let mut new = signed(&path);
@@ -163,7 +163,7 @@ fn a_refused_snapshot_is_reported_failed_and_a_refused_line_only_leaves() {
     let mut channel = signed(&database("refused"));
     send(
         &mut channel,
-        &json!({ "type": "SnapshotDone", "snapshotId": "snapshot-1", "uploadedBytes": 10, "capture": "Work" }),
+        &json!({ "type": "SnapshotDone", "snapshotId": "snapshot-1", "sizeBytes": 10, "digest": "a".repeat(64) }),
     );
     send(&mut channel, &lines("turn-1", 1, &["one"]));
 
