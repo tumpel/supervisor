@@ -2,6 +2,7 @@ mod boot;
 mod bounded;
 mod check;
 mod dir;
+mod echo;
 mod enrol;
 mod exchange;
 mod fd_store;

@@ -38,6 +38,26 @@ An enrolled host updates itself to the supervisor its control plane stage pins, 
 
 Each box runs in its own systemd user scope, `tumpel-box<k>.scope`, outside the `tumpel-supervisor` unit, and systemd holds the box's connections while it runs. Each new box scope runs under `tumpel-boxes.slice`, and the supervisor writes that slice unit with `MemoryMax` at the memory of the host less 4,096 MiB. An out-of-memory kill the cap triggers stays inside the boxes and spares the supervisor and host services. Each new box scope also sets `MemorySwapMax=0`, so the memory of its box never goes to swap. A box scope that already runs keeps its own slice and swap settings until its box exits. Install and the update refuse a user manager that runs without the memory controller. Restarting the user manager to add it stops every box scope, so drain the host before you restart the user manager. `install` asks for the same restart when the supervisor's services cannot open `/dev/kvm`. A restart of the unit, a rerun of `install`, a stop and start or a crash leaves the boxes running, and the next start takes them over. After a restart, each running turn continues where it was. After a crash, a turn that was running fails and the control plane offers it again, and its box stays warm for the next turn. The next start stops every box it cannot take over. A stopped unit leaves its boxes running until it starts again. To end every box, run `systemctl --user stop 'tumpel-box*.scope'`.
 
+## Echo
+
+`run --echo` is a supervisor that starts no boxes and calls no model: it echoes each prompt back as the transcript of its turn. It connects, queues and reports like any host, with one slot. It needs no KVM, root or systemd, so it runs as an ordinary process with a state directory of its own, also next to a real supervisor:
+
+```sh
+export TUMPEL_SUPERVISOR_DIR=<a new directory>
+tumpel-supervisor enrol --endpoint <control plane url> --token-file <file>
+tumpel-supervisor run --echo
+```
+
+| Input | What the echo does |
+| --- | --- |
+| any prompt | Each line comes back as one transcript line, then the turn ends as done. |
+| a prompt that starts with `wait` | The same lines come back, then the turn stays open. |
+| a steer in an open turn | It comes back as a line. The steer `end` also ends the turn as done. |
+| a stop in an open turn | The turn ends as stopped. |
+| the prompt `fail` | The turn fails with `HarnessExited` and `echo: fail`. |
+
+Use a persona on Claude Code, because the echo writes Claude Code's transcript lines. The echo never updates itself.
+
 ## Releases
 
 Only a change to a shipped file makes a new version: a crate source, a Cargo manifest, `package.json`, the toolchain or the guest drive build. Docs, tests and CI never do. The conventional commits that changed shipped files since the latest stable tag pick the next version: a breaking change bumps major, `feat` bumps minor, and `fix` or `perf` bumps patch. Other types ride along with the next release.

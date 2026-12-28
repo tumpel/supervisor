@@ -125,7 +125,7 @@ fn enrol_command(home: &Path, state: &Path, address: std::net::SocketAddr, token
     enrol
 }
 
-async fn accept_channel_until_heartbeat(control_plane: &TcpListener, host_id: &str) -> io::Result<bool> {
+async fn accept_channel_until_heartbeat(control_plane: &TcpListener, host_id: &str) -> io::Result<Option<Value>> {
     let (stream, _) = control_plane.accept().await?;
     let mut socket = tokio_tungstenite::accept_async(stream)
         .await
@@ -150,10 +150,10 @@ async fn accept_channel_until_heartbeat(control_plane: &TcpListener, host_id: &s
     while let Some(Ok(Message::Text(text))) = socket.next().await {
         let message: Value = serde_json::from_str(text.as_str()).map_err(io::Error::other)?;
         if message["type"] == "Heartbeat" {
-            return Ok(true);
+            return Ok(Some(message));
         }
     }
-    Ok(false)
+    Ok(None)
 }
 
 #[tokio::test]
@@ -259,8 +259,46 @@ async fn a_host_enrolled_on_a_clean_machine_runs_and_sends_a_heartbeat() {
     run.start_kill().expect("stopping run");
     let ran = run.wait_with_output().await.expect("run exits");
     assert!(
-        matches!(heartbeat, Ok(Ok(true))),
+        matches!(heartbeat, Ok(Ok(Some(_)))),
         "run sent no Heartbeat within 30 s ({heartbeat:?}): {}",
         String::from_utf8_lossy(&ran.stderr)
     );
+}
+
+#[tokio::test]
+async fn an_echo_runs_without_systemd_or_kvm_and_reports_room_for_a_box() {
+    let dir = TestDir::new("echo").expect("test directory");
+    let state = dir.root.join("state");
+    let token_file = dir.root.join("enrolment.token");
+    fs::write(&token_file, "test-enrolment-token\n").expect("writing token file");
+    let control_plane = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("binding the control plane listener");
+    let address = control_plane.local_addr().expect("listener address");
+    let mut enrol = enrol_command(&dir.root, &state, address, &token_file)
+        .spawn()
+        .expect("enrol starts");
+    let (mut stream, _) = control_plane.accept().await.expect("enrolment connection");
+    answer_enrolment(&mut stream).await.expect("enrolment exchange");
+    assert!(enrol.wait().await.expect("enrol exits").success());
+
+    let _run = Command::new(BINARY)
+        .env_clear()
+        .env("HOME", &dir.root)
+        .env("TUMPEL_SUPERVISOR_DIR", &state)
+        .args(["run", "--echo"])
+        .kill_on_drop(true)
+        .spawn()
+        .expect("run starts");
+    let heartbeat = tokio::time::timeout(
+        Duration::from_secs(30),
+        accept_channel_until_heartbeat(&control_plane, "host-1"),
+    )
+    .await
+    .expect("a Heartbeat within 30 s")
+    .expect("the channel holds")
+    .expect("a Heartbeat before the channel closes");
+    let figures = heartbeat.to_string();
+    assert!(figures.contains("\"memoryAvailableMib\":65536"), "{figures}");
+    assert!(figures.contains("\"memoryBudgetMib\":65536"), "{figures}");
 }
