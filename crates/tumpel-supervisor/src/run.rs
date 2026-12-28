@@ -3225,7 +3225,15 @@ mod tests {
                     .expect("a frame");
                 let wire: serde_json::Value =
                     serde_json::from_str(message.to_text().expect("a text frame")).expect("a JSON frame");
-                mark(format!("read {} {}", wire["type"], wire["message"]["type"]));
+                mark(format!(
+                    "read {} {}",
+                    wire["message"]["type"],
+                    if wire["message"]["type"] == "TurnFailed" {
+                        wire.to_string()
+                    } else {
+                        wire["seq"].to_string()
+                    }
+                ));
                 if TUNED.get().1 {
                     self.socket.get_ref().set_quickack(true).expect("quickack");
                 }

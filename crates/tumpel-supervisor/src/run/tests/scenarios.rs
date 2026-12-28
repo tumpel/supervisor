@@ -252,23 +252,57 @@ fn measured(name: &str) -> Run {
         })
 }
 
-#[test]
-fn measure_the_fresh_box_scenario() {
-    for (nodelay, quickack) in [(false, false), (true, false), (false, true), (true, true)] {
-        TUNED.set((nodelay, quickack));
-        let mut runs: Vec<Run> = (0..150).map(|_| measured("measure-idle-gone")).collect();
-        runs.sort_by_key(|run| run.fake);
-        let elapsed = runs.iter().filter(|run| run.elapsed).count();
-        eprintln!("== peer nodelay {nodelay} quickack {quickack}: {elapsed} of 150 runs ran past 24 h");
-        for at in [0, 15, 75, 135, 149] {
-            eprintln!("   run {at}: fake {:?} real {:?}", runs[at].fake, runs[at].real);
-        }
-        for at in [75, 149] {
-            eprintln!("   steps of run {at}");
-            for (real, fake, label) in &runs[at].steps {
+fn hunt(name: &str) {
+    let began = std::time::Instant::now();
+    let (mut runs, mut failed) = (0, 0);
+    let mut fakes = Vec::new();
+    while began.elapsed() < Duration::from_secs(200) && failed < 5 {
+        runs += 1;
+        eprintln!("-- run {runs}");
+        let run = measured(name);
+        fakes.push(run.fake);
+        if run.elapsed {
+            failed += 1;
+            eprintln!("== FAILED run {runs}: fake {:?} real {:?}", run.fake, run.real);
+            for (real, fake, label) in &run.steps {
                 eprintln!("      real {real:.3?} fake {fake:.3?} until {label}");
             }
         }
     }
+    fakes.sort();
+    eprintln!(
+        "== {name}: {failed} of {runs} runs failed, median fake {:?}",
+        fakes[fakes.len() / 2]
+    );
     panic!("measured");
+}
+
+#[test]
+fn hunt_one() {
+    hunt("hunt-one");
+}
+
+#[test]
+fn hunt_two() {
+    hunt("hunt-two");
+}
+
+#[test]
+fn hunt_three() {
+    hunt("hunt-three");
+}
+
+#[test]
+fn hunt_four() {
+    hunt("hunt-four");
+}
+
+#[test]
+fn hunt_five() {
+    hunt("hunt-five");
+}
+
+#[test]
+fn hunt_six() {
+    hunt("hunt-six");
 }
