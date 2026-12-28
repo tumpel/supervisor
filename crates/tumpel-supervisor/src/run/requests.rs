@@ -482,6 +482,3 @@ impl Requests {
         }
     }
 }
-
-#[cfg(test)]
-mod tests;

@@ -2,7 +2,7 @@ use super::*;
 use crate::lifecycle::tests::{host_on_socket, Boot, Harness};
 use tumpel_protocol::types::{ChannelGuestImageDownload, GuestHarnessProtocol};
 
-fn offer(
+pub(super) fn offer(
     image: &ChannelGuestImageDownload,
     turn_id: &str,
     session_id: &str,

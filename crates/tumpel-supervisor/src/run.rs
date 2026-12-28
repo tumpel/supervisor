@@ -1673,6 +1673,7 @@ mod tests {
     use tumpel_protocol::types::ChannelProtocol;
 
     mod scenarios;
+    mod signed;
 
     struct Wired {
         release_lookup: std::net::TcpListener,
