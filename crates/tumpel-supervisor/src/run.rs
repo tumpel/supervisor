@@ -3324,7 +3324,7 @@ mod tests {
             mark("session ended");
             ended
         };
-        let (_, answer) = clock_held(VARIANT.get() == 1, async { tokio::join!(serving, peer) }).await;
+        let (_, answer) = clock_held(VARIANT.get() == 1, Box::pin(async { tokio::join!(serving, peer) })).await;
         answer
     }
 

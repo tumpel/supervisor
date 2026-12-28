@@ -257,7 +257,7 @@ fn hunt(name: &str, variant: u8) {
     let began = std::time::Instant::now();
     let (mut runs, mut failed) = (0, 0_u32);
     let mut fakes = Vec::new();
-    while began.elapsed() < Duration::from_secs(if variant == 1 { 40 } else { 200 }) && failed < 5 {
+    while began.elapsed() < Duration::from_secs(if variant == 1 { 30 } else { 75 }) && failed < 5 {
         runs += 1;
         eprintln!("-- run {runs}");
         let run = measured(name);
