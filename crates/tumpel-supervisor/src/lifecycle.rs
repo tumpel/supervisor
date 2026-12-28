@@ -5715,12 +5715,8 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 box_id: turn.box_id.clone(),
                 memory_mib: live.tap.memory_mib(),
             };
-            self.spawn(
-                session,
-                Work::Turn(idle_end),
-                running,
-                async move { runner.warm_turn(live, &turn, pushed).await }.instrument(root),
-            );
+            let resumed = async move { runner.warm_turn(live, &turn, pushed).await };
+            self.spawn(session, Work::Turn(idle_end), running, resumed.instrument(root));
             return Ok(());
         }
         let sizes = (
