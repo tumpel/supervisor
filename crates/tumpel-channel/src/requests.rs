@@ -98,23 +98,37 @@ impl Messages {
     /// # Errors
     /// Fails when the database cannot be read.
     pub fn load(path: &Path) -> Result<Self, ChannelError> {
-        let rows = Self::rows(path).map_err(unwritten)?;
+        let rows = match Self::rows(path) {
+            Ok(rows) => rows,
+            Err(error) => {
+                eprintln!("tumpel-supervisor: {error}; this supervisor drops them, so that it can start");
+                change(path, "DROP TABLE messages", ())?;
+                Vec::new()
+            }
+        };
         let mut messages = Self {
             path: path.to_path_buf(),
             waiting: BTreeMap::new(),
         };
         for (number, session, message) in rows {
-            let message = serde_json::from_str(&message).map_err(unwritten)?;
             messages.hold(number, session, message, Some(Instant::now()));
         }
         Ok(messages)
     }
 
-    fn rows(path: &Path) -> rusqlite::Result<Vec<(i64, String, String)>> {
-        let store = open(path)?;
-        let mut waiting = store.prepare("SELECT number, session, message FROM messages")?;
-        let rows = waiting.query_map((), |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
-        rows.collect()
+    fn rows(path: &Path) -> Result<Vec<(i64, String, Value)>, ChannelError> {
+        let store = open(path).map_err(unwritten)?;
+        let mut waiting = store
+            .prepare("SELECT number, session, message FROM messages")
+            .map_err(unwritten)?;
+        let rows = waiting
+            .query_map((), |row| Ok((row.get(0)?, row.get(1)?, row.get::<_, String>(2)?)))
+            .map_err(unwritten)?;
+        rows.map(|row| {
+            let (number, session, message) = row.map_err(unwritten)?;
+            Ok((number, session, serde_json::from_str(&message).map_err(unwritten)?))
+        })
+        .collect()
     }
 
     #[must_use]

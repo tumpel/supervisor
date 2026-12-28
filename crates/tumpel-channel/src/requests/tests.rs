@@ -161,6 +161,20 @@ fn messages_survive_a_restart_and_move_between_the_two_ways_in_order() {
 }
 
 #[test]
+fn unreadable_messages_leave_the_disk_and_the_next_one_is_stored() {
+    let path = database("unreadable");
+    rusqlite::Connection::open(&path)
+        .and_then(|store| store.execute_batch("CREATE TABLE messages (other TEXT) STRICT"))
+        .expect("a table of another shape");
+
+    let mut channel = signed(&path);
+    send(&mut channel, &gone("session-1"));
+
+    let read = Messages::load(&path).expect("the messages read back");
+    assert_eq!(read.waiting().collect::<Vec<_>>(), [&gone("session-1")]);
+}
+
+#[test]
 fn a_refused_snapshot_is_reported_failed_and_a_refused_line_only_leaves() {
     let mut channel = signed(&database("refused"));
     send(
