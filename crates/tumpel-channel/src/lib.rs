@@ -9,11 +9,12 @@ use serde_json::Value;
 use tumpel_protocol::frozen::{v43, v56};
 use tumpel_protocol::types::{
     ChannelBoxHold, ChannelControlEnvelope, ChannelControlFrame, ChannelControlMessage, ChannelFrameRateLimited,
-    ChannelHello, ChannelHelloType, ChannelHostHeartbeat, ChannelHostHeartbeatType, ChannelHostMessage,
-    ChannelProtocol, ChannelSnapshotDone, ChannelSnapshotDoneType, ChannelSnapshotFailed, ChannelSnapshotFailedType,
-    ChannelStoredHostFrame, ChannelStoredHostFrameType, ChannelTurnFailed, ChannelTurnFailedType, ChannelTurnLines,
-    ChannelTurnSteer, ChannelWelcome, Detail, EntityId, GuestProtocol, GuestProtocolRange, HostDiskRoom,
-    HostReportedHealth, HostUsage, MetricBatch, Sequence, SupervisorChannelState, TurnFailureReason,
+    ChannelHello, ChannelHelloType, ChannelHostEnvelope, ChannelHostHeartbeat, ChannelHostHeartbeatType,
+    ChannelHostMessage, ChannelOrder, ChannelProtocol, ChannelSnapshotDone, ChannelSnapshotDoneType,
+    ChannelSnapshotFailed, ChannelSnapshotFailedType, ChannelStoredHostFrame, ChannelStoredHostFrameType,
+    ChannelTurnFailed, ChannelTurnFailedType, ChannelTurnLines, ChannelTurnOffer, ChannelTurnSteer, ChannelWelcome,
+    Detail, EntityId, GuestProtocol, GuestProtocolRange, HostDiskRoom, HostReportedHealth, HostUsage, MetricBatch,
+    Sequence, SupervisorChannelState, TurnFailureReason,
 };
 
 pub const HEARTBEAT_DEADLINE: Duration = Duration::from_secs(30);
@@ -124,13 +125,15 @@ fn snapshot_failed(message: &Value, detail: &str) -> Result<Value, ChannelError>
 
 fn understood(message: &ChannelControlMessage) -> bool {
     use tumpel_protocol::types::{BoxRetention, ChannelBootImage, ClaudeSetupHarness, Harness};
+    let offer_understood = |offer: &ChannelTurnOffer| {
+        !matches!(offer.harness, Harness::Unrecognised(_))
+            && !matches!(offer.box_retention, Some(BoxRetention::Unrecognised(_)))
+            && !matches!(offer.image, ChannelBootImage::Unrecognised(_))
+    };
     match message {
         ChannelControlMessage::Unrecognised(_) => false,
-        ChannelControlMessage::TurnOffer(offer) => {
-            !matches!(offer.harness, Harness::Unrecognised(_))
-                && !matches!(offer.box_retention, Some(BoxRetention::Unrecognised(_)))
-                && !matches!(offer.image, ChannelBootImage::Unrecognised(_))
-        }
+        ChannelControlMessage::TurnOffer(offer) => offer_understood(offer),
+        ChannelControlMessage::TurnGo(go) => offer_understood(&go.offer),
         ChannelControlMessage::ClaudeSetupBoxOffer(offer) => {
             !matches!(offer.harness, Some(ClaudeSetupHarness::Unrecognised(_)))
                 && !matches!(offer.image, ChannelBootImage::Unrecognised(_))
@@ -311,7 +314,7 @@ impl RateLimit {
     }
 }
 
-pub const CHANNEL_VERSION: u16 = 63;
+pub const CHANNEL_VERSION: u16 = 64;
 pub const GUEST_PROTOCOL_VERSION: u16 = 24;
 const TOOL_OFFER_PROTOCOL: u16 = 49;
 const DETERIORATED_PROTOCOL: u16 = 50;
@@ -412,6 +415,7 @@ pub enum Event {
     Heartbeat,
     ReleasePublished,
     TurnSteer(ChannelTurnSteer),
+    Order(Box<ChannelOrder>),
     FrameRefused {
         seq: i64,
         reason: String,
@@ -577,10 +581,23 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
     pub fn send(&mut self, message: ChannelHostMessage, port: &mut impl Port) -> Result<(), ChannelError> {
         match message {
             ChannelHostMessage::TurnLines(lines) => self.store_lines(lines)?,
-            message => self.push(to_value(&message)?),
+            message => {
+                let asks = matches!(message, ChannelHostMessage::TurnReady(_));
+                let message = to_value(&message)?;
+                if asks && self.state.unacked.iter().any(|frame| frame.message == message) {
+                    return Ok(());
+                }
+                self.push(message);
+            }
         }
         self.store.save(&self.state)?;
         self.transmit_due(Instant::now(), port)
+    }
+
+    /// # Errors
+    /// Fails when the port refuses the answer.
+    pub fn answer(&self, answer: &ChannelHostEnvelope, port: &mut impl Port) -> Result<(), ChannelError> {
+        port.send(serde_json::to_string(answer).map_err(|error| protocol(format!("encoding an answer: {error}")))?)
     }
 
     fn push(&mut self, message: Value) {
@@ -867,6 +884,7 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
             (Phase::AwaitingWelcome | Phase::Open, ChannelControlEnvelope::Heartbeat(_)) => Ok(Event::Heartbeat),
             (Phase::Open, ChannelControlEnvelope::ReleasePublished(_)) => Ok(Event::ReleasePublished),
             (Phase::Open, ChannelControlEnvelope::TurnSteer(steer)) => Ok(Event::TurnSteer(steer)),
+            (Phase::Open, ChannelControlEnvelope::Order(order)) => Ok(Event::Order(Box::new(order))),
             (Phase::Open, ChannelControlEnvelope::FrameRefused(refused)) => {
                 self.refused(&refused.seq, String::from(refused.reason))
             }
@@ -1134,6 +1152,7 @@ fn kind(envelope: &ChannelControlEnvelope) -> &'static str {
         ChannelControlEnvelope::Heartbeat(_) => "Heartbeat",
         ChannelControlEnvelope::ReleasePublished(_) => "ReleasePublished",
         ChannelControlEnvelope::TurnSteer(_) => "TurnSteer",
+        ChannelControlEnvelope::Order(_) => "Order",
         ChannelControlEnvelope::FrameRefused(_) => "FrameRefused",
         ChannelControlEnvelope::FrameRateLimited(_) => "FrameRateLimited",
         ChannelControlEnvelope::Ack(_) => "Ack",

@@ -17,7 +17,7 @@ use tokio::sync::{oneshot, watch, Mutex, OnceCell};
 use tokio::task::{AbortHandle, JoinHandle};
 use tokio::time::{timeout, timeout_at, Instant};
 use tracing::Instrument;
-use tumpel_channel::{Ask, Key, SnapshotAnswer};
+use tumpel_channel::{Ask, Backoff, Key, SnapshotAnswer};
 use tumpel_protocol::types::{
     BoxBudgets, BoxRetention, ChannelBoxGone, ChannelBoxGoneType, ChannelBoxHold, ChannelBoxSuspended,
     ChannelBoxSuspendedType, ChannelBoxTeardownFailed, ChannelBoxTeardownFailedType, ChannelBoxTeardownFailureReason,
@@ -26,9 +26,10 @@ use tumpel_protocol::types::{
     ChannelSnapshotCapture, ChannelSnapshotDone, ChannelSnapshotDoneType, ChannelSnapshotDownload,
     ChannelSnapshotFailed, ChannelSnapshotFailedType, ChannelSnapshotFailureReason, ChannelSnapshotFormat,
     ChannelSnapshotRequest, ChannelSuspendedDiskEvicted, ChannelSuspendedDiskEvictedType, ChannelToolDownload,
-    ChannelTurnClaim, ChannelTurnClaimType, ChannelTurnComplete, ChannelTurnCompleteType, ChannelTurnCompleteWarning,
-    ChannelTurnFailed, ChannelTurnFailedType, ChannelTurnImageFetching, ChannelTurnImageFetchingType, ChannelTurnLines,
-    ChannelTurnLinesType, ChannelTurnRepositoryCloneFailed, ChannelTurnRepositoryCloneFailedType,
+    ChannelTurnClaim, ChannelTurnClaimType, ChannelTurnClaimed, ChannelTurnClaimedType, ChannelTurnComplete,
+    ChannelTurnCompleteType, ChannelTurnCompleteWarning, ChannelTurnFailed, ChannelTurnFailedType,
+    ChannelTurnImageFetching, ChannelTurnImageFetchingType, ChannelTurnLines, ChannelTurnLinesType, ChannelTurnReady,
+    ChannelTurnReadyType, ChannelTurnRepositoryCloneFailed, ChannelTurnRepositoryCloneFailedType,
     ChannelTurnRepositoryReady, ChannelTurnRepositoryReadyType, ChannelTurnSteer, CredentialText, DisplayName,
     EmailAddress, EntityId, GuestHarnessProtocol, GuestHello, GuestInput, GuestMessage, GuestProtocol,
     GuestSnapshotCapture, GuestSnapshotCaptureType, GuestSnapshotFailureReason, GuestSnapshotWritten, GuestTurnCancel,
@@ -52,6 +53,7 @@ use crate::firecracker::{scope_of, BOX_SLICE, OVERLAY_DRIVE, PREBUILD_LAYER};
 use crate::harness_result::{error_result, exit_result, responds, turn_end};
 use crate::images;
 use crate::layers::{self, LayerCache};
+use crate::line::{self, Harnesses, Head, Line, Orders};
 use crate::persona_files::Attachments;
 use crate::pool::{mib, reserve_mib, restore_charge_mib, Charge, Disk, Held, PoolExhausted, Size, Tally, Tap, TapPool};
 use crate::pressure::{disk_low, Health, Reading, Signal, CALM, HOLD};
@@ -60,7 +62,7 @@ use crate::snapshot::{
     unpack, write_restore, write_stream, Base, ChunkCache, Fetch, IndexFile, Kind, Layout, PackFile, Place, Places,
     Span,
 };
-use crate::store::{counted, transfer, GaveUp, Store, TransferError, Unrenewable};
+use crate::store::{counted, jitter, transfer, GaveUp, Store, TransferError, Unrenewable};
 use crate::telemetry::{self, BoxGuest, Phase};
 
 pub(crate) mod setup;
@@ -83,6 +85,9 @@ const SUSPEND_PROTOCOL: u16 = 52;
 const SNAPSHOT_OBJECT_PROTOCOL: u16 = 57;
 const CONTROL_PLANE_LIFECYCLE_PROTOCOL: u16 = 58;
 const PREBUILD_DIGEST_PROTOCOL: u16 = 59;
+const LINE_PROTOCOL: u16 = 64;
+const GO_WAIT: Duration = Duration::from_secs(30);
+const GO_TRIES: u32 = 10;
 const SNAPSHOT_CAPTURE_GUEST_PROTOCOL: u32 = 20;
 const OPTIONAL_MODEL_GUEST_PROTOCOL: u32 = 23;
 const STEER_GUEST_PROTOCOL: u32 = 24;
@@ -917,7 +922,6 @@ enum Running {
         turn_id: EntityId,
         box_id: EntityId,
         memory_mib: NonZeroU32,
-        steers: UnboundedSender<ChannelTurnSteer>,
     },
     Snapshot(EntityId),
 }
@@ -1006,6 +1010,17 @@ enum Event<M: Machine> {
         tap_index: u8,
         box_id: EntityId,
     },
+    AskAgain {
+        session: String,
+    },
+}
+
+struct Asked {
+    turn_id: EntityId,
+    tap: Option<Tap>,
+    backoff: Backoff,
+    tries: u32,
+    again: AbortHandle,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1533,6 +1548,7 @@ struct Runner<V: Vmm, S: Store> {
     staging: Tally,
     reserves: Tally,
     slice: Option<PathBuf>,
+    line: Line,
 }
 
 impl<V: Vmm, S: Store> Clone for Runner<V, S> {
@@ -1554,6 +1570,7 @@ impl<V: Vmm, S: Store> Clone for Runner<V, S> {
             staging: self.staging.clone(),
             reserves: self.reserves.clone(),
             slice: self.slice.clone(),
+            line: self.line.clone(),
         }
     }
 }
@@ -1732,6 +1749,21 @@ impl<V: Vmm, S: Store> Runner<V, S> {
     }
 
     fn claim(&self, turn: &BoxTurn, retained: bool, guest_protocol: Option<NonZeroU32>) -> Claiming {
+        if self.line.runs(&turn.turn_id) {
+            return Claiming {
+                asking: Asking {
+                    answers: self.answers.clone(),
+                    key: Key::claim(&turn.turn_id),
+                    waiting: None,
+                    deadline: None,
+                },
+                phase: tracing::Span::none(),
+                early: Some(Answer::Claimed(ChannelTurnClaimed {
+                    turn_id: turn.turn_id.clone(),
+                    type_: ChannelTurnClaimedType::TurnClaimed,
+                })),
+            };
+        }
         let phase = telemetry::phase(Phase::Claim);
         let asking = self.send(
             Key::claim(&turn.turn_id),
@@ -1900,11 +1932,7 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         retained: bool,
         steers: UnboundedReceiver<ChannelTurnSteer>,
     ) -> Outcome<V::Machine> {
-        let guest_protocol = match turn.image {
-            BootOrder::Layered(_) => NonZeroU32::new(u32::from(tumpel_channel::GUEST_PROTOCOL_VERSION)),
-            BootOrder::Full(_) => None,
-        };
-        let mut claiming = self.claim(turn, retained, guest_protocol);
+        let mut claiming = self.claim(turn, retained, fresh_guest_protocol(turn));
         let files = match claiming.during(self.attachments(turn)).await {
             Ok(Some(files)) => files,
             Ok(None) => return Outcome::Gone(tap, Ok(()), retained, None, None),
@@ -2686,7 +2714,11 @@ impl<V: Vmm, S: Store> Runner<V, S> {
         let followed = match answer {
             Some(Answer::Claimed(_)) => {
                 live.take_policy(turn);
-                match (self.standing.put(&live, Some(&turn.turn_id)), start) {
+                let recorded = self
+                    .standing
+                    .put(&live, Some(&turn.turn_id))
+                    .and_then(|()| self.line.started(&turn.turn_id));
+                match (recorded, start) {
                     (Err(error), _) => Followed::Ended(Err(Failure::turn(
                         TurnFailureReason::BoxBootFailed,
                         format!(
@@ -3737,9 +3769,18 @@ fn needs_model(turn: &BoxTurn, guest_protocol: Option<NonZeroU32>) -> Option<Str
 }
 
 fn takes_steers(turn: &BoxTurn, guest_protocol: Option<NonZeroU32>) -> bool {
-    turn.image.harness().0 == "ClaudeCode"
-        && turn.prebuild_commit_sha.is_none()
-        && guest_protocol.is_some_and(|spoken| spoken.get() >= STEER_GUEST_PROTOCOL)
+    turn.prebuild_commit_sha.is_none() && harness_takes_steers(turn.image.harness().0, guest_protocol)
+}
+
+fn harness_takes_steers(harness: &str, guest_protocol: Option<NonZeroU32>) -> bool {
+    harness == "ClaudeCode" && guest_protocol.is_some_and(|spoken| spoken.get() >= STEER_GUEST_PROTOCOL)
+}
+
+fn fresh_guest_protocol(turn: &BoxTurn) -> Option<NonZeroU32> {
+    match turn.image {
+        BootOrder::Layered(_) => NonZeroU32::new(u32::from(tumpel_channel::GUEST_PROTOCOL_VERSION)),
+        BootOrder::Full(_) => None,
+    }
 }
 
 fn mismatch(hello: &GuestHello, boot: &Boot) -> Option<String> {
@@ -3798,6 +3839,9 @@ pub enum Input {
     Welcomed(u16, Option<Vec<ChannelBoxHold>>),
     RetiredStored(EntityId, EntityId),
     Reading(Reading),
+    LineChanged,
+    Go(Box<BoxTurn>, Vec<EntityId>),
+    NotWanted(Vec<EntityId>),
 }
 
 #[expect(
@@ -3860,6 +3904,8 @@ pub struct Lifecycle<V: Vmm, S: Store> {
     runner: Runner<V, S>,
     pool: TapPool,
     slots: HashMap<String, Slot<V::Machine>>,
+    asked: HashMap<String, Asked>,
+    harnesses: Harnesses,
     stuck: HashMap<String, Stuck>,
     ending: BTreeMap<u8, Ending>,
     suspended_path: PathBuf,
@@ -3902,6 +3948,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             ..Held::default()
         });
         let suspended_path = standing.with_file_name(SUSPENDED_FILE);
+        let line = Line::new(standing.with_file_name(line::DIR));
         Self {
             runner: Runner {
                 layers,
@@ -3926,9 +3973,12 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                 slice: pool
                     .slice()
                     .map(|slice| Path::new(CGROUP_MOUNT).join(slice.trim_start_matches('/'))),
+                line,
             },
             pool,
             slots: HashMap::new(),
+            asked: HashMap::new(),
+            harnesses: Harnesses::default(),
             stuck: HashMap::new(),
             ending: BTreeMap::new(),
             suspended_path,
@@ -4020,6 +4070,16 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         self.runner.cancels.clone()
     }
 
+    #[must_use]
+    pub(crate) fn orders(&self) -> Orders {
+        Orders {
+            line: self.runner.line.clone(),
+            harnesses: self.harnesses.clone(),
+            cancels: self.cancels(),
+            out: self.runner.out.clone(),
+        }
+    }
+
     fn observe(&mut self, mut reading: Reading) -> Result<(), String> {
         let mut tripped = reading.tripped();
         let mut fresh_disk = None;
@@ -4036,7 +4096,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         self.health = self.health.observe(reading.at, !tripped.is_empty());
         if self.mode == Mode::TakingTurns && self.host_decides_lifecycle() {
             let evicted_suspended = match fresh_disk {
-                Some(disk) => self.evict_suspended_disk(disk)?,
+                Some(disk) => self.evict_suspended_disk(disk, None)?,
                 None => false,
             };
             let only_disk = evicted_suspended && tripped.as_slice() == [Signal::DiskLow];
@@ -4069,11 +4129,14 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         Ok(())
     }
 
-    fn lru_suspended(&self) -> Option<String> {
+    fn lru_suspended(&self, except: Option<&str>) -> Option<String> {
         self.suspended
             .iter()
             .filter(|(session, _)| {
-                !self.slots.contains_key(session.as_str()) && !self.stuck.contains_key(session.as_str())
+                !self.slots.contains_key(session.as_str())
+                    && !self.stuck.contains_key(session.as_str())
+                    && !self.asked.contains_key(session.as_str())
+                    && except != Some(session.as_str())
             })
             .min_by(|(session_a, disk_a), (session_b, disk_b)| {
                 disk_a
@@ -4130,9 +4193,9 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         }
     }
 
-    fn evict_suspended_disk(&mut self, disk: Disk) -> Result<bool, String> {
+    fn evict_suspended_disk(&mut self, disk: Disk, except: Option<&str>) -> Result<bool, String> {
         let signals = format!("free disk at {} of {} MiB", disk.free_mib, disk.total_mib);
-        while let Some(session) = self.lru_suspended() {
+        while let Some(session) = self.lru_suspended(except) {
             let Some(suspended) = self.suspended.get(&session).cloned() else {
                 return Ok(false);
             };
@@ -4188,16 +4251,23 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         self.warm.send_replace(u32::try_from(warm).unwrap_or(u32::MAX));
         let boxes = self.slots.len() + self.setups.len();
         self.boxes.send_replace(u32::try_from(boxes).unwrap_or(u32::MAX));
-        self.sessions
-            .send_replace(self.held_sessions().map(|session| held_session(session)).collect());
+        let held: BTreeSet<&String> = self.held_sessions().collect();
+        let asked = self.asked.keys().filter(|session| !held.contains(session));
+        self.sessions.send_replace(
+            self.held_sessions()
+                .chain(asked)
+                .map(|session| held_session(session))
+                .collect(),
+        );
         self.claude_setups.send_replace(
             self.setups
                 .keys()
                 .map(|claude_setup_id| held_setup(claude_setup_id))
                 .collect(),
         );
+        let asked = self.asked.values().map(|asked| asked.turn_id.clone());
         self.turns
-            .send_replace(self.slots.values().flat_map(Slot::turns).collect());
+            .send_replace(self.slots.values().flat_map(Slot::turns).chain(asked).collect());
         self.holdings.send_replace(self.current_holdings());
         self.guests.send_replace(
             self.slots
@@ -4258,11 +4328,15 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                         self.confirm_retired_stored(&session_id, &box_id)?;
                     }
                     Some(Input::Reading(reading)) => self.observe(reading)?,
+                    Some(Input::LineChanged) => {}
+                    Some(Input::Go(turn, joined)) => self.go(turn, &joined).await?,
+                    Some(Input::NotWanted(turn_ids)) => self.not_wanted(&turn_ids)?,
                     None => break,
                 },
                 Some(event) = finished.recv() => self.event(event).await?,
             }
             self.settle_handover().await?;
+            self.advance_line().await?;
             self.publish();
         }
         for inputs in self.setups.values() {
@@ -4313,6 +4387,9 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
     }
 
     fn refuse_turn(&self, turn_id: &EntityId, reason: TurnFailureReason, why: &str) {
+        if self.runner.line.wait_again(turn_id) {
+            return;
+        }
         let then = match reason {
             TurnFailureReason::HostDegraded => "offers it again once this host is healthy",
             _ => "offers it to another host",
@@ -4592,12 +4669,12 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         };
         slot.busy = true;
         let runner = self.runner.clone();
-        let (steers, pushed) = unbounded_channel();
+        let takes_steers = harness_takes_steers(&live.image.harness().harness, live.machine.guest_protocol_version());
+        let pushed = self.harnesses.open(&parked.turn_id, takes_steers);
         let running = Running::Turn {
             turn_id: parked.turn_id.clone(),
             box_id: live.box_id.clone(),
             memory_mib: live.tap.memory_mib(),
-            steers,
         };
         self.spawn(session, Work::Turn(None), running, async move {
             runner.resume_turn(live, parked, pushed).await
@@ -4608,6 +4685,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
     /// Fails when the record of running boxes cannot be written, a box this supervisor did not take over cannot be stopped or the files of an ended box cannot be deleted.
     pub fn start(&mut self, taken: Option<Startup>) -> Result<(), String> {
         let recorded = taken.is_some();
+        self.runner.line.load()?;
         let (suspended_record, suspended_changed) = self.read_suspended()?;
         let suspended_boxes: BTreeSet<(String, String)> = suspended_record
             .disks
@@ -5257,13 +5335,190 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
     }
 
     fn steer(&self, steer: ChannelTurnSteer) {
-        let running = self.slots.values().find_map(|slot| match &slot.task {
-            Some((Running::Turn { turn_id, steers, .. }, _)) if *turn_id == steer.turn_id => Some(steers),
-            _ => None,
-        });
-        if let Some(steers) = running {
-            let _ = steers.send(steer);
+        self.harnesses.steer(steer);
+    }
+
+    async fn advance_line(&mut self) -> Result<(), String> {
+        let line = self.runner.line.clone();
+        if self.mode != Mode::TakingTurns || (line.is_empty() && self.asked.is_empty()) {
+            return Ok(());
         }
+        let held: Vec<EntityId> = self.slots.values().flat_map(Slot::turns).collect();
+        line.forget_ended(&held)?;
+        let mut left: Vec<String> = self.asked.keys().cloned().collect();
+        left.retain(|session| line.of_session(session).is_empty());
+        for session in left {
+            self.stop_asking(&session);
+        }
+        let speaks = self
+            .session_protocol
+            .borrow()
+            .is_some_and(|version| version >= LINE_PROTOCOL);
+        if !speaks || self.refusal().is_some() {
+            return Ok(());
+        }
+        for head in line.heads() {
+            let session = head.session_id.to_string();
+            let free = self
+                .slots
+                .get(&session)
+                .is_none_or(|slot| !slot.busy && slot.parked.is_none() && slot.queue.is_empty());
+            if !free || self.asked.contains_key(&session) {
+                continue;
+            }
+            let tap = if self.live_box(&session).is_some() {
+                None
+            } else {
+                let Some(tap) = self.make_room(&session, &head).await? else {
+                    return Ok(());
+                };
+                Some(tap)
+            };
+            self.ask(session, tap, Backoff::default(), 1);
+        }
+        Ok(())
+    }
+
+    async fn make_room(&mut self, session: &str, head: &Head) -> Result<Option<Tap>, String> {
+        let size = self.pool.size(head.memory_mib, head.disk_mib);
+        loop {
+            let disk = self.disk()?;
+            let short_of_disk = match self.pool.claim_from_line(size, disk) {
+                Ok(tap) => return Ok(Some(tap)),
+                Err(short) => matches!(short, PoolExhausted::Disk { .. }),
+            };
+            if !self.ending.is_empty() {
+                return Ok(None);
+            }
+            if short_of_disk && self.evict_suspended_disk(disk, Some(session))? {
+                continue;
+            }
+            let Some((idle, order)) = self.oldest_idle() else {
+                return Ok(None);
+            };
+            self.suspend(&idle, BoxEnd::Idle, order).await?;
+        }
+    }
+
+    fn oldest_idle(&self) -> Option<(String, TeardownOrder)> {
+        self.slots
+            .iter()
+            .filter(|(session, slot)| {
+                !slot.busy
+                    && slot.parked.is_none()
+                    && slot.queue.is_empty()
+                    && !self.asked.contains_key(session.as_str())
+            })
+            .filter_map(|(session, slot)| {
+                let live = slot.live.as_ref().filter(|live| !live.dirty)?;
+                Some((slot.last_used_at, session, gone_order(live)))
+            })
+            .min_by_key(|(last_used_at, session, _)| (*last_used_at, *session))
+            .map(|(_, session, order)| (session.clone(), order))
+    }
+
+    fn ask(&mut self, session: String, tap: Option<Tap>, mut backoff: Backoff, tries: u32) {
+        let waiting = self.runner.line.of_session(&session);
+        let Some(first) = waiting.first() else {
+            if let Some(tap) = tap {
+                self.pool.release(tap);
+            }
+            return;
+        };
+        let turn_id = first.turn_id.clone();
+        let wait = GO_WAIT + backoff.next(false, jitter());
+        let (events, named) = (self.events.clone(), session.clone());
+        let again = tokio::spawn(async move {
+            tokio::time::sleep(wait).await;
+            let _ = events.send(Event::AskAgain { session: named });
+        })
+        .abort_handle();
+        let ready = ChannelTurnReady {
+            box_id: self
+                .live_box(&session)
+                .map(|live| &live.box_id)
+                .or_else(|| self.suspended.get(&session).map(|disk| &disk.box_id))
+                .cloned(),
+            session_id: held_session(&session),
+            type_: ChannelTurnReadyType::TurnReady,
+            waiting,
+        };
+        self.asked.insert(
+            session,
+            Asked {
+                turn_id,
+                tap,
+                backoff,
+                tries,
+                again,
+            },
+        );
+        self.publish();
+        emit(&self.runner.out, ready);
+    }
+
+    fn ask_again(&mut self, session: String) {
+        let Some(asked) = self.asked.remove(&session) else {
+            return;
+        };
+        if asked.tries == GO_TRIES {
+            eprintln!(
+                "tumpel-supervisor: the control plane did not answer whether turn {} may run, {GO_TRIES} times; the turn stays in the line and this host asks again after the next connection",
+                *asked.turn_id
+            );
+            self.asked.insert(session, asked);
+            return;
+        }
+        self.ask(session, asked.tap, asked.backoff, asked.tries + 1);
+    }
+
+    fn stop_asking(&mut self, session: &str) {
+        let Some(asked) = self.asked.remove(session) else {
+            return;
+        };
+        asked.again.abort();
+        if let Some(tap) = asked.tap {
+            self.pool.release(tap);
+        }
+    }
+
+    async fn go(&mut self, turn: Box<BoxTurn>, joined: &[EntityId]) -> Result<(), String> {
+        let session = turn.session_id.to_string();
+        let refuses = self.refusal().is_some();
+        let Some(asked) = self.asked.get_mut(&session) else {
+            return Ok(());
+        };
+        if refuses {
+            asked.tries = 0;
+            return Ok(());
+        }
+        if !self.runner.line.waits(&turn.turn_id) {
+            if asked.turn_id == turn.turn_id {
+                self.stop_asking(&session);
+            }
+            return Ok(());
+        }
+        if let Some(tap) = asked.tap.take() {
+            self.pool.release(tap);
+        }
+        self.runner.line.go(&turn.turn_id, joined);
+        let started = self.command(Command::Turn(turn)).await;
+        self.stop_asking(&session);
+        started
+    }
+
+    fn not_wanted(&mut self, turn_ids: &[EntityId]) -> Result<(), String> {
+        self.runner.line.leave(turn_ids)?;
+        let refused: Vec<String> = self
+            .asked
+            .iter()
+            .filter(|(_, asked)| turn_ids.contains(&asked.turn_id))
+            .map(|(session, _)| session.clone())
+            .collect();
+        for session in refused {
+            self.stop_asking(&session);
+        }
+        Ok(())
     }
 
     fn setup_command(&mut self, command: SetupCommand) {
@@ -5453,13 +5708,16 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         }
         let runner = self.runner.clone();
         telemetry::start_kind(&root, warm.is_some());
-        let (steers, pushed) = unbounded_channel();
+        let guest_protocol = warm.as_ref().map_or_else(
+            || fresh_guest_protocol(&turn),
+            |(live, _)| live.machine.guest_protocol_version(),
+        );
+        let pushed = self.harnesses.open(&turn.turn_id, takes_steers(&turn, guest_protocol));
         if let Some((live, idle_end)) = warm {
             let running = Running::Turn {
                 turn_id: turn.turn_id.clone(),
                 box_id: turn.box_id.clone(),
                 memory_mib: live.tap.memory_mib(),
-                steers,
             };
             self.spawn(
                 session,
@@ -5499,7 +5757,6 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
                     turn_id: turn.turn_id.clone(),
                     box_id: turn.box_id.clone(),
                     memory_mib: tap.memory_mib(),
-                    steers,
                 };
                 let cold = async move { runner.cold_turn(tap, &turn, pushed).await };
                 self.spawn(session, Work::Turn(None), running, cold.instrument(root));
@@ -5527,6 +5784,10 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         let held: Vec<String> = self.slots.keys().cloned().collect();
         for session in held {
             self.arm_idle(&session);
+        }
+        let asked: Vec<String> = self.asked.keys().cloned().collect();
+        for session in asked {
+            self.stop_asking(&session);
         }
         Ok(())
     }
@@ -6131,6 +6392,10 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             }
             Event::IdleExpired { session, box_id } => self.idle_expired(&session, box_id).await,
             Event::Saved { tap_index, box_id } => self.saved(tap_index, &box_id),
+            Event::AskAgain { session } => {
+                self.ask_again(session);
+                Ok(())
+            }
         }
     }
 

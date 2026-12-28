@@ -12,6 +12,8 @@ pub const HOST_MEMORY_RESERVE_MIB: u64 = 4096;
 
 pub const MAX_MEMORY_OVERSUBSCRIPTION_PERCENT: u64 = 100;
 
+pub const LINE_MEMORY_OVERSUBSCRIPTION_PERCENT: u64 = 25;
+
 #[must_use]
 pub fn reserve_mib(disk_mib: NonZeroU32) -> u64 {
     u64::from(disk_mib.get().min(BOX_DISK_RESERVE_MIB))
@@ -350,6 +352,22 @@ impl TapPool {
         self.held.insert(index);
         self.hold(size);
         Ok(Tap { index, size })
+    }
+
+    pub fn claim_from_line(&mut self, size: Size, disk: Disk) -> Result<Tap, PoolExhausted> {
+        let budget_mib = self
+            .budget_mib
+            .saturating_mul(100 + LINE_MEMORY_OVERSUBSCRIPTION_PERCENT)
+            / 100;
+        if self.held_mib + u64::from(size.memory_mib.get()) > budget_mib {
+            return Err(PoolExhausted::Memory {
+                boxes: self.held.len(),
+                held_mib: self.held_mib,
+                budget_mib,
+                requested_mib: size.memory_mib,
+            });
+        }
+        self.claim(size, disk)
     }
 
     pub fn slice_caps_memory(&mut self, slice: String) {

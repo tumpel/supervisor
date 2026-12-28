@@ -213,3 +213,44 @@ async fn a_turn_offered_on_a_fresh_box_after_idle_ended_its_sessions_box_restore
     .await
     .expect("the scenario ends within its bound");
 }
+
+#[tokio::test(start_paused = true)]
+async fn an_order_is_answered_at_once_and_its_turn_runs_on_the_one_answer_to_its_question() {
+    tokio::time::timeout(Duration::from_hours(24), async {
+        let mut lifecycle = host_on_socket("run-scenario-line", 1, Harness::Echo, Boot::Works);
+        let mut host = host("scenario-line");
+        host.usage.orders = lifecycle.orders.clone();
+        let image = lifecycle.cached_image(&GuestHarnessProtocol::ShellLines).download;
+        let go = json!({
+            "type": "TurnGo", "joinedTurnIds": ["turn-1"],
+            "offer": offer(&image, "turn-1", "session-1", "one", &json!([]))
+        });
+        let store = lifecycle.store.clone();
+        let (listener, url) = listening().await;
+        let (answer, ready, read) = served(&mut host, &mut lifecycle, &url, async {
+            let mut peer = Peer::welcome_on(64, &listener, store, None).await;
+            let answer = peer
+                .order(&crate::line::tests::start("turn-1", "session-1", "one"))
+                .await;
+            let ready = peer.until("TurnReady").await;
+            peer.send(&go).await;
+            peer.send(&go).await;
+            let read = peer.until("TurnComplete").await;
+            peer.hang_up().await;
+            (answer, ready, read)
+        })
+        .await;
+
+        assert_eq!(answer, json!({"type": "OrderTaken", "orderId": "order-1"}));
+        assert_eq!(
+            ready.last().expect("TurnReady")["message"],
+            json!({
+                "type": "TurnReady", "sessionId": "session-1",
+                "waiting": [{"turnId": "turn-1", "prompt": "one"}]
+            })
+        );
+        assert_eq!(kinds(&read), ["TurnLines", "TurnComplete"]);
+    })
+    .await
+    .expect("the scenario ends within its bound");
+}

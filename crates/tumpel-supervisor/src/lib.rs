@@ -13,6 +13,7 @@ mod images;
 mod install;
 pub mod layers;
 mod lifecycle;
+mod line;
 mod persona_files;
 mod pool;
 mod pressure;

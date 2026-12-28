@@ -25,9 +25,10 @@ use tumpel_channel::{
 use tumpel_protocol::types::{
     BoxDiskLimit, BoxMemoryLimit, BoxRetention, ChannelBoxDiscard, ChannelBoxHold, ChannelBoxSuspend,
     ChannelBoxTeardown, ChannelClaudeSetupBoxOffer, ChannelCloseCode, ChannelControlMessage, ChannelHostMessage,
-    ChannelSupervisorUpdateStepReleaseVersion, ChannelTurnOffer, ChannelTurnSteer, ClaudeSetupHarness, EntityId,
-    HostReportedHealth, Sha256Digest, SupervisorChannelState, SupervisorConfig, SupervisorFailure, SupervisorHandover,
-    SupervisorHandoverBoxState, SupervisorHostKey, SupervisorRuntime, TurnFailureReason,
+    ChannelOrder, ChannelSupervisorUpdateStepReleaseVersion, ChannelTurnGo, ChannelTurnOffer, ChannelTurnSteer,
+    ClaudeSetupHarness, EntityId, HostReportedHealth, Sha256Digest, SupervisorChannelState, SupervisorConfig,
+    SupervisorFailure, SupervisorHandover, SupervisorHandoverBoxState, SupervisorHostKey, SupervisorRuntime,
+    TurnFailureReason,
 };
 
 use crate::boot::BootOrder;
@@ -42,6 +43,7 @@ use crate::lifecycle::{
     turn_failed, Abandoned, BoxTurn, Budgets, Command, Input, Lifecycle, Machine, Out, Outgoing, Settings,
     SetupCommand, SetupOrder, SnapshotOrder, Startup, Taken, TeardownOrder, Vmm,
 };
+use crate::line::Orders;
 use crate::pool::{memory_budget_mib, memory_cap_mib, mib, Held, Size, Tally, TapPool};
 use crate::pressure::{swapped_in_pages, Reading, SAMPLE};
 use crate::store::{jitter, HttpStore};
@@ -239,6 +241,7 @@ struct Usage {
     staging: Tally,
     data_dir: PathBuf,
     telemetry: Telemetry,
+    orders: Orders,
     echo: bool,
 }
 
@@ -354,8 +357,34 @@ fn beat(
         .map_err(|error| fail(SupervisorFailure::ProtocolError, error.to_string()))
 }
 
+fn carry_out(
+    channel: &mut Channel,
+    order: ChannelOrder,
+    usage: &Usage,
+    from_box: &mut UnboundedReceiver<Outgoing>,
+    outbox: &mut Outbox,
+    commands: &UnboundedSender<BoxCommand>,
+) -> Result<(), Failure> {
+    usage.orders.fail_stopped(&order.order);
+    drain(channel, from_box, outbox, commands)?;
+    if let Some(answer) = usage.orders.answer(order) {
+        channel
+            .answer(&answer, outbox)
+            .map_err(|error| fail(SupervisorFailure::ProtocolError, error.to_string()))?;
+    }
+    commands.send(BoxCommand::LineChanged).map_err(|_| {
+        fail(
+            SupervisorFailure::ProtocolError,
+            "the box task stopped; restart the supervisor",
+        )
+    })
+}
+
 enum BoxCommand {
     Turn(Box<(ChannelTurnOffer, BootOrder)>),
+    Go(Box<(ChannelTurnOffer, BootOrder)>, Vec<EntityId>),
+    NotWanted(Vec<EntityId>),
+    LineChanged,
     Snapshot(SnapshotOrder),
     Teardown(ChannelBoxTeardown),
     Discard(ChannelBoxDiscard),
@@ -394,18 +423,18 @@ pub(crate) fn setup_order(offer: ChannelClaudeSetupBoxOffer) -> Result<SetupComm
     })))
 }
 
-fn turn(offer: ChannelTurnOffer) -> Result<BoxCommand, String> {
+fn turn(offer: ChannelTurnOffer) -> Result<Box<(ChannelTurnOffer, BootOrder)>, String> {
     let image = BootOrder::from_offer(
         offer.image.clone(),
         offer.harness.to_string(),
         offer.harness_version.to_string(),
     )
     .map_err(|error| format!("turn {}: {error}", *offer.turn_id))?;
-    Ok(BoxCommand::Turn(Box::new((offer, image))))
+    Ok(Box::new((offer, image)))
 }
 
-fn command(files_dir: &Path, offer: ChannelTurnOffer, image: BootOrder) -> Command {
-    Command::Turn(Box::new(BoxTurn {
+fn box_turn(files_dir: &Path, offer: ChannelTurnOffer, image: BootOrder) -> Box<BoxTurn> {
+    Box::new(BoxTurn {
         turn_id: offer.turn_id,
         session_id: offer.session_id,
         box_id: offer.box_id,
@@ -431,7 +460,7 @@ fn command(files_dir: &Path, offer: ChannelTurnOffer, image: BootOrder) -> Comma
         box_retention: offer.box_retention.unwrap_or(BoxRetention::Warm),
         persona_id: offer.persona_id,
         persona_name: offer.persona_name,
-    }))
+    })
 }
 
 async fn boxes(
@@ -445,8 +474,14 @@ async fn boxes(
         let input = match command {
             BoxCommand::Turn(turn) => {
                 let (offer, image) = *turn;
-                Input::Command(self::command(&files_dir, offer, image))
+                Input::Command(Command::Turn(box_turn(&files_dir, offer, image)))
             }
+            BoxCommand::Go(turn, joined) => {
+                let (offer, image) = *turn;
+                Input::Go(box_turn(&files_dir, offer, image), joined)
+            }
+            BoxCommand::NotWanted(turn_ids) => Input::NotWanted(turn_ids),
+            BoxCommand::LineChanged => Input::LineChanged,
             BoxCommand::Snapshot(order) => Input::Command(Command::Snapshot(order)),
             BoxCommand::Teardown(teardown) => Input::Command(Command::Teardown(TeardownOrder {
                 session_id: teardown.session_id,
@@ -559,6 +594,7 @@ fn start_boxes<V: Vmm<Machine: Machine<Guest: Sync> + Sync>>(
         staging: lifecycle.staging(),
         data_dir: PathBuf::from(&*runtime.data_dir),
         telemetry,
+        orders: lifecycle.orders(),
         echo,
     };
     let answers = lifecycle.answers();
@@ -1372,7 +1408,11 @@ fn box_command(message: ChannelControlMessage, channel: &Channel) -> Result<Opti
             tumpel_channel::update_required();
             return Ok(None);
         }
-        ChannelControlMessage::TurnOffer(offer) => turn(offer)?,
+        ChannelControlMessage::TurnOffer(offer) => BoxCommand::Turn(turn(offer)?),
+        ChannelControlMessage::TurnGo(ChannelTurnGo {
+            offer, joined_turn_ids, ..
+        }) => BoxCommand::Go(turn(offer)?, joined_turn_ids),
+        ChannelControlMessage::TurnNotWanted(not_wanted) => BoxCommand::NotWanted(not_wanted.turn_ids),
         ChannelControlMessage::SnapshotRequest(request) => {
             let answered = channel.answered(&request.snapshot_id);
             BoxCommand::Snapshot(SnapshotOrder::new(request, answered))
@@ -1508,6 +1548,7 @@ async fn session(
                                 Err(error) => Some(Err(fail(SupervisorFailure::ProtocolError, error))),
                             },
                             Ok(Event::TurnSteer(steer)) => commands.send(BoxCommand::Steer(steer)).err().map(|_| Err(fail(SupervisorFailure::ProtocolError, "the box task stopped; restart the supervisor"))),
+                            Ok(Event::Order(order)) => carry_out(channel, *order, usage, from_box, &mut outbox, commands).err().map(Err),
                             Ok(Event::PackAnswer(answer)) => pack_answer(*answer).and_then(|command| commands.send(command).err().map(|_| Err(fail(SupervisorFailure::ProtocolError, "the box task stopped; restart the supervisor")))),
                             Ok(Event::FrameRefused { seq: _, reason, key }) => {
                                 match frame_dropped(commands, reason, key) {
@@ -1618,6 +1659,7 @@ mod tests {
             staging: Tally::default(),
             data_dir: dir.clone(),
             telemetry: Telemetry::new(16),
+            orders: crate::line::tests::orders(&dir),
             echo: false,
         };
         let layout = Layout::new(dir.join("tumpel-supervisor"), dir.clone(), dir.join("unit"));
@@ -3136,6 +3178,15 @@ mod tests {
             store: crate::lifecycle::tests::MemoryStore,
             holds: Option<serde_json::Value>,
         ) -> Self {
+            Self::welcome_on(55, listener, store, holds).await
+        }
+
+        async fn welcome_on(
+            protocol: u16,
+            listener: &tokio::net::TcpListener,
+            store: crate::lifecycle::tests::MemoryStore,
+            holds: Option<serde_json::Value>,
+        ) -> Self {
             let (stream, _) = listener.accept().await.expect("connection");
             let mut socket = tokio_tungstenite::accept_async(stream).await.expect("websocket");
             let challenge = json!({"type": "Challenge", "nonce": "n".repeat(43)});
@@ -3146,7 +3197,7 @@ mod tests {
             let hello = socket.next().await.expect("hello").expect("hello");
             let hello: serde_json::Value =
                 serde_json::from_str(hello.to_text().expect("a text hello")).expect("a JSON hello");
-            let mut welcome = json!({"type": "Welcome", "hostId": "host-1", "protocolVersion": 55});
+            let mut welcome = json!({"type": "Welcome", "hostId": "host-1", "protocolVersion": protocol});
             if let Some(holds) = holds {
                 welcome["holds"] = holds;
             }
@@ -3166,6 +3217,16 @@ mod tests {
                 .await
                 .expect("a control frame");
             self.next += 1;
+        }
+
+        async fn order(&mut self, order: &serde_json::Value) -> serde_json::Value {
+            let order = json!({"type": "Order", "orderId": "order-1", "order": order});
+            self.socket
+                .send(Message::text(order.to_string()))
+                .await
+                .expect("an order");
+            let answer = self.socket.next().await.expect("the host stays connected");
+            serde_json::from_str(answer.expect("an answer").to_text().expect("a text answer")).expect("a JSON answer")
         }
 
         async fn ack(&mut self, seq: &serde_json::Value) {
