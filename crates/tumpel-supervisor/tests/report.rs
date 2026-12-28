@@ -153,7 +153,8 @@ fn a_failed_local_check_still_reports_the_other_checks() {
         match file {
             "firecracker" => fs::remove_file(host.root.join(file)).expect("remove Firecracker"),
             "images" => fs::remove_dir(host.root.join(file)).expect("remove image cache"),
-            _ => fs::write(host.root.join(file), b"{ no record").expect("corrupt record"),
+            "state/line.db" => fs::create_dir(host.root.join(file)).expect("obstruct the line"),
+            _ => fs::write(host.root.join(file), b"{").expect("corrupt JSON"),
         }
         let before = contents(&host.root).expect("read initial state");
         let output = host.command(Path::new(BINARY)).output().expect("report exits");

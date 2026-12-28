@@ -1,4 +1,3 @@
-use std::os::unix::fs::FileExt;
 use std::path::Path;
 
 use rusqlite::Connection;
@@ -58,13 +57,16 @@ pub(crate) fn spoil_first_row(state: &Path) {
     assert_eq!(changed, 1);
 }
 
+fn overwrite(state: &Path, at: usize, bytes: &[u8]) {
+    let path = state.join(FILE);
+    let mut file = std::fs::read(&path).expect("the line");
+    file[at..at + bytes.len()].copy_from_slice(bytes);
+    std::fs::write(&path, file).expect("a damaged line");
+}
+
 pub(crate) fn spoil_last_page(state: &Path) {
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .open(state.join(FILE))
-        .expect("the line");
-    let last_page = file.metadata().expect("its size").len() - 4096;
-    file.write_all_at(&[0xff; 4096], last_page).expect("a damaged page");
+    let size = std::fs::read(state.join(FILE)).expect("the line").len();
+    overwrite(state, size - 4096, &[0xff; 4096]);
 }
 
 #[test]
@@ -96,6 +98,52 @@ fn a_turn_that_cannot_be_read_fails_at_every_start_until_the_line_forgets_it() {
         line.forget(&unread).expect("the line forgets them");
         assert_eq!(load().1, 0, "{name}");
     }
+}
+
+#[test]
+fn a_line_with_one_damaged_byte_in_its_head_passes_the_check_and_a_start_sets_it_aside() {
+    for (name, damaged) in [("format", 5), ("version", 3), ("table", b'x')] {
+        let state = state(name);
+        answer(&orders(&state), &start("turn-1", "session-1", "one"));
+        let head = std::fs::read(state.join(FILE)).expect("the line");
+        let at = match name {
+            "format" => 47,
+            "version" => 18,
+            _ => head
+                .windows(10)
+                .position(|text| text == b"turn_start")
+                .expect("the column in the table definition"),
+        };
+        overwrite(&state, at, &[damaged]);
+        let started = orders(&state);
+
+        assert!(started.line.check().is_ok(), "{name}");
+        let unread = started.line.load(&unbounded_channel().0).expect("a start goes on");
+        started.line.forget(&unread).expect("the file moves");
+
+        assert!(state.join("line.db.damaged").exists(), "{name}");
+        let taken = answer(&started, &start("turn-2", "session-1", "two"));
+        assert_eq!(taken["type"], "OrderTaken", "{name}: {taken}");
+    }
+}
+
+#[test]
+fn a_line_that_breaks_while_it_is_empty_still_takes_the_next_turn() {
+    let state = state("breaks");
+    let orders = orders(&state);
+    answer(&orders, &start("turn-1", "session-1", "one"));
+    std::fs::write(state.join(FILE), "no database").expect("a damaged file");
+    let refused = answer(&orders, &start("turn-2", "session-1", "two"));
+    assert_eq!(
+        refused["reason"], "LineNotStored",
+        "turn-1 still waits in that file: {refused}"
+    );
+    orders.line.places().clear();
+
+    let taken = answer(&orders, &start("turn-2", "session-1", "two"));
+
+    assert_eq!(taken["type"], "OrderTaken", "{taken}");
+    assert_eq!(waiting(&orders.line, "session-1"), ["turn-2"]);
 }
 
 #[test]
@@ -148,9 +196,6 @@ fn the_check_before_an_update_refuses_a_line_this_version_cannot_read() {
 
     let refused = orders.line.check().expect_err("a bad row is refused");
     assert!(refused.starts_with("waiting turn 1 has an invalid record"), "{refused}");
-    std::fs::write(state.join(FILE), "no database").expect("a damaged file");
-    let refused = orders.line.check().expect_err("a damaged file is refused");
-    assert!(refused.contains("is damaged"), "{refused}");
 }
 
 #[test]
