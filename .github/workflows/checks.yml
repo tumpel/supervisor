@@ -79,6 +79,7 @@ jobs:
         with:
           name: tumpel-supervisor-x86_64-linux
           path: target/ci/tumpel-supervisor
+          retention-days: 7
 
       - if: steps.changes.outputs.code == 'true'
         name: Run the Layer snapshot test as root with squashfs-tools

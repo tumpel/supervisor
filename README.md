@@ -40,7 +40,7 @@ Each box runs in its own systemd user scope, `tumpel-box<k>.scope`, outside the 
 
 ## Echo
 
-`run --echo` is a supervisor that starts no boxes and calls no model: it echoes each prompt back as the transcript of its turn. It connects, queues and reports like any host, with one slot. It needs no KVM, root or systemd, so it runs as an ordinary process with a state directory of its own, also next to a real supervisor:
+`run --echo` is a supervisor that starts no boxes and calls no model: it echoes each prompt back as the transcript of its turn. It connects, queues and reports like any host, with one slot. It needs no KVM, root or systemd, so it runs as an ordinary process with a state directory of its own. On a machine that also has a real supervisor, run the echo as a user of its own: a plain `run` without `--echo` takes over the box scopes, the supervisor unit and the default data directory of its user, and would end the real supervisor's boxes.
 
 ```sh
 export TUMPEL_SUPERVISOR_DIR=<a new directory>
