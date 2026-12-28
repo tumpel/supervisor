@@ -1576,11 +1576,26 @@ mod tests {
 
     thread_local! {
         static MARKS: std::cell::RefCell<Vec<(Instant, tokio::time::Instant, String)>> = const { std::cell::RefCell::new(Vec::new()) };
-        static HOLD: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+        static VARIANT: std::cell::Cell<u8> = const { std::cell::Cell::new(2) };
     }
 
     fn mark(label: impl Into<String>) {
         MARKS.with_borrow_mut(|marks| marks.push((Instant::now(), tokio::time::Instant::now(), label.into())));
+    }
+
+    async fn clock_held<T>(held: bool, wait: impl std::future::Future<Output = T>) -> T {
+        let (release, holding) = std::sync::mpsc::channel::<()>();
+        let clock = held.then(|| tokio::task::spawn_blocking(move || holding.recv_timeout(Duration::from_secs(20))));
+        let began = Instant::now();
+        let answer = wait.await;
+        drop(release);
+        if let Some(clock) = clock {
+            let outcome = clock.await.expect("the clock hold ends");
+            if outcome == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                eprintln!("== held the clock {:?} {outcome:?}", began.elapsed());
+            }
+        }
+        answer
     }
 
     struct Wired {
@@ -3147,6 +3162,9 @@ mod tests {
         ) -> Self {
             let (stream, _) = listener.accept().await.expect("connection");
             mark("accepted");
+            if VARIANT.get() == 2 {
+                stream.set_nodelay(true).expect("nodelay");
+            }
             let mut socket = tokio_tungstenite::accept_async(stream).await.expect("websocket");
             let challenge = json!({"type": "Challenge", "nonce": "n".repeat(43)});
             socket
@@ -3233,6 +3251,9 @@ mod tests {
                         wire["seq"].to_string()
                     }
                 ));
+                if VARIANT.get() == 2 {
+                    self.socket.get_ref().set_quickack(true).expect("quickack");
+                }
                 if wire["type"] != "Frame" {
                     continue;
                 }
@@ -3252,9 +3273,12 @@ mod tests {
             mark("hanging up");
             self.socket.close(None).await.expect("close");
             mark("sent Close");
-            while let Some(last) = self.socket.next().await {
-                mark(format!("read {last:?} while hanging up"));
-            }
+            clock_held(VARIANT.get() == 2, async {
+                while let Some(last) = self.socket.next().await {
+                    mark(format!("read {last:?} while hanging up"));
+                }
+            })
+            .await;
             mark("hung up");
         }
     }
@@ -3295,22 +3319,12 @@ mod tests {
             &host.updates,
             &mut limit,
         ));
-        let (release, held) = std::sync::mpsc::channel::<()>();
-        let clock = HOLD
-            .get()
-            .then(|| tokio::task::spawn_blocking(move || held.recv_timeout(Duration::from_secs(20))));
         let serving = async {
             let ended = serving.await;
             mark("session ended");
             ended
         };
-        let began = Instant::now();
-        let (_, answer) = tokio::join!(serving, peer);
-        drop(release);
-        if let Some(clock) = clock {
-            let outcome = clock.await.expect("the clock hold ends");
-            eprintln!("== held the clock {:?} {outcome:?}", began.elapsed());
-        }
+        let (_, answer) = clock_held(VARIANT.get() == 1, async { tokio::join!(serving, peer) }).await;
         answer
     }
 

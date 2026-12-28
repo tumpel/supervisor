@@ -252,19 +252,22 @@ fn measured(name: &str) -> Run {
         })
 }
 
-fn hunt(name: &str, hold: bool) {
-    HOLD.set(hold);
+fn hunt(name: &str, variant: u8) {
+    VARIANT.set(variant);
     let began = std::time::Instant::now();
-    let (mut runs, mut failed) = (0, 0);
+    let (mut runs, mut failed) = (0, 0_u32);
     let mut fakes = Vec::new();
-    while began.elapsed() < Duration::from_secs(200) && failed < 5 {
+    while began.elapsed() < Duration::from_secs(if variant == 1 { 40 } else { 200 }) && failed < 5 {
         runs += 1;
         eprintln!("-- run {runs}");
         let run = measured(name);
         fakes.push(run.fake);
-        if run.elapsed {
-            failed += 1;
-            eprintln!("== FAILED run {runs}: fake {:?} real {:?}", run.fake, run.real);
+        failed += u32::from(run.elapsed);
+        if run.elapsed || runs == 1 {
+            eprintln!(
+                "== elapsed {} run {runs}: fake {:?} real {:?}",
+                run.elapsed, run.fake, run.real
+            );
             for (real, fake, label) in &run.steps {
                 eprintln!("      real {real:.3?} fake {fake:.3?} until {label}");
             }
@@ -272,7 +275,7 @@ fn hunt(name: &str, hold: bool) {
     }
     fakes.sort();
     eprintln!(
-        "== {name} hold {hold}: {failed} of {runs} runs failed, median fake {:?}",
+        "== {name} variant {variant}: {failed} of {runs} runs failed, median fake {:?}",
         fakes[fakes.len() / 2]
     );
     panic!("measured");
@@ -280,30 +283,30 @@ fn hunt(name: &str, hold: bool) {
 
 #[test]
 fn hunt_one() {
-    hunt("hunt-one", false);
+    hunt("hunt-one", 1);
 }
 
 #[test]
 fn hunt_two() {
-    hunt("hunt-two", false);
+    hunt("hunt-two", 0);
 }
 
 #[test]
 fn hunt_three() {
-    hunt("hunt-three", false);
+    hunt("hunt-three", 2);
 }
 
 #[test]
 fn hunt_four() {
-    hunt("hunt-four", true);
+    hunt("hunt-four", 2);
 }
 
 #[test]
 fn hunt_five() {
-    hunt("hunt-five", true);
+    hunt("hunt-five", 2);
 }
 
 #[test]
 fn hunt_six() {
-    hunt("hunt-six", true);
+    hunt("hunt-six", 2);
 }
