@@ -3,7 +3,7 @@ use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use rusqlite::Connection;
+use rusqlite::{Connection, ErrorCode};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tumpel_protocol::types::{
     ChannelHostEnvelope, ChannelHostOrder, ChannelLineTurns, ChannelLineTurnsType, ChannelOrder, ChannelOrderRefusal,
@@ -31,6 +31,17 @@ struct Row {
     start: Result<ChannelTurnStart, String>,
 }
 
+struct Stored {
+    rows: Vec<Row>,
+    damage: Option<String>,
+}
+
+#[derive(Debug)]
+pub enum Unread {
+    Rows(Vec<i64>),
+    File,
+}
+
 #[derive(Clone)]
 pub struct Line {
     path: PathBuf,
@@ -43,6 +54,13 @@ fn waiting_turn(start: &ChannelTurnStart) -> ChannelWaitingTurn {
         prompt: start.prompt.clone(),
         turn_id: start.turn_id.clone(),
     }
+}
+
+fn is_damage(error: &rusqlite::Error) -> bool {
+    matches!(
+        error.sqlite_error_code(),
+        Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
+    )
 }
 
 fn read_row(row: &rusqlite::Row) -> rusqlite::Result<Row> {
@@ -98,37 +116,41 @@ impl Line {
         Ok(store)
     }
 
-    fn stored(&self, rows: &mut Vec<Row>) -> Result<(), String> {
-        let damaged = |error: rusqlite::Error| format!("{} is damaged: {error}", self.path.display());
-        let store = self.open().map_err(damaged)?;
-        let mut turns = store
-            .prepare("SELECT number, turn_id, turn_start FROM line")
-            .map_err(damaged)?;
-        for row in turns.query_map((), read_row).map_err(damaged)? {
-            rows.push(row.map_err(damaged)?);
+    fn read_rows(&self, rows: &mut Vec<Row>) -> rusqlite::Result<String> {
+        let store = self.open()?;
+        let mut turns = store.prepare("SELECT number, turn_id, turn_start FROM line")?;
+        for row in turns.query_map((), read_row)? {
+            rows.push(row?);
         }
-        let checked: String = store
-            .query_row("PRAGMA quick_check(1)", (), |row| row.get(0))
-            .map_err(damaged)?;
-        if checked == "ok" {
-            return Ok(());
-        }
-        Err(format!("{} is damaged: {checked}", self.path.display()))
+        store.query_row("PRAGMA quick_check(1)", (), |row| row.get(0))
     }
 
-    pub fn load(&self, out: &Out) {
-        if !self.path.exists() {
-            return;
-        }
+    fn stored(&self) -> Result<Stored, String> {
+        let reading = |error: String| format!("reading {}: {error}", self.path.display());
         let mut rows = Vec::new();
-        if let Err(cause) = self.stored(&mut rows) {
-            self.move_aside(&cause);
+        if !self.path.try_exists().map_err(|error| reading(error.to_string()))? {
+            return Ok(Stored { rows, damage: None });
+        }
+        let damage = match self.read_rows(&mut rows) {
+            Ok(checked) => (checked != "ok").then_some(checked),
+            Err(error) if is_damage(&error) => Some(error.to_string()),
+            Err(error) => return Err(reading(error.to_string())),
+        };
+        Ok(Stored {
+            rows,
+            damage: damage.map(|cause| format!("{} is damaged: {cause}", self.path.display())),
+        })
+    }
+
+    pub fn load(&self, out: &Out) -> Result<Unread, String> {
+        let Stored { rows, damage } = self.stored()?;
+        if let Some(cause) = damage {
             for row in rows {
                 turn_lost(out, row.turn_id.as_ref(), &cause);
             }
-            return;
+            return Ok(Unread::File);
         }
-        let mut lost = Vec::new();
+        let mut unread = Vec::new();
         for row in rows {
             match row.start {
                 Ok(start) => {
@@ -136,35 +158,33 @@ impl Line {
                 }
                 Err(cause) => {
                     turn_lost(out, row.turn_id.as_ref(), &cause);
-                    lost.push(row.number);
+                    unread.push(row.number);
                 }
             }
         }
-        if let Err(error) = self.delete(&lost) {
-            eprintln!("tumpel-supervisor: writing {}: {error}", self.path.display());
-        }
+        Ok(Unread::Rows(unread))
     }
 
-    fn move_aside(&self, cause: &str) {
-        let aside = self.path.with_extension("db.damaged");
-        eprintln!(
-            "tumpel-supervisor: LineLost: {cause}; this supervisor moves the file to {} and starts with an empty line",
-            aside.display()
-        );
-        if let Err(error) = std::fs::rename(&self.path, &aside) {
-            eprintln!(
-                "tumpel-supervisor: moving {} failed: {error}; delete it by hand",
-                self.path.display()
-            );
+    pub fn forget(&self, unread: &Unread) -> Result<(), String> {
+        match unread {
+            Unread::Rows(numbers) => self.delete(numbers),
+            Unread::File => {
+                let aside = self.path.with_extension("db.damaged");
+                eprintln!(
+                    "tumpel-supervisor: LineLost: this supervisor moves its damaged line of waiting turns to {} and starts with an empty one",
+                    aside.display()
+                );
+                std::fs::rename(&self.path, &aside)
+                    .map_err(|error| format!("moving {} to {}: {error}", self.path.display(), aside.display()))
+            }
         }
     }
 
     pub fn check(&self) -> Result<&'static str, String> {
-        if !self.path.exists() {
-            return Ok("no saved line");
+        let Stored { rows, damage } = self.stored()?;
+        if let Some(cause) = damage {
+            return Err(cause);
         }
-        let mut rows = Vec::new();
-        self.stored(&mut rows)?;
         for row in rows {
             row.start
                 .map_err(|error| format!("waiting turn {} has an invalid record: {error}", row.number))?;
@@ -177,12 +197,12 @@ impl Line {
         if places.values().any(|waiting| waiting.turn_id == start.turn_id) {
             return Ok(());
         }
-        let number = places.last_key_value().map_or(1, |(last, _)| last + 1);
-        self.open()?.execute(
-            "INSERT INTO line (number, turn_id, turn_start) VALUES (?1, ?2, ?3)",
-            (number, start.turn_id.as_str(), serde_json::to_string(&start)?),
+        let store = self.open()?;
+        store.execute(
+            "INSERT INTO line (turn_id, turn_start) VALUES (?1, ?2)",
+            (start.turn_id.as_str(), serde_json::to_string(&start)?),
         )?;
-        places.insert(number, start);
+        places.insert(store.last_insert_rowid(), start);
         Ok(())
     }
 
@@ -193,22 +213,24 @@ impl Line {
             .filter(|(_, start)| turn_ids.contains(&start.turn_id))
             .map(|(number, _)| *number)
             .collect();
-        if numbers.is_empty() {
-            return Ok(());
-        }
-        self.delete(&numbers)
-            .map_err(|error| format!("writing {}: {error}", self.path.display()))?;
+        self.delete(&numbers)?;
         places.retain(|number, _| !numbers.contains(number));
         Ok(())
     }
 
-    fn delete(&self, numbers: &[i64]) -> rusqlite::Result<()> {
-        let mut store = self.open()?;
-        let all = store.transaction()?;
-        for number in numbers {
-            all.execute("DELETE FROM line WHERE number = ?1", [number])?;
+    fn delete(&self, numbers: &[i64]) -> Result<(), String> {
+        if numbers.is_empty() {
+            return Ok(());
         }
-        all.commit()
+        let delete = || {
+            let mut store = self.open()?;
+            let all = store.transaction()?;
+            for number in numbers {
+                all.execute("DELETE FROM line WHERE number = ?1", [number])?;
+            }
+            all.commit()
+        };
+        delete().map_err(|error: rusqlite::Error| format!("writing {}: {error}", self.path.display()))
     }
 
     pub fn is_empty(&self) -> bool {

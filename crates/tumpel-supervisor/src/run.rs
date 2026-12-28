@@ -23,7 +23,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use tumpel_channel::{
     Backoff, ChannelError, Event, Health, HeldIds, HostChannel, Key, Messages, Phase, Port, RateBackoff, RateLimit,
-    Signer, Store, HEARTBEAT_DEADLINE,
+    Signer, Store, HEARTBEAT_DEADLINE, UNANSWERED_QUESTIONS,
 };
 use tumpel_protocol::types::{
     BoxDiskLimit, BoxMemoryLimit, BoxRetention, ChannelBoxDiscard, ChannelBoxHold, ChannelBoxSuspend,
@@ -46,7 +46,7 @@ use crate::lifecycle::{
     turn_failed, Abandoned, BoxTurn, Budgets, Command, Input, Lifecycle, Machine, Out, Outgoing, Settings,
     SetupCommand, SetupOrder, SnapshotOrder, Startup, Taken, TeardownOrder, Vmm,
 };
-use crate::line::{self, Orders};
+use crate::line::{self, Line, Orders, Unread};
 use crate::pool::{memory_budget_mib, memory_cap_mib, mib, Held, Size, Tally, TapPool};
 use crate::pressure::{swapped_in_pages, Reading, SAMPLE};
 use crate::store::{jitter, HttpStore};
@@ -552,6 +552,7 @@ struct Boxes {
     telemetry: Telemetry,
     taken: Option<Startup>,
     standing: PathBuf,
+    line: Line,
     echo: bool,
 }
 
@@ -580,6 +581,7 @@ fn start_boxes<V: Vmm<Machine: Machine<Guest: Sync> + Sync>>(
         telemetry,
         taken,
         standing,
+        line,
         echo,
     } = boxes_to_run;
     let unreadable = |error: anyhow::Error| fail(SupervisorFailure::UsageUnreadable, format!("{error:#}"));
@@ -589,7 +591,7 @@ fn start_boxes<V: Vmm<Machine: Machine<Guest: Sync> + Sync>>(
         layer_cache_mib: runtime.layer_cache_mib,
     };
     let box_capacity = pool.capacity();
-    let mut lifecycle = Lifecycle::new(vmm, store, settings, pool, out, standing);
+    let mut lifecycle = Lifecycle::new(vmm, store, settings, pool, out, standing, line);
     lifecycle
         .start(taken)
         .map_err(|error| fail(SupervisorFailure::NotEnrolled, error))?;
@@ -894,6 +896,13 @@ fn read_handover(layout: &Layout, out: &Out, handed: bool) -> Option<SupervisorH
     }
 }
 
+fn line_kept(detail: &str) -> Failure {
+    fail(
+        SupervisorFailure::ChannelStateLost,
+        format!("{detail}; the waiting turns stay on disk and systemd restarts the supervisor, which tries again"),
+    )
+}
+
 fn store_lost(error: &ChannelError) -> Failure {
     fail(SupervisorFailure::ChannelStateLost, error.to_string())
 }
@@ -1149,6 +1158,7 @@ fn open_channel(
     config: &SupervisorConfig,
     dir: &Path,
     running: Vec<(EntityId, EntityId)>,
+    unread: &Unread,
 ) -> Result<Channel, Failure> {
     let mut channel = HostChannel::new(
         state,
@@ -1159,6 +1169,9 @@ fn open_channel(
     );
     for (turn_id, session_id) in running {
         channel.belongs(&turn_id, &session_id);
+    }
+    if matches!(unread, Unread::File) {
+        return Ok(channel);
     }
     let waiting = Messages::load(&dir.join(line::FILE)).map_err(|error| store_lost(&error))?;
     if !waiting.is_empty() {
@@ -1181,6 +1194,8 @@ pub async fn run(
     })?;
     let (out, mut from_box) = unbounded_channel();
     let (started, pool) = prepare(echo).await?;
+    let line = Line::new(started.layout.boxes().with_file_name(line::FILE));
+    let unread = line.load(&out).map_err(|error| line_kept(&error))?;
     let taken = taken(&started.layout, &out, handed || echo, received)?;
     let running = taken.as_ref().map_or_else(Vec::new, running_turns);
     let dir = dir::supervisor_dir();
@@ -1193,14 +1208,16 @@ pub async fn run(
         telemetry,
         taken,
         standing: started.layout.boxes(),
+        line: line.clone(),
         echo,
     };
     let (usage, mut runner, lifecycle) = launch(&started.runtime, boxes).await?;
     let (url, config) = (started.url, started.config);
     let heartbeat = Duration::from_secs(u64::from(started.runtime.heartbeat_interval_seconds.get()));
-    let mut channel = open_channel(started.state, started.pair, &config, &dir, running)?;
+    let mut channel = open_channel(started.state, started.pair, &config, &dir, running, &unread)?;
     let mut requests = Requests::new(&config)?;
     store_unsent(&mut channel, &mut from_box, &lifecycle)?;
+    line.forget(&unread).map_err(|error| line_kept(&error))?;
     let (restart, mut restarted) = unbounded_channel();
     let updates = Updates {
         updater: Arc::new(Updater::new(
@@ -1646,8 +1663,8 @@ async fn session(
                 let now = chrono::Utc::now();
                 if last_received.elapsed() >= HEARTBEAT_DEADLINE {
                     Some(Ok(dropped(channel.progressed(), format!("nothing arrived for {} seconds", HEARTBEAT_DEADLINE.as_secs()))))
-                } else if let Some(reason) = channel.unanswered() {
-                    Some(Ok(dropped(channel.progressed(), reason)))
+                } else if let Some(turn_id) = channel.unanswered() {
+                    Some(Ok(dropped(channel.progressed(), format!("the control plane did not answer whether turn {} may run, {UNANSWERED_QUESTIONS} times", **turn_id))))
                 } else if channel.phase() == Phase::Open && last_beat.elapsed() >= heartbeat {
                     last_beat = Instant::now();
                     beat(channel, usage, from_box, limit.health(now), &mut outbox, commands).err().map(Err)

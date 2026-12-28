@@ -53,7 +53,7 @@ use crate::firecracker::{scope_of, BOX_SLICE, OVERLAY_DRIVE, PREBUILD_LAYER};
 use crate::harness_result::{error_result, exit_result, responds, turn_end};
 use crate::images;
 use crate::layers::{self, LayerCache};
-use crate::line::{self, Harnesses, Head, Line, Orders};
+use crate::line::{Harnesses, Head, Line, Orders};
 use crate::persona_files::Attachments;
 use crate::pool::{mib, reserve_mib, restore_charge_mib, Charge, Disk, Held, PoolExhausted, Size, Tally, Tap, TapPool};
 use crate::pressure::{disk_low, Health, Reading, Signal, CALM, HOLD};
@@ -3933,7 +3933,7 @@ pub struct Lifecycle<V: Vmm, S: Store> {
 }
 
 impl<V: Vmm, S: Store> Lifecycle<V, S> {
-    pub fn new(vmm: V, store: S, settings: Settings, pool: TapPool, out: Out, standing: PathBuf) -> Self {
+    pub fn new(vmm: V, store: S, settings: Settings, pool: TapPool, out: Out, standing: PathBuf, line: Line) -> Self {
         let (events, finished) = unbounded_channel();
         let layers = LayerCache::new(&vmm.image_cache(), settings.layer_cache_mib);
         let prebuilds = LayerCache::prebuilds(&vmm.data_dir(), settings.layer_cache_mib);
@@ -3944,7 +3944,6 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
             ..Held::default()
         });
         let suspended_path = standing.with_file_name(SUSPENDED_FILE);
-        let line = Line::new(standing.with_file_name(line::FILE));
         Self {
             runner: Runner {
                 layers,
@@ -4682,7 +4681,6 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
     /// Fails when the record of running boxes cannot be written, a box this supervisor did not take over cannot be stopped or the files of an ended box cannot be deleted.
     pub fn start(&mut self, taken: Option<Startup>) -> Result<(), String> {
         let recorded = taken.is_some();
-        self.runner.line.load(&self.runner.out);
         let (suspended_record, suspended_changed) = self.read_suspended()?;
         let suspended_boxes: BTreeSet<(String, String)> = suspended_record
             .disks

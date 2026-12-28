@@ -419,6 +419,7 @@ async fn a_live_pre_slice_box_adopted_at_start_keeps_the_memory_budget() {
         pool,
         out,
         data.join("boxes.json"),
+        crate::line::Line::new(data.join(crate::line::FILE)),
     );
     lifecycle
         .start(Some(Startup {
@@ -614,6 +615,7 @@ async fn an_oom_kill_in_one_box_scope_notes_the_slice_count_in_that_turn_and_the
         pool,
         out,
         data.join("boxes.json"),
+        crate::line::Line::new(data.join(crate::line::FILE)),
     );
     lifecycle
         .start(Some(Startup {

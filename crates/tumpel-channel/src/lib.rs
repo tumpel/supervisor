@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::fmt;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::time::{Duration, Instant};
@@ -31,7 +31,7 @@ pub const TURN_LINES_MAX_LINES: usize = 200;
 pub const TURN_LINES_MAX_BYTES: usize = 256_000;
 pub const TURN_LINES_WAIT: Duration = Duration::from_secs(2);
 pub const STORE_FAILED_CLOSES: u32 = 10;
-pub const UNANSWERED_QUESTIONS: usize = 10;
+pub const UNANSWERED_QUESTIONS: u32 = 10;
 
 pub const UPDATE_REQUIRED: &str =
     "the control plane sent something this supervisor doesn't recognise; update the supervisor";
@@ -465,8 +465,7 @@ pub struct HostChannel<S: Store, K: Signer> {
     unstored: Option<(Sequence, u32)>,
     messages: Option<Messages>,
     sessions: HashMap<String, String>,
-    questions: BTreeMap<i64, EntityId>,
-    unanswered: Option<EntityId>,
+    questions: HashMap<EntityId, u32>,
 }
 
 fn snapshot_done(message: &Value) -> Option<EntityId> {
@@ -538,8 +537,7 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
             unstored: None,
             messages: None,
             sessions: HashMap::new(),
-            questions: BTreeMap::new(),
-            unanswered: None,
+            questions: HashMap::new(),
         }
     }
 
@@ -561,8 +559,8 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
     pub fn connect(&mut self) {
         self.phase = Phase::AwaitingChallenge;
         self.progressed = false;
-        self.questions.clear();
-        self.unanswered = None;
+        let resent = self.state.unacked.iter().filter_map(|frame| question(&frame.message));
+        self.questions = resent.map(|turn_id| (turn_id, 1)).collect();
     }
 
     pub fn disconnect(&mut self) {
@@ -610,16 +608,10 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
             ChannelHostMessage::TurnLines(lines) => self.store_lines(lines)?,
             message => {
                 let message = to_value(&message)?;
-                if let Some(turn_id) = question(&message) {
-                    if self.state.unacked.iter().any(|frame| frame.message == message) {
-                        return Ok(());
-                    }
-                    if self.questions.values().filter(|asked| **asked == turn_id).count() >= UNANSWERED_QUESTIONS {
-                        self.unanswered = Some(turn_id);
-                        return Ok(());
-                    }
+                match question(&message) {
+                    Some(turn_id) => self.ask(turn_id, message),
+                    None => self.push(message),
                 }
-                self.push(message);
             }
         }
         self.store.save(&self.state)?;
@@ -630,6 +622,25 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
     /// Fails when the port refuses the answer.
     pub fn answer(&self, answer: &ChannelHostEnvelope, port: &mut impl Port) -> Result<(), ChannelError> {
         port.send(serde_json::to_string(answer).map_err(|error| protocol(format!("encoding an answer: {error}")))?)
+    }
+
+    fn ask(&mut self, turn_id: EntityId, message: Value) {
+        let mut unacked = self.state.unacked.iter_mut();
+        if let Some(asked) = unacked.find(|frame| question(&frame.message).as_ref() == Some(&turn_id)) {
+            asked.message = message;
+            return;
+        }
+        let asked = self.questions.entry(turn_id).or_default();
+        *asked += 1;
+        if *asked <= UNANSWERED_QUESTIONS {
+            self.push(message);
+        }
+    }
+
+    #[must_use]
+    pub fn unanswered(&self) -> Option<&EntityId> {
+        let mut questions = self.questions.iter();
+        questions.find_map(|(turn_id, asked)| (*asked > UNANSWERED_QUESTIONS).then_some(turn_id))
     }
 
     fn push(&mut self, message: Value) {
@@ -688,8 +699,11 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
                 .is_some_and(|started| now.saturating_duration_since(started) < TURN_LINES_WAIT)
     }
 
-    fn wire(&self, mut sent: ChannelStoredHostFrame) -> Result<String, ChannelError> {
-        sent.ack = Sequence(self.state.received.0);
+    fn wire(&self, frame: &ChannelStoredHostFrame) -> Result<String, ChannelError> {
+        let mut sent = ChannelStoredHostFrame {
+            ack: Sequence(self.state.received.0),
+            ..frame.clone()
+        };
         if self.version < NOT_STOPPED_PROTOCOL
             && sent.message.get("type").and_then(Value::as_str) == Some("BoxTeardownFailed")
             && sent.message.get("reason").and_then(Value::as_str) == Some("BoxNotStopped")
@@ -708,29 +722,15 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
         if self.holding_lines(now) {
             return Ok(());
         }
-        self.transmit(self.unsent().cloned().collect(), port)
-    }
-
-    fn transmit(&mut self, frames: Vec<ChannelStoredHostFrame>, port: &mut impl Port) -> Result<(), ChannelError> {
-        for frame in frames {
-            let (seq, question) = (frame.seq.0, question(&frame.message));
-            port.send(self.wire(frame)?)?;
+        let due: Vec<(i64, String)> = self
+            .unsent()
+            .map(|frame| Ok((frame.seq.0, self.wire(frame)?)))
+            .collect::<Result<_, ChannelError>>()?;
+        for (seq, text) in due {
+            port.send(text)?;
             self.sealed = self.sealed.max(seq);
-            if let Some(turn_id) = question {
-                self.questions.insert(seq, turn_id);
-            }
         }
         Ok(())
-    }
-
-    #[must_use]
-    pub fn unanswered(&self) -> Option<String> {
-        self.unanswered.as_ref().map(|turn_id| {
-            format!(
-                "the control plane did not answer whether turn {} may run, {UNANSWERED_QUESTIONS} times",
-                **turn_id
-            )
-        })
     }
 
     #[must_use]
@@ -747,18 +747,19 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
         if self.phase != Phase::Open {
             return Ok(());
         }
-        let mut waiting: Vec<ChannelStoredHostFrame> = self
+        let waiting: Vec<(i64, String)> = self
             .state
             .unacked
             .iter()
             .filter(|own| own.seq.0 >= from)
             .take(budget.saturating_add(1))
-            .cloned()
-            .collect();
-        let withheld = waiting.get(budget).map(|frame| frame.seq.0);
-        waiting.truncate(budget);
-        self.transmit(waiting, port)?;
-        self.withheld = withheld;
+            .map(|frame| Ok((frame.seq.0, self.wire(frame)?)))
+            .collect::<Result<_, ChannelError>>()?;
+        for (seq, text) in waiting.iter().take(budget) {
+            port.send(text.clone())?;
+            self.sealed = self.sealed.max(*seq);
+        }
+        self.withheld = waiting.get(budget).map(|(seq, _)| *seq);
         Ok(())
     }
 
@@ -1122,10 +1123,10 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
                 self.offered.retain(|offered| *offered != withdrawn.turn_id);
             }
             ChannelControlMessage::TurnGo(go) => {
-                self.questions.retain(|_, asked| *asked != go.offer.turn_id);
+                self.questions.remove(&go.offer.turn_id);
             }
             ChannelControlMessage::TurnNotWanted(not_wanted) => {
-                self.questions.retain(|_, asked| !not_wanted.turn_ids.contains(asked));
+                self.questions.retain(|asked, _| !not_wanted.turn_ids.contains(asked));
             }
             _ => {}
         }
