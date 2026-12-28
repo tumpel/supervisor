@@ -3137,6 +3137,7 @@ mod tests {
             holds: Option<serde_json::Value>,
         ) -> Self {
             let (stream, _) = listener.accept().await.expect("connection");
+            stream.set_nodelay(true).expect("frames leave at once");
             let mut socket = tokio_tungstenite::accept_async(stream).await.expect("websocket");
             let challenge = json!({"type": "Challenge", "nonce": "n".repeat(43)});
             socket
@@ -3211,6 +3212,10 @@ mod tests {
                     .await
                     .expect("the host stays connected")
                     .expect("a frame");
+                self.socket
+                    .get_ref()
+                    .set_quickack(true)
+                    .expect("the host's next frame waits for no acknowledgement");
                 let wire: serde_json::Value =
                     serde_json::from_str(message.to_text().expect("a text frame")).expect("a JSON frame");
                 if wire["type"] != "Frame" {
@@ -3229,8 +3234,11 @@ mod tests {
         }
 
         async fn hang_up(mut self) {
+            let (ended, holding_the_clock) = std::sync::mpsc::channel::<()>();
+            tokio::task::spawn_blocking(move || holding_the_clock.recv());
             self.socket.close(None).await.expect("close");
             while self.socket.next().await.is_some() {}
+            drop(ended);
         }
     }
 
