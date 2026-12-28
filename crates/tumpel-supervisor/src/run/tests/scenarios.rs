@@ -49,8 +49,7 @@ async fn a_host_back_after_eighteen_minutes_offline_reports_nothing_received_or_
         let before = served(&mut host, &mut lifecycle, &url, async {
             let peer = Peer::welcome(&listener, store, None).await;
             let before = peer.hello["received"].clone();
-            peer.hang_up().await;
-            before
+            (peer, before)
         })
         .await;
 
@@ -70,8 +69,7 @@ async fn a_host_back_after_eighteen_minutes_offline_reports_nothing_received_or_
             peer.send(&second).await;
             let mut read = peer.until("TurnComplete").await;
             read.extend(peer.until("TurnComplete").await);
-            peer.hang_up().await;
-            (hello, read)
+            (peer, (hello, read))
         })
         .await;
         assert_eq!(hello["received"], before);
@@ -112,7 +110,7 @@ async fn a_turn_offered_after_idle_suspended_its_sessions_box_wakes_the_box_and_
             peer.send(&request).await;
             let done = peer.until("SnapshotDone").await;
             peer.ack(&done.last().expect("SnapshotDone")["seq"]).await;
-            peer.hang_up().await;
+            (peer, ())
         })
         .await;
 
@@ -125,8 +123,7 @@ async fn a_turn_offered_after_idle_suspended_its_sessions_box_wakes_the_box_and_
             let suspended = peer.until("BoxSuspended").await;
             peer.send(&second).await;
             let read = peer.until("TurnComplete").await;
-            peer.hang_up().await;
-            (suspended, read)
+            (peer, (suspended, read))
         })
         .await;
 
@@ -177,7 +174,7 @@ async fn a_turn_offered_on_a_fresh_box_after_idle_ended_its_sessions_box_restore
             peer.send(&request).await;
             let done = peer.until("SnapshotDone").await;
             peer.ack(&done.last().expect("SnapshotDone")["seq"]).await;
-            peer.hang_up().await;
+            (peer, ())
         })
         .await;
 
@@ -190,8 +187,7 @@ async fn a_turn_offered_on_a_fresh_box_after_idle_ended_its_sessions_box_restore
             let gone = peer.until("BoxGone").await;
             peer.send(&second).await;
             let read = peer.until("TurnComplete").await;
-            peer.hang_up().await;
-            (gone, read)
+            (peer, (gone, read))
         })
         .await;
 
