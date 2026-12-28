@@ -1574,6 +1574,15 @@ mod tests {
 
     mod scenarios;
 
+    thread_local! {
+        static MARKS: std::cell::RefCell<Vec<(Instant, tokio::time::Instant, String)>> = const { std::cell::RefCell::new(Vec::new()) };
+        static TUNED: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
+    }
+
+    fn mark(label: impl Into<String>) {
+        MARKS.with_borrow_mut(|marks| marks.push((Instant::now(), tokio::time::Instant::now(), label.into())));
+    }
+
     struct Wired {
         release_lookup: std::net::TcpListener,
         channel: Channel,
@@ -3137,6 +3146,8 @@ mod tests {
             holds: Option<serde_json::Value>,
         ) -> Self {
             let (stream, _) = listener.accept().await.expect("connection");
+            mark("accepted");
+            stream.set_nodelay(TUNED.get().0).expect("nodelay");
             let mut socket = tokio_tungstenite::accept_async(stream).await.expect("websocket");
             let challenge = json!({"type": "Challenge", "nonce": "n".repeat(43)});
             socket
@@ -3144,6 +3155,7 @@ mod tests {
                 .await
                 .expect("challenge");
             let hello = socket.next().await.expect("hello").expect("hello");
+            mark("read Hello");
             let hello: serde_json::Value =
                 serde_json::from_str(hello.to_text().expect("a text hello")).expect("a JSON hello");
             let mut welcome = json!({"type": "Welcome", "hostId": "host-1", "protocolVersion": 55});
@@ -3213,6 +3225,10 @@ mod tests {
                     .expect("a frame");
                 let wire: serde_json::Value =
                     serde_json::from_str(message.to_text().expect("a text frame")).expect("a JSON frame");
+                mark(format!("read {} {}", wire["type"], wire["message"]["type"]));
+                if TUNED.get().1 {
+                    self.socket.get_ref().set_quickack(true).expect("quickack");
+                }
                 if wire["type"] != "Frame" {
                     continue;
                 }
@@ -3231,6 +3247,7 @@ mod tests {
         async fn hang_up(mut self) {
             self.socket.close(None).await.expect("close");
             while self.socket.next().await.is_some() {}
+            mark("hung up");
         }
     }
 

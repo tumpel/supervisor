@@ -153,11 +153,10 @@ async fn a_turn_offered_after_idle_suspended_its_sessions_box_wakes_the_box_and_
     .expect("the scenario ends within its bound");
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_turn_offered_on_a_fresh_box_after_idle_ended_its_sessions_box_restores_the_snapshot_and_completes() {
+async fn fresh_box(name: &str) -> Result<(), tokio::time::error::Elapsed> {
     tokio::time::timeout(Duration::from_hours(24), async {
-        let mut lifecycle = host_on_socket("run-scenario-idle-gone", 1, Harness::Echo, Boot::Works);
-        let mut host = host("scenario-idle-gone");
+        let mut lifecycle = host_on_socket(&format!("run-{name}"), 1, Harness::Echo, Boot::Works);
+        let mut host = host(name);
         let image = lifecycle.cached_image(&GuestHarnessProtocol::ShellLines).download;
         let request = lifecycle.snapshot_request(1, "session-1", 60);
         let download = json!([{
@@ -182,6 +181,7 @@ async fn a_turn_offered_on_a_fresh_box_after_idle_ended_its_sessions_box_restore
         .await;
 
         tokio::time::sleep(Duration::from_mins(6)).await;
+        mark("idled");
 
         let store = lifecycle.store.clone();
         let (listener, url) = listening().await;
@@ -211,5 +211,64 @@ async fn a_turn_offered_on_a_fresh_box_after_idle_ended_its_sessions_box_restore
         assert!(started[1].starts_with("boot session-1"), "{log:?}");
     })
     .await
-    .expect("the scenario ends within its bound");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_turn_offered_on_a_fresh_box_after_idle_ended_its_sessions_box_restores_the_snapshot_and_completes() {
+    fresh_box("scenario-idle-gone")
+        .await
+        .expect("the scenario ends within its bound");
+}
+
+struct Run {
+    fake: Duration,
+    real: Duration,
+    elapsed: bool,
+    steps: Vec<(Duration, Duration, String)>,
+}
+
+fn measured(name: &str) -> Run {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .expect("a runtime")
+        .block_on(async {
+            MARKS.take();
+            mark("start");
+            let ended = fresh_box(name).await;
+            mark("end");
+            let steps: Vec<_> = MARKS
+                .take()
+                .windows(2)
+                .map(|pair| (pair[1].0 - pair[0].0, pair[1].1 - pair[0].1, pair[1].2.clone()))
+                .collect();
+            Run {
+                fake: steps.iter().map(|step| step.1).sum(),
+                real: steps.iter().map(|step| step.0).sum(),
+                elapsed: ended.is_err(),
+                steps,
+            }
+        })
+}
+
+#[test]
+fn measure_the_fresh_box_scenario() {
+    for (nodelay, quickack) in [(false, false), (true, false), (false, true), (true, true)] {
+        TUNED.set((nodelay, quickack));
+        let mut runs: Vec<Run> = (0..150).map(|_| measured("measure-idle-gone")).collect();
+        runs.sort_by_key(|run| run.fake);
+        let elapsed = runs.iter().filter(|run| run.elapsed).count();
+        eprintln!("== peer nodelay {nodelay} quickack {quickack}: {elapsed} of 150 runs ran past 24 h");
+        for at in [0, 15, 75, 135, 149] {
+            eprintln!("   run {at}: fake {:?} real {:?}", runs[at].fake, runs[at].real);
+        }
+        for at in [75, 149] {
+            eprintln!("   steps of run {at}");
+            for (real, fake, label) in &runs[at].steps {
+                eprintln!("      real {real:.3?} fake {fake:.3?} until {label}");
+            }
+        }
+    }
+    panic!("measured");
 }
