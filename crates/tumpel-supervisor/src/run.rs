@@ -38,8 +38,8 @@ use crate::fd_store;
 use crate::firecracker::{Firecracker, BOX_SLICE};
 use crate::guest_drive;
 use crate::lifecycle::{
-    turn_failed, Abandoned, BoxTurn, Budgets, Command, IdleGate, Input, Lifecycle, Out, Outgoing, Settings,
-    SetupCommand, SetupOrder, SnapshotOrder, Startup, Taken, TeardownOrder, Vmm,
+    turn_failed, Abandoned, BoxTurn, Budgets, Command, Input, Lifecycle, Out, Outgoing, Settings, SetupCommand,
+    SetupOrder, SnapshotOrder, Startup, Taken, TeardownOrder, Vmm,
 };
 use crate::pool::{memory_budget_mib, memory_cap_mib, mib, Held, Size, Tally, TapPool};
 use crate::pressure::{swapped_in_pages, Reading, SAMPLE};
@@ -110,14 +110,11 @@ pub enum Stopped {
     Terminated,
 }
 
-type HostUpdater = Updater<HttpSource, IdleGate>;
-
 type BoxRunner = JoinHandle<Result<(), String>>;
 
 struct Updates {
-    updater: Arc<HostUpdater>,
+    updater: Arc<Updater<HttpSource>>,
     restart: UnboundedSender<()>,
-    grace: Duration,
 }
 
 impl Updates {
@@ -135,9 +132,8 @@ impl Updates {
     fn announced(&self) {
         let updater = Arc::clone(&self.updater);
         let restart = self.restart.clone();
-        let grace = self.grace;
         tokio::spawn(async move {
-            if updater.announced(grace).await == Outcome::Restart {
+            if updater.announced().await == Outcome::Restart {
                 let _ = restart.send(());
             }
         });
@@ -507,7 +503,7 @@ fn start_boxes(
     telemetry: Telemetry,
     taken: Option<Startup>,
     standing: PathBuf,
-) -> Result<(Usage, IdleGate, BoxRunner, UnboundedSender<Input>), Failure> {
+) -> Result<(Usage, BoxRunner, UnboundedSender<Input>), Failure> {
     let unreadable = |error: anyhow::Error| fail(SupervisorFailure::UsageUnreadable, format!("{error:#}"));
     usage::prepare_data_dir(Path::new(&*runtime.data_dir)).map_err(unreadable)?;
     let settings = Settings {
@@ -537,7 +533,6 @@ fn start_boxes(
     let answers = lifecycle.answers();
     let cancels = lifecycle.cancels();
     let (to_lifecycle, from_boxes) = unbounded_channel();
-    let idle = IdleGate::new(lifecycle.boxes(), lifecycle.busy());
     let runner = tokio::spawn(lifecycle.run(from_boxes));
     tokio::spawn(boxes(
         Path::new(&*runtime.data_dir).join(crate::persona_files::DIR),
@@ -546,7 +541,7 @@ fn start_boxes(
         received,
         to_lifecycle.clone(),
     ));
-    Ok((usage, idle, runner, to_lifecycle))
+    Ok((usage, runner, to_lifecycle))
 }
 
 async fn readings(proc_dir: &Path, data_dir: &Path, lifecycle: &UnboundedSender<Input>) -> Result<(), Failure> {
@@ -1058,7 +1053,7 @@ pub async fn run(
         .await
         .map_err(|error| fail(SupervisorFailure::GuestDriveUnwritable, error))?;
     let (commands, received) = unbounded_channel();
-    let (usage, idle, mut runner, lifecycle) = start_boxes(
+    let (usage, mut runner, lifecycle) = start_boxes(
         &started.runtime,
         pool,
         started.store,
@@ -1070,7 +1065,6 @@ pub async fn run(
     )?;
     let (url, config) = (started.url, started.config);
     let heartbeat = Duration::from_secs(u64::from(started.runtime.heartbeat_interval_seconds.get()));
-    let grace = Duration::from_secs(u64::try_from(started.runtime.update_grace_seconds).unwrap_or(0));
     let mut channel = HostChannel::new(
         started.state,
         ChannelFile(dir.join(CHANNEL_FILE)),
@@ -1087,11 +1081,10 @@ pub async fn run(
             Limits::HOST,
             started.running,
             started.version,
-            idle.clone(),
+            usage.running.clone(),
             out.clone(),
         )),
         restart,
-        grace,
     };
     let mut serving = Box::pin(
         serve(
@@ -1576,7 +1569,7 @@ mod tests {
             Limits::HOST,
             "a".repeat(64).try_into().expect("a digest"),
             env!("TUMPEL_RELEASE_VERSION").parse().expect("the version"),
-            IdleGate::new(watch::channel(1).1, watch::channel(1).1),
+            watch::channel(1).1,
             unbounded_channel().0,
         );
         assert!(updater.first_online());
@@ -1588,7 +1581,6 @@ mod tests {
             updates: Updates {
                 updater: Arc::new(updater),
                 restart: unbounded_channel().0,
-                grace: Duration::ZERO,
             },
             layout,
             dir,

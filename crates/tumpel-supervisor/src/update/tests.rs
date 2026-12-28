@@ -1,9 +1,7 @@
-use std::collections::HashMap;
 use std::future::Future;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
@@ -14,41 +12,15 @@ use tumpel_protocol::types::{
 };
 
 use super::{
-    announced_release, named, refresh_unit, sha256_hex, version_refusal, HttpSource, Idle, Layout, Limits, Outcome,
-    Release, Source, Updater, REFUSAL_FILE,
+    announced_release, named, refresh_unit, sha256_hex, version_refusal, Layout, Limits, Outcome, Release, Source,
+    Updater, REFUSAL_FILE,
 };
 use crate::install::supervisor_unit_text;
 use crate::pool::memory_cap_mib;
-use crate::test_http::{ObjectServer, BUCKET};
 
 const OLD_BINARY: &str = "#!/bin/sh\necho old supervisor\n";
 const RELEASE_VERSION: &str = "v0.3.0";
 const DOWNLOAD_URL: &str = "https://releases.example/supervisor";
-
-struct FakeIdle(watch::Sender<u32>);
-
-impl Default for FakeIdle {
-    fn default() -> Self {
-        Self(watch::Sender::new(0))
-    }
-}
-
-impl Idle for &FakeIdle {
-    fn boxes(&self) -> u32 {
-        *self.0.borrow()
-    }
-
-    fn busy(&self) -> u32 {
-        self.boxes()
-    }
-
-    fn settled(&self) -> impl Future<Output = ()> + Send {
-        let mut busy = self.0.subscribe();
-        async move {
-            let _ = busy.wait_for(|running| *running == 0).await;
-        }
-    }
-}
 
 struct FakeSource {
     bytes: Vec<u8>,
@@ -125,18 +97,17 @@ fn limits() -> Limits {
     Limits {
         release: Duration::from_secs(5),
         download: Duration::from_secs(5),
-        verify: Duration::from_secs(5),
         place: Duration::from_secs(5),
         dry_run: Duration::from_secs(10),
     }
 }
 
-struct Run<'a> {
-    updater: Updater<FakeSource, &'a FakeIdle>,
+struct Run {
+    updater: Updater<FakeSource>,
     events: UnboundedReceiver<crate::lifecycle::Outgoing>,
 }
 
-fn updater<'a>(layout: &Layout, source: FakeSource, idle: &'a FakeIdle, limits: Limits) -> Run<'a> {
+fn updater(layout: &Layout, source: FakeSource, limits: Limits) -> Run {
     let (out, events) = unbounded_channel();
     let running = digest(&sha256_hex(OLD_BINARY.as_bytes()));
     Run {
@@ -146,7 +117,7 @@ fn updater<'a>(layout: &Layout, source: FakeSource, idle: &'a FakeIdle, limits: 
             limits,
             running,
             "0.3.0-rc.5".parse().expect("the version fits"),
-            idle,
+            watch::channel(1).1,
             out,
         ),
         events,
@@ -188,12 +159,11 @@ fn text(path: &Path) -> String {
 #[tokio::test]
 async fn a_binary_that_does_not_hash_to_the_release_sha256_is_never_run() {
     let layout = layout("checksum");
-    let idle = FakeIdle::default();
     let mut source = FakeSource::binary(&good_script());
     source.bytes = b"#!/bin/sh\ntouch ran\n".to_vec();
-    let mut run = updater(&layout, source, &idle, limits());
+    let mut run = updater(&layout, source, limits());
     assert_eq!(
-        run.updater.announced(Duration::ZERO).await,
+        run.updater.announced().await,
         Outcome::Failed(SupervisorUpdateFailureReason::SupervisorUpdateChecksumMismatch)
     );
     assert_eq!(
@@ -217,9 +187,8 @@ async fn a_binary_that_does_not_hash_to_the_release_sha256_is_never_run() {
 #[tokio::test]
 async fn a_release_naming_the_running_binary_changes_nothing() {
     let layout = layout("current");
-    let idle = FakeIdle::default();
-    let mut run = updater(&layout, FakeSource::binary(OLD_BINARY), &idle, limits());
-    assert_eq!(run.updater.announced(Duration::ZERO).await, Outcome::Current);
+    let mut run = updater(&layout, FakeSource::binary(OLD_BINARY), limits());
+    assert_eq!(run.updater.announced().await, Outcome::Current);
     assert_eq!(seen(&mut run.events), vec![]);
 }
 
@@ -250,12 +219,11 @@ async fn a_failed_dry_run_keeps_the_running_binary_and_refuses_the_candidate() {
     }
 
     let layout = layout("dry-run-fails");
-    let idle = FakeIdle::default();
     let token = format!("{}-{}", ["sk", "ant", "oat01"].join("-"), "Ab3d".repeat(10));
     let script = format!("#!/bin/sh\necho '{boxes}'\necho '{firecracker}'\necho 'token {token}' >&2\nexit 1\n");
-    let mut run = updater(&layout, FakeSource::binary(&script), &idle, limits());
+    let mut run = updater(&layout, FakeSource::binary(&script), limits());
     assert_eq!(
-        run.updater.announced(Duration::ZERO).await,
+        run.updater.announced().await,
         Outcome::Failed(SupervisorUpdateFailureReason::SupervisorUpdateDryRunFailed)
     );
     let (detail, tail) = failure(&mut run.events);
@@ -273,7 +241,7 @@ async fn a_failed_dry_run_keeps_the_running_binary_and_refuses_the_candidate() {
         SupervisorUpdateFailureReason::SupervisorUpdateDryRunFailed
     );
     assert_eq!(
-        run.updater.announced(Duration::ZERO).await,
+        run.updater.announced().await,
         Outcome::Refused,
         "the refused candidate is skipped"
     );
@@ -283,16 +251,15 @@ async fn a_failed_dry_run_keeps_the_running_binary_and_refuses_the_candidate() {
 #[tokio::test]
 async fn a_dry_run_killed_by_a_signal_names_the_version_and_the_signal() {
     let layout = layout("dry-run-signal");
-    let idle = FakeIdle::default();
     let script = "#!/bin/sh\nkill -FPE $$\n";
     let source = FakeSource {
         supervisor_version: "0.3.1",
         ..FakeSource::binary(script)
     };
     let short = source.sha256[..12].to_string();
-    let mut run = updater(&layout, source, &idle, limits());
+    let mut run = updater(&layout, source, limits());
     assert_eq!(
-        run.updater.announced(Duration::ZERO).await,
+        run.updater.announced().await,
         Outcome::Failed(SupervisorUpdateFailureReason::SupervisorUpdateDryRunFailed)
     );
     let (detail, _) = failure(&mut run.events);
@@ -308,13 +275,12 @@ async fn a_dry_run_killed_by_a_signal_names_the_version_and_the_signal() {
 #[tokio::test]
 async fn a_dry_run_speaking_another_channel_protocol_fails() {
     let layout = layout("dry-run-protocol");
-    let idle = FakeIdle::default();
     let protocol = u32::from(tumpel_channel::CHANNEL_VERSION);
     let mut source = FakeSource::binary(&report_script(protocol + 1));
     source.channel_protocol_version = protocol;
-    let mut run = updater(&layout, source, &idle, limits());
+    let mut run = updater(&layout, source, limits());
     assert_eq!(
-        run.updater.announced(Duration::ZERO).await,
+        run.updater.announced().await,
         Outcome::Failed(SupervisorUpdateFailureReason::SupervisorUpdateDryRunFailed)
     );
     let (detail, _) = failure(&mut run.events);
@@ -323,23 +289,21 @@ async fn a_dry_run_speaking_another_channel_protocol_fails() {
         "{detail}"
     );
     assert_eq!(text(&layout.binary), OLD_BINARY);
-    assert_eq!(run.updater.announced(Duration::ZERO).await, Outcome::Refused);
+    assert_eq!(run.updater.announced().await, Outcome::Refused);
 }
 
 #[tokio::test]
 async fn a_dry_run_past_its_limit_is_killed_and_fails() {
     let layout = layout("dry-run-hangs");
-    let idle = FakeIdle::default();
     let mut limits = limits();
     limits.dry_run = Duration::from_millis(300);
     let mut run = updater(
         &layout,
         FakeSource::binary("#!/bin/sh\necho 'dialing the channel' >&2\nexec sleep 30\n"),
-        &idle,
         limits,
     );
     assert_eq!(
-        run.updater.announced(Duration::ZERO).await,
+        run.updater.announced().await,
         Outcome::Failed(SupervisorUpdateFailureReason::SupervisorUpdateDryRunFailed)
     );
     let (detail, tail) = failure(&mut run.events);
@@ -351,11 +315,10 @@ async fn a_dry_run_past_its_limit_is_killed_and_fails() {
 #[tokio::test]
 async fn an_unreadable_refusal_file_is_reported_and_not_skipped_silently() {
     let layout = layout("refusal-corrupt");
-    let idle = FakeIdle::default();
     std::fs::write(layout.state.join(REFUSAL_FILE), "{").expect("the refusal file is written");
-    let mut run = updater(&layout, FakeSource::binary(&good_script()), &idle, limits());
+    let mut run = updater(&layout, FakeSource::binary(&good_script()), limits());
     assert_eq!(
-        run.updater.announced(Duration::ZERO).await,
+        run.updater.announced().await,
         Outcome::Failed(SupervisorUpdateFailureReason::SupervisorUpdateStateUnreadable)
     );
     let (detail, _) = failure(&mut run.events);
@@ -400,7 +363,6 @@ fn refresh_unit_caps_boxes_at_all_but_4096_mib_and_writes_it_once() {
 #[tokio::test]
 async fn a_refused_binary_is_never_downloaded_again() {
     let layout = layout("refused-no-download");
-    let idle = FakeIdle::default();
     let script = good_script();
     let refusal = serde_json::json!({
         "toSha256": sha256_hex(script.as_bytes()),
@@ -408,8 +370,8 @@ async fn a_refused_binary_is_never_downloaded_again() {
         "refusedAt": "2026-11-16T08:49:00+00:00",
     });
     std::fs::write(layout.state.join(REFUSAL_FILE), refusal.to_string()).expect("the refusal is written");
-    let mut run = updater(&layout, FakeSource::binary(&script), &idle, limits());
-    assert_eq!(run.updater.announced(Duration::ZERO).await, Outcome::Refused);
+    let mut run = updater(&layout, FakeSource::binary(&script), limits());
+    assert_eq!(run.updater.announced().await, Outcome::Refused);
     assert_eq!(run.updater.now().await, Outcome::Refused);
     assert_eq!(run.updater.source.downloads.load(Ordering::SeqCst), 0);
     assert_eq!(seen(&mut run.events), vec![]);
@@ -417,15 +379,19 @@ async fn a_refused_binary_is_never_downloaded_again() {
     assert_eq!(text(&layout.binary), OLD_BINARY);
 }
 
-const GRACE: Duration = Duration::from_secs(600);
-
 #[tokio::test]
-async fn a_release_notice_replaces_the_binary_on_an_idle_host() {
-    let layout = layout("notice-idle");
-    let idle = FakeIdle::default();
-    let mut run = updater(&layout, FakeSource::binary(&good_script()), &idle, limits());
-    assert_eq!(run.updater.announced(GRACE).await, Outcome::Restart);
-    assert!(!seen(&mut run.events).contains(&Seen::Step(SupervisorUpdatePhase::WaitingForIdle)));
+async fn a_release_notice_replaces_the_binary_at_once_on_a_host_with_a_running_box() {
+    let layout = layout("notice");
+    let mut run = updater(&layout, FakeSource::binary(&good_script()), limits());
+    assert_eq!(run.updater.announced().await, Outcome::Restart);
+    assert_eq!(
+        seen(&mut run.events),
+        [
+            Seen::Step(SupervisorUpdatePhase::Fetching),
+            Seen::Step(SupervisorUpdatePhase::DryRunning),
+            Seen::Step(SupervisorUpdatePhase::Restarting)
+        ]
+    );
     assert_eq!(text(&layout.binary), good_script());
     assert!(!layout.candidate.exists());
 }
@@ -433,15 +399,13 @@ async fn a_release_notice_replaces_the_binary_on_an_idle_host() {
 #[tokio::test]
 async fn the_supervisor_started_after_a_swap_reports_online_once_with_its_own_version_and_digest() {
     let layout = layout("online");
-    let idle = FakeIdle::default();
-    let mut old = updater(&layout, FakeSource::binary(&good_script()), &idle, limits());
-    assert_eq!(old.updater.announced(GRACE).await, Outcome::Restart);
+    let mut old = updater(&layout, FakeSource::binary(&good_script()), limits());
+    assert_eq!(old.updater.announced().await, Outcome::Restart);
     assert_eq!(
         seen(&mut old.events).last(),
         Some(&Seen::Step(SupervisorUpdatePhase::Restarting))
     );
 
-    let adopted = FakeIdle(watch::Sender::new(2));
     let (out, mut events) = unbounded_channel();
     let running = super::binary_sha256(&layout.binary).expect("the swapped binary hashes");
     let new = Updater::new(
@@ -450,7 +414,7 @@ async fn the_supervisor_started_after_a_swap_reports_online_once_with_its_own_ve
         limits(),
         running.clone(),
         "0.4.0".parse().expect("the version fits"),
-        &adopted,
+        watch::channel(2).1,
         out,
     );
     assert!(new.first_online());
@@ -475,112 +439,14 @@ async fn an_announced_rollback_installs_an_older_supervisor_version() {
     assert!(version_refusal("0.3.0-rc.5", "0.3.0-rc.5", true).is_some());
 
     let layout = layout("rollback");
-    let idle = FakeIdle::default();
     let source = FakeSource {
         supervisor_version: "0.2.1-main.1",
         rollback: true,
         ..FakeSource::binary(&good_script())
     };
-    let run = updater(&layout, source, &idle, limits());
-    assert_eq!(run.updater.announced(Duration::ZERO).await, Outcome::Restart);
+    let run = updater(&layout, source, limits());
+    assert_eq!(run.updater.announced().await, Outcome::Restart);
     assert_eq!(text(&layout.binary), good_script());
-}
-
-#[tokio::test]
-async fn a_release_notice_to_a_busy_host_waits_out_the_grace_period_then_updates() {
-    let layout = layout("notice-busy");
-    let busy = FakeIdle(watch::Sender::new(1));
-    let mut run = updater(&layout, FakeSource::binary(&good_script()), &busy, limits());
-    tokio::time::pause();
-    let started = tokio::time::Instant::now();
-    let notice = run.updater.announced(GRACE);
-    tokio::pin!(notice);
-    tokio::select! {
-        outcome = &mut notice => panic!("the busy host updated before its grace period ended: {outcome:?}"),
-        () = tokio::time::sleep(Duration::from_secs(599)) => {}
-    }
-    assert_eq!(
-        seen(&mut run.events),
-        vec![Seen::Step(SupervisorUpdatePhase::WaitingForIdle)]
-    );
-    assert_eq!(text(&layout.binary), OLD_BINARY);
-    tokio::time::resume();
-    assert_eq!(notice.await, Outcome::Restart);
-    assert!(started.elapsed() >= GRACE);
-    assert_eq!(text(&layout.binary), good_script());
-}
-
-#[tokio::test]
-async fn a_release_notice_to_a_busy_host_updates_once_its_turns_finish_inside_the_grace_period() {
-    let layout = layout("notice-settled");
-    let busy = FakeIdle(watch::Sender::new(1));
-    let run = updater(&layout, FakeSource::binary(&good_script()), &busy, limits());
-    tokio::time::pause();
-    let started = tokio::time::Instant::now();
-    let notice = run.updater.announced(GRACE);
-    tokio::pin!(notice);
-    tokio::select! {
-        outcome = &mut notice => panic!("the busy host updated while its turns ran: {outcome:?}"),
-        () = tokio::time::sleep(Duration::from_secs(60)) => {}
-    }
-    busy.0.send_replace(0);
-    tokio::time::resume();
-    assert_eq!(notice.await, Outcome::Restart);
-    assert!(started.elapsed() < GRACE);
-    assert_eq!(text(&layout.binary), good_script());
-}
-
-#[tokio::test]
-async fn a_busy_host_installs_a_newer_release_that_comes_out_during_its_wait() {
-    let layout = layout("newer-release");
-    let busy = FakeIdle(watch::Sender::new(1));
-    let objects = Arc::new(Mutex::new(HashMap::new()));
-    let server = ObjectServer::start(Arc::clone(&objects)).await;
-    let source = HttpSource::new(&server.base).expect("a client");
-    let architecture = source.architecture.clone();
-    let script = |name: &str| format!("{}# {name}\n", good_script());
-    let publish = |name: &str| {
-        let manifest = serde_json::json!({
-            "releaseVersion": RELEASE_VERSION,
-            "channelProtocolVersion": tumpel_channel::CHANNEL_VERSION,
-            "supervisors": [{
-                "architecture": architecture,
-                "sha256": sha256_hex(script(name).as_bytes()),
-                "downloadUrl": format!("{}/{name}", server.base),
-                "supervisorVersion": "0.4.0"
-            }]
-        });
-        objects.lock().expect("objects").extend([
-            (
-                format!("{BUCKET}/v1/releases/current"),
-                manifest.to_string().into_bytes(),
-            ),
-            (format!("{BUCKET}/{name}"), script(name).into_bytes()),
-        ]);
-    };
-    publish("first");
-    let (out, mut events) = unbounded_channel();
-    let updater = Updater::new(
-        source,
-        layout.clone(),
-        limits(),
-        digest(&sha256_hex(OLD_BINARY.as_bytes())),
-        "0.3.0-rc.5".parse().expect("the version fits"),
-        &busy,
-        out,
-    );
-    let notice = updater.announced(GRACE);
-    tokio::pin!(notice);
-    tokio::select! {
-        outcome = &mut notice => panic!("the busy host updated while its turns ran: {outcome:?}"),
-        _ = events.recv() => {}
-    }
-    publish("second");
-    busy.0.send_replace(0);
-    assert_eq!(notice.await, Outcome::Restart);
-    assert_eq!(text(&layout.binary), script("second"));
-    let requested: Vec<String> = server.seen().into_iter().map(|seen| seen.target).collect();
-    assert_eq!(requested, ["/v1/releases/current", "/v1/releases/current", "/second"]);
 }
 
 #[test]
@@ -665,36 +531,23 @@ async fn an_update_goes_only_to_a_newer_supervisor_version() {
     assert!(version_refusal("0.3.0-rc.5", "latest", false).is_some());
 
     let layout = layout("older-version");
-    let idle = FakeIdle::default();
     let source = FakeSource {
         supervisor_version: "0.2.1-main.1",
         ..FakeSource::binary(&good_script())
     };
-    let run = updater(&layout, source, &idle, limits());
-    assert_eq!(run.updater.announced(Duration::ZERO).await, Outcome::Refused);
+    let run = updater(&layout, source, limits());
+    assert_eq!(run.updater.announced().await, Outcome::Refused);
     assert_eq!(run.updater.now().await, Outcome::Refused);
     assert_eq!(text(&layout.binary), OLD_BINARY);
 }
 
 #[tokio::test]
-async fn a_closed_updater_swaps_nothing_even_for_a_notice_already_waiting_for_idle() {
+async fn a_closed_updater_swaps_nothing() {
     let layout = layout("closed");
-    let busy = FakeIdle(watch::Sender::new(1));
-    let mut run = updater(&layout, FakeSource::binary(&good_script()), &busy, limits());
-    let notice = run.updater.announced(GRACE);
-    tokio::pin!(notice);
-    tokio::select! {
-        outcome = &mut notice => panic!("the busy host updated at once: {outcome:?}"),
-        () = tokio::task::yield_now() => {}
-    }
+    let mut run = updater(&layout, FakeSource::binary(&good_script()), limits());
     run.updater.close();
-    busy.0.send_replace(0);
-    assert_eq!(notice.await, Outcome::Busy);
     assert_eq!(run.updater.now().await, Outcome::Busy);
-    assert_eq!(run.updater.announced(Duration::ZERO).await, Outcome::Busy);
+    assert_eq!(run.updater.announced().await, Outcome::Busy);
     assert_eq!(text(&layout.binary), OLD_BINARY);
-    assert_eq!(
-        seen(&mut run.events),
-        [Seen::Step(SupervisorUpdatePhase::WaitingForIdle)]
-    );
+    assert_eq!(seen(&mut run.events), vec![]);
 }

@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
-use tokio::sync::Mutex;
+use tokio::sync::{watch, Mutex};
 use tokio::time::timeout;
 use tumpel_guest::setup_output::{redacted, strip_ansi};
 use tumpel_protocol::types::{
@@ -42,7 +42,6 @@ const DRAIN: Duration = Duration::from_secs(5);
 pub struct Limits {
     pub release: Duration,
     pub download: Duration,
-    pub verify: Duration,
     pub place: Duration,
     pub dry_run: Duration,
 }
@@ -51,7 +50,6 @@ impl Limits {
     pub const HOST: Self = Self {
         release: Duration::from_secs(30),
         download: Duration::from_secs(300),
-        verify: Duration::from_secs(30),
         place: Duration::from_secs(60),
         dry_run: Duration::from_secs(60),
     };
@@ -97,12 +95,6 @@ impl Layout {
     pub(crate) fn boxes(&self) -> PathBuf {
         self.state.join(BOXES_FILE)
     }
-}
-
-pub trait Idle: Send + Sync {
-    fn boxes(&self) -> u32;
-    fn busy(&self) -> u32;
-    fn settled(&self) -> impl Future<Output = ()> + Send;
 }
 
 pub struct Release {
@@ -353,27 +345,27 @@ async fn drain(stream: Option<impl AsyncRead + Unpin>) -> Vec<u8> {
     bytes
 }
 
-pub struct Updater<S: Source, I: Idle> {
+pub struct Updater<S: Source> {
     source: S,
     layout: Layout,
     limits: Limits,
     running: Sha256Digest,
     version: ChannelSupervisorUpdateStepReleaseVersion,
-    idle: I,
+    boxes: watch::Receiver<u32>,
     out: Out,
     running_update: Mutex<()>,
     online: AtomicBool,
     closed: AtomicBool,
 }
 
-impl<S: Source, I: Idle> Updater<S, I> {
+impl<S: Source> Updater<S> {
     pub fn new(
         source: S,
         layout: Layout,
         limits: Limits,
         running: Sha256Digest,
         version: ChannelSupervisorUpdateStepReleaseVersion,
-        idle: I,
+        boxes: watch::Receiver<u32>,
         out: Out,
     ) -> Self {
         Self {
@@ -382,7 +374,7 @@ impl<S: Source, I: Idle> Updater<S, I> {
             limits,
             running,
             version,
-            idle,
+            boxes,
             out,
             running_update: Mutex::new(()),
             online: AtomicBool::new(false),
@@ -395,12 +387,7 @@ impl<S: Source, I: Idle> Updater<S, I> {
         if self.online.swap(true, Ordering::SeqCst) {
             return false;
         }
-        self.step(
-            &self.version,
-            &self.running,
-            SupervisorUpdatePhase::Online,
-            self.idle.boxes(),
-        );
+        self.step(&self.version, &self.running, SupervisorUpdatePhase::Online);
         true
     }
 
@@ -413,43 +400,21 @@ impl<S: Source, I: Idle> Updater<S, I> {
             return Outcome::Busy;
         }
         let _running = self.running_update.lock().await;
+        self.update().await
+    }
+
+    pub async fn announced(&self) -> Outcome {
+        let Ok(_running) = self.running_update.try_lock() else {
+            return Outcome::Busy;
+        };
+        self.update().await
+    }
+
+    async fn update(&self) -> Outcome {
         match self.due().await {
             Ok(release) => self.apply(&release).await,
             Err(outcome) => outcome,
         }
-    }
-
-    pub async fn announced(&self, grace: Duration) -> Outcome {
-        let Ok(_running) = self.running_update.try_lock() else {
-            return Outcome::Busy;
-        };
-        let mut release = match self.due().await {
-            Ok(release) => release,
-            Err(outcome) => return outcome,
-        };
-        if self.idle.busy() > 0 {
-            eprintln!(
-                "tumpel-supervisor: supervisor {} is out and {} boxes run a turn; updating once they finish or in {} s, whichever comes first",
-                named(&release),
-                self.idle.busy(),
-                grace.as_secs()
-            );
-            self.step(
-                &release.version,
-                &release.sha256,
-                SupervisorUpdatePhase::WaitingForIdle,
-                self.idle.boxes(),
-            );
-            tokio::select! {
-                () = tokio::time::sleep(grace) => {}
-                () = self.idle.settled() => {}
-            }
-            release = match self.due().await {
-                Ok(release) => release,
-                Err(outcome) => return outcome,
-            };
-        }
-        self.apply(&release).await
     }
 
     async fn due(&self) -> Result<Release, Outcome> {
@@ -512,12 +477,7 @@ impl<S: Source, I: Idle> Updater<S, I> {
             short(&self.running),
             named(release)
         );
-        self.step(
-            &release.version,
-            &release.sha256,
-            SupervisorUpdatePhase::Restarting,
-            self.idle.boxes(),
-        );
+        self.step(&release.version, &release.sha256, SupervisorUpdatePhase::Restarting);
         match self.swap(&release.sha256) {
             Ok(()) => Outcome::Restart,
             Err(stopped) => {
@@ -533,7 +493,6 @@ impl<S: Source, I: Idle> Updater<S, I> {
         version: &ChannelSupervisorUpdateStepReleaseVersion,
         to: &Sha256Digest,
         phase: SupervisorUpdatePhase,
-        boxes: u32,
     ) {
         let _ = self.out.send(Outgoing::from(ChannelHostMessage::SupervisorUpdateStep(
             ChannelSupervisorUpdateStep {
@@ -541,7 +500,7 @@ impl<S: Source, I: Idle> Updater<S, I> {
                 from_sha256: self.running.clone(),
                 to_sha256: to.clone(),
                 release_version: version.clone(),
-                boxes_running: i32::try_from(boxes).unwrap_or(i32::MAX),
+                boxes_running: i32::try_from(*self.boxes.borrow()).unwrap_or(i32::MAX),
                 phase,
                 at: Utc::now().fixed_offset(),
             },
@@ -588,12 +547,7 @@ impl<S: Source, I: Idle> Updater<S, I> {
 
     async fn prepare(&self, release: &Release) -> Result<(), Stop> {
         use SupervisorUpdateFailureReason as Reason;
-        self.step(
-            &release.version,
-            &release.sha256,
-            SupervisorUpdatePhase::Fetching,
-            self.idle.boxes(),
-        );
+        self.step(&release.version, &release.sha256, SupervisorUpdatePhase::Fetching);
         let bytes = match timeout(self.limits.download, self.source.binary(&release.download_url)).await {
             Ok(Ok(bytes)) => bytes,
             Ok(Err(error)) => return Err(stop(Reason::SupervisorUpdateFetchFailed, error)),
@@ -608,20 +562,14 @@ impl<S: Source, I: Idle> Updater<S, I> {
                 ))
             }
         };
-        let hashed = timeout(
-            self.limits.verify,
-            tokio::task::spawn_blocking(move || (sha256_hex(&bytes), bytes)),
-        )
-        .await;
-        let Ok(Ok((actual, bytes))) = hashed else {
-            return Err(stop(
-                Reason::SupervisorUpdateChecksumMismatch,
-                format!(
-                    "hashing the downloaded supervisor did not finish within {} s; the next trigger downloads it again",
-                    self.limits.verify.as_secs()
-                ),
-            ));
-        };
+        let (actual, bytes) = tokio::task::spawn_blocking(move || (sha256_hex(&bytes), bytes))
+            .await
+            .map_err(|error| {
+                stop(
+                    Reason::SupervisorUpdateChecksumMismatch,
+                    format!("hashing the downloaded supervisor stopped: {error}; the next trigger downloads it again"),
+                )
+            })?;
         if actual != *release.sha256 {
             return Err(stop(
                 Reason::SupervisorUpdateChecksumMismatch,
@@ -632,12 +580,7 @@ impl<S: Source, I: Idle> Updater<S, I> {
             ));
         }
         self.place_candidate(&bytes).await?;
-        self.step(
-            &release.version,
-            &release.sha256,
-            SupervisorUpdatePhase::DryRunning,
-            self.idle.boxes(),
-        );
+        self.step(&release.version, &release.sha256, SupervisorUpdatePhase::DryRunning);
         if let Err(stopped) = self.dry_run(release).await {
             return Err(self.refuse(&release.sha256, stopped));
         }
