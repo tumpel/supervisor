@@ -1,7 +1,7 @@
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use futures_util::future::{Fuse, FusedFuture};
-use futures_util::{FutureExt, SinkExt, StreamExt};
+use futures_util::{FutureExt, Sink, SinkExt, StreamExt};
 use ring::signature::Ed25519KeyPair;
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -51,7 +51,6 @@ use crate::usage::{self, PROC};
 const TICK: Duration = Duration::from_millis(500);
 const UNIT_RELOAD: Duration = Duration::from_secs(30);
 const CONNECT_DEADLINE: Duration = Duration::from_secs(10);
-pub(crate) const SEND_DEADLINE: Duration = Duration::from_secs(10);
 
 #[derive(Debug)]
 pub struct Failure {
@@ -1396,6 +1395,16 @@ fn rate_limited(
     }
 }
 
+async fn send(
+    sink: &mut (impl Sink<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin),
+    message: Message,
+) -> Result<(), String> {
+    match tokio::time::timeout(HEARTBEAT_DEADLINE, sink.send(message)).await {
+        Ok(sent) => sent.map_err(|error| format!("sending failed: {error}")),
+        Err(_) => Err(format!("sending timed out after {}s", HEARTBEAT_DEADLINE.as_secs())),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn session(
     channel: &mut Channel,
@@ -1467,7 +1476,7 @@ async fn session(
                             Ok(Event::None | Event::Heartbeat) => None,
                             Err(ChannelError::Protocol(reason)) => {
                                 let close = CloseFrame { code: CloseCode::from(ChannelCloseCode::PROTOCOL_ERROR), reason: reason.chars().take(120).collect::<String>().into() };
-                                let _ = tokio::time::timeout(SEND_DEADLINE, sink.send(Message::Close(Some(close)))).await;
+                                let _ = send(&mut sink, Message::Close(Some(close))).await;
                                 Some(Ok(dropped(channel.progressed(), reason)))
                             }
                             Err(error) => Some(Err(fail(SupervisorFailure::ChannelStateLost, error.to_string()))),
@@ -1498,11 +1507,7 @@ async fn session(
             return ended;
         }
         for text in outbox.0.drain(..) {
-            let sent = match tokio::time::timeout(SEND_DEADLINE, sink.send(Message::Text(text.into()))).await {
-                Ok(sent) => sent.map_err(|error| format!("sending failed: {error}")),
-                Err(_) => Err(format!("sending timed out after {}s", SEND_DEADLINE.as_secs())),
-            };
-            if let Err(reason) = sent {
+            if let Err(reason) = send(&mut sink, Message::Text(text.into())).await {
                 channel.disconnect();
                 return Ok(dropped(channel.progressed(), reason));
             }
@@ -2047,7 +2052,7 @@ mod tests {
         let Ok(Ended::Dropped { reason, .. }) = ended else {
             panic!("the connection drops");
         };
-        assert_eq!(reason, "sending timed out after 10s");
+        assert_eq!(reason, "sending timed out after 30s");
         assert_eq!(host.channel.state().unacked.len(), BATCHES);
     }
 

@@ -74,12 +74,9 @@ fn has_digest(path: &Path, expected: &str) -> Result<bool> {
 }
 
 async fn fetch(url: &str, expected: &str) -> Result<Vec<u8>> {
-    let client = reqwest::Client::builder()
-        .timeout(Limits::HOST.download)
-        .build()
-        .context("building the download client")?;
-    let response = client
+    let response = reqwest::Client::new()
         .get(url)
+        .timeout(Limits::HOST.download)
         .send()
         .await
         .with_context(|| format!("downloading {url}"))?;
