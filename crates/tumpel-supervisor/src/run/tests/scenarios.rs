@@ -34,7 +34,7 @@ fn completed(read: &[serde_json::Value]) -> Vec<&str> {
 }
 
 #[tokio::test(start_paused = true)]
-pub(super) async fn a_host_back_after_eighteen_minutes_offline_reports_nothing_received_or_held_and_runs_the_turns_resent_from_its_hello(
+async fn a_host_back_after_eighteen_minutes_offline_reports_nothing_received_or_held_and_runs_the_turns_resent_from_its_hello(
 ) {
     tokio::time::timeout(Duration::from_hours(24), async {
         let mut lifecycle = host_on_socket("run-scenario-offline", 1, Harness::Echo, Boot::Works);
@@ -87,7 +87,7 @@ pub(super) async fn a_host_back_after_eighteen_minutes_offline_reports_nothing_r
 }
 
 #[tokio::test(start_paused = true)]
-pub(super) async fn a_turn_offered_after_idle_suspended_its_sessions_box_wakes_the_box_and_completes() {
+async fn a_turn_offered_after_idle_suspended_its_sessions_box_wakes_the_box_and_completes() {
     tokio::time::timeout(Duration::from_hours(24), async {
         let mut lifecycle = host_on_socket("run-scenario-idle", 1, Harness::Echo, Boot::Works);
         let mut host = host("scenario-idle");
@@ -154,8 +154,7 @@ pub(super) async fn a_turn_offered_after_idle_suspended_its_sessions_box_wakes_t
 }
 
 #[tokio::test(start_paused = true)]
-pub(super) async fn a_turn_offered_on_a_fresh_box_after_idle_ended_its_sessions_box_restores_the_snapshot_and_completes(
-) {
+async fn a_turn_offered_on_a_fresh_box_after_idle_ended_its_sessions_box_restores_the_snapshot_and_completes() {
     tokio::time::timeout(Duration::from_hours(24), async {
         let mut lifecycle = host_on_socket("run-scenario-idle-gone", 1, Harness::Echo, Boot::Works);
         let mut host = host("scenario-idle-gone");
