@@ -254,3 +254,39 @@ async fn an_order_is_answered_at_once_and_its_turn_runs_on_the_one_answer_to_its
     .await
     .expect("the scenario ends within its bound");
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_stopped_waiting_turn_has_its_end_stored_before_it_leaves_the_line() {
+    tokio::time::timeout(Duration::from_hours(24), async {
+        let mut lifecycle = host_on_socket("run-scenario-line-stop", 1, Harness::Echo, Boot::Works);
+        let mut host = host("scenario-line-stop");
+        host.usage.orders = lifecycle.orders.clone();
+        let store = lifecycle.store.clone();
+        let (listener, url) = listening().await;
+        let (failed, answer) = served(&mut host, &mut lifecycle, &url, async {
+            let mut peer = Peer::welcome_on(64, &listener, store, None).await;
+            peer.order(&crate::line::tests::start("turn-1", "session-1", "one"))
+                .await;
+            peer.until("TurnReady").await;
+            let failed = peer.order(&json!({"type": "TurnStop", "turnIds": ["turn-1"]})).await;
+            let answer = peer.socket.next().await.expect("the host stays connected");
+            let answer = answer.expect("an answer").to_text().expect("a text answer").to_string();
+            peer.hang_up().await;
+            (failed, answer)
+        })
+        .await;
+
+        assert_eq!(failed["message"]["type"], "TurnFailed", "{failed}");
+        assert_eq!(failed["message"]["reason"], "Cancelled", "{failed}");
+        assert!(answer.contains("OrderTaken"), "{answer}");
+        assert!(host
+            .channel
+            .state()
+            .unacked
+            .iter()
+            .any(|frame| frame.message == failed["message"]));
+        assert!(lifecycle.orders.line.is_empty());
+    })
+    .await
+    .expect("the scenario ends within its bound");
+}
