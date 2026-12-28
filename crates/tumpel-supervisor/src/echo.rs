@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::future::Pending;
+use std::future::{ready, Future, Pending};
 use std::num::{NonZeroU32, NonZeroU64};
 use std::path::{Path, PathBuf};
 
@@ -168,16 +168,13 @@ pub struct EchoMachine {
     session: PathBuf,
 }
 
-impl Machine for EchoMachine {
-    type Guest = EchoGuest;
-    type Exit = Pending<Result<(), String>>;
-
-    async fn start(&mut self, boot: &Boot, _: Option<&Path>) -> Result<(EchoGuest, GuestHello), String> {
+impl EchoMachine {
+    fn greet(&self, boot: &Boot) -> Result<GuestHello, String> {
         let drive = self.drive();
         std::fs::create_dir_all(&self.session)
             .and_then(|()| std::fs::write(&drive, "echo"))
             .map_err(|error| format!("writing {}: {error}", drive.display()))?;
-        let hello = GuestHello {
+        Ok(GuestHello {
             harness: bounded("the harness of the echo", boot.harness().harness.to_string())?,
             harness_version: bounded(
                 "the harness version of the echo",
@@ -186,16 +183,28 @@ impl Machine for EchoMachine {
             last_line_seq: Sequence(0),
             protocol_version: guest_protocol().ok_or("this supervisor names no guest protocol")?,
             type_: GuestHelloType::GuestHello,
-        };
-        Ok((EchoGuest::default(), hello))
+        })
+    }
+}
+
+impl Machine for EchoMachine {
+    type Guest = EchoGuest;
+    type Exit = Pending<Result<(), String>>;
+
+    fn start(
+        &mut self,
+        boot: &Boot,
+        _: Option<&Path>,
+    ) -> impl Future<Output = Result<(EchoGuest, GuestHello), String>> + Send {
+        ready(self.greet(boot).map(|hello| (EchoGuest::default(), hello)))
     }
 
-    async fn pause(&mut self) -> Result<(), String> {
-        Ok(())
+    fn pause(&mut self) -> impl Future<Output = Result<(), String>> + Send {
+        ready(Ok(()))
     }
 
-    async fn resume(&mut self) -> Result<(), String> {
-        Ok(())
+    fn resume(&mut self) -> impl Future<Output = Result<(), String>> + Send {
+        ready(Ok(()))
     }
 
     fn drive(&self) -> PathBuf {
@@ -206,8 +215,8 @@ impl Machine for EchoMachine {
         guest_protocol()
     }
 
-    async fn stop(self) -> Result<String, String> {
-        Ok("never ran, this is the echo".to_string())
+    fn stop(self) -> impl Future<Output = Result<String, String>> + Send {
+        ready(Ok("never ran, this is the echo".to_string()))
     }
 
     fn console_tail(&self) -> String {
@@ -235,8 +244,8 @@ impl Machine for EchoMachine {
         handover(String::new())
     }
 
-    async fn reconnect(&mut self, _: &mut EchoGuest) -> Result<(), String> {
-        Ok(())
+    fn reconnect(&mut self, _: &mut EchoGuest) -> impl Future<Output = Result<(), String>> + Send {
+        ready(Ok(()))
     }
 
     fn exit(&self) -> Self::Exit {
@@ -327,6 +336,35 @@ impl EchoTurn {
 }
 
 impl EchoGuest {
+    fn answer(&mut self, input: &GuestInput) -> Result<(), String> {
+        match input {
+            GuestInput::GuestTurnStart(start) => self.start(start),
+            GuestInput::ChannelTurnSteer(steer) => self.steer(steer),
+            GuestInput::GuestTurnCancel(_) => {
+                if let Some(turn) = self.turn.take() {
+                    self.outbox
+                        .push_back(turn.end(GuestTurnEndReason::Cancelled, "echo: stopped")?);
+                }
+                Ok(())
+            }
+            GuestInput::GuestSnapshotCapture(capture) => {
+                let written = GuestSnapshotWritten {
+                    digest: bounded("the echo's snapshot digest", EMPTY_TAR_SHA256)?,
+                    size_bytes: NonZeroU64::new(EMPTY_TAR.len() as u64).ok_or("the echo's snapshot is empty")?,
+                    snapshot_id: capture.snapshot_id.clone(),
+                    type_: GuestSnapshotWrittenType::SnapshotWritten,
+                };
+                self.outbox.push_back(written.into());
+                Ok(())
+            }
+            GuestInput::GuestClaudeSetupStart(_)
+            | GuestInput::GuestClaudeSetupCode(_)
+            | GuestInput::Unrecognised(_) => {
+                Err("the echo only runs turns; use a host with boxes for this".to_string())
+            }
+        }
+    }
+
     fn start(&mut self, start: &GuestTurnStart) -> Result<(), String> {
         let mut turn = EchoTurn {
             turn_id: start.turn_id.clone(),
@@ -376,33 +414,8 @@ impl EchoGuest {
 }
 
 impl Guest for EchoGuest {
-    async fn send(&mut self, input: &GuestInput) -> Result<(), String> {
-        match input {
-            GuestInput::GuestTurnStart(start) => self.start(start),
-            GuestInput::ChannelTurnSteer(steer) => self.steer(steer),
-            GuestInput::GuestTurnCancel(_) => {
-                if let Some(turn) = self.turn.take() {
-                    self.outbox
-                        .push_back(turn.end(GuestTurnEndReason::Cancelled, "echo: stopped")?);
-                }
-                Ok(())
-            }
-            GuestInput::GuestSnapshotCapture(capture) => {
-                let written = GuestSnapshotWritten {
-                    digest: bounded("the echo's snapshot digest", EMPTY_TAR_SHA256)?,
-                    size_bytes: NonZeroU64::new(EMPTY_TAR.len() as u64).ok_or("the echo's snapshot is empty")?,
-                    snapshot_id: capture.snapshot_id.clone(),
-                    type_: GuestSnapshotWrittenType::SnapshotWritten,
-                };
-                self.outbox.push_back(written.into());
-                Ok(())
-            }
-            GuestInput::GuestClaudeSetupStart(_)
-            | GuestInput::GuestClaudeSetupCode(_)
-            | GuestInput::Unrecognised(_) => {
-                Err("the echo only runs turns; use a host with boxes for this".to_string())
-            }
-        }
+    fn send(&mut self, input: &GuestInput) -> impl Future<Output = Result<(), String>> + Send {
+        ready(self.answer(input))
     }
 
     async fn receive(&mut self) -> Result<GuestMessage, String> {
