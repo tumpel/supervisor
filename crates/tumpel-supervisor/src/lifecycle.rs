@@ -4326,7 +4326,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         u32::try_from(self.slots.len() + self.setups.len()).unwrap_or(u32::MAX)
     }
 
-    fn handover_report_interval(&self) -> Duration {
+    fn handover_report_delay(&self) -> Duration {
         let budgets = self.runner.settings.budgets;
         HANDOVER_REPORT_ALLOWANCE + budgets.boot + budgets.snapshot
     }
@@ -4366,9 +4366,9 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         self.mode = Mode::HandingOver;
         self.parking.send_replace(true);
         eprintln!(
-            "tumpel-supervisor: handing {} boxes to the new supervisor binary: this host claims no new turn, parks each running turn at its next guest message, gives back each turn still waiting for its claim and waits for the boots and snapshots in flight, logging every {} s while any runs",
+            "tumpel-supervisor: handing {} boxes to the new supervisor binary: this host claims no new turn, parks each running turn at its next guest message, gives back each turn still waiting for its claim and waits for the boots and snapshots in flight, logging once if any still runs after {} s",
             self.box_count(),
-            self.handover_report_interval().as_secs()
+            self.handover_report_delay().as_secs()
         );
         let mut queued = Vec::new();
         for slot in self.slots.values_mut() {
@@ -4394,7 +4394,7 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
 
     fn handover_timer(&self) -> AbortHandle {
         let events = self.events.clone();
-        let limit = self.handover_report_interval();
+        let limit = self.handover_report_delay();
         tokio::spawn(async move {
             tokio::time::sleep(limit).await;
             let _ = events.send(Event::HandoverExpired);
@@ -4426,12 +4426,8 @@ impl<V: Vmm, S: Store> Lifecycle<V, S> {
         }
         eprintln!(
             "tumpel-supervisor: HandoverTimedOut: {busy} boxes are still booting, snapshotting or waiting for the control plane to accept a snapshot {} s into the handover; this supervisor keeps them running and hands every box over once each reaches a point it can be handed over",
-            self.handover_report_interval().as_secs()
+            self.handover_report_delay().as_secs()
         );
-        let timer = self.handover_timer();
-        if let Some((_, waiting)) = self.handing.as_mut() {
-            *waiting = timer;
-        }
         Ok(())
     }
 

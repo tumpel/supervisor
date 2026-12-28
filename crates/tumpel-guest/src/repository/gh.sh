@@ -35,7 +35,7 @@ if [ -z "$repo" ]; then
   case $url in *github.com[:/]*) repo=${url#*github.com[:/]} ;; esac
 fi
 owner=$(printf '%s' "${repo%%/*}" | tr '[:upper:]' '[:lower:]')
-ask() { curl -sS -g --path-as-is --noproxy '*' -w ' %{http_code}' "$TUMPEL_GITHUB_URL$1/token"; }
+ask() { curl -sS -g --max-time 20 --path-as-is --noproxy '*' -w ' %{http_code}' "$TUMPEL_GITHUB_URL$1/token"; }
 answer=' 404'
 [ -z "$owner" ] || answer=$(ask "/$owner")
 case $answer in

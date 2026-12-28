@@ -38,7 +38,7 @@ async fn challenge(url: &str) -> Result<(), String> {
     })
     .await
     .map_err(|_| format!("{url} sent no Challenge within {} s", CHALLENGE.as_secs()))??;
-    let _ = stream.send(Message::Close(None)).await;
+    let _ = timeout(CHALLENGE, stream.send(Message::Close(None))).await;
     Ok(())
 }
 
