@@ -1,12 +1,12 @@
 use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::num::NonZeroU32;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use chrono::{DateTime, FixedOffset, SecondsFormat, Utc};
 use ring::digest::{digest, SHA256};
-use rusqlite::Connection;
+use rusqlite::{Connection, Params};
 use serde::Deserialize;
 use serde_json::Value;
 use tumpel_protocol::types::{
@@ -71,27 +71,36 @@ impl Message {
 }
 
 pub struct Messages {
-    store: Connection,
+    path: PathBuf,
     waiting: BTreeMap<i64, Message>,
+}
+
+fn open(path: &Path) -> rusqlite::Result<Connection> {
+    let store = Connection::open(path)?;
+    store.execute_batch(
+        "PRAGMA synchronous = EXTRA; CREATE TABLE IF NOT EXISTS messages (number INTEGER PRIMARY KEY, session TEXT NOT NULL, message TEXT NOT NULL) STRICT",
+    )?;
+    Ok(store)
 }
 
 fn unwritten(error: impl std::fmt::Display) -> ChannelError {
     ChannelError::Store(format!("the messages that wait in line.db: {error}"))
 }
 
+fn change(path: &Path, statement: &str, values: impl Params) -> Result<(), ChannelError> {
+    open(path)
+        .and_then(|store| store.execute(statement, values))
+        .map(|_| ())
+        .map_err(unwritten)
+}
+
 impl Messages {
     /// # Errors
     /// Fails when the database cannot be read.
     pub fn load(path: &Path) -> Result<Self, ChannelError> {
-        let store = Connection::open(path).map_err(unwritten)?;
-        store
-            .execute_batch(
-                "CREATE TABLE IF NOT EXISTS messages (number INTEGER PRIMARY KEY, session TEXT NOT NULL, message TEXT NOT NULL) STRICT",
-            )
-            .map_err(unwritten)?;
-        let rows = Self::rows(&store).map_err(unwritten)?;
+        let rows = Self::rows(path).map_err(unwritten)?;
         let mut messages = Self {
-            store,
+            path: path.to_path_buf(),
             waiting: BTreeMap::new(),
         };
         for (number, session, message) in rows {
@@ -101,7 +110,8 @@ impl Messages {
         Ok(messages)
     }
 
-    fn rows(store: &Connection) -> rusqlite::Result<Vec<(i64, String, String)>> {
+    fn rows(path: &Path) -> rusqlite::Result<Vec<(i64, String, String)>> {
+        let store = open(path)?;
         let mut waiting = store.prepare("SELECT number, session, message FROM messages")?;
         let rows = waiting.query_map((), |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
         rows.collect()
@@ -131,12 +141,11 @@ impl Messages {
 
     fn add(&mut self, session: String, message: Value, due: Option<Instant>) -> Result<(), ChannelError> {
         let number = self.waiting.last_key_value().map_or(1, |(last, _)| last + 1);
-        self.store
-            .execute(
-                "INSERT INTO messages (number, session, message) VALUES (?1, ?2, ?3)",
-                (number, &session, message.to_string()),
-            )
-            .map_err(unwritten)?;
+        change(
+            &self.path,
+            "INSERT INTO messages (number, session, message) VALUES (?1, ?2, ?3)",
+            (number, &session, message.to_string()),
+        )?;
         self.hold(number, session, message, due);
         Ok(())
     }
@@ -149,19 +158,16 @@ impl Messages {
         if !append_lines(&mut last.content, lines) {
             return Ok(false);
         }
-        self.store
-            .execute(
-                "UPDATE messages SET message = ?2 WHERE number = ?1",
-                (number, last.content.to_string()),
-            )
-            .map_err(unwritten)?;
+        change(
+            &self.path,
+            "UPDATE messages SET message = ?2 WHERE number = ?1",
+            (number, last.content.to_string()),
+        )?;
         Ok(true)
     }
 
     fn remove(&mut self, number: i64) -> Result<Value, ChannelError> {
-        self.store
-            .execute("DELETE FROM messages WHERE number = ?1", [number])
-            .map_err(unwritten)?;
+        change(&self.path, "DELETE FROM messages WHERE number = ?1", [number])?;
         Ok(self
             .waiting
             .remove(&number)
@@ -251,11 +257,7 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
             self.push(message.clone());
         }
         self.store.save(&self.state)?;
-        messages
-            .store
-            .execute("DELETE FROM messages", ())
-            .map_err(unwritten)
-            .map(|_| ())
+        change(&messages.path, "DELETE FROM messages", ())
     }
 
     pub fn belongs(&mut self, id: &EntityId, session_id: &EntityId) {

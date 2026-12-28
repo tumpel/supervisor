@@ -1170,7 +1170,7 @@ fn open_channel(
     for (turn_id, session_id) in running {
         channel.belongs(&turn_id, &session_id);
     }
-    if matches!(unread, Unread::File) {
+    if matches!(unread, Unread::File(_)) {
         return Ok(channel);
     }
     let waiting = Messages::load(&dir.join(line::FILE)).map_err(|error| store_lost(&error))?;
