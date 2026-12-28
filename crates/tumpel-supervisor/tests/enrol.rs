@@ -37,7 +37,7 @@ impl Drop for TestDir {
     }
 }
 
-async fn read_enrol_request(stream: &mut TcpStream) -> io::Result<(String, HostEnrol)> {
+async fn read_request(stream: &mut TcpStream) -> io::Result<(String, Vec<u8>)> {
     let mut buffer = Vec::new();
     let head_end = loop {
         if let Some(at) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
@@ -48,7 +48,7 @@ async fn read_enrol_request(stream: &mut TcpStream) -> io::Result<(String, HostE
         if read == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
-                "the client closed before sending the enrolment request head",
+                "the client closed before sending the request head",
             ));
         }
         buffer.extend_from_slice(&chunk[..read]);
@@ -74,18 +74,19 @@ async fn read_enrol_request(stream: &mut TcpStream) -> io::Result<(String, HostE
         if read == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
-                "the client closed before sending the full enrolment request body",
+                "the client closed before sending the full request body",
             ));
         }
         body.extend_from_slice(&chunk[..read]);
     }
-    let request: HostEnrol = serde_json::from_slice(&body[..length]).map_err(io::Error::other)?;
-    Ok((request_line, request))
+    body.truncate(length);
+    Ok((request_line, body))
 }
 
 async fn answer_enrolment(stream: &mut TcpStream) -> io::Result<HostEnrol> {
-    let (request_line, request) = read_enrol_request(stream).await?;
+    let (request_line, body) = read_request(stream).await?;
     assert!(request_line.starts_with("POST /v1/hosts/enrol "), "{request_line}");
+    let request: HostEnrol = serde_json::from_slice(&body).map_err(io::Error::other)?;
     let reply = json!({
         "architecture": request.architecture,
         "cpuCount": request.cpu_count,
@@ -126,6 +127,15 @@ fn enrol_command(home: &Path, state: &Path, address: std::net::SocketAddr, token
 }
 
 async fn accept_channel_until_heartbeat(control_plane: &TcpListener, host_id: &str) -> io::Result<Option<Value>> {
+    let (mut stream, _) = control_plane.accept().await?;
+    let (request_line, _) = read_request(&mut stream).await?;
+    assert!(
+        request_line.starts_with(&format!("POST /v1/hosts/{host_id}/heartbeat ")),
+        "{request_line}"
+    );
+    stream
+        .write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+        .await?;
     let (stream, _) = control_plane.accept().await?;
     let mut socket = tokio_tungstenite::accept_async(stream)
         .await
