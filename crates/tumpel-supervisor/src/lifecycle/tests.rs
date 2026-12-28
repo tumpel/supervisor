@@ -1142,11 +1142,7 @@ pub(crate) struct Host {
 fn staging(name: &str) -> PathBuf {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../target/lifecycle-tests")
-        .join(if name.starts_with("run-") {
-            format!("{name}-{:?}", std::thread::current().id())
-        } else {
-            name.to_string()
-        });
+        .join(name);
     if dir.exists() {
         std::fs::remove_dir_all(&dir).expect("clearing the last run");
     }
