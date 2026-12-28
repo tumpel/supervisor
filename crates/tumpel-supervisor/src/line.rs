@@ -36,7 +36,6 @@ struct Stored {
     damage: Option<String>,
 }
 
-#[derive(Debug)]
 pub enum Unread {
     Rows(Vec<i64>),
     File(String),

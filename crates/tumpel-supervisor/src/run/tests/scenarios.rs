@@ -232,8 +232,7 @@ async fn an_order_is_answered_at_once_and_its_turn_runs_on_the_one_answer_to_its
             peer.send(&go).await;
             peer.send(&go).await;
             let read = peer.until("TurnComplete").await;
-            peer.hang_up().await;
-            (answer, ready, read)
+            (peer, (answer, ready, read))
         })
         .await;
 
@@ -268,8 +267,7 @@ async fn a_stopped_waiting_turn_has_its_end_stored_before_it_leaves_the_line() {
             let failed = peer.order(&json!({"type": "TurnStop", "turnIds": ["turn-1"]})).await;
             let answer = peer.socket.next().await.expect("the host stays connected");
             let answer = answer.expect("an answer").to_text().expect("a text answer").to_string();
-            peer.hang_up().await;
-            (failed, answer)
+            (peer, (failed, answer))
         })
         .await;
 
