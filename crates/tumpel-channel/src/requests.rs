@@ -10,13 +10,13 @@ use rusqlite::{Connection, Params};
 use serde::Deserialize;
 use serde_json::Value;
 use tumpel_protocol::types::{
-    ChannelControlMessage, ChannelHostMessage, ChannelHostReport, ChannelProtocol, ChannelTurnLines, ChannelTurnReady,
-    ChannelTurnReadyType, EntityId, GuestProtocol, GuestProtocolRange, MetricBatch,
+    ChannelControlMessage, ChannelHostMessage, ChannelHostReport, ChannelProtocol, ChannelStoredHostFrame,
+    ChannelTurnLines, ChannelTurnReady, ChannelTurnReadyType, EntityId, GuestProtocol, GuestProtocolRange, MetricBatch,
 };
 
 use crate::{
     append_lines, batch_full, is_turn_lines, protocol, snapshot_done, to_value, understood, update_required, Backoff,
-    ChannelError, Event, Health, HeldIds, HostChannel, Signer, Store, Usage, CHANNEL_VERSION, GUEST_PROTOCOL_VERSION,
+    ChannelError, Health, HeldIds, HostChannel, Key, Signer, Usage, CHANNEL_VERSION, GUEST_PROTOCOL_VERSION,
     TURN_LINES_WAIT,
 };
 
@@ -131,11 +131,6 @@ impl Messages {
         .collect()
     }
 
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.waiting.is_empty()
-    }
-
     pub(crate) fn waiting(&self) -> impl Iterator<Item = &Value> {
         self.waiting.values().map(|waiting| &waiting.content)
     }
@@ -232,7 +227,7 @@ impl Messages {
     }
 }
 
-impl<S: Store, K: Signer> HostChannel<S, K> {
+impl<K: Signer> HostChannel<K> {
     #[must_use]
     pub fn sign(&self, method: &str, path: &str, body: &[u8]) -> SignedRequest {
         let signed_at = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
@@ -242,36 +237,14 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
         }
     }
 
-    #[must_use]
-    pub fn signed(&self) -> bool {
-        self.messages.is_some()
-    }
-
     /// # Errors
     /// Fails when a message cannot be stored.
-    pub fn sign_requests(&mut self, mut messages: Messages) -> Result<(), ChannelError> {
-        for frame in &self.state.unacked {
+    pub fn take_frames(&mut self, frames: Vec<ChannelStoredHostFrame>) -> Result<(), ChannelError> {
+        for frame in frames {
             let session = self.session_of(&frame.message);
-            messages.add(session, frame.message.clone(), Some(Instant::now()))?;
+            self.messages.add(session, frame.message, Some(Instant::now()))?;
         }
-        self.messages = Some(messages);
-        self.version = CHANNEL_VERSION;
-        self.offered.clear();
-        self.state.unacked.clear();
-        self.store.save(&self.state)
-    }
-
-    /// # Errors
-    /// Fails when a message cannot be stored.
-    pub fn send_frames(&mut self) -> Result<(), ChannelError> {
-        let Some(messages) = self.messages.take() else {
-            return Ok(());
-        };
-        for message in messages.waiting() {
-            self.push(message.clone());
-        }
-        self.store.save(&self.state)?;
-        change(&messages.path, "DELETE FROM messages", ())
+        Ok(())
     }
 
     pub fn belongs(&mut self, id: &EntityId, session_id: &EntityId) {
@@ -289,69 +262,55 @@ impl<S: Store, K: Signer> HostChannel<S, K> {
             .to_string()
     }
 
-    pub(crate) fn keep(&mut self, message: &ChannelHostMessage) -> Result<(), ChannelError> {
+    /// # Errors
+    /// Fails when the message cannot be stored.
+    pub fn send(&mut self, message: &ChannelHostMessage) -> Result<(), ChannelError> {
         let value = to_value(message)?;
         let session = self.session_of(&value);
-        let Some(messages) = &mut self.messages else {
-            self.push(value);
-            return Ok(());
-        };
         let kept = match message {
-            ChannelHostMessage::TurnLines(lines) => messages.append(&session, lines)?,
-            ChannelHostMessage::TurnReady(_) => messages.waiting().any(|waiting| *waiting == value),
+            ChannelHostMessage::TurnLines(lines) => self.messages.append(&session, lines)?,
+            ChannelHostMessage::TurnReady(_) => self.messages.waiting().any(|waiting| *waiting == value),
             _ => false,
         };
         if kept {
             return Ok(());
         }
-        messages.add(session, value, None)
+        self.messages.add(session, value, None)
     }
 
     #[must_use]
     pub fn due(&mut self, now: Instant) -> Vec<(i64, String)> {
-        self.messages
-            .as_mut()
-            .map_or_else(Vec::new, |messages| messages.due(now))
+        self.messages.due(now)
     }
 
     pub fn start_again(&mut self) {
-        if let Some(messages) = &mut self.messages {
-            messages.start_again();
-        }
+        self.messages.start_again();
     }
 
     pub fn try_failed(&mut self, number: i64, now: Instant, jitter: u16) -> bool {
-        self.messages
-            .as_mut()
-            .is_some_and(|messages| messages.failed(number, now, jitter))
-    }
-
-    fn take_message(&mut self, number: i64) -> Result<Value, ChannelError> {
-        self.messages
-            .as_mut()
-            .map_or(Ok(Value::Null), |messages| messages.remove(number))
+        self.messages.failed(number, now, jitter)
     }
 
     /// # Errors
     /// Fails when the message cannot be removed from the disk.
     pub fn stored(&mut self, number: i64) -> Result<Value, ChannelError> {
-        let message = self.take_message(number)?;
+        let message = self.messages.remove(number)?;
         self.accepted.extend(snapshot_done(&message));
         Ok(message)
     }
 
     /// # Errors
     /// Fails when the message cannot be removed from the disk or its follow-ups cannot be stored.
-    pub fn message_refused(&mut self, number: i64, reason: String) -> Result<(Value, Event), ChannelError> {
-        let message = self.take_message(number)?;
-        let event = self.dropped(number, &message, reason)?;
-        Ok((message, event))
+    pub fn message_refused(&mut self, number: i64, reason: &str) -> Result<(Value, Option<Key>), ChannelError> {
+        let message = self.messages.remove(number)?;
+        let key = self.dropped(&message, reason)?;
+        Ok((message, key))
     }
 
     /// # Errors
     /// Fails when the supervisor's version does not fit the contract.
     pub fn report(
-        &mut self,
+        &self,
         sent_at: DateTime<FixedOffset>,
         box_capacity: NonZeroU32,
         usage: Usage,

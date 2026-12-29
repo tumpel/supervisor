@@ -1,7 +1,7 @@
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use futures_util::future::{Fuse, FusedFuture};
-use futures_util::{FutureExt, Sink, SinkExt, StreamExt};
+use futures_util::{FutureExt, Sink, SinkExt};
 use ring::signature::Ed25519KeyPair;
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -17,18 +17,15 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::sync::{oneshot, watch};
 use tokio::task::{JoinError, JoinHandle};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
-use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use tumpel_channel::{
-    Backoff, ChannelError, Event, Health, HeldIds, HostChannel, Key, Messages, Phase, Port, RateBackoff, RateLimit,
-    Signer, Store, HEARTBEAT_DEADLINE, UNANSWERED_QUESTIONS,
+    Backoff, ChannelError, Health, HeldIds, HostChannel, Key, Messages, Signer, HEARTBEAT_DEADLINE,
 };
 use tumpel_protocol::types::{
     BoxDiskLimit, BoxMemoryLimit, BoxRetention, ChannelBoxDiscard, ChannelBoxHold, ChannelBoxSuspend,
-    ChannelBoxTeardown, ChannelClaudeSetupBoxOffer, ChannelCloseCode, ChannelControlMessage, ChannelHostMessage,
-    ChannelOrder, ChannelSupervisorUpdateStepReleaseVersion, ChannelTurnGo, ChannelTurnOffer, ChannelTurnSteer,
+    ChannelBoxTeardown, ChannelClaudeSetupBoxOffer, ChannelControlMessage, ChannelHostMessage,
+    ChannelOrder, ChannelSupervisorUpdateStepReleaseVersion, ChannelTurnGo, ChannelTurnOffer,
     ClaudeSetupHarness, EntityId, HostReportedHealth, Sha256Digest, SupervisorChannelState, SupervisorConfig,
     SupervisorFailure, SupervisorHandover, SupervisorHandoverBoxState, SupervisorHostKey, SupervisorRuntime,
     TurnFailureReason,
@@ -36,9 +33,9 @@ use tumpel_protocol::types::{
 
 use crate::boot::BootOrder;
 use crate::bounded;
-use crate::dir::{self, ChannelFile, CHANNEL_FILE, CONFIG_FILE, KEY_FILE, RUNTIME_FILE};
+use crate::dir::{self, CHANNEL_FILE, CONFIG_FILE, KEY_FILE, RUNTIME_FILE};
 use crate::echo::{self, Echo};
-use crate::exchange::{v56, Answer, Answers, Cancels};
+use crate::exchange::{Answer, Answers, Cancels};
 use crate::fd_store;
 use crate::firecracker::{Firecracker, BOX_SLICE};
 use crate::guest_drive;
@@ -101,16 +98,6 @@ struct HostKey(Ed25519KeyPair);
 impl Signer for HostKey {
     fn sign(&self, bytes: &[u8]) -> String {
         STANDARD.encode(self.0.sign(bytes).as_ref())
-    }
-}
-
-#[derive(Default)]
-struct Outbox(Vec<String>);
-
-impl Port for Outbox {
-    fn send(&mut self, text: String) -> Result<(), ChannelError> {
-        self.0.push(text);
-        Ok(())
     }
 }
 
@@ -228,11 +215,10 @@ async fn systemctl(args: &[&str]) -> Result<(), String> {
 
 enum Ended {
     Revoked(String),
-    Refused(String),
     Dropped { progressed: bool, reason: String },
 }
 
-type Channel = HostChannel<ChannelFile, HostKey>;
+type Channel = HostChannel<HostKey>;
 
 struct Usage {
     box_capacity: NonZeroU32,
@@ -269,24 +255,6 @@ impl Usage {
     }
 }
 
-fn hello(
-    channel: &mut Channel,
-    nonce: &str,
-    usage: &Usage,
-    from_box: &mut UnboundedReceiver<Outgoing>,
-    outbox: &mut Outbox,
-    commands: &UnboundedSender<BoxCommand>,
-) -> Result<(), Failure> {
-    let turns = usage.turns.borrow().clone();
-    drain(channel, from_box, outbox, commands)?;
-    channel
-        .hello(nonce, usage.box_capacity, usage.sample()?, turns, outbox)
-        .map_err(|error| match error {
-            ChannelError::Store(_) => store_lost(&error),
-            error => fail(SupervisorFailure::ProtocolError, error.to_string()),
-        })
-}
-
 fn retired_disk(message: &ChannelHostMessage) -> Option<(EntityId, EntityId)> {
     match message {
         ChannelHostMessage::SuspendedDiskEvicted(evicted) => Some((evicted.session_id.clone(), evicted.box_id.clone())),
@@ -298,23 +266,21 @@ fn retired_disk(message: &ChannelHostMessage) -> Option<(EntityId, EntityId)> {
 fn save(
     channel: &mut Channel,
     Outgoing { message, saved }: Outgoing,
-    outbox: &mut Outbox,
 ) -> Result<Option<(EntityId, EntityId)>, Failure> {
     let retired = retired_disk(&message);
-    channel.send(message, outbox).map_err(|error| store_lost(&error))?;
+    channel.send(&message).map_err(|error| store_lost(&error))?;
     if let Some(saved) = saved {
         let _ = saved.send(());
     }
     Ok(retired)
 }
 
-fn store_frame(
+fn store_message(
     channel: &mut Channel,
     outgoing: Outgoing,
-    outbox: &mut Outbox,
     commands: &UnboundedSender<BoxCommand>,
 ) -> Result<(), Failure> {
-    if let Some((session_id, box_id)) = save(channel, outgoing, outbox)? {
+    if let Some((session_id, box_id)) = save(channel, outgoing)? {
         let _ = commands.send(BoxCommand::RetiredStored(session_id, box_id));
     }
     Ok(())
@@ -323,50 +289,28 @@ fn store_frame(
 fn drain(
     channel: &mut Channel,
     from_box: &mut UnboundedReceiver<Outgoing>,
-    outbox: &mut Outbox,
     commands: &UnboundedSender<BoxCommand>,
 ) -> Result<(), Failure> {
     while let Ok(message) = from_box.try_recv() {
-        store_frame(channel, message, outbox, commands)?;
+        store_message(channel, message, commands)?;
     }
     Ok(())
 }
 
-fn held(channel: &Channel, usage: &Usage, limited: HostReportedHealth) -> (HeldIds, Health) {
+fn held(usage: &Usage) -> (HeldIds, Health) {
     let held = HeldIds {
         session_ids: usage.sessions.borrow().clone(),
         claude_setup_ids: usage.claude_setups.borrow().clone(),
         turn_ids: usage.turns.borrow().clone(),
     };
     let refused = usage.kvm_refused.borrow().clone();
-    let deteriorated = *usage.deteriorated.borrow() || refused.is_some();
-    let reported = channel.health(deteriorated, limited);
-    let detail = refused
-        .filter(|_| reported == HostReportedHealth::Deteriorated)
-        .map(|refused| bounded::reported("the missing KVM access", &refused));
+    let reported = if *usage.deteriorated.borrow() || refused.is_some() {
+        HostReportedHealth::Deteriorated
+    } else {
+        HostReportedHealth::Healthy
+    };
+    let detail = refused.map(|refused| bounded::reported("the missing KVM access", &refused));
     (held, Health { reported, detail })
-}
-
-fn beat(
-    channel: &mut Channel,
-    usage: &Usage,
-    from_box: &mut UnboundedReceiver<Outgoing>,
-    limited: HostReportedHealth,
-    outbox: &mut Outbox,
-    commands: &UnboundedSender<BoxCommand>,
-) -> Result<(), Failure> {
-    let (held, health) = held(channel, usage, limited);
-    drain(channel, from_box, outbox, commands)?;
-    channel
-        .heartbeat(
-            chrono::Utc::now().fixed_offset(),
-            usage.sample()?,
-            held,
-            health,
-            || usage.telemetry.heartbeat_batch(),
-            outbox,
-        )
-        .map_err(|error| fail(SupervisorFailure::ProtocolError, error.to_string()))
 }
 
 fn carry_out(
@@ -374,26 +318,31 @@ fn carry_out(
     order: ChannelOrder,
     usage: &Usage,
     from_box: &mut UnboundedReceiver<Outgoing>,
-    outbox: &mut Outbox,
     commands: &UnboundedSender<BoxCommand>,
-) -> Result<(), Failure> {
+) -> Result<Option<String>, Failure> {
     usage.orders.fail_stopped(&order.order);
-    drain(channel, from_box, outbox, commands)?;
-    if let Some(answer) = usage.orders.answer(order) {
-        channel
-            .answer(&answer, outbox)
-            .map_err(|error| fail(SupervisorFailure::ProtocolError, error.to_string()))?;
-    }
+    drain(channel, from_box, commands)?;
+    let answer = usage
+        .orders
+        .answer(order)
+        .map(|answer| serde_json::to_string(&answer))
+        .transpose()
+        .map_err(|error| {
+            fail(
+                SupervisorFailure::ProtocolError,
+                format!("encoding the answer to an order: {error}"),
+            )
+        })?;
     commands.send(BoxCommand::LineChanged).map_err(|_| {
         fail(
             SupervisorFailure::ProtocolError,
             "the box task stopped; restart the supervisor",
         )
-    })
+    })?;
+    Ok(answer)
 }
 
 enum BoxCommand {
-    Turn(Box<(ChannelTurnOffer, BootOrder)>),
     Go(Box<(ChannelTurnOffer, BootOrder)>, Vec<EntityId>),
     NotWanted(Vec<EntityId>),
     LineChanged,
@@ -403,8 +352,6 @@ enum BoxCommand {
     Discard(ChannelBoxDiscard),
     Suspend(ChannelBoxSuspend),
     Answer(Answer),
-    Cancel(EntityId),
-    Steer(ChannelTurnSteer),
     Setup(SetupCommand),
     HandOver(oneshot::Sender<()>),
     Settled(oneshot::Sender<SupervisorHandover>),
@@ -413,7 +360,7 @@ enum BoxCommand {
     SnapshotFailed(EntityId),
     SnapshotNotStored(EntityId),
     AnswersLost,
-    Welcomed(u16, Option<Vec<ChannelBoxHold>>),
+    Welcomed(Vec<ChannelBoxHold>),
     RetiredStored(EntityId, EntityId),
 }
 
@@ -484,13 +431,11 @@ fn box_turn(
 async fn boxes(
     files_dir: PathBuf,
     answers: Answers,
-    cancels: Cancels,
     mut commands: UnboundedReceiver<BoxCommand>,
     lifecycle: UnboundedSender<Input>,
 ) {
     while let Some(command) = commands.recv().await {
         let input = match command {
-            BoxCommand::Turn(turn) => Input::Command(Command::Turn(box_turn(&files_dir, *turn, Vec::new()))),
             BoxCommand::Go(turn, joined) => Input::Go(box_turn(&files_dir, *turn, joined)),
             BoxCommand::NotWanted(turn_ids) => Input::NotWanted(turn_ids),
             BoxCommand::LineChanged => Input::LineChanged,
@@ -509,13 +454,8 @@ async fn boxes(
                 box_id: suspend.box_id,
             })),
             BoxCommand::Setup(setup) => Input::Setup(setup),
-            BoxCommand::Steer(steer) => Input::Steer(steer),
             BoxCommand::Answer(answer) => {
                 answers.deliver(answer);
-                continue;
-            }
-            BoxCommand::Cancel(turn_id) => {
-                cancels.cancel(turn_id);
                 continue;
             }
             BoxCommand::HandOver(reply) => {
@@ -534,7 +474,7 @@ async fn boxes(
             BoxCommand::SnapshotFailed(snapshot_id) => Input::SnapshotFailed(snapshot_id),
             BoxCommand::SnapshotNotStored(snapshot_id) => Input::SnapshotNotStored(snapshot_id),
             BoxCommand::AnswersLost => Input::AnswersLost,
-            BoxCommand::Welcomed(protocol, holds) => Input::Welcomed(protocol, holds),
+            BoxCommand::Welcomed(holds) => Input::Welcomed(holds),
             BoxCommand::RetiredStored(session_id, box_id) => Input::RetiredStored(session_id, box_id),
         };
         if lifecycle.send(input).is_err() {
@@ -613,13 +553,11 @@ fn start_boxes<V: Vmm<Machine: Machine<Guest: Sync> + Sync>>(
         echo,
     };
     let answers = lifecycle.answers();
-    let cancels = lifecycle.cancels();
     let (to_lifecycle, from_boxes) = unbounded_channel();
     let runner = tokio::spawn(lifecycle.run(from_boxes));
     tokio::spawn(boxes(
         Path::new(&*runtime.data_dir).join(crate::persona_files::DIR),
         answers,
-        cancels,
         received,
         to_lifecycle.clone(),
     ));
@@ -728,7 +666,6 @@ async fn publish_handover(
 ) -> Result<(), Failure> {
     let handover = settle_boxes(commands).await?;
     store_unsent(channel, from_box, lifecycle)?;
-    channel.save().map_err(|error| store_lost(&error))?;
     if let Err(error) = dir::write_json(&layout.handover(), &handover) {
         for turn_id in handed_turns(&handover) {
             turn_failed(
@@ -989,7 +926,7 @@ pub(crate) fn load(dir: &Path) -> Result<(SupervisorConfig, Ed25519KeyPair, Supe
             fail(
                 SupervisorFailure::ChannelStateLost,
                 format!(
-                    "{} is missing, so frames the control plane has not acked are lost; delete {} and enrol this host again",
+                    "{} is missing, so messages the control plane has not stored are lost; delete {} and enrol this host again",
                     dir.join(CHANNEL_FILE).display(),
                     dir.display()
                 ),
@@ -1011,13 +948,12 @@ pub(crate) fn load(dir: &Path) -> Result<(SupervisorConfig, Ed25519KeyPair, Supe
 }
 
 pub(crate) struct Started {
-    pub(crate) config: SupervisorConfig,
+    config: SupervisorConfig,
     pair: Ed25519KeyPair,
     state: SupervisorChannelState,
     pub(crate) runtime: SupervisorRuntime,
-    pub(crate) url: String,
     layout: Layout,
-    pub(crate) running: Sha256Digest,
+    running: Sha256Digest,
     version: ChannelSupervisorUpdateStepReleaseVersion,
     source: HttpSource,
     box_size: Size,
@@ -1036,7 +972,6 @@ pub(crate) fn start() -> Result<Started, RunFailure> {
     let layout = Layout::new(binary, dir.clone(), dir::supervisor_unit_path());
     let (config, pair, state) = load(&dir)?;
     let runtime = load_runtime(&dir)?;
-    let url = socket_url(&config.endpoint, &config.host_id, "channel")?;
     let source = HttpSource::new(&config.endpoint).map_err(unusable)?;
     let box_size = Size {
         memory_mib: mib(runtime.memory_mib.into()).ok_or_else(|| {
@@ -1059,7 +994,6 @@ pub(crate) fn start() -> Result<Started, RunFailure> {
         pair,
         state,
         runtime,
-        url,
         layout,
         running,
         version,
@@ -1146,29 +1080,22 @@ async fn prepare(echo: bool) -> Result<(Started, TapPool), RunFailure> {
 }
 
 fn open_channel(
-    state: SupervisorChannelState,
+    mut state: SupervisorChannelState,
     pair: Ed25519KeyPair,
-    config: &SupervisorConfig,
     dir: &Path,
     running: Vec<(EntityId, EntityId)>,
-    unread: &Unread,
 ) -> Result<Channel, Failure> {
-    let mut channel = HostChannel::new(
-        state,
-        ChannelFile(dir.join(CHANNEL_FILE)),
-        HostKey(pair),
-        config.host_id.clone(),
-        env!("TUMPEL_RELEASE_VERSION").to_string(),
-    );
+    let messages = Messages::load(&dir.join(line::FILE)).map_err(|error| store_lost(&error))?;
+    let mut channel = HostChannel::new(messages, HostKey(pair), env!("TUMPEL_RELEASE_VERSION").to_string());
     for (turn_id, session_id) in running {
         channel.belongs(&turn_id, &session_id);
     }
-    if matches!(unread, Unread::File(_)) {
-        return Ok(channel);
-    }
-    let waiting = Messages::load(&dir.join(line::FILE)).map_err(|error| store_lost(&error))?;
-    if !waiting.is_empty() {
-        channel.sign_requests(waiting).map_err(|error| store_lost(&error))?;
+    if !state.unacked.is_empty() {
+        channel
+            .take_frames(std::mem::take(&mut state.unacked))
+            .map_err(|error| store_lost(&error))?;
+        dir::write_json(&dir.join(CHANNEL_FILE), &state)
+            .map_err(|error| fail(SupervisorFailure::ChannelStateLost, format!("{error:#}")))?;
     }
     Ok(channel)
 }
@@ -1205,13 +1132,18 @@ pub async fn run(
         echo,
     };
     let (usage, mut runner, lifecycle) = launch(&started.runtime, boxes).await?;
-    let (url, config) = (started.url, started.config);
+    let config = started.config;
     let heartbeat = Duration::from_secs(u64::from(started.runtime.heartbeat_interval_seconds.get()));
-    let mut channel = open_channel(started.state, started.pair, &config, &dir, running, &unread)?;
-    let mut requests = Requests::new(&config)?;
+    if let Unread::File(cause) = &unread {
+        line.set_aside(cause)
+            .map_err(|error| fail(SupervisorFailure::ChannelStateLost, error))?;
+    }
+    let mut channel = open_channel(started.state, started.pair, &dir, running)?;
     store_unsent(&mut channel, &mut from_box, &lifecycle)?;
-    if let Err(error) = line.forget(&unread) {
-        eprintln!("tumpel-supervisor: {error}; the next start reports the unreadable turns again");
+    if let Unread::Rows(numbers) = &unread {
+        if let Err(error) = line.delete(numbers) {
+            eprintln!("tumpel-supervisor: {error}; the next start reports the unreadable turns again");
+        }
     }
     let (restart, mut restarted) = unbounded_channel();
     let updates = Updates {
@@ -1233,7 +1165,6 @@ pub async fn run(
     let mut serving = Box::pin(
         serve(
             &mut channel,
-            &url,
             heartbeat,
             &usage,
             &commands,
@@ -1241,7 +1172,6 @@ pub async fn run(
             &config,
             &dir,
             &updates,
-            Some(&mut requests),
         )
         .fuse(),
     );
@@ -1304,7 +1234,7 @@ fn store_unsent(
     lifecycle: &UnboundedSender<Input>,
 ) -> Result<(), Failure> {
     while let Ok(outgoing) = from_box.try_recv() {
-        if let Some((session_id, box_id)) = save(channel, outgoing, &mut Outbox::default())? {
+        if let Some((session_id, box_id)) = save(channel, outgoing)? {
             let _ = lifecycle.send(Input::RetiredStored(session_id, box_id));
         }
     }
@@ -1314,7 +1244,6 @@ fn store_unsent(
 #[allow(clippy::too_many_arguments)]
 async fn serve(
     channel: &mut Channel,
-    url: &str,
     heartbeat: Duration,
     usage: &Usage,
     commands: &UnboundedSender<BoxCommand>,
@@ -1322,25 +1251,13 @@ async fn serve(
     config: &SupervisorConfig,
     dir: &Path,
     updates: &Updates,
-    mut requests: Option<&mut Requests>,
 ) -> Result<Stopped, Failure> {
+    let mut requests = Requests::new(config)?;
     let mut backoff = Backoff::default();
-    let mut limit = RateLimit::default();
     loop {
-        let signed = match requests.as_deref_mut() {
-            Some(requests) => {
-                requests
-                    .session(channel, heartbeat, usage, commands, from_box, updates, dir)
-                    .await?
-            }
-            None => None,
-        };
-        let ended = match signed {
-            Some(ended) => ended,
-            None => session(channel, url, heartbeat, usage, commands, from_box, updates, &mut limit).await?,
-        };
-        let wait = match next(channel, &mut backoff, url, ended, jitter()) {
-            Next::Revoked(reason) => {
+        let session = requests.session(channel, heartbeat, usage, commands, from_box, updates);
+        let (progressed, reason) = match session.await? {
+            Ended::Revoked(reason) => {
                 let key = dir.join(KEY_FILE);
                 std::fs::remove_file(&key).map_err(|error| {
                     fail(
@@ -1358,66 +1275,20 @@ async fn serve(
                 );
                 return Ok(Stopped::Revoked);
             }
-            Next::Update(reason) => {
-                eprintln!("the control plane refused this supervisor's protocol ({reason}); updating now");
-                let outcome = updates.updater.now().await;
-                match outcome {
-                    Outcome::Restart => return Ok(Stopped::Updated),
-                    Outcome::Busy => return Err(fail(SupervisorFailure::ProtocolError, reason)),
-                    _ => {}
-                }
-                channel.step_up();
-                let wait = backoff.next(false, jitter());
-                eprintln!(
-                    "the supervisor update ended {outcome:?} and this supervisor's protocol is still refused; reconnecting in {:.1}s",
-                    wait.as_secs_f64()
-                );
-                wait
-            }
-            Next::Reconnect(wait) => wait,
+            Ended::Dropped { progressed, reason } => (progressed, reason),
         };
+        let wait = backoff.next(progressed, jitter());
+        eprintln!(
+            "the connection to {} dropped: {reason}; reconnecting in {:.1}s",
+            *config.endpoint,
+            wait.as_secs_f64()
+        );
         let wake = tokio::time::Instant::now() + wait;
         loop {
             tokio::select! {
                 () = tokio::time::sleep_until(wake) => break,
-                Some(message) = from_box.recv() => {
-                    store_frame(channel, message, &mut Outbox::default(), commands)?;
-                }
+                Some(message) = from_box.recv() => store_message(channel, message, commands)?,
             }
-        }
-    }
-}
-
-enum Next {
-    Revoked(String),
-    Update(String),
-    Reconnect(Duration),
-}
-
-fn next<S: Store, K: Signer>(
-    channel: &mut HostChannel<S, K>,
-    backoff: &mut Backoff,
-    url: &str,
-    ended: Ended,
-    jitter: u16,
-) -> Next {
-    match ended {
-        Ended::Revoked(reason) => Next::Revoked(reason),
-        Ended::Refused(reason) => match channel.step_down() {
-            Some(version) => {
-                eprintln!("the control plane refused this supervisor's newest protocol ({reason}); reconnecting with protocol {version}");
-                Next::Reconnect(Duration::ZERO)
-            }
-            None => Next::Update(reason),
-        },
-        Ended::Dropped { progressed, reason } => {
-            channel.step_up();
-            let wait = backoff.next(progressed, jitter);
-            eprintln!(
-                "channel to {url} dropped: {reason}; reconnecting in {:.1}s",
-                wait.as_secs_f64()
-            );
-            Next::Reconnect(wait)
         }
     }
 }
@@ -1429,7 +1300,7 @@ fn dropped(progressed: bool, reason: impl Into<String>) -> Ended {
     }
 }
 
-fn frame_dropped(commands: &UnboundedSender<BoxCommand>, reason: String, key: Option<Key>) -> Result<(), Failure> {
+fn message_dropped(commands: &UnboundedSender<BoxCommand>, reason: String, key: Option<Key>) -> Result<(), Failure> {
     eprintln!("tumpel-supervisor: {reason}; dropped it");
     if key.is_some_and(|key| commands.send(BoxCommand::Answer(Answer::Refused(key, reason))).is_err()) {
         return Err(fail(
@@ -1440,45 +1311,15 @@ fn frame_dropped(commands: &UnboundedSender<BoxCommand>, reason: String, key: Op
     Ok(())
 }
 
-fn closed(
-    channel: &mut Channel,
-    commands: &UnboundedSender<BoxCommand>,
-    frame: Option<&CloseFrame>,
-) -> Result<Ended, Failure> {
-    if let Some(frame) = frame.filter(|frame| u16::from(frame.code) == ChannelCloseCode::STORE_FAILED) {
-        if let Event::FrameRefused { reason, key, .. } = channel
-            .store_failed(&frame.reason)
-            .map_err(|error| store_lost(&error))?
-        {
-            frame_dropped(commands, reason, key)?;
-            accepted(channel, commands)?;
-        }
-    }
-    closed_by_peer(frame, channel.progressed())
-}
-
-fn closed_by_peer(frame: Option<&CloseFrame>, progressed: bool) -> Result<Ended, Failure> {
-    let Some(frame) = frame else {
-        return Ok(dropped(progressed, "the control plane closed the connection"));
-    };
-    let reason = frame.reason.to_string();
-    match u16::from(frame.code) {
-        ChannelCloseCode::BAD_SIGNATURE => Err(fail(SupervisorFailure::ProtocolError, reason)),
-        ChannelCloseCode::UNSUPPORTED_VERSION => Ok(Ended::Refused(reason)),
-        ChannelCloseCode::REVOKED => Ok(Ended::Revoked(reason)),
-        code => Ok(dropped(progressed, format!("closed with {code}: {reason}"))),
-    }
-}
-
 fn box_command(message: ChannelControlMessage, channel: &mut Channel) -> Result<Option<BoxCommand>, String> {
     Ok(Some(match message {
-        ChannelControlMessage::Unrecognised(_) => {
+        ChannelControlMessage::Unrecognised(_)
+        | ChannelControlMessage::TurnOffer(_)
+        | ChannelControlMessage::TurnWithdrawn(_)
+        | ChannelControlMessage::TurnClaimed(_)
+        | ChannelControlMessage::TurnCancel(_) => {
             tumpel_channel::update_required();
             return Ok(None);
-        }
-        ChannelControlMessage::TurnOffer(offer) => {
-            channel.belongs(&offer.turn_id, &offer.session_id);
-            BoxCommand::Turn(turn(offer)?)
         }
         ChannelControlMessage::TurnGo(ChannelTurnGo {
             offer, joined_turn_ids, ..
@@ -1497,9 +1338,6 @@ fn box_command(message: ChannelControlMessage, channel: &mut Channel) -> Result<
         ChannelControlMessage::BoxSuspend(suspend) => BoxCommand::Suspend(suspend),
         ChannelControlMessage::SnapshotNotStored(not_stored) => BoxCommand::SnapshotNotStored(not_stored.snapshot_id),
         ChannelControlMessage::RestoreDownloads(downloads) => BoxCommand::Answer(Answer::Downloads(downloads)),
-        ChannelControlMessage::TurnWithdrawn(withdrawn) => BoxCommand::Answer(Answer::Withdrawn(withdrawn)),
-        ChannelControlMessage::TurnClaimed(claimed) => BoxCommand::Answer(Answer::Claimed(claimed)),
-        ChannelControlMessage::TurnCancel(cancel) => BoxCommand::Cancel(cancel.turn_id),
         ChannelControlMessage::ClaudeSetupBoxOffer(offer) => BoxCommand::Setup(setup_order(offer)?),
         ChannelControlMessage::ClaudeSetupBoxCode(code) => BoxCommand::Setup(SetupCommand::Code {
             claude_setup_id: code.claude_setup_id,
@@ -1509,25 +1347,6 @@ fn box_command(message: ChannelControlMessage, channel: &mut Channel) -> Result<
         ChannelControlMessage::ClaudeSetupBoxDiscard(discard) => BoxCommand::Setup(SetupCommand::Discard {
             claude_setup_id: discard.claude_setup_id,
         }),
-    }))
-}
-
-fn pack_answer(answer: v56::ChannelControlMessage) -> Option<BoxCommand> {
-    Some(BoxCommand::Answer(match answer {
-        v56::ChannelControlMessage::SnapshotChunkCheckHeld(held) => Answer::ChunkCheckHeld(held),
-        v56::ChannelControlMessage::SnapshotIndexUpload(upload) => Answer::IndexUpload(upload),
-        v56::ChannelControlMessage::SnapshotPackUploads(uploads) => Answer::PackUploads(uploads),
-        v56::ChannelControlMessage::SnapshotChunksHeld(held) => {
-            eprintln!(
-                "tumpel-supervisor: the answer to SnapshotChunks part {} of snapshot {} arrived with nothing waiting for it; dropped it",
-                held.part, *held.snapshot_id
-            );
-            return None;
-        }
-        _ => {
-            tumpel_channel::update_required();
-            return None;
-        }
     }))
 }
 
@@ -1545,21 +1364,6 @@ fn accepted(channel: &mut Channel, commands: &UnboundedSender<BoxCommand>) -> Re
     Ok(())
 }
 
-fn rate_limited(
-    limit: &mut RateLimit,
-    url: &str,
-    reason: &str,
-    frames_per_minute: u32,
-    retry_after: chrono::DateTime<chrono::Utc>,
-) {
-    if let RateBackoff::Until(until) = limit.limited(chrono::Utc::now(), retry_after, frames_per_minute, jitter()) {
-        eprintln!(
-            "tumpel-supervisor: RateLimited: {url} refused a frame: {reason}; this host reports RateLimited and holds its frames until {}, then sends them again",
-            until.to_rfc3339()
-        );
-    }
-}
-
 async fn send(
     sink: &mut (impl Sink<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin),
     message: Message,
@@ -1575,111 +1379,6 @@ async fn dial(request: impl IntoClientRequest + Unpin) -> Result<WebSocketStream
         Ok(Ok((stream, _))) => Ok(stream),
         Ok(Err(error)) => Err(format!("dialing failed: {error}")),
         Err(_) => Err(format!("connect timed out after {}s", CONNECT_DEADLINE.as_secs())),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn session(
-    channel: &mut Channel,
-    url: &str,
-    heartbeat: Duration,
-    usage: &Usage,
-    commands: &UnboundedSender<BoxCommand>,
-    from_box: &mut UnboundedReceiver<Outgoing>,
-    updates: &Updates,
-    limit: &mut RateLimit,
-) -> Result<Ended, Failure> {
-    let stream = match dial(url).await {
-        Ok(stream) => stream,
-        Err(reason) => return Ok(dropped(false, reason)),
-    };
-    let (mut sink, mut source) = stream.split();
-    channel.connect();
-    let mut outbox = Outbox::default();
-    let mut last_received = Instant::now();
-    let mut last_beat = Instant::now();
-    let mut tick = tokio::time::interval(TICK);
-    loop {
-        let ended = tokio::select! {
-            message = source.next() => match message {
-                None => Some(Ok(dropped(channel.progressed(), "the connection ended"))),
-                Some(Err(error)) => Some(Ok(dropped(channel.progressed(), error.to_string()))),
-                Some(Ok(Message::Close(frame))) => Some(closed(channel, commands, frame.as_ref())),
-                Some(Ok(Message::Text(text))) => {
-                    last_received = Instant::now();
-                    let received = channel.receive(text.as_str());
-                    match accepted(channel, commands) {
-                        Err(failure) => Some(Err(failure)),
-                        Ok(()) => match received {
-                            Ok(Event::Challenged(nonce)) => hello(channel, &nonce, usage, from_box, &mut outbox, commands).err().map(Err),
-                            Ok(Event::Welcomed(holds)) => {
-                                eprintln!("connected to {url}");
-                                last_beat = Instant::now();
-                                commands.send(BoxCommand::Welcomed(channel.version(), holds))
-                                    .inspect(|()| updates.welcomed())
-                                    .err().map(|_| Err(fail(SupervisorFailure::ProtocolError, "the box task stopped; restart the supervisor")))
-                            }
-                            Ok(Event::Message(message)) => match box_command(*message, channel) {
-                                Ok(Some(command)) => commands.send(command).err().map(|_| Err(fail(SupervisorFailure::ProtocolError, "the box task stopped; restart the supervisor"))),
-                                Ok(None) => None,
-                                Err(error) => Some(Err(fail(SupervisorFailure::ProtocolError, error))),
-                            },
-                            Ok(Event::TurnSteer(steer)) => commands.send(BoxCommand::Steer(steer)).err().map(|_| Err(fail(SupervisorFailure::ProtocolError, "the box task stopped; restart the supervisor"))),
-                            Ok(Event::Order(order)) => carry_out(channel, *order, usage, from_box, &mut outbox, commands).err().map(Err),
-                            Ok(Event::PackAnswer(answer)) => pack_answer(*answer).and_then(|command| commands.send(command).err().map(|_| Err(fail(SupervisorFailure::ProtocolError, "the box task stopped; restart the supervisor")))),
-                            Ok(Event::FrameRefused { seq: _, reason, key }) => {
-                                match frame_dropped(commands, reason, key) {
-                                    Err(failure) => Some(Err(failure)),
-                                    Ok(()) => channel.transmit_due(Instant::now(), &mut outbox).err().map(|error| Err(store_lost(&error))),
-                                }
-                            }
-                            Ok(Event::FrameRateLimited { seq: _, reason, frames_per_minute, retry_after }) => {
-                                rate_limited(limit, url, &reason, frames_per_minute, retry_after);
-                                None
-                            }
-                            Ok(Event::ReleasePublished) => {
-                                updates.announced();
-                                None
-                            }
-                            Ok(Event::None | Event::Heartbeat) => None,
-                            Err(ChannelError::Protocol(reason)) => {
-                                let close = CloseFrame { code: CloseCode::from(ChannelCloseCode::PROTOCOL_ERROR), reason: reason.chars().take(120).collect::<String>().into() };
-                                let _ = send(&mut sink, Message::Close(Some(close))).await;
-                                Some(Ok(dropped(channel.progressed(), reason)))
-                            }
-                            Err(error) => Some(Err(fail(SupervisorFailure::ChannelStateLost, error.to_string()))),
-                        },
-                    }
-                }
-                Some(Ok(_)) => None,
-            },
-            Some(message) = from_box.recv() => store_frame(channel, message, &mut outbox, commands).err().map(Err),
-            _ = tick.tick() => {
-                let now = chrono::Utc::now();
-                if last_received.elapsed() >= HEARTBEAT_DEADLINE {
-                    Some(Ok(dropped(channel.progressed(), format!("nothing arrived for {} seconds", HEARTBEAT_DEADLINE.as_secs()))))
-                } else if let Some(turn_id) = channel.unanswered() {
-                    Some(Ok(dropped(channel.progressed(), format!("the control plane did not answer whether turn {} may run, {UNANSWERED_QUESTIONS} times", **turn_id))))
-                } else if channel.phase() == Phase::Open && last_beat.elapsed() >= heartbeat {
-                    last_beat = Instant::now();
-                    beat(channel, usage, from_box, limit.health(now), &mut outbox, commands).err().map(Err)
-                } else if channel.phase() == Phase::Open && channel.withholding() && !limit.paused(now) {
-                    channel.release(limit.release_budget(TICK), &mut outbox).err().map(|error| Err(store_lost(&error)))
-                } else {
-                    channel.transmit_due(Instant::now(), &mut outbox).err().map(|error| Err(store_lost(&error)))
-                }
-            }
-        };
-        if let Some(ended) = ended.or_else(|| accepted(channel, commands).err().map(Err)) {
-            channel.disconnect();
-            return ended;
-        }
-        for text in outbox.0.drain(..) {
-            if let Err(reason) = send(&mut sink, Message::Text(text.into())).await {
-                channel.disconnect();
-                return Ok(dropped(channel.progressed(), reason));
-            }
-        }
     }
 }
 

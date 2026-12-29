@@ -5,8 +5,7 @@ use std::io::Write;
 use std::num::NonZeroU32;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use tumpel_channel::{ChannelError, Store};
-use tumpel_protocol::types::{BoxDiskLimit, BoxMemoryLimit, SupervisorChannelState, SupervisorRuntime};
+use tumpel_protocol::types::{BoxDiskLimit, BoxMemoryLimit, SupervisorRuntime};
 
 use crate::pool::{default_box_capacity, mib};
 use crate::usage;
@@ -160,15 +159,6 @@ pub fn read_json<T: DeserializeOwned>(path: &Path, schema: &str) -> Result<Optio
     serde_json::from_str(&text)
         .map(Some)
         .with_context(|| format!("{} does not match the {schema} schema in typespec", path.display()))
-}
-
-pub struct ChannelFile(pub PathBuf);
-
-impl Store for ChannelFile {
-    fn save(&mut self, state: &SupervisorChannelState) -> Result<(), ChannelError> {
-        let text = serde_json::to_string(state).map_err(|error| ChannelError::Store(error.to_string()))?;
-        write_private(&self.0, &text).map_err(|error| ChannelError::Store(format!("{}: {error}", self.0.display())))
-    }
 }
 
 #[cfg(test)]

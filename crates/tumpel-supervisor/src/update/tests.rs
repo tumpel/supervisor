@@ -375,7 +375,7 @@ async fn a_refused_binary_is_never_downloaded_again() {
     std::fs::write(layout.state.join(REFUSAL_FILE), refusal.to_string()).expect("the refusal is written");
     let mut run = updater(&layout, FakeSource::binary(&script), limits());
     assert_eq!(run.updater.announced().await, Outcome::Refused);
-    assert_eq!(run.updater.now().await, Outcome::Refused);
+    assert_eq!(run.updater.announced().await, Outcome::Refused);
     assert_eq!(run.updater.source.downloads.load(Ordering::SeqCst), 0);
     assert_eq!(seen(&mut run.events), vec![]);
     assert!(!layout.candidate.exists());
@@ -560,7 +560,7 @@ async fn an_update_goes_only_to_a_newer_supervisor_version() {
     };
     let run = updater(&layout, source, limits());
     assert_eq!(run.updater.announced().await, Outcome::Refused);
-    assert_eq!(run.updater.now().await, Outcome::Refused);
+    assert_eq!(run.updater.announced().await, Outcome::Refused);
     assert_eq!(text(&layout.binary), OLD_BINARY);
 }
 
@@ -576,7 +576,7 @@ async fn an_updater_closed_while_it_fetches_a_release_swaps_nothing() {
     }
     run.updater.close();
     assert_eq!(notice.await, Outcome::Busy);
-    assert_eq!(run.updater.now().await, Outcome::Busy);
+    assert_eq!(run.updater.announced().await, Outcome::Busy);
     assert_eq!(text(&layout.binary), OLD_BINARY);
     assert_eq!(seen(&mut run.events), [Seen::Step(SupervisorUpdatePhase::DryRunning)]);
 }

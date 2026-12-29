@@ -9,12 +9,9 @@ use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
-use futures_util::{SinkExt, StreamExt};
 use ring::rand::SystemRandom;
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use serde_json::{json, Value};
-use tokio_tungstenite::tungstenite::Message;
-use tumpel_protocol::types::SupervisorCheckReport;
 
 const BINARY: &str = env!("CARGO_BIN_EXE_tumpel-supervisor");
 const CHECKS: [&str; 8] = [
@@ -193,46 +190,6 @@ fn the_image_cache_check_fails_a_read_only_guest_drive_directory_without_writing
         assert!(report.contains(&format!("{status} image cache: ")), "{report}");
         assert_eq!(contents(&host.root).expect("read state after report"), before);
     }
-}
-
-#[tokio::test]
-async fn explicit_check_still_dials_for_a_challenge_and_prints_a_supervisor_check_report() {
-    let control_plane = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("control-plane boundary");
-    let host = Host::new(
-        "check",
-        &format!("http://{}", control_plane.local_addr().expect("listener address")),
-    )
-    .expect("test host");
-    let server = async {
-        let (stream, _) = control_plane.accept().await.expect("connection");
-        let mut socket = tokio_tungstenite::accept_async(stream).await.expect("websocket");
-        socket
-            .send(Message::text(
-                r#"{"type":"Challenge","nonce":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}"#,
-            ))
-            .await
-            .expect("challenge");
-        assert!(matches!(socket.next().await, Some(Ok(Message::Close(_)))));
-    };
-    let mut check = tokio::process::Command::from(host.command(Path::new(BINARY)));
-    check.arg("check").kill_on_drop(true);
-    let ((), output) = tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(server, check.output()) })
-        .await
-        .expect("check completes after the challenge");
-    let output = output.expect("check exits");
-    assert!(output.status.success(), "{output:?}");
-    let report: SupervisorCheckReport = serde_json::from_slice(&output.stdout).expect("legacy check report");
-    assert_eq!(report.supervisor_version.as_str(), env!("TUMPEL_RELEASE_VERSION"));
-    assert_eq!(
-        report.channel_protocol_version.get(),
-        u32::from(tumpel_channel::CHANNEL_VERSION)
-    );
-    assert_eq!(
-        report.guest_protocol_version.get(),
-        u32::from(tumpel_channel::GUEST_PROTOCOL_VERSION)
-    );
 }
 
 #[tokio::test]

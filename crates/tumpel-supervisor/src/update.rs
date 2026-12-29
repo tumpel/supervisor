@@ -395,14 +395,6 @@ impl<S: Source> Updater<S> {
         self.closed.store(true, Ordering::SeqCst);
     }
 
-    pub async fn now(&self) -> Outcome {
-        if self.closed.load(Ordering::SeqCst) {
-            return Outcome::Busy;
-        }
-        let _running = self.running_update.lock().await;
-        self.update().await
-    }
-
     pub async fn announced(&self) -> Outcome {
         let Ok(_running) = self.running_update.try_lock() else {
             return Outcome::Busy;

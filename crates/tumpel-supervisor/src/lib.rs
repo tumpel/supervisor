@@ -1,6 +1,5 @@
 mod boot;
 mod bounded;
-mod check;
 mod dir;
 mod echo;
 mod enrol;
@@ -26,7 +25,6 @@ mod update;
 mod usage;
 
 pub use boot::BootOrder;
-pub use check::check;
 pub use dir::supervisor_dir;
 pub use enrol::enrol;
 pub use exchange::{Answer, Answers};

@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use tumpel_protocol::types::SupervisorFailure;
 use tumpel_supervisor::{
-    check, enrol, install, install_telemetry, received_descriptors, report, run, take_notify_socket, Enrolment,
+    enrol, install, install_telemetry, received_descriptors, report, run, take_notify_socket, Enrolment,
     RunFailure, Stopped,
 };
 
@@ -42,7 +42,7 @@ enum Command {
         #[arg(long, requires = "endpoint")]
         token_file: Option<PathBuf>,
     },
-    /// Dial out to the control plane and hold the host's channel, replacing this binary when the release names a new one.
+    /// Report this host to the control plane and run its turns, replacing this binary when the release names a new one.
     Run {
         #[arg(long, hide = true)]
         update_binary: Option<PathBuf>,
@@ -52,8 +52,6 @@ enum Command {
         #[arg(long)]
         echo: bool,
     },
-    /// Check that this binary starts on this host the way `run` does and reaches the channel's Challenge, then print a `SupervisorCheckReport`.
-    Check,
 }
 
 const RESTART_INTO_UPDATE: u8 = 75;
@@ -150,22 +148,6 @@ fn main() -> ExitCode {
                 }
             }
         }
-        Command::Check => match runtime.block_on(check()) {
-            Ok(report) => match serde_json::to_string(&report) {
-                Ok(line) => {
-                    println!("{line}");
-                    ExitCode::SUCCESS
-                }
-                Err(error) => {
-                    eprintln!("tumpel-supervisor: encoding the SupervisorCheckReport failed: {error}");
-                    ExitCode::FAILURE
-                }
-            },
-            Err(error) => {
-                eprintln!("tumpel-supervisor: check failed: {error}");
-                ExitCode::FAILURE
-            }
-        },
     }
 }
 

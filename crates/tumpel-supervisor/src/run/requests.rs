@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 use std::future::Future;
-use std::path::Path;
 use std::time::{Duration, Instant};
 
 use futures_util::stream::FuturesUnordered;
@@ -14,35 +13,30 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::handshake::client::Request;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::Message;
-use tumpel_channel::{Event, Messages, HEARTBEAT_DEADLINE};
+use tumpel_channel::HEARTBEAT_DEADLINE;
 use tumpel_protocol::types::{
     ChannelControlEnvelope, ChannelControlMessage, ChannelHostOrder, ChannelHostStanding, ChannelMessageStored,
-    ChannelMessageStoredType, ChannelMessageStoredWithReply, ChannelOrder, HostReportedHealth, MetricBatch, Problem,
-    SupervisorConfig, SupervisorFailure,
+    ChannelMessageStoredType, ChannelMessageStoredWithReply, ChannelOrder, MetricBatch, Problem, SupervisorConfig,
+    SupervisorFailure,
 };
 
 use super::{
-    accepted, box_command, carry_out, dial, drain, dropped, fail, frame_dropped, held, send, socket_url, store_frame,
-    store_lost, BoxCommand, Channel, Ended, Failure, Outbox, Updates, Usage, TICK,
+    accepted, box_command, carry_out, dial, drain, dropped, fail, held, message_dropped, send, socket_url,
+    store_lost, store_message, BoxCommand, Channel, Ended, Failure, Updates, Usage, TICK,
 };
 use crate::lifecycle::Outgoing;
-use crate::line;
 use crate::store::jitter;
 
 const SIGNED_AT: &str = "tumpel-signed-at";
 const SIGNATURE: &str = "tumpel-signature";
 
 enum Refused {
-    NoRoute(String),
     Revoked(String),
     Invalid(String),
     Failed(String),
 }
 
 fn refused(what: &str, status: StatusCode, body: &[u8]) -> Refused {
-    if status == StatusCode::NOT_FOUND {
-        return Refused::NoRoute(format!("{what} answered {status}"));
-    }
     let Ok(problem) = serde_json::from_slice::<Problem>(body) else {
         return Refused::Failed(format!("{what} answered {status}"));
     };
@@ -58,7 +52,7 @@ fn refused(what: &str, status: StatusCode, body: &[u8]) -> Refused {
 fn ended(refused: Refused, progressed: bool) -> Ended {
     match refused {
         Refused::Revoked(reason) => Ended::Revoked(reason),
-        Refused::NoRoute(reason) | Refused::Invalid(reason) | Refused::Failed(reason) => dropped(progressed, reason),
+        Refused::Invalid(reason) | Refused::Failed(reason) => dropped(progressed, reason),
     }
 }
 
@@ -157,14 +151,13 @@ fn report(
     channel: &mut Channel,
     usage: &Usage,
     from_box: &mut UnboundedReceiver<Outgoing>,
-    outbox: &mut Outbox,
     commands: &UnboundedSender<BoxCommand>,
     telemetry: impl FnOnce() -> MetricBatch,
 ) -> Result<String, Failure> {
     let unfit = |error: String| fail(SupervisorFailure::ProtocolError, error);
     let sent_at = chrono::Utc::now().fixed_offset();
-    let (held, health) = held(channel, usage, HostReportedHealth::Healthy);
-    drain(channel, from_box, outbox, commands)?;
+    let (held, health) = held(usage);
+    drain(channel, from_box, commands)?;
     let report = channel
         .report(sent_at, usage.box_capacity, usage.sample()?, held, health, telemetry())
         .map_err(|error| unfit(error.to_string()))?;
@@ -284,28 +277,24 @@ impl Requests {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn order(
         &mut self,
         channel: &mut Channel,
         order: ChannelOrder,
         usage: &Usage,
         from_box: &mut UnboundedReceiver<Outgoing>,
-        outbox: &mut Outbox,
         commands: &UnboundedSender<BoxCommand>,
         updates: &Updates,
-    ) -> Result<(), Failure> {
+    ) -> Result<Option<String>, Failure> {
         if matches!(order.order, ChannelHostOrder::ReleasePublished(_)) {
             updates.announced();
         }
         let message = box_order(&order.order);
-        carry_out(channel, order, usage, from_box, outbox, commands)?;
-        match message {
-            Some(message) if !self.carrying.busy(channel, &message, Instant::now()) => {
-                self.carry(channel, commands, message)
-            }
-            _ => Ok(()),
+        let answer = carry_out(channel, order, usage, from_box, commands)?;
+        if let Some(message) = message.filter(|message| !self.carrying.busy(channel, message, Instant::now())) {
+            self.carry(channel, commands, message)?;
         }
+        Ok(answer)
     }
 
     fn answered(
@@ -326,24 +315,22 @@ impl Requests {
                 Ok(None)
             }
             Err(Refused::Invalid(reason)) => {
-                let (message, event) = channel
-                    .message_refused(number, reason)
+                let (message, key) = channel
+                    .message_refused(number, &reason)
                     .map_err(|error| store_lost(&error))?;
                 self.carrying.answer_stored(&message);
-                if let Event::FrameRefused { reason, key, .. } = event {
-                    frame_dropped(commands, reason, key)?;
-                }
+                message_dropped(commands, reason, key)?;
                 accepted(channel, commands)?;
                 Ok(None)
             }
-            Err(Refused::Failed(reason) | Refused::NoRoute(reason)) => Ok(channel
+            Err(Refused::Failed(reason)) => Ok(channel
                 .try_failed(number, Instant::now(), jitter())
                 .then(|| dropped(true, format!("a message was not stored after its last try: {reason}")))),
             Err(refused) => Ok(Some(ended(refused, true))),
         }
     }
 
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    #[allow(clippy::too_many_lines)]
     pub(super) async fn session(
         &mut self,
         channel: &mut Channel,
@@ -352,11 +339,9 @@ impl Requests {
         commands: &UnboundedSender<BoxCommand>,
         from_box: &mut UnboundedReceiver<Outgoing>,
         updates: &Updates,
-        dir: &Path,
-    ) -> Result<Option<Ended>, Failure> {
-        let mut outbox = Outbox::default();
+    ) -> Result<Ended, Failure> {
         let mut reported = Instant::now();
-        let first = report(channel, usage, from_box, &mut outbox, commands, || MetricBatch {
+        let first = report(channel, usage, from_box, commands, || MetricBatch {
             instruments: Vec::new(),
             samples: Vec::new(),
             turns: Vec::new(),
@@ -364,20 +349,11 @@ impl Requests {
         let first = self.post(channel, "heartbeat", first).await;
         let mut standing: ChannelHostStanding = match first.and_then(|body| decoded(&body)) {
             Ok(standing) => standing,
-            Err(Refused::NoRoute(_)) => {
-                channel.send_frames().map_err(|error| store_lost(&error))?;
-                return Ok(None);
-            }
             Err(refused) => {
                 updates.announced();
-                return Ok(Some(ended(refused, false)));
+                return Ok(ended(refused, false));
             }
         };
-        if !channel.signed() {
-            Messages::load(&dir.join(line::FILE))
-                .and_then(|messages| channel.sign_requests(messages))
-                .map_err(|error| store_lost(&error))?;
-        }
         let request = self
             .orders_request(channel)
             .map_err(|error| fail(SupervisorFailure::ProtocolError, error))?;
@@ -385,7 +361,7 @@ impl Requests {
             Ok(stream) => stream,
             Err(reason) => {
                 updates.announced();
-                return Ok(Some(dropped(false, reason)));
+                return Ok(dropped(false, reason));
             }
         };
         let (mut sink, mut source) = stream.split();
@@ -394,7 +370,7 @@ impl Requests {
         let mut progressed = false;
         channel.start_again();
         let holds = std::mem::take(&mut standing.holds);
-        to_boxes(commands, BoxCommand::Welcomed(channel.version(), Some(holds)))?;
+        to_boxes(commands, BoxCommand::Welcomed(holds))?;
         updates.welcomed();
         let mut release = standing.release_version.clone();
         self.stand(channel, commands, standing, reported)?;
@@ -418,8 +394,10 @@ impl Requests {
                         match message {
                             Message::Text(text) => match serde_json::from_str(text.as_str()) {
                                 Ok(ChannelControlEnvelope::Order(order)) => {
-                                    self.order(channel, order, usage, from_box, &mut outbox, commands, updates)?;
-                                    None
+                                    match self.order(channel, order, usage, from_box, commands, updates)? {
+                                        Some(answer) => send(&mut sink, Message::Text(answer.into())).await.err().map(|reason| dropped(progressed, reason)),
+                                        None => None,
+                                    }
                                 }
                                 Ok(_) => {
                                     tumpel_channel::update_required();
@@ -432,7 +410,7 @@ impl Requests {
                     }
                 },
                 Some(outgoing) = from_box.recv() => {
-                    store_frame(channel, outgoing, &mut outbox, commands)?;
+                    store_message(channel, outgoing, commands)?;
                     None
                 }
                 Some((number, answer)) = sending.next() => {
@@ -460,7 +438,7 @@ impl Requests {
                     } else if reported.elapsed() >= heartbeat && reports.is_empty() {
                         reported = Instant::now();
                         let made = reported;
-                        let body = report(channel, usage, from_box, &mut outbox, commands, || usage.telemetry.heartbeat_batch())?;
+                        let body = report(channel, usage, from_box, commands, || usage.telemetry.heartbeat_batch())?;
                         reports.push(self.post(channel, "heartbeat", body).map(move |answer| (made, answer)));
                         send(&mut sink, Message::Ping(Vec::<u8>::new().into())).await.err().map(|reason| dropped(progressed, reason))
                     } else {
@@ -468,13 +446,8 @@ impl Requests {
                     }
                 }
             };
-            if ended.is_some() {
+            if let Some(ended) = ended {
                 return Ok(ended);
-            }
-            for text in outbox.0.drain(..) {
-                if let Err(reason) = send(&mut sink, Message::Text(text.into())).await {
-                    return Ok(Some(dropped(progressed, reason)));
-                }
             }
         }
     }

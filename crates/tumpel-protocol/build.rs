@@ -1,15 +1,10 @@
-use std::collections::BTreeSet;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use proc_macro2::{Group, TokenStream, TokenTree};
 use progenitor_impl::{GenerationSettings, Generator, TypeImpl};
 use quote::{format_ident, quote};
 use schemars::schema::{InstanceType, SchemaObject};
-
-const CURRENT: &str = "openapi";
-const FROZEN: [u16; 4] = [43, 48, 55, 56];
-const FROZEN_ROOT: &str = "Channel";
 
 fn settings() -> GenerationSettings {
     let mut settings = GenerationSettings::default();
@@ -526,54 +521,9 @@ fn string_newtypes(types: &mut Vec<syn::Item>) -> Result<(), String> {
     Ok(())
 }
 
-fn types_only(mut file: syn::File) -> Result<syn::File, String> {
-    file.items.retain(|item| match item {
-        syn::Item::Mod(module) => module.ident == "types",
-        syn::Item::Impl(implemented) => {
-            matches!(&*implemented.self_ty, syn::Type::Path(path) if path.path.segments.first().is_some_and(|segment| segment.ident == "types"))
-        }
-        _ => false,
-    });
-    let types = types_module(&mut file)?;
-    string_newtypes(types)?;
-    Ok(file)
-}
-
-fn references(value: &serde_json::Value, found: &mut Vec<String>) {
-    match value {
-        serde_json::Value::Object(object) => {
-            if let Some(serde_json::Value::String(target)) = object.get("$ref") {
-                found.extend(target.strip_prefix("#/components/schemas/").map(str::to_string));
-            }
-            object.values().for_each(|nested| references(nested, found));
-        }
-        serde_json::Value::Array(items) => items.iter().for_each(|nested| references(nested, found)),
-        _ => {}
-    }
-}
-
-fn reachable(schemas: &serde_json::Map<String, serde_json::Value>, root: &str) -> BTreeSet<String> {
-    let mut kept = BTreeSet::new();
-    let mut waiting: Vec<String> = schemas.keys().filter(|name| name.starts_with(root)).cloned().collect();
-    while let Some(name) = waiting.pop() {
-        if !kept.insert(name.clone()) {
-            continue;
-        }
-        let mut found = Vec::new();
-        if let Some(schema) = schemas.get(&name) {
-            references(schema, &mut found);
-        }
-        waiting.extend(found.into_iter().filter(|name| !kept.contains(name)));
-    }
-    kept
-}
-
-fn read_spec(package: &str, root: Option<&str>) -> Result<openapiv3::OpenAPI, String> {
+fn read_spec() -> Result<openapiv3::OpenAPI, String> {
     let manifest = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").ok_or("cargo set no CARGO_MANIFEST_DIR")?);
-    let input = manifest
-        .join("../../node_modules/@tumpel")
-        .join(package)
-        .join("openapi.json");
+    let input = manifest.join("../../node_modules/@tumpel/openapi/openapi.json");
     println!("cargo::rerun-if-changed={}", input.display());
     let text = fs::read_to_string(&input).map_err(|e| {
         format!(
@@ -581,26 +531,7 @@ fn read_spec(package: &str, root: Option<&str>) -> Result<openapiv3::OpenAPI, St
             input.display()
         )
     })?;
-    let parsed: serde_json::Value =
-        serde_json::from_str(&text).map_err(|e| format!("parsing {}: {e}.", input.display()))?;
-    let Some(root) = root else {
-        return serde_json::from_value(parsed)
-            .map_err(|e| format!("{} does not hold OpenAPI 3.0: {e}.", input.display()));
-    };
-    let mut schemas = parsed
-        .pointer("/components/schemas")
-        .and_then(serde_json::Value::as_object)
-        .cloned()
-        .ok_or_else(|| format!("{} holds no components.schemas object.", input.display()))?;
-    let kept = reachable(&schemas, root);
-    schemas.retain(|name, _| kept.contains(name));
-    serde_json::from_value(serde_json::json!({
-        "openapi": "3.0.0",
-        "info": { "title": package, "version": "0" },
-        "paths": {},
-        "components": { "schemas": schemas },
-    }))
-    .map_err(|e| format!("{} does not hold OpenAPI 3.0 schemas: {e}.", input.display()))
+    serde_json::from_str(&text).map_err(|e| format!("{} does not hold OpenAPI 3.0: {e}.", input.display()))
 }
 
 fn generate_file(spec: &openapiv3::OpenAPI) -> Result<syn::File, String> {
@@ -614,27 +545,9 @@ fn generate_file(spec: &openapiv3::OpenAPI) -> Result<syn::File, String> {
     Ok(file)
 }
 
-fn write_types(out: &Path, name: &str, package: &str, root: Option<&str>) -> Result<(), String> {
-    let mut file = generate_file(&read_spec(package, root)?)?;
-    if root.is_some() {
-        file = types_only(file)?;
-    } else {
-        string_newtypes(types_module(&mut file)?)?;
-    }
-    let output = out.join(format!("{name}.rs"));
-    fs::write(&output, quote!(#file).to_string()).map_err(|e| format!("writing {}: {e}.", output.display()))
-}
-
 fn main() -> Result<(), String> {
-    let out = PathBuf::from(std::env::var_os("OUT_DIR").ok_or("cargo set no OUT_DIR")?);
-    write_types(&out, "types", CURRENT, None)?;
-    for version in FROZEN {
-        write_types(
-            &out,
-            &format!("v{version}"),
-            &format!("{CURRENT}-channel-{version}"),
-            Some(FROZEN_ROOT),
-        )?;
-    }
-    Ok(())
+    let mut file = generate_file(&read_spec()?)?;
+    string_newtypes(types_module(&mut file)?)?;
+    let output = PathBuf::from(std::env::var_os("OUT_DIR").ok_or("cargo set no OUT_DIR")?).join("types.rs");
+    fs::write(&output, quote!(#file).to_string()).map_err(|e| format!("writing {}: {e}.", output.display()))
 }
