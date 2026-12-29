@@ -6,12 +6,10 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::process::Command;
-use tokio_tungstenite::tungstenite::Message;
 use tumpel_protocol::types::{BoxDiskLimit, HostEnrol, SupervisorRuntime};
 
 const BINARY: &str = env!("CARGO_BIN_EXE_tumpel-supervisor");
@@ -126,44 +124,14 @@ fn enrol_command(home: &Path, state: &Path, address: std::net::SocketAddr, token
     enrol
 }
 
-async fn accept_channel_until_heartbeat(control_plane: &TcpListener, host_id: &str) -> io::Result<Option<Value>> {
+async fn first_report(control_plane: &TcpListener) -> io::Result<Value> {
     let (mut stream, _) = control_plane.accept().await?;
-    let (request_line, _) = read_request(&mut stream).await?;
+    let (request_line, body) = read_request(&mut stream).await?;
     assert!(
-        request_line.starts_with(&format!("POST /v1/hosts/{host_id}/heartbeat ")),
+        request_line.starts_with("POST /v1/hosts/host-1/heartbeat "),
         "{request_line}"
     );
-    stream
-        .write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
-        .await?;
-    let (stream, _) = control_plane.accept().await?;
-    let mut socket = tokio_tungstenite::accept_async(stream)
-        .await
-        .map_err(io::Error::other)?;
-    let challenge = json!({"type": "Challenge", "nonce": "n".repeat(43)});
-    socket
-        .send(Message::text(challenge.to_string()))
-        .await
-        .map_err(io::Error::other)?;
-    let hello = socket
-        .next()
-        .await
-        .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "run closed the channel before its Hello"))?
-        .map_err(io::Error::other)?;
-    let hello: Value = serde_json::from_str(hello.to_text().map_err(io::Error::other)?).map_err(io::Error::other)?;
-    assert_eq!(hello["hostId"], host_id);
-    let welcome = json!({"type": "Welcome", "hostId": host_id, "protocolVersion": 55});
-    socket
-        .send(Message::text(welcome.to_string()))
-        .await
-        .map_err(io::Error::other)?;
-    while let Some(Ok(Message::Text(text))) = socket.next().await {
-        let message: Value = serde_json::from_str(text.as_str()).map_err(io::Error::other)?;
-        if message["type"] == "Heartbeat" {
-            return Ok(Some(message));
-        }
-    }
-    Ok(None)
+    serde_json::from_slice(&body).map_err(io::Error::other)
 }
 
 #[tokio::test]
@@ -211,7 +179,7 @@ async fn enrol_writes_runtime_defaults_with_131072_mib_overlay() {
 }
 
 #[tokio::test]
-async fn a_host_enrolled_on_a_clean_machine_runs_and_sends_a_heartbeat() {
+async fn a_host_enrolled_on_a_clean_machine_runs_and_reports() {
     let dir = TestDir::new("enrol-then-run").expect("test directory");
     let state = dir.root.join("state");
     let home = dir.root.join("home");
@@ -260,17 +228,12 @@ async fn a_host_enrolled_on_a_clean_machine_runs_and_sends_a_heartbeat() {
         .kill_on_drop(true)
         .spawn()
         .expect("run starts");
-    let host_id = "host-1";
-    let heartbeat = tokio::time::timeout(
-        Duration::from_secs(30),
-        accept_channel_until_heartbeat(&control_plane, host_id),
-    )
-    .await;
+    let report = tokio::time::timeout(Duration::from_secs(30), first_report(&control_plane)).await;
     run.start_kill().expect("stopping run");
     let ran = run.wait_with_output().await.expect("run exits");
     assert!(
-        matches!(heartbeat, Ok(Ok(Some(_)))),
-        "run sent no Heartbeat within 30 s ({heartbeat:?}): {}",
+        matches!(report, Ok(Ok(_))),
+        "run sent no report within 30 s ({report:?}): {}",
         String::from_utf8_lossy(&ran.stderr)
     );
 }
@@ -300,15 +263,11 @@ async fn an_echo_runs_without_systemd_or_kvm_and_reports_room_for_a_box() {
         .kill_on_drop(true)
         .spawn()
         .expect("run starts");
-    let heartbeat = tokio::time::timeout(
-        Duration::from_secs(30),
-        accept_channel_until_heartbeat(&control_plane, "host-1"),
-    )
-    .await
-    .expect("a Heartbeat within 30 s")
-    .expect("the channel holds")
-    .expect("a Heartbeat before the channel closes");
-    let figures = heartbeat.to_string();
+    let report = tokio::time::timeout(Duration::from_secs(30), first_report(&control_plane))
+        .await
+        .expect("a report within 30 s")
+        .expect("a readable report");
+    let figures = report.to_string();
     assert!(figures.contains("\"memoryAvailableMib\":65536"), "{figures}");
     assert!(figures.contains("\"memoryBudgetMib\":65536"), "{figures}");
 }

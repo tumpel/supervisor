@@ -13,7 +13,7 @@ use super::tests::{answer_machine_config, firecracker, handed, handed_at, overla
 use super::{scope_args, Firecracker, Process};
 use crate::boot::BootOrder;
 use crate::images::ImageOrder;
-use crate::lifecycle::{BoxTurn, Budgets, Command, Input, Lifecycle, Settings, Startup, Taken as Handover, Vmm};
+use crate::lifecycle::{BoxTurn, Budgets, Input, Lifecycle, Settings, Startup, Taken as Handover, Vmm};
 use crate::pool::{Size, TapPool};
 use crate::store::HttpStore;
 use crate::update::Layout;
@@ -412,6 +412,7 @@ async fn a_live_pre_slice_box_adopted_at_start_keeps_the_memory_budget() {
         layer_cache_mib: NonZeroU32::new(1024).expect("1024"),
     };
     let (out, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let line = crate::line::Line::new(data.join(crate::line::FILE));
     let mut lifecycle = Lifecycle::new(
         vmm,
         HttpStore::new().expect("a store"),
@@ -419,7 +420,7 @@ async fn a_live_pre_slice_box_adopted_at_start_keeps_the_memory_budget() {
         pool,
         out,
         data.join("boxes.json"),
-        crate::line::Line::new(data.join(crate::line::FILE)),
+        line.clone(),
     );
     lifecycle
         .start(Some(Startup {
@@ -432,8 +433,11 @@ async fn a_live_pre_slice_box_adopted_at_start_keeps_the_memory_budget() {
     let (commands, from_test) = tokio::sync::mpsc::unbounded_channel();
     let running = tokio::spawn(lifecycle.run(from_test));
     let expires_at = (chrono::Utc::now() + chrono::Duration::minutes(5)).to_rfc3339();
+    let start = crate::line::tests::start("above-budget-turn", "new-session", "echo one");
+    line.add(serde_json::from_value(start).expect("a TurnStart"))
+        .expect("the turn waits in the line");
     commands
-        .send(Input::Command(Command::Turn(Box::new(BoxTurn {
+        .send(Input::Go(Box::new(BoxTurn {
             turn_id: "above-budget-turn".try_into().expect("turn id"),
             session_id: "new-session".try_into().expect("session id"),
             box_id: "new-box".try_into().expect("box id"),
@@ -477,13 +481,11 @@ async fn a_live_pre_slice_box_adopted_at_start_keeps_the_memory_budget() {
             box_memory_mib: Some(4096),
             box_disk_mib: None,
             turn_seconds: NonZeroU32::new(300).expect("five minutes"),
-            idle_seconds: NonZeroU32::new(900),
-            max_idle_seconds: None,
             box_retention: BoxRetention::Auto,
             persona_id: "persona-1".try_into().expect("persona id"),
             persona_name: "Builder".try_into().expect("persona name"),
-            joined_turn_ids: Vec::new(),
-        }))))
+            joined_turn_ids: vec!["above-budget-turn".try_into().expect("turn id")],
+        })))
         .expect("the lifecycle reads its inputs");
     let failed = loop {
         if let ChannelHostMessage::TurnFailed(failed) = received.recv().await.expect("the turn is answered").message {
