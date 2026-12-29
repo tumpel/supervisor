@@ -48,7 +48,6 @@ pub(crate) enum Harness {
         resets_at: Option<&'static str>,
     },
     Quota,
-    Reader,
     Silent,
     StallsAfterFirstLine,
     SlowClone,
@@ -244,12 +243,9 @@ impl MemoryGuest {
         };
         self.pending.push_back(message(ready));
         let texts: Vec<&str> = match self.harness {
-            Harness::Echo
-            | Harness::PlanRefusal { .. }
-            | Harness::Reader
-            | Harness::SlowClone
-            | Harness::SlowLine
-            | Harness::Gated => start.prompt.lines().collect(),
+            Harness::Echo | Harness::PlanRefusal { .. } | Harness::SlowClone | Harness::SlowLine | Harness::Gated => {
+                start.prompt.lines().collect()
+            }
             Harness::StallsAfterFirstLine => start.prompt.lines().take(1).collect(),
             Harness::HangsCloning | Harness::Quota | Harness::RefusesClone | Harness::Silent => Vec::new(),
         };
@@ -294,7 +290,7 @@ impl MemoryGuest {
             })));
         } else if matches!(
             self.harness,
-            Harness::Echo | Harness::Reader | Harness::SlowClone | Harness::SlowLine | Harness::Gated
+            Harness::Echo | Harness::SlowClone | Harness::SlowLine | Harness::Gated
         ) {
             self.pending.push_back(message(json!({
                 "type": "TurnEnd", "turnId": *start.turn_id, "reason": "Completed", "lastLineSeq": self.lines, "detail": ""
@@ -818,10 +814,6 @@ const FETCHED_IMAGE_URL: &str = "https://r2.example.test/fetched/image";
 const PERSONA_FILE_URL: &str = "https://r2.example.test/persona/file";
 
 impl MemoryStore {
-    fn holds(&self, url: &str) -> bool {
-        self.0.lock().expect("store").contains_key(url)
-    }
-
     fn uploads(&self) -> Vec<String> {
         std::mem::take(&mut *self.1.lock().expect("uploads"))
     }

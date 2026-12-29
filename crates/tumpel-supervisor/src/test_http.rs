@@ -11,7 +11,6 @@ pub const BUCKET: &str = "https://store.example";
 pub enum Fault {
     Pass,
     Status(u16),
-    StatusThenStall(u16),
     Stall,
     Trickle(Duration),
 }
@@ -102,12 +101,6 @@ impl ObjectServer {
                 return;
             }
             Some(Fault::Status(status)) => (*status, Vec::new()),
-            Some(Fault::StatusThenStall(status)) => {
-                let head = format!("HTTP/1.1 {status} X\r\ncontent-length: 100\r\nconnection: close\r\n\r\n");
-                stream.write_all(head.as_bytes()).await.expect("a response head");
-                std::future::pending::<()>().await;
-                return;
-            }
             Some(Fault::Pass | Fault::Trickle(_)) | None => self.object(&method, path, &headers, body),
         };
         let head = format!(

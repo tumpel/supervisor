@@ -292,7 +292,7 @@ async fn a_turn_its_snapshot_and_its_teardown_run_once_over_signed_requests() {
     };
     ran(&mut host, &mut lifecycle, scenario).await;
 
-    assert!(host.waiting().is_empty());
+    assert_eq!(host.waiting(), Vec::<&str>::new());
     let samples = |report: usize| control_plane.reports[report]["telemetry"]["samples"].clone();
     assert_eq!(samples(0), json!([]));
     assert_ne!(samples(1), json!([]));

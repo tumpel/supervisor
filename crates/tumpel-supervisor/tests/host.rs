@@ -1234,16 +1234,13 @@ async fn a_layered_box_reads_its_retained_file_and_prebuild_layer_on_wake_and_st
             0,
         ),
     );
-    let failed = loop {
-        let message = tokio::time::timeout(Duration::from_mins(1), received.recv())
-            .await
-            .expect("the unreadable retained wake fails within 60 s")
-            .expect("the channel stays open")
-            .message;
-        match message {
-            ChannelHostMessage::TurnFailed(failed) => break failed,
-            other => panic!("the unreadable retained disk must fail its boot: {other:?}"),
-        }
+    let message = tokio::time::timeout(Duration::from_mins(1), received.recv())
+        .await
+        .expect("the unreadable retained wake fails within 60 s")
+        .expect("the channel stays open")
+        .message;
+    let ChannelHostMessage::TurnFailed(failed) = message else {
+        panic!("the unreadable retained disk must fail its boot: {message:?}");
     };
     assert_eq!(failed.reason, TurnFailureReason::BoxBootFailed);
     assert_eq!(
