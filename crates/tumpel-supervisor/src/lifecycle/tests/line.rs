@@ -229,6 +229,7 @@ async fn a_host_under_pressure_starts_and_asks_for_no_turn_until_it_is_healthy()
             .expect("the lifecycle reads");
     };
     (0..=10).for_each(|second| send(&host, second, 12.0));
+    assert_eq!(host.settle(SETTLE).await, Vec::<String>::new());
 
     host.go("turn-1", "session-1", "one", &["turn-1"]);
     host.order(&start("turn-2", "session-2", "two"));
