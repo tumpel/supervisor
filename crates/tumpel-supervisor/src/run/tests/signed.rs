@@ -282,6 +282,9 @@ async fn a_turn_its_snapshot_and_its_teardown_run_once_over_signed_requests() {
     }
 
     assert_eq!(host.channel.waiting().count(), 0);
+    let samples = |report: usize| control_plane.reports[report]["telemetry"]["samples"].clone();
+    assert_eq!(samples(0), json!([]));
+    assert_ne!(samples(1), json!([]));
     let log = lifecycle.log();
     assert_eq!(log.iter().filter(|line| line.starts_with("boot")).count(), 1, "{log:?}");
 }
@@ -301,6 +304,7 @@ async fn an_address_without_signed_requests_gets_the_waiting_messages_as_frames(
 
     let scenario = async {
         let probe = control_plane.asked().await;
+        assert_eq!(probe.body["telemetry"]["samples"], json!([]));
         probe.answer(404, json!({}));
         let mut socket = control_plane.sockets.recv().await.expect("the channel of today");
         let challenge = json!({ "type": "Challenge", "nonce": "n".repeat(43) });

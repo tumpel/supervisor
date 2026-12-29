@@ -17,7 +17,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tumpel_channel::{Event, Messages, HEARTBEAT_DEADLINE};
 use tumpel_protocol::types::{
     ChannelControlEnvelope, ChannelControlMessage, ChannelHostOrder, ChannelHostStanding, ChannelMessageStored,
-    ChannelMessageStoredType, ChannelMessageStoredWithReply, ChannelOrder, HostReportedHealth, Problem,
+    ChannelMessageStoredType, ChannelMessageStoredWithReply, ChannelOrder, HostReportedHealth, MetricBatch, Problem,
     SupervisorConfig, SupervisorFailure,
 };
 
@@ -163,20 +163,14 @@ fn report(
     from_box: &mut UnboundedReceiver<Outgoing>,
     outbox: &mut Outbox,
     commands: &UnboundedSender<BoxCommand>,
+    telemetry: impl FnOnce() -> MetricBatch,
 ) -> Result<String, Failure> {
     let unfit = |error: String| fail(SupervisorFailure::ProtocolError, error);
     let sent_at = chrono::Utc::now().fixed_offset();
     let (held, health) = held(channel, usage, HostReportedHealth::Healthy);
     drain(channel, from_box, outbox, commands)?;
     let report = channel
-        .report(
-            sent_at,
-            usage.box_capacity,
-            usage.sample()?,
-            held,
-            health,
-            usage.telemetry.heartbeat_batch(),
-        )
+        .report(sent_at, usage.box_capacity, usage.sample()?, held, health, telemetry())
         .map_err(|error| unfit(error.to_string()))?;
     serde_json::to_string(&report).map_err(|error| unfit(format!("encoding a HostReport: {error}")))
 }
@@ -366,7 +360,11 @@ impl Requests {
     ) -> Result<Option<Ended>, Failure> {
         let mut outbox = Outbox::default();
         let mut reported = Instant::now();
-        let first = report(channel, usage, from_box, &mut outbox, commands)?;
+        let first = report(channel, usage, from_box, &mut outbox, commands, || MetricBatch {
+            instruments: Vec::new(),
+            samples: Vec::new(),
+            turns: Vec::new(),
+        })?;
         let first = self.post(channel, "heartbeat", first).await;
         let mut standing: ChannelHostStanding = match first.and_then(|body| decoded(&body)) {
             Ok(standing) => standing,
@@ -460,7 +458,7 @@ impl Requests {
                     } else if reported.elapsed() >= heartbeat && reports.is_empty() {
                         reported = Instant::now();
                         let made = reported;
-                        let body = report(channel, usage, from_box, &mut outbox, commands)?;
+                        let body = report(channel, usage, from_box, &mut outbox, commands, || usage.telemetry.heartbeat_batch())?;
                         reports.push(self.post(channel, "heartbeat", body).map(move |answer| (made, answer)));
                         send(&mut sink, Message::Ping(Vec::<u8>::new().into())).await.err().map(|reason| dropped(progressed, reason))
                     } else {
