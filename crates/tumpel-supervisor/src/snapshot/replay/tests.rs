@@ -1,11 +1,11 @@
 use std::fs::OpenOptions;
-use std::io::Read;
 use std::os::unix::fs::FileExt;
 use std::process::Command;
 
-use super::super::tests::{image, sbin, scratch};
-use super::super::{Ext4Upper, Upper};
-use super::{be32, crc32c, opaque_in, open_drive, Drive, XATTR_MAGIC, XATTR_TRUSTED};
+use ext4_view::Ext4;
+
+use super::super::tests::{sbin, scratch};
+use super::{be32, crc32c, open_drive, Drive};
 
 struct Mounted {
     drive: std::path::PathBuf,
@@ -135,19 +135,14 @@ impl Mounted {
     }
 
     fn read(&self) -> Vec<u8> {
-        let upper = Ext4Upper::load(&self.drive).expect("load");
-        let mut read = Vec::new();
-        upper
-            .open(b"f")
-            .expect("open f")
-            .read_to_end(&mut read)
-            .expect("read f");
-        read
+        let replayed = open_drive(&self.drive).expect("open");
+        let fs = Ext4::load(Box::new(replayed)).expect("load");
+        fs.read("/upper/f").expect("read f")
     }
 }
 
 #[test]
-fn the_upper_reads_a_journal_transaction_that_wraps_past_the_end_of_the_log() {
+fn the_drive_reads_a_journal_transaction_that_wraps_past_the_end_of_the_log() {
     let mut mounted = Mounted::new("journal-wrap", b"old");
     let (last, first, data) = (mounted.max_len() - 1, mounted.first(), mounted.data_block());
     mounted.start(last, 7);
@@ -186,58 +181,13 @@ fn a_torn_last_transaction_with_a_bad_commit_checksum_is_not_applied() {
 }
 
 #[test]
-fn the_parser_finds_an_opaque_directory_set_by_debugfs() {
-    let drive = image(
-        "opaque-parser",
-        &["upper/a/opaque", "upper/a/plain"],
-        &["ea_set /upper/a/opaque trusted.overlay.opaque y"],
-    );
-
-    let found = open_drive(&drive, b"/upper")
-        .map(|(_, opaque)| opaque)
-        .expect("opaque dirs");
-
-    assert_eq!(found.into_iter().collect::<Vec<_>>(), vec![b"a/opaque".to_vec()]);
-}
-
-#[test]
-fn a_damaged_extended_attribute_block_fails_naming_the_inode_and_block() {
-    let drive = image("opaque-bad-block", &["upper/plain"], &["sif /upper/plain file_acl 200"]);
-    let block_size = Drive::open(&drive).expect("open").block_size;
-    OpenOptions::new()
-        .write(true)
-        .open(&drive)
-        .expect("open for write")
-        .write_all_at(b"not an extended attribute block", 200 * block_size)
-        .expect("write the bad block");
-
-    let error = open_drive(&drive, b"/upper")
-        .map(|(_, opaque)| opaque)
-        .expect_err("refused");
-
-    assert!(error.contains("extended attribute block 200 of inode"), "{error}");
-}
-
-#[test]
-fn a_truncated_extended_attribute_entry_fails() {
-    let mut bytes = vec![0; 32];
-    bytes[0..4].copy_from_slice(&XATTR_MAGIC.to_le_bytes());
-    bytes.extend_from_slice(&[14, XATTR_TRUSTED, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]);
-    bytes.extend_from_slice(b"overlay");
-
-    let error = opaque_in(&bytes, 32, 0, "block 7 of inode 12").expect_err("refused");
-
-    assert!(
-        error.contains("block 7 of inode 12") && error.contains("cut short"),
-        "{error}"
-    );
-}
-
-#[test]
 fn inode_zero_is_refused() {
-    let drive = image("opaque-inode-zero", &["upper"], &[]);
+    let mounted = Mounted::new("inode-zero", b"");
 
-    let error = Drive::open(&drive).expect("open").inode(0).expect_err("refused");
+    let error = Drive::open(&mounted.drive)
+        .expect("open")
+        .inode(0)
+        .expect_err("refused");
 
     assert!(error.contains("inode 0"), "{error}");
 }

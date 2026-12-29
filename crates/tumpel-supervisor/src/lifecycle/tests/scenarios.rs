@@ -6,16 +6,16 @@ async fn a_turn_that_runs_past_its_budget_fails_turn_timed_out_and_the_turn_queu
     host.turn("turn-1", "session-1", "one\ntwo", Vec::new());
     host.turn("turn-2", "session-1", "three", Vec::new());
     let seen = host.settle_until("complete 1").await;
-    assert_eq!(seen.len(), 6, "{seen:?}");
-    assert_eq!(seen[..2], ["claim turn-1", "line 1 one"]);
+    assert_eq!(seen.len(), 4, "{seen:?}");
+    assert_eq!(seen[0], "line 1 one");
     assert!(
-        seen[2].starts_with(&format!(
+        seen[1].starts_with(&format!(
             "failed {}: turn turn-1 ran past the turnSeconds of its offer",
             TurnFailureReason::TurnTimedOut
         )),
         "{seen:?}"
     );
-    assert_eq!(seen[3..], ["claim turn-2", "line 1 three", "complete 1"]);
+    assert_eq!(seen[2..], ["line 1 three", "complete 1"]);
     assert_eq!(
         host.log(),
         [
@@ -44,7 +44,6 @@ async fn credit_that_runs_out_mid_turn_fails_the_turn_credit_exhausted_after_the
     assert_eq!(
         host.settle(SETTLE).await,
         [
-            "claim turn-1".to_string(),
             format!("line 1 {work}"),
             format!("line 2 {billing}"),
             format!("line 3 {result}"),

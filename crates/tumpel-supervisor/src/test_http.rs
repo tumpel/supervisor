@@ -2,8 +2,6 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use base64::engine::general_purpose::STANDARD;
-use base64::Engine;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::Instant;
@@ -22,7 +20,6 @@ pub enum Fault {
 pub struct Seen {
     pub at: Instant,
     pub target: String,
-    pub checksum: Option<String>,
 }
 
 #[derive(Clone)]
@@ -94,7 +91,6 @@ impl ObjectServer {
         self.seen.lock().expect("seen").push(Seen {
             at: Instant::now(),
             target: target.clone(),
-            checksum: headers.get("x-amz-checksum-sha256").cloned(),
         });
         let path = target.split('?').next().expect("a path");
         let fault = (path.starts_with("/packs/") || method == "PUT")
@@ -133,10 +129,6 @@ impl ObjectServer {
         let key = format!("{BUCKET}{path}");
         let mut objects = self.objects.lock().expect("objects");
         if method == "PUT" {
-            let digest = STANDARD.encode(ring::digest::digest(&ring::digest::SHA256, &body));
-            if headers.get("x-amz-checksum-sha256").is_some_and(|sent| *sent != digest) {
-                return (400, b"BadDigest".to_vec());
-            }
             objects.insert(key, body);
             return (200, Vec::new());
         }

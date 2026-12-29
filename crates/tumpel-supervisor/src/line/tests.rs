@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc::unbounded_channel;
 use tumpel_protocol::types::{ChannelOrder, EntityId};
 
-use super::{Harnesses, Line, Orders, FILE};
+use super::{Harnesses, Line, Orders, Unread, FILE};
 use crate::exchange::Cancels;
 
 pub(crate) fn orders(state: &Path) -> Orders {

@@ -59,7 +59,7 @@ async fn a_put_answered_by_silence_times_out_and_the_retry_stores_the_pack() {
         format!("{}/packs/{DIGEST}", server.base),
         |url| {
             let (store, file) = (&store, &file);
-            async move { store.upload_checked(&url, file, DIGEST).await }
+            async move { store.upload(&url, file).await }
         },
         None,
     )
@@ -137,7 +137,7 @@ async fn a_url_with_an_unsupported_scheme_fails_on_the_first_attempt() {
         format!("ftp://127.0.0.1/packs/{DIGEST}"),
         |url| {
             let (store, file) = (&store, &file);
-            async move { store.upload_checked(&url, file, DIGEST).await }
+            async move { store.upload(&url, file).await }
         },
         None,
     )

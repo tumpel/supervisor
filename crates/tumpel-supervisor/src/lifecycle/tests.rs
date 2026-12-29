@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::future::Future;
 use std::io::{Cursor, Read};
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroU64};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,31 +11,28 @@ use std::time::Duration;
 use serde_json::json;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::sync::{oneshot, Notify};
-use tumpel_channel::{Ask, Key};
+use tumpel_channel::Key;
 use tumpel_protocol::types::{
-    BoxRetention, ChannelBoxTeardownFailureReason, ChannelChunkPlacement, ChannelHostMessage, ChannelPackUrl,
-    ChannelRestoreChunks, ChannelRestoreDownloads, ChannelRestoreDownloadsType, ChannelSnapshotDownload,
-    ChannelSnapshotFailureReason, ChannelTurnClaimed, ChannelTurnClaimedType, ChannelTurnWithdrawn,
-    ChannelTurnWithdrawnType, EntityId, GuestHarnessProtocol, GuestHello, GuestInput, GuestMessage, Sequence,
-    SupervisorChannelState, SupervisorHandover, SupervisorHandoverBox, SupervisorHandoverBoxState,
-    SupervisorHandoverCommand, SupervisorHandoverMachine, SupervisorHandoverSnapshot, SupervisorHandoverSnapshotKind,
-    SupervisorHandoverTeardown, SupervisorHandoverTeardownKind, TurnFailureReason,
+    BoxRetention, ChannelBoxTeardownFailureReason, ChannelHostMessage, ChannelPackUrl, ChannelRestoreChunks,
+    ChannelRestoreDownloads, ChannelRestoreDownloadsType, ChannelSnapshotDownload, ChannelSnapshotFailureReason,
+    EntityId, GuestHarnessProtocol, GuestHello, GuestInput, GuestMessage, Sequence, SupervisorHandover,
+    SupervisorHandoverBox, SupervisorHandoverBoxState, SupervisorHandoverCommand, SupervisorHandoverMachine,
+    SupervisorHandoverSnapshot, SupervisorHandoverSnapshotKind, SupervisorHandoverTeardown,
+    SupervisorHandoverTeardownKind, TurnFailureReason,
 };
 
 use super::{
-    oom_sentence, restore_budget, takes_steers, victim, BoxTurn, Budgets, Command, Guest, Input, Left, Lifecycle,
-    LiveBox, Machine, Outgoing, Parked, Running, ScannedBoxes, Settings, SetupCommand, SliceSample, Slot,
-    SnapshotOrder, Startup, Taken, TeardownOrder, Unstopped, Victim, Vmm,
+    oom_sentence, restore_budget, takes_steers, BoxTurn, Budgets, Command, Guest, Input, Lifecycle, Machine, Outgoing,
+    ScannedBoxes, Settings, SetupCommand, SliceSample, SnapshotOrder, Startup, Taken, TeardownOrder, Unstopped, Vmm,
 };
-use crate::boot::{BootOrder, Holds};
-use crate::dir;
-use crate::exchange::{current_id, rewire, v56, Answer, Answers, Cancels};
+use crate::boot::BootOrder;
+use crate::exchange::{Answer, Answers, Cancels};
 use crate::firecracker::{OVERLAY_DRIVE, PREBUILD_LAYER};
 use crate::images::ImageOrder;
-use crate::line::{Line, Orders};
+use crate::line::{Line, Orders, Unread};
 use crate::pool::{Disk, Held, Size, Tally, Tap, TapPool};
 use crate::pressure::Reading;
-use crate::snapshot::{decode_layout, decode_root, Base, Entry, Ext4Upper, Kind, Layout, Place, Scan, Stored, Upper};
+use crate::snapshot::{Entry, Kind, Layout, Stored};
 use crate::store::{HttpStore, Store, TransferError};
 use crate::telemetry::BoxGuest;
 use crate::test_http::{backed_off, Fault, ObjectServer, Seen, BUCKET};
@@ -97,27 +94,6 @@ impl Boot {
 }
 
 type Files = BTreeMap<Vec<u8>, (Entry, Vec<u8>)>;
-
-#[derive(Clone)]
-struct Tree(Files);
-
-impl Upper for Tree {
-    fn scan(&self) -> Result<Scan, String> {
-        Ok(self
-            .0
-            .iter()
-            .map(|(path, (found, _))| (path.clone(), found.clone()))
-            .collect())
-    }
-
-    fn open(&self, path: &[u8]) -> Result<Box<dyn Read + '_>, String> {
-        let (_, text) = self.0.get(path).ok_or("no such file")?;
-        if path.starts_with(b"root/slow") {
-            std::thread::sleep(SLOW_CUT);
-        }
-        Ok(Box::new(Cursor::new(text.clone())))
-    }
-}
 
 type Drives = Arc<Mutex<HashMap<PathBuf, Files>>>;
 type Log = Arc<Mutex<Vec<String>>>;
@@ -639,36 +615,7 @@ struct MemoryVmm {
     sizes: Sizes,
     fails_reattach: Arc<Mutex<BTreeSet<String>>>,
     thawed: Arc<AtomicBool>,
-    ext4: Arc<Mutex<Option<PathBuf>>>,
-    upper_gate: Arc<Mutex<Option<UpperGate>>>,
     line_gate: Arc<tokio::sync::Semaphore>,
-}
-
-struct UpperGate {
-    skip: u32,
-    entered: UnboundedSender<()>,
-    release: std::sync::mpsc::Receiver<()>,
-}
-
-enum Mounted {
-    Memory(Tree),
-    Ext4(Ext4Upper),
-}
-
-impl Upper for Mounted {
-    fn scan(&self) -> Result<Scan, String> {
-        match self {
-            Mounted::Memory(tree) => tree.scan(),
-            Mounted::Ext4(upper) => upper.scan(),
-        }
-    }
-
-    fn open(&self, path: &[u8]) -> Result<Box<dyn Read + '_>, String> {
-        match self {
-            Mounted::Memory(tree) => tree.open(path),
-            Mounted::Ext4(upper) => upper.open(path),
-        }
-    }
 }
 
 impl MemoryVmm {
@@ -685,7 +632,6 @@ impl MemoryVmm {
 
 impl Vmm for MemoryVmm {
     type Machine = MemoryMachine;
-    type Upper = Mounted;
 
     fn machine(&self, session_id: &EntityId, tap: &Tap) -> Result<MemoryMachine, String> {
         let size = Size {
@@ -822,33 +768,6 @@ impl Vmm for MemoryVmm {
         crate::firecracker::remove_leftovers(&self.staging, boxes, sessions)
     }
 
-    fn open_upper(&self, drive: &Path) -> Result<Mounted, String> {
-        let gate = {
-            let mut gate = self.upper_gate.lock().expect("upper gate");
-            match gate.as_mut() {
-                Some(waiting) if waiting.skip > 0 => {
-                    waiting.skip -= 1;
-                    None
-                }
-                _ => gate.take(),
-            }
-        };
-        if let Some(gate) = gate {
-            gate.entered.send(()).expect("the test waits for the upper");
-            gate.release.recv().expect("the test releases the upper");
-        }
-        if let Some(image) = &*self.ext4.lock().expect("ext4") {
-            return Ext4Upper::load(image).map(Mounted::Ext4);
-        }
-        self.drives
-            .lock()
-            .expect("drives")
-            .get(drive)
-            .cloned()
-            .map(|files| Mounted::Memory(Tree(files)))
-            .ok_or_else(|| format!("no drive at {}", drive.display()))
-    }
-
     fn copy_snapshot(&self, drive: &Path, snapshot_id: &EntityId, to: &Path, size: u64) -> Result<u64, String> {
         let file = format!("snapshot/{}", **snapshot_id).into_bytes();
         let text = self
@@ -883,25 +802,13 @@ impl Vmm for MemoryVmm {
     }
 }
 
-#[derive(Default)]
-pub(crate) struct Index {
-    chunks: HashMap<String, ChannelChunkPlacement>,
-    refuse_checks: bool,
-    refuse_index_asks: bool,
-    packs: HashMap<String, std::num::NonZeroU64>,
-    restore_asks: u32,
-    renew_asks: u32,
-    refuse_renewals: bool,
-    root: Option<String>,
-}
-
 type Remote = Arc<Mutex<Option<(Arc<HttpStore>, String)>>>;
 
 #[derive(Default, Clone)]
 pub(crate) struct MemoryStore(
     Arc<Mutex<HashMap<String, Vec<u8>>>>,
     Log,
-    pub(crate) Arc<Mutex<Index>>,
+    Arc<Mutex<u32>>,
     Duration,
     Remote,
     Option<(String, Arc<(Notify, Notify)>)>,
@@ -926,16 +833,6 @@ impl MemoryStore {
             .get(url.split('?').next().unwrap_or(url))
             .cloned()
             .ok_or_else(|| format!("GET {url} answered 404 Not Found"))
-    }
-
-    fn upload_checked_now(&self, url: &str, file: &Path, sha256: &str) -> Result<(), TransferError> {
-        let bytes = std::fs::read(file).map_err(|error| TransferError::Unreadable(error.to_string()))?;
-        if crate::snapshot::verified(sha256, &bytes).is_err() || !url.ends_with(sha256) {
-            return Err(TransferError::Refused(format!("PUT {url} answered 400 BadDigest")));
-        }
-        self.0.lock().expect("store").insert(url.to_string(), bytes);
-        note(&self.1, url.to_string());
-        Ok(())
     }
 
     fn upload_now(&self, url: &str, file: &Path) -> Result<(), TransferError> {
@@ -998,13 +895,6 @@ impl Store for MemoryStore {
         }
     }
 
-    async fn upload_checked(&self, url: &str, file: &Path, sha256: &str) -> Result<(), TransferError> {
-        match self.remote(url) {
-            Some(http) => http.upload_checked(url, file, sha256).await,
-            None => self.upload_checked_now(url, file, sha256),
-        }
-    }
-
     async fn download_bounded(&self, url: &str, file: &Path, max_bytes: Option<u64>) -> Result<(), TransferError> {
         self.hold_download(url).await;
         if let Some(http) = self.remote(url) {
@@ -1037,10 +927,6 @@ const SLOW_BOOT: Duration = Duration::from_millis(50);
 const SLOW_LAUNCH: Duration = Duration::from_millis(100);
 const EXTRACT_STEP: Duration = Duration::from_millis(250);
 const LATE_RECORD: Duration = Duration::from_millis(300);
-const SLOW_CUT: Duration = Duration::from_millis(300);
-const LATE_CLAIM: Duration = Duration::from_millis(150);
-const SLOW_RENEWAL: Duration = Duration::from_millis(100);
-const STALLED_CLAIM: Duration = Duration::from_secs(600);
 const WITHHOLD_RESTORE_ANSWER: &str = "refused-restore-chunks";
 
 fn settings() -> Settings {
@@ -1050,7 +936,7 @@ fn settings() -> Settings {
             first_line: Duration::from_millis(200),
             snapshot: Duration::from_secs(5),
         },
-        layer_cache_mib: std::num::NonZeroU32::MIN,
+        layer_cache_mib: NonZeroU32::MIN,
     }
 }
 
@@ -1058,17 +944,14 @@ const CHECKOUT_DIGEST: &str = "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788
 
 fn describe(message: ChannelHostMessage) -> Option<String> {
     Some(match message {
-        ChannelHostMessage::TurnClaim(claim) => format!("claim {}", *claim.turn_id),
         ChannelHostMessage::TurnReady(ready) => {
             let waiting: Vec<&str> = ready.waiting.iter().map(|turn| turn.turn_id.as_str()).collect();
             format!("asks {} {}", *ready.session_id, waiting.join(" "))
         }
-        ChannelHostMessage::Unrecognised(message) => match wire(&message) {
-            v56::ChannelHostMessage::SnapshotDone(_) => "snapshot done".to_string(),
-            _ => return None,
-        },
         ChannelHostMessage::TurnRepositoryReady(ready) => format!("ready {}", *ready.prebuild_input_digest?),
         ChannelHostMessage::RestoreChunks(_)
+        | ChannelHostMessage::TurnClaim(_)
+        | ChannelHostMessage::Unrecognised(_)
         | ChannelHostMessage::SupervisorUpdateStep(_)
         | ChannelHostMessage::SupervisorUpdateFailed(_) => return None,
         ChannelHostMessage::TurnImageFetching(fetching) => format!("fetching {}", *fetching.image_digest),
@@ -1127,7 +1010,6 @@ pub(crate) struct Host {
     seq: i64,
     clone_seconds: u32,
     pub(crate) turn_seconds: NonZeroU32,
-    idle_seconds: NonZeroU32,
     images: PathBuf,
     vmm: MemoryVmm,
     capacity: u32,
@@ -1140,7 +1022,6 @@ pub(crate) struct Host {
     pub(crate) kvm_refused: tokio::sync::watch::Receiver<Option<String>>,
     pub(crate) runner: tokio::task::JoinHandle<Result<(), String>>,
     staging: Tally,
-    answering: Arc<AtomicBool>,
     pub(crate) accepting: Arc<AtomicBool>,
     pub(crate) answers: Answers,
     saves: Arc<AtomicBool>,
@@ -1163,7 +1044,6 @@ pub(crate) fn host_on_socket(name: &str, capacity: u32, harness: Harness, boot: 
         capacity,
         settings(),
         120,
-        None,
         None,
         None,
         true,
@@ -1189,44 +1069,27 @@ fn host_with(name: &str, capacity: u32, harness: Harness, boot: Boot, settings: 
 pub(crate) fn host_without_kvm(name: &str) -> Host {
     let vmm = memory_vmm(staging(name), Harness::Echo, Boot::Works);
     vmm.kvm_refused.send_replace(Some("cannot open /dev/kvm".to_string()));
-    start_host(vmm, MemoryStore::default(), 1, settings(), 120, None, None, None, true)
+    start_host(vmm, MemoryStore::default(), 1, settings(), 120, None, None, true)
 }
 
 fn pack_url(digest: &str) -> String {
     format!("{BUCKET}/packs/{digest}")
 }
 
-trait Wired {
-    fn wired(&self) -> v56::ChannelHostMessage;
-}
-
-impl Wired for ChannelHostMessage {
-    fn wired(&self) -> v56::ChannelHostMessage {
-        wire(self)
-    }
-}
-
-fn forward(sender: &UnboundedSender<Outgoing>, message: ChannelHostMessage, saved: Option<oneshot::Sender<()>>) {
-    sender
-        .send(Outgoing { message, saved })
-        .expect("the host reads what the control plane forwards");
-}
-
-pub(crate) fn restore_answer(store: &MemoryStore, index: &mut Index, chunks: ChannelRestoreChunks) -> Answer {
-    index.restore_asks += 1;
+fn restore_answer(store: &MemoryStore, chunks: ChannelRestoreChunks) -> Answer {
+    let mut asks = store.2.lock().expect("asks");
+    *asks += 1;
     let mut packs: Vec<ChannelPackUrl> = Vec::new();
     for chunk in &chunks.chunks {
-        let Some(size) = index.packs.get(chunk.pack_digest.as_str()).copied() else {
+        let url = pack_url(&chunk.pack_digest);
+        let Ok(pack) = store.get(&url) else {
             continue;
         };
         if packs.iter().all(|pack| pack.pack_digest != chunk.pack_digest) {
             packs.push(ChannelPackUrl {
                 pack_digest: chunk.pack_digest.clone(),
-                size_bytes: size,
-                url: store
-                    .signed(format!("{}?ask={}", pack_url(&chunk.pack_digest), index.restore_asks))
-                    .parse()
-                    .expect("a pack URL"),
+                size_bytes: NonZeroU64::new(pack.len() as u64).expect("a size"),
+                url: store.signed(format!("{url}?ask={asks}")).parse().expect("a pack URL"),
             });
         }
     }
@@ -1242,110 +1105,32 @@ pub(crate) fn restore_answer(store: &MemoryStore, index: &mut Index, chunks: Cha
 fn control_plane(
     store: MemoryStore,
     answers: Answers,
-    log: Log,
-    answering: Arc<AtomicBool>,
+    accepting: Arc<AtomicBool>,
+    holding: Arc<AtomicBool>,
+    commands: UnboundedSender<Input>,
     mut from_lifecycle: UnboundedReceiver<Outgoing>,
 ) -> UnboundedReceiver<Outgoing> {
-    let (sender, received) = unbounded_channel();
+    let (forward, received) = unbounded_channel();
     tokio::spawn(async move {
-        while let Some(Outgoing { message, saved }) = from_lifecycle.recv().await {
-            let mut index = store.2.lock().expect("index");
-            match message {
-                ChannelHostMessage::Unrecognised(ref legacy) => match wire(legacy) {
-                    v56::ChannelHostMessage::SnapshotUploadsRenew(renew) => {
-                        let answer = renewal_answer(&store, &mut index, renew);
-                        let answers = answers.clone();
-                        tokio::spawn(async move {
-                            tokio::time::sleep(SLOW_RENEWAL).await;
-                            answers.deliver(answer);
-                        });
-                    }
-                    asked => {
-                        match asked {
-                            v56::ChannelHostMessage::SnapshotChunkCheck(check) => {
-                                answers.deliver(check_answer(&index, &check));
-                            }
-                            v56::ChannelHostMessage::SnapshotIndexAsk(ask) => {
-                                answers.deliver(index_answer(&store, &index, &ask));
-                            }
-                            v56::ChannelHostMessage::SnapshotPacks(packs) => {
-                                answers.deliver(packs_answer(&store, &mut index, &packs));
-                            }
-                            _ => {}
-                        }
-                        forward(&sender, message, saved);
-                    }
-                },
+        while let Some(Outgoing { message, mut saved }) = from_lifecycle.recv().await {
+            let done = match message {
                 ChannelHostMessage::RestoreChunks(chunks) if chunks.turn_id.as_str() != WITHHOLD_RESTORE_ANSWER => {
-                    answers.deliver(restore_answer(&store, &mut index, chunks));
+                    answers.deliver(restore_answer(&store, chunks));
+                    continue;
                 }
-                ChannelHostMessage::TurnClaim(claim) => {
-                    let turn_id = claim.turn_id.clone();
-                    forward(&sender, ChannelHostMessage::TurnClaim(claim), saved);
-                    let delay = if turn_id.starts_with("late") {
-                        LATE_CLAIM
-                    } else if turn_id.starts_with("stalled") {
-                        STALLED_CLAIM
-                    } else if turn_id.as_str() == "refused-claim" {
-                        continue;
-                    } else {
-                        answers.deliver(claim_answer(turn_id));
-                        continue;
-                    };
-                    note(&log, format!("claim {}", *turn_id));
-                    let answers = answers.clone();
-                    let log = Arc::clone(&log);
-                    let answering = Arc::clone(&answering);
-                    tokio::spawn(async move {
-                        tokio::time::sleep(delay).await;
-                        if !answering.load(Ordering::SeqCst) {
-                            return;
-                        }
-                        note(&log, format!("claimed {}", *turn_id));
-                        answers.deliver(claim_answer(turn_id));
-                    });
-                }
-                other => forward(&sender, other, saved),
+                ChannelHostMessage::SnapshotDone(ref done) => Some(done.snapshot_id.clone()),
+                _ => None,
+            };
+            if let Some(saved) = saved.take_if(|_| !holding.load(Ordering::SeqCst)) {
+                let _ = saved.send(());
+            }
+            let _ = forward.send(Outgoing { message, saved });
+            if let Some(done) = done.filter(|_| accepting.load(Ordering::SeqCst)) {
+                let _ = commands.send(Input::SnapshotAccepted(done));
             }
         }
     });
     received
-}
-
-fn acking(
-    mut received: UnboundedReceiver<Outgoing>,
-    accepting: Arc<AtomicBool>,
-    holding: Arc<AtomicBool>,
-    commands: UnboundedSender<Input>,
-) -> UnboundedReceiver<Outgoing> {
-    let (forward, acked) = unbounded_channel();
-    tokio::spawn(async move {
-        while let Some(Outgoing { message, saved }) = received.recv().await {
-            let done = match &message {
-                ChannelHostMessage::SnapshotDone(done) => Some(done.snapshot_id.clone()),
-                ChannelHostMessage::Unrecognised(legacy) => match wire(legacy) {
-                    v56::ChannelHostMessage::SnapshotDone(done) => Some(current_id(&done.snapshot_id)),
-                    _ => None,
-                },
-                _ => None,
-            };
-            let accepted = done
-                .filter(|_| accepting.load(Ordering::SeqCst))
-                .map(Input::SnapshotAccepted);
-            let saved = match saved {
-                Some(saved) if !holding.load(Ordering::SeqCst) => {
-                    let _ = saved.send(());
-                    None
-                }
-                saved => saved,
-            };
-            let _ = forward.send(Outgoing { message, saved });
-            if let Some(accepted) = accepted {
-                let _ = commands.send(accepted);
-            }
-        }
-    });
-    acked
 }
 
 fn host_on(
@@ -1364,7 +1149,6 @@ fn host_on(
         settings,
         clone_seconds,
         None,
-        Some(55),
         None,
         false,
     )
@@ -1384,8 +1168,6 @@ fn memory_vmm(staging: PathBuf, harness: Harness, boot: Boot) -> MemoryVmm {
         free_disk: Arc::new(Mutex::new(Ok(1 << 30))),
         kvm_refused: tokio::sync::watch::Sender::new(None),
         bounded_disk_mib: Arc::default(),
-        ext4: Arc::default(),
-        upper_gate: Arc::default(),
         line_gate: Arc::new(tokio::sync::Semaphore::new(0)),
         sizes: Arc::default(),
         fails_reattach: Arc::default(),
@@ -1401,7 +1183,6 @@ fn start_host(
     settings: Settings,
     clone_seconds: u32,
     taken: Option<Startup>,
-    welcome: Option<u16>,
     slice: Option<PathBuf>,
     socket: bool,
 ) -> Host {
@@ -1410,7 +1191,11 @@ fn start_host(
     let (out, from_lifecycle) = unbounded_channel();
     let line = Line::new(vmm.staging.join(crate::line::FILE));
     let unread = line.load(&out);
-    line.forget(&unread).expect("the unreadable turns leave the line");
+    match &unread {
+        Unread::Rows(numbers) => line.delete(numbers),
+        Unread::File(cause) => line.set_aside(cause),
+    }
+    .expect("the unreadable turns leave the line");
     let mut lifecycle = Lifecycle::new(
         vmm.clone(),
         store.clone(),
@@ -1420,7 +1205,6 @@ fn start_host(
         vmm.staging.join("boxes.json"),
         line,
     );
-    let answering = Arc::new(AtomicBool::new(true));
     let accepting = Arc::new(AtomicBool::new(true));
     let saves = Arc::new(AtomicBool::new(false));
     let (commands, from_host) = unbounded_channel();
@@ -1428,14 +1212,14 @@ fn start_host(
     let received = if socket {
         from_lifecycle
     } else {
-        let received = control_plane(
+        control_plane(
             store.clone(),
             answers.clone(),
-            Arc::clone(&log),
-            Arc::clone(&answering),
+            Arc::clone(&accepting),
+            Arc::clone(&saves),
+            commands.clone(),
             from_lifecycle,
-        );
-        acking(received, Arc::clone(&accepting), Arc::clone(&saves), commands.clone())
+        )
     };
     lifecycle.runner.slice = slice;
     lifecycle.start(taken).expect("the lifecycle starts");
@@ -1448,11 +1232,6 @@ fn start_host(
     let cancels = lifecycle.cancels();
     let orders = lifecycle.orders();
     let staging = lifecycle.staging();
-    if let Some(protocol) = welcome {
-        commands
-            .send(Input::Welcomed(protocol, None))
-            .expect("the lifecycle reads its inputs");
-    }
     let runner = tokio::spawn(lifecycle.run(from_host));
     Host {
         commands,
@@ -1464,7 +1243,6 @@ fn start_host(
         seq: 0,
         clone_seconds,
         turn_seconds: NonZeroU32::MIN,
-        idle_seconds: NonZeroU32::new(900).expect("fifteen minutes"),
         images,
         vmm,
         capacity,
@@ -1477,7 +1255,6 @@ fn start_host(
         kvm_refused,
         runner,
         staging,
-        answering,
         accepting,
         answers,
         saves,
@@ -1531,7 +1308,6 @@ fn in_seconds(seconds: i64) -> chrono::DateTime<chrono::FixedOffset> {
 impl Host {
     pub(crate) fn ask_handover(&self) -> tokio::sync::oneshot::Receiver<SupervisorHandover> {
         let (reply, ready) = tokio::sync::oneshot::channel();
-        self.answering.store(false, Ordering::SeqCst);
         self.commands.send(Input::HandOver(reply)).expect("send");
         let (reply, answer) = tokio::sync::oneshot::channel();
         let commands = self.commands.clone();
@@ -1543,11 +1319,7 @@ impl Host {
         answer
     }
 
-    fn successor(self, handover: &SupervisorHandover) -> Host {
-        self.successor_welcomed(handover, Some(55))
-    }
-
-    pub(crate) fn successor_welcomed(self, handover: &SupervisorHandover, welcome: Option<u16>) -> Host {
+    pub(crate) fn successor(self, handover: &SupervisorHandover) -> Host {
         let text = serde_json::to_string(handover).expect("the handover is JSON");
         let record = serde_json::from_str(&text).expect("the handover reads back as a SupervisorHandover");
         let Host {
@@ -1570,7 +1342,6 @@ impl Host {
                 standing,
                 taken: Taken::Handed,
             }),
-            welcome,
             None,
             false,
         )
@@ -1622,7 +1393,6 @@ impl Host {
                 standing: None,
                 taken: Taken::Crashed,
             }),
-            (!on_socket).then_some(55),
             None,
             on_socket,
         )
@@ -1637,8 +1407,15 @@ impl Host {
         self.commands.send(Input::Command(command)).expect("send");
     }
 
-    fn welcome(&self, protocol: u16) {
-        self.commands.send(Input::Welcomed(protocol, None)).expect("send");
+    fn welcome(&self) {
+        self.commands.send(Input::Welcomed(Vec::new())).expect("send");
+    }
+
+    fn take(&self, turn: BoxTurn) {
+        let start = crate::line::tests::start(&turn.turn_id, &turn.session_id, &turn.prompt);
+        let start = serde_json::from_value(start).expect("a TurnStart");
+        self.orders.line.add(start).expect("the turn waits in the line");
+        self.commands.send(Input::Go(Box::new(turn))).expect("send");
     }
 
     fn setup(&self, offer: serde_json::Value) {
@@ -1666,13 +1443,13 @@ impl Host {
         expires_in: i64,
     ) {
         let turn = self.box_turn(turn_id, session_id, prompt, snapshots, expires_in);
-        self.send(Command::Turn(Box::new(turn)));
+        self.take(turn);
     }
 
     fn turn_speaking(&self, protocol: &GuestHarnessProtocol, turn_id: &str, session_id: &str, prompt: &str) {
         let mut turn = self.box_turn(turn_id, session_id, prompt, Vec::new(), 300);
         turn.image = BootOrder::Full(self.cached_image(protocol));
-        self.send(Command::Turn(Box::new(turn)));
+        self.take(turn);
     }
 
     pub(crate) fn cached_image(&self, protocol: &GuestHarnessProtocol) -> ImageOrder {
@@ -1794,7 +1571,7 @@ impl Host {
         let mut turn = self.box_turn(turn_id, "session-1", "two", snapshots, expires_in);
         let order = self.uncached_image();
         turn.image = BootOrder::Full(order.clone());
-        self.send(Command::Turn(Box::new(turn)));
+        self.take(turn);
         order
     }
 
@@ -1833,26 +1610,24 @@ impl Host {
             box_memory_mib: None,
             box_disk_mib: None,
             turn_seconds: self.turn_seconds,
-            idle_seconds: Some(self.idle_seconds),
-            max_idle_seconds: None,
             box_retention: BoxRetention::Auto,
             persona_id: "persona-1".try_into().expect("persona id"),
             persona_name: "Builder".try_into().expect("persona name"),
-            joined_turn_ids: Vec::new(),
+            joined_turn_ids: vec![turn_id.try_into().expect("turn id")],
         }
     }
 
     fn turn_in_box(&self, turn_id: &str, session_id: &str, box_id: &str, prompt: &str) {
         let mut turn = self.box_turn(turn_id, session_id, prompt, Vec::new(), 300);
         turn.box_id = box_id.try_into().expect("box id");
-        self.send(Command::Turn(Box::new(turn)));
+        self.take(turn);
     }
 
-    pub(crate) fn steer(&self, turn_id: &str, steer_id: &str) {
+    fn steer(&self, turn_id: &str, steer_id: &str) -> bool {
         let steer = json!({ "type": "TurnSteer", "turnId": turn_id, "steerId": steer_id, "prompt": "use pnpm" });
-        self.commands
-            .send(Input::Steer(serde_json::from_value(steer).expect("a steer")))
-            .expect("the lifecycle reads its steers");
+        self.orders
+            .harnesses
+            .steer(serde_json::from_value(steer).expect("a steer"))
     }
 
     fn cancel(&self, turn_id: &str) {
@@ -1893,7 +1668,6 @@ impl Host {
 
     pub(crate) fn snapshot_request(&self, seq: i64, session_id: &str, expires_in: i64) -> serde_json::Value {
         let url = format!("https://store.example/{session_id}/{seq}");
-        self.store.2.lock().expect("index").root = Some(url.clone());
         json!({
             "type": "SnapshotRequest",
             "capture": "Work",
@@ -1932,12 +1706,11 @@ impl Host {
             upload_expires_at: in_seconds(expires_in),
             ..self.snapshot_order(self.seq, session_id, &format!("box-{session_id}"))
         };
-        self.store.2.lock().expect("index").root = Some(url.clone());
         self.send(Command::Snapshot(order));
         serde_json::from_value(json!({
             "snapshotId": format!("snapshot-{}", self.seq),
             "snapshotSeq": self.seq,
-            "format": "LegacyRoot",
+            "format": "Work",
             "storageKey": format!("tenant/{session_id}/{}", self.seq),
             "downloadUrl": url,
             "downloadExpiresAt": in_seconds(60).to_rfc3339(),
@@ -1999,15 +1772,9 @@ impl Host {
 async fn a_turn_for_a_paused_box_resumes_it() {
     let mut host = host("resume", 2, Harness::Echo, Boot::Works);
     host.turn("turn-1", "session-1", "one\ntwo", Vec::new());
-    assert_eq!(
-        host.settle(SETTLE).await,
-        ["claim turn-1", "line 1 one", "line 2 two", "complete 2"]
-    );
+    assert_eq!(host.settle(SETTLE).await, ["line 1 one", "line 2 two", "complete 2"]);
     host.turn("turn-2", "session-1", "three", Vec::new());
-    assert_eq!(
-        host.settle(SETTLE).await,
-        ["claim turn-2", "line 1 three", "complete 1"]
-    );
+    assert_eq!(host.settle(SETTLE).await, ["line 1 three", "complete 1"]);
     assert_eq!(
         host.log(),
         [
@@ -2022,11 +1789,10 @@ async fn a_turn_for_a_paused_box_resumes_it() {
 }
 
 #[tokio::test]
-async fn a_snapshot_on_channel_57_stores_the_guest_file_as_one_object_at_the_upload_url() {
+async fn a_snapshot_stores_the_guest_file_as_one_object_at_the_upload_url() {
     let mut host = host("object-snapshot", 1, Harness::Echo, Boot::Works);
-    host.welcome(57);
     host.turn("turn-1", "session-1", "one", Vec::new());
-    assert_eq!(host.settle(SETTLE).await, ["claim turn-1", "line 1 one", "complete 1"]);
+    assert_eq!(host.settle(SETTLE).await, ["line 1 one", "complete 1"]);
     host.log();
     host.store.uploads();
     let stored = host.snapshot("session-1");
@@ -2040,14 +1806,12 @@ async fn a_snapshot_on_channel_57_stores_the_guest_file_as_one_object_at_the_upl
 }
 
 #[tokio::test]
-async fn the_guest_checkout_digest_reaches_the_channel_frame_on_channel_59() {
-    let mut host = host("checkout-digest-59", 1, Harness::Echo, Boot::Works);
-    host.welcome(59);
+async fn the_guest_checkout_digest_reaches_the_control_plane() {
+    let mut host = host("checkout-digest", 1, Harness::Echo, Boot::Works);
     host.turn("turn-1", "session-1", "prebuilt", Vec::new());
     assert_eq!(
         host.settle(SETTLE).await,
         [
-            "claim turn-1",
             "ready 0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0",
             "line 1 prebuilt",
             "complete 1"
@@ -2058,11 +1822,9 @@ async fn the_guest_checkout_digest_reaches_the_channel_frame_on_channel_59() {
 #[tokio::test]
 async fn a_work_snapshot_restores_its_single_object_into_a_cold_box() {
     let mut host = host("work-restore", 1, Harness::Echo, Boot::Works);
-    host.welcome(57);
     host.turn("turn-1", "session-1", "one", Vec::new());
     host.settle(SETTLE).await;
-    let mut stored = host.snapshot("session-1");
-    stored.format = tumpel_protocol::types::ChannelSnapshotFormat::Work;
+    let stored = host.snapshot("session-1");
     host.teardown("session-1");
     assert_eq!(
         host.settle_until("box gone session-1 box-session-1").await,
@@ -2071,7 +1833,7 @@ async fn a_work_snapshot_restores_its_single_object_into_a_cold_box() {
     host.log();
 
     host.turn("turn-2", "session-1", "two", vec![stored]);
-    assert_eq!(host.settle(SETTLE).await, ["claim turn-2", "line 1 two", "complete 1"]);
+    assert_eq!(host.settle(SETTLE).await, ["line 1 two", "complete 1"]);
     assert_eq!(
         host.log(),
         [
@@ -2083,124 +1845,16 @@ async fn a_work_snapshot_restores_its_single_object_into_a_cold_box() {
     );
 }
 
-#[tokio::test]
-async fn a_torn_down_box_restores_its_next_turn_from_the_latest_snapshot() {
-    let mut host = host("restore-latest", 2, Harness::Echo, Boot::Works);
-    host.turn("turn-1", "session-1", "one", Vec::new());
-    host.settle(SETTLE).await;
-    host.snapshot("session-1");
-    assert_eq!(host.settle_until("snapshot done").await, ["snapshot done"]);
-    assert_eq!(pack_uploads(&host.store.uploads()), 2);
-    host.turn("turn-2", "session-1", "two", Vec::new());
-    host.settle(SETTLE).await;
-    host.log();
-    let second = host.snapshot("session-1");
-    host.teardown("session-1");
-    assert_eq!(
-        host.settle_until("box gone session-1 box-session-1").await,
-        ["snapshot done", "box gone session-1 box-session-1"]
-    );
-    assert_eq!(host.log(), ["stop session-1"]);
-    let uploads = host.store.uploads();
-    assert_eq!(pack_uploads(&uploads), 2, "{uploads:?}");
-    assert_eq!(uploads[uploads.len() - 2], second.download_url.as_str());
-
-    host.turn("turn-3", "session-1", "three", vec![second]);
-    assert_eq!(
-        host.settle(SETTLE).await,
-        ["claim turn-3", "line 1 three", "complete 1"]
-    );
-    assert_eq!(
-        host.log(),
-        [
-            "restore session-1 root/turn-1,root/turn-2",
-            "boot session-1 on tumpel0",
-            "reconnect session-1",
-            "pause session-1"
-        ]
-    );
-}
-
 #[tokio::test(start_paused = true)]
-async fn a_format_2_chunk_list_without_an_idx_restores_its_tar_stream_through_restore_chunks() {
+async fn a_chunk_list_snapshot_restores_its_tar_stream_and_leaves_no_archive_or_chunks() {
     let mut host = host("format-2", 1, Harness::Echo, Boot::Works);
-    let sha256 = |bytes: &[u8]| crate::snapshot::hex(ring::digest::digest(&ring::digest::SHA256, bytes).as_ref());
-    let mut seed = 7u32;
-    let notes: Vec<u8> = (0..600 * 1024)
-        .map(|_| {
-            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
-            seed.to_le_bytes()[2]
-        })
-        .collect();
-    let mut tar = tar::Builder::new(Vec::new());
-    for (path, content) in [("root/notes", notes.as_slice()), ("root/turn-1", b"one".as_slice())] {
-        let mut header = tar::Header::new_gnu();
-        header.set_mode(0o644);
-        header.set_uid(0);
-        header.set_gid(0);
-        header.set_size(content.len() as u64);
-        header.set_mtime(1);
-        tar.append_data(&mut header, path, content).expect("a tar entry");
-    }
-    let stream = tar.into_inner().expect("the tar stream");
-    let chunks: Vec<Vec<u8>> = crate::snapshot::chunks(stream.as_slice())
-        .collect::<Result<_, _>>()
-        .expect("the chunks");
-    assert!(chunks.len() > 2, "{}", chunks.len());
-    let data_pack = chunks.concat();
-    let data_digest = sha256(&data_pack);
-
-    let mut list = b"TPCL".to_vec();
-    for word in [1u32, 1, u32::try_from(chunks.len()).expect("a count")] {
-        list.extend(word.to_le_bytes());
-    }
-    list.extend(ring::digest::digest(&ring::digest::SHA256, &data_pack).as_ref());
-    let mut offset = 0u32;
-    for chunk in &chunks {
-        let length = u32::try_from(chunk.len()).expect("a length");
-        list.extend(ring::digest::digest(&ring::digest::SHA256, chunk).as_ref());
-        for word in [0u32, offset, length] {
-            list.extend(word.to_le_bytes());
-        }
-        offset += length;
-    }
-    assert_eq!(list.len(), 16 + 32 + 44 * chunks.len());
-    let list_digest = sha256(&list);
-    let root = crate::snapshot::encode_root(&[crate::snapshot::Place {
-        digest: list_digest.clone(),
-        pack: list_digest.clone(),
-        offset: 0,
-        length: u32::try_from(list.len()).expect("a length"),
-    }])
-    .expect("the root");
-    let root_url = "https://store.example/session-1/format-2";
-    {
-        let mut objects = host.store.0.lock().expect("store");
-        objects.insert(root_url.to_string(), root);
-        objects.insert(pack_url(&data_digest), data_pack.clone());
-        objects.insert(pack_url(&list_digest), list.clone());
-        let mut index = host.store.2.lock().expect("index");
-        index.packs.insert(
-            data_digest.clone(),
-            std::num::NonZeroU64::new(data_pack.len() as u64).expect("a size"),
-        );
-        index.packs.insert(
-            list_digest.clone(),
-            std::num::NonZeroU64::new(list.len() as u64).expect("a size"),
-        );
-    }
-    let download: ChannelSnapshotDownload = serde_json::from_value(json!({
-        "snapshotId": "snapshot-1",
-        "snapshotSeq": 1,
-        "format": "LegacyRoot",
-        "storageKey": "tenant/session-1/1",
-        "downloadUrl": root_url,
-        "downloadExpiresAt": in_seconds(60).to_rfc3339(),
-    }))
-    .expect("download");
+    let notes: Vec<u8> = (0..150_000u32).flat_map(u32::to_le_bytes).collect();
+    let stream = tar_stream(&[("root/notes", &notes), ("root/turn-1", b"one")]);
+    let download = publish_stream(&host.store, "snapshot-1", &stream, 1);
 
     host.turn("turn-2", "session-1", "two", vec![download]);
-    assert_eq!(host.settle(SETTLE).await, ["claim turn-2", "line 1 two", "complete 1"]);
+
+    assert_eq!(host.settle_until("complete 1").await, ["line 1 two", "complete 1"]);
     assert_eq!(
         host.log(),
         [
@@ -2210,6 +1864,13 @@ async fn a_format_2_chunk_list_without_an_idx_restores_its_tar_stream_through_re
             "pause session-1"
         ]
     );
+    let restored = drive(&host).values().next().expect("the restored drive").clone();
+    assert_eq!(restored[b"root/notes".as_slice()].1, notes);
+    let left: Vec<_> = std::fs::read_dir(host.vmm.session_dir("session-1"))
+        .expect("the box disk directory")
+        .map(|entry| entry.expect("an entry").file_name())
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
 }
 
 #[tokio::test(start_paused = true)]
@@ -2239,25 +1900,11 @@ async fn a_format_1_manifest_from_the_old_writer_restores_its_multi_chunk_file()
         objects.insert(root_url.to_string(), root);
         objects.insert(pack_url(&data_digest), data_pack.clone());
         objects.insert(pack_url(&manifest_digest), manifest.clone());
-        let mut index = host.store.2.lock().expect("index");
-        for (digest, size) in [(&data_digest, data_pack.len()), (&manifest_digest, manifest.len())] {
-            index
-                .packs
-                .insert(digest.clone(), std::num::NonZeroU64::new(size as u64).expect("a size"));
-        }
     }
-    let download: ChannelSnapshotDownload = serde_json::from_value(json!({
-        "snapshotId": "snapshot-1",
-        "snapshotSeq": 1,
-        "format": "LegacyRoot",
-        "storageKey": "tenant/session-1/1",
-        "downloadUrl": root_url,
-        "downloadExpiresAt": in_seconds(60).to_rfc3339(),
-    }))
-    .expect("download");
+    let download = legacy_download("snapshot-1", root_url);
 
     host.turn("turn-1", "session-1", "one", vec![download]);
-    assert_eq!(host.settle(SETTLE).await, ["claim turn-1", "line 1 one", "complete 1"]);
+    assert_eq!(host.settle(SETTLE).await, ["line 1 one", "complete 1"]);
     assert_eq!(
         host.log(),
         [
@@ -2276,36 +1923,50 @@ async fn a_format_1_manifest_from_the_old_writer_restores_its_multi_chunk_file()
     );
 }
 
-fn publish_stream(host: &Host, name: &str, stream: &[u8]) -> ChannelSnapshotDownload {
-    let dir = staging(&format!("{name}-packs"));
-    let cache = crate::snapshot::ChunkCache::new(dir.join("chunks"));
-    cache.create().expect("a chunk cache");
-    let digests: Vec<String> = crate::snapshot::chunks(stream)
-        .map(|chunk| cache.put(&chunk.expect("a chunk")).expect("a cached chunk"))
-        .collect();
-    let staged = crate::snapshot::stage_stream(
-        &digests,
-        crate::snapshot::Places::new(),
-        crate::snapshot::Places::new(),
-        &cache,
-        &dir,
-    )
-    .expect("the staged stream");
-    for pack in &staged.packs {
-        host.store
-            .upload_checked_now(&pack_url(&pack.digest), &pack.path, &pack.digest)
-            .map_err(String::from)
-            .expect("the pack uploads");
-        host.store.2.lock().expect("index").packs.insert(
-            pack.digest.clone(),
-            std::num::NonZeroU64::new(pack.size).expect("a size"),
-        );
+fn tar_stream(files: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut tar = tar::Builder::new(Vec::new());
+    for (path, content) in files {
+        let mut header = tar::Header::new_gnu();
+        header.set_mode(0o644);
+        header.set_uid(0);
+        header.set_gid(0);
+        header.set_size(content.len() as u64);
+        header.set_mtime(1);
+        tar.append_data(&mut header, path, *content).expect("a tar entry");
     }
+    tar.into_inner().expect("the tar stream")
+}
+
+fn publish_stream(store: &MemoryStore, name: &str, stream: &[u8], packs: usize) -> ChannelSnapshotDownload {
+    let digest = |bytes: &[u8]| ring::digest::digest(&ring::digest::SHA256, bytes);
+    let word = |value: usize| u32::try_from(value).expect("a word").to_le_bytes();
+    let chunks: Vec<&[u8]> = stream.chunks(64 * 1024).collect();
+    let packed: Vec<&[&[u8]]> = chunks.chunks(chunks.len().div_ceil(packs)).collect();
+    let mut list = [b"TPCL".as_slice(), &word(1), &word(packed.len()), &word(chunks.len())].concat();
+    for pack in &packed {
+        list.extend(digest(&pack.concat()).as_ref());
+    }
+    for (index, pack) in packed.iter().enumerate() {
+        let mut offset = 0;
+        for chunk in *pack {
+            list.extend([digest(chunk).as_ref(), &word(index), &word(offset), &word(chunk.len())].concat());
+            offset += chunk.len();
+        }
+    }
+    let list_digest = crate::snapshot::hex(digest(&list).as_ref());
+    let root = json!({"manifest": [
+        {"digest": list_digest, "packDigest": list_digest, "offset": 0, "length": list.len()}
+    ]});
     let root_url = format!("https://store.example/session-1/{name}");
-    host.store
-        .upload_now(&root_url, &staged.root)
-        .map_err(String::from)
-        .expect("the root uploads");
+    let mut objects = store.0.lock().expect("store");
+    objects.insert(root_url.clone(), root.to_string().into_bytes());
+    for pack in packed.iter().map(|pack| pack.concat()).chain([list]) {
+        objects.insert(pack_url(&crate::snapshot::hex(digest(&pack).as_ref())), pack);
+    }
+    legacy_download(name, &root_url)
+}
+
+fn legacy_download(name: &str, root_url: &str) -> ChannelSnapshotDownload {
     serde_json::from_value(json!({
         "snapshotId": name,
         "snapshotSeq": 1,
@@ -2365,13 +2026,13 @@ async fn a_format_2_image_that_fills_the_box_disk_restores_though_its_stream_is_
         "{}",
         String::from_utf8_lossy(&formatted.stderr)
     );
-    let download = publish_stream(&host, "full", &stream);
+    let download = publish_stream(&host.store, "full", &stream, 1);
     let mut turn = host.box_turn("turn-2", "session-1", "two", vec![download], 300);
     turn.box_disk_mib = Some(1);
 
-    host.send(Command::Turn(Box::new(turn)));
+    host.take(turn);
 
-    assert_eq!(host.settle(SETTLE).await, ["claim turn-2", "line 1 two", "complete 1"]);
+    assert_eq!(host.settle(SETTLE).await, ["line 1 two", "complete 1"]);
     assert!(
         host.log().contains(&"boot session-1 on tumpel0".to_string()),
         "{:?}",
@@ -2390,17 +2051,17 @@ async fn a_format_2_image_with_one_byte_or_one_entry_beyond_the_box_disk_is_refu
         ("over-entries", crowds, "holds 65 entries, more than the 64 files the box's disk of 1048576 bytes can hold; raise the persona's boxDiskMib"),
     ] {
         let mut host = host(&format!("format-2-{name}"), 1, Harness::Echo, Boot::Works);
-        let download = publish_stream(&host, name, &inode_dense_stream(&sizes));
+        let download = publish_stream(&host.store, name, &inode_dense_stream(&sizes), 1);
         let mut turn = host.box_turn("turn-2", "session-1", "two", vec![download], 300);
         turn.box_disk_mib = Some(1);
 
-        host.send(Command::Turn(Box::new(turn)));
+        host.take(turn);
 
         let seen = host.settle(SETTLE).await;
         assert!(
-            seen.len() == 2
-                && seen[1].starts_with(&format!("failed {}", TurnFailureReason::SnapshotUnreadable))
-                && seen[1].contains(refusal),
+            seen.len() == 1
+                && seen[0].starts_with(&format!("failed {}", TurnFailureReason::SnapshotUnreadable))
+                && seen[0].contains(refusal),
             "{seen:?}"
         );
         assert!(!host.log().iter().any(|line| line.starts_with("boot")), "{:?}", host.log());
@@ -2408,67 +2069,8 @@ async fn a_format_2_image_with_one_byte_or_one_entry_beyond_the_box_disk_is_refu
     }
 }
 
-struct Sent {
-    snapshot_id: EntityId,
-    written: BTreeSet<String>,
-    reused: BTreeSet<String>,
-    checked: BTreeSet<String>,
-}
-
-fn noise(length: usize, seed: u64) -> Vec<u8> {
-    let mut state = seed;
-    (0..length)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state.to_le_bytes()[0]
-        })
-        .collect()
-}
-
-fn file(bytes: Vec<u8>) -> (Entry, Vec<u8>) {
-    let entry = Entry {
-        kind: Kind::File {
-            size: bytes.len() as u64,
-        },
-        mode: 0o644,
-        uid: 0,
-        gid: 0,
-        mtime: 1,
-        mtime_nanos: 0,
-    };
-    (entry, bytes)
-}
-
 fn drive(host: &Host) -> std::sync::MutexGuard<'_, HashMap<PathBuf, Files>> {
     host.vmm.drives.lock().expect("drives")
-}
-
-fn stage_files(host: &Host, name: &str, files: &Files) -> Vec<Place> {
-    let dir = staging(name);
-    let cache = crate::snapshot::ChunkCache::new(dir.join("chunks"));
-    cache.create().expect("a cache");
-    let digests: Vec<String> = crate::snapshot::cut_stream(&Tree(files.clone()), &cache, &|_| true)
-        .expect("cut")
-        .into_iter()
-        .map(|(digest, _)| digest)
-        .collect();
-    let staged = crate::snapshot::stage_stream(
-        &digests,
-        crate::snapshot::Places::new(),
-        crate::snapshot::Places::new(),
-        &cache,
-        &dir,
-    )
-    .expect("the staged stream");
-    for pack in &staged.packs {
-        host.store
-            .upload_checked_now(&pack_url(&pack.digest), &pack.path, &pack.digest)
-            .map_err(String::from)
-            .expect("the pack uploads");
-    }
-    staged.base.chunks
 }
 
 async fn assert_dirty(host: &mut Host) {
@@ -2484,26 +2086,20 @@ async fn assert_dirty(host: &mut Host) {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_snapshot_request_repeated_while_it_runs_runs_once_and_the_next_snapshot_builds_on_it() {
+async fn a_snapshot_request_repeated_while_it_runs_runs_once() {
     let mut host = host("repeat-while-running", 1, Harness::Echo, Boot::Works);
     host.turn("turn-1", "session-1", "one", Vec::new());
     host.settle(SETTLE).await;
-    drive(&host)
-        .values_mut()
-        .next()
-        .expect("the box's drive")
-        .insert(b"root/0-stable".to_vec(), file(noise(4 * 1024 * 1024, 7)));
-    let order = host.snapshot("session-1");
+    host.log();
+    host.snapshot("session-1");
     host.send(Command::Snapshot(host.snapshot_order(1, "session-1", "box-session-1")));
-    let first = sent_by_snapshot(&mut host, order.snapshot_id).await;
-    tokio::time::sleep(settings().budgets.snapshot).await;
-    assert!(host.received.try_recv().is_err(), "the repeat sent nothing");
-    let next = snapshot_after_turn(&mut host, "turn-2", "two").await;
 
-    assert!(!first.written.is_empty());
-    assert!(next.checked.is_disjoint(&first.checked), "{:?}", next.checked);
-    assert!(!next.reused.is_empty());
-    assert!(next.reused.is_subset(&first.written));
+    assert_eq!(host.settle_until("snapshot done").await, ["snapshot done"]);
+    assert_eq!(host.settle(SETTLE).await, Vec::<String>::new());
+    assert_eq!(
+        host.log(),
+        ["resume session-1", "capture snapshot-1", "pause session-1"]
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -2525,84 +2121,41 @@ async fn a_repeated_teardown_stops_one_box_and_answers_box_gone_twice() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_snapshot_not_stored_after_its_ack_marks_the_box_dirty_so_idle_does_not_discard_it() {
+async fn a_snapshot_not_stored_after_its_ack_marks_the_box_dirty() {
     let mut host = host("not-stored-after-ack", 1, Harness::Echo, Boot::Works);
-    let acked = snapshot_after_turn(&mut host, "turn-1", "one").await;
+    host.turn("turn-1", "session-1", "one", Vec::new());
     host.settle(SETTLE).await;
+    let snapshot = host.snapshot("session-1");
+    host.settle_until("snapshot done").await;
+    host.settle(SETTLE).await;
+    assert!(!host.standing().boxes[0].dirty);
+
     host.commands
-        .send(Input::SnapshotNotStored(acked.snapshot_id))
+        .send(Input::SnapshotNotStored(snapshot.snapshot_id))
         .expect("send");
 
-    assert_eq!(host.settle(Duration::from_secs(1000)).await, Vec::<String>::new());
+    assert_eq!(host.settle(SETTLE).await, Vec::<String>::new());
     assert_dirty(&mut host).await;
 }
 
 #[tokio::test]
-async fn a_box_on_another_host_downloads_the_chunks_its_cache_lacks() {
-    let mut first = host("first-host", 1, Harness::Echo, Boot::Works);
-    first.turn("turn-1", "session-1", "one", Vec::new());
-    first.settle(SETTLE).await;
-    let snapshot = first.snapshot("session-1");
-    assert_eq!(first.settle_until("snapshot done").await, ["snapshot done"]);
-
-    let mut second = host_on(
-        "second-host",
-        first.store.clone(),
-        1,
-        Harness::Echo,
-        Boot::Works,
-        settings(),
-        120,
-    );
-    second.turn("turn-2", "session-1", "two", vec![snapshot]);
-    assert_eq!(
-        second.settle(SETTLE).await,
-        ["claim turn-2", "line 1 two", "complete 1"]
-    );
-    assert_eq!(second.log()[0], "restore session-1 root/turn-1");
-    let left: Vec<_> = std::fs::read_dir(second.vmm.session_dir("session-1"))
-        .expect("the box disk directory")
-        .map(|entry| entry.expect("an entry").file_name())
-        .collect();
-    assert!(
-        left.is_empty(),
-        "the restore archive and its chunks outlived the boot: {left:?}"
-    );
-}
-
-#[tokio::test]
 async fn a_restore_missing_a_chunk_fails_the_turn_snapshot_unreadable() {
-    let mut first = host("missing-chunk", 1, Harness::Echo, Boot::Works);
-    first.turn("turn-1", "session-1", "one", Vec::new());
-    first.settle(SETTLE).await;
-    let snapshot = first.snapshot("session-1");
-    first.settle(SETTLE).await;
-    first
-        .store
+    let (mut host, snapshot) = restoring("missing-chunk");
+    host.store
         .0
         .lock()
         .expect("store")
         .retain(|url, _| !url.contains("/packs/"));
 
-    let mut second = host_on(
-        "missing-chunk-2",
-        first.store.clone(),
-        1,
-        Harness::Echo,
-        Boot::Works,
-        settings(),
-        120,
-    );
-    second.turn("turn-2", "session-1", "two", vec![snapshot]);
-    let seen = second.settle(SETTLE).await;
+    host.turn("turn-2", "session-1", "two", vec![snapshot]);
+
+    let seen = host.settle_until_starts("failed ").await;
     assert!(
-        seen.len() == 2
-            && seen[0] == "claim turn-2"
-            && seen[1].starts_with(&format!("failed {}", TurnFailureReason::SnapshotUnreadable))
-            && seen[1].contains("snapshot-1 (seq 1) of session session-1"),
+        seen[0].starts_with(&format!("failed {}", TurnFailureReason::SnapshotUnreadable))
+            && seen[0].contains("snapshot-1 (seq 1) of session session-1"),
         "{seen:?}"
     );
-    assert!(!second.vmm.session_dir("session-1").exists());
+    assert!(!host.vmm.session_dir("session-1").exists());
 }
 
 #[tokio::test]
@@ -2657,12 +2210,6 @@ async fn a_retained_overlay_wakes_without_downloading_an_offered_snapshot() {
 
     host.turn("turn-1", "session-1", "one", vec![snapshot]);
 
-    let claim = tokio::time::timeout(settings().budgets.snapshot, host.received.recv())
-        .await
-        .expect("a claim within the snapshot budget")
-        .expect("an open channel")
-        .message;
-    assert!(matches!(claim, ChannelHostMessage::TurnClaim(claim) if claim.retained_disk == Some(true)));
     assert_eq!(host.settle_until("complete 1").await, ["line 1 one", "complete 1"]);
     assert_eq!(
         host.log(),
@@ -2673,23 +2220,15 @@ async fn a_retained_overlay_wakes_without_downloading_an_offered_snapshot() {
 
 #[tokio::test]
 async fn a_machine_enrolled_again_restores_the_offered_snapshot_instead_of_booting_a_disk_it_kept() {
-    let mut elsewhere = host("enrolled-again-elsewhere", 1, Harness::Echo, Boot::Works);
-    elsewhere.turn("turn-1", "session-1", "one", Vec::new());
-    elsewhere.settle(SETTLE).await;
-    let newer = elsewhere.snapshot("session-1");
-    assert_eq!(elsewhere.settle_until("snapshot done").await, ["snapshot done"]);
-
+    let store = MemoryStore::default();
+    let newer = publish_stream(&store, "snapshot-1", &tar_stream(&[("root/turn-1", b"one")]), 1);
     let vmm = memory_vmm(staging("enrolled-again"), Harness::Echo, Boot::Works);
     std::fs::create_dir_all(vmm.session_dir("session-1")).expect("the session directory");
     std::fs::write(vmm.session_dir("session-1").join(OVERLAY_DRIVE), b"older work").expect("the old disk");
-    let store = elsewhere.store.clone();
-    let mut enrolled_again = start_host(vmm, store, 1, settings(), 120, None, Some(55), None, false);
+    let mut enrolled_again = start_host(vmm, store, 1, settings(), 120, None, None, false);
 
     enrolled_again.turn("turn-2", "session-1", "two", vec![newer]);
-    assert_eq!(
-        enrolled_again.settle(SETTLE).await,
-        ["claim turn-2", "line 1 two", "complete 1"]
-    );
+    assert_eq!(enrolled_again.settle(SETTLE).await, ["line 1 two", "complete 1"]);
     assert_eq!(
         enrolled_again.log(),
         [
@@ -2710,14 +2249,11 @@ fn attempts_at(seen: &[Seen], target: &str) -> Vec<tokio::time::Instant> {
 
 #[tokio::test(start_paused = true)]
 async fn a_restore_retries_a_pack_download_answered_500_and_runs_the_turn() {
-    let (mut host, snapshot) = restoring("pack-retry", settings()).await;
+    let (mut host, snapshot) = restoring("pack-retry");
     let server = host.store.serve().await;
     server.fail([Fault::Status(500)]);
     host.turn("turn-2", "session-1", "two", vec![snapshot]);
-    assert_eq!(
-        host.settle_until("complete 1").await,
-        ["claim turn-2", "line 1 two", "complete 1"]
-    );
+    assert_eq!(host.settle_until("complete 1").await, ["line 1 two", "complete 1"]);
     let seen = server.seen();
     let first = attempts_at(&seen, &seen[0].target);
     assert!(first.len() == 2 && backed_off(&first), "{seen:?}");
@@ -2725,14 +2261,11 @@ async fn a_restore_retries_a_pack_download_answered_500_and_runs_the_turn() {
 
 #[tokio::test(start_paused = true)]
 async fn a_restore_asks_once_for_fresh_urls_when_a_pack_answers_403_and_runs_the_turn() {
-    let (mut host, snapshot) = restoring("pack-expired", settings()).await;
+    let (mut host, snapshot) = restoring("pack-expired");
     let server = host.store.serve().await;
     server.fail([Fault::Status(403)]);
     host.turn("turn-2", "session-1", "two", vec![snapshot]);
-    assert_eq!(
-        host.settle_until("complete 1").await,
-        ["claim turn-2", "line 1 two", "complete 1"]
-    );
+    assert_eq!(host.settle_until("complete 1").await, ["line 1 two", "complete 1"]);
     let seen = server.seen();
     let asks: Vec<_> = seen
         .iter()
@@ -2745,76 +2278,9 @@ async fn a_restore_asks_once_for_fresh_urls_when_a_pack_answers_403_and_runs_the
 #[tokio::test(start_paused = true)]
 async fn a_restore_part_whose_packs_answer_403_asks_once_for_fresh_urls_and_fails_when_they_answer_403() {
     let mut host = host("part-renewal", 1, Harness::Echo, Boot::Works);
-    let sha256 = |bytes: &[u8]| crate::snapshot::hex(ring::digest::digest(&ring::digest::SHA256, bytes).as_ref());
-    let mut seed = 7u32;
-    let notes: Vec<u8> = (0..600 * 1024)
-        .map(|_| {
-            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
-            seed.to_le_bytes()[2]
-        })
-        .collect();
-    let mut tar = tar::Builder::new(Vec::new());
-    let mut header = tar::Header::new_gnu();
-    header.set_mode(0o644);
-    header.set_size(notes.len() as u64);
-    header.set_mtime(1);
-    tar.append_data(&mut header, "root/notes", notes.as_slice())
-        .expect("a tar entry");
-    let stream = tar.into_inner().expect("the tar stream");
-    let chunks: Vec<Vec<u8>> = crate::snapshot::chunks(stream.as_slice())
-        .collect::<Result<_, _>>()
-        .expect("the chunks");
-    assert!(chunks.len() > 2, "{}", chunks.len());
-    let (first, second) = chunks.split_at(chunks.len() / 2);
-    let packs = [first.concat(), second.concat()];
-    let mut list = b"TPCL".to_vec();
-    for word in [1u32, 2, u32::try_from(chunks.len()).expect("a count")] {
-        list.extend(word.to_le_bytes());
-    }
-    for pack in &packs {
-        list.extend(ring::digest::digest(&ring::digest::SHA256, pack).as_ref());
-    }
-    for (index, half) in [first, second].into_iter().enumerate() {
-        let mut offset = 0u32;
-        for chunk in half {
-            let length = u32::try_from(chunk.len()).expect("a length");
-            list.extend(ring::digest::digest(&ring::digest::SHA256, chunk).as_ref());
-            for word in [u32::try_from(index).expect("an index"), offset, length] {
-                list.extend(word.to_le_bytes());
-            }
-            offset += length;
-        }
-    }
-    let list_digest = sha256(&list);
-    let root = crate::snapshot::encode_root(&[crate::snapshot::Place {
-        digest: list_digest.clone(),
-        pack: list_digest.clone(),
-        offset: 0,
-        length: u32::try_from(list.len()).expect("a length"),
-    }])
-    .expect("the root");
-    let root_url = "https://store.example/session-1/part-renewal";
-    {
-        let mut objects = host.store.0.lock().expect("store");
-        let mut index = host.store.2.lock().expect("index");
-        objects.insert(root_url.to_string(), root);
-        for pack in packs.iter().chain([&list]) {
-            objects.insert(pack_url(&sha256(pack)), pack.clone());
-            index.packs.insert(
-                sha256(pack),
-                std::num::NonZeroU64::new(pack.len() as u64).expect("a size"),
-            );
-        }
-    }
-    let download: ChannelSnapshotDownload = serde_json::from_value(json!({
-        "snapshotId": "snapshot-1",
-        "snapshotSeq": 1,
-        "format": "LegacyRoot",
-        "storageKey": "tenant/session-1/1",
-        "downloadUrl": root_url,
-        "downloadExpiresAt": in_seconds(60).to_rfc3339(),
-    }))
-    .expect("download");
+    let notes: Vec<u8> = (0..150_000u32).flat_map(u32::to_le_bytes).collect();
+    let stream = tar_stream(&[("root/notes", &notes)]);
+    let download = publish_stream(&host.store, "snapshot-1", &stream, 2);
     let server = host.store.serve().await;
     server.fail([
         Fault::Pass,
@@ -2827,12 +2293,12 @@ async fn a_restore_part_whose_packs_answer_403_asks_once_for_fresh_urls_and_fail
     host.turn("turn-2", "session-1", "two", vec![download]);
     let events = host.settle_until_starts("failed").await;
     assert!(
-        events.len() == 2
-            && events[1].starts_with(&format!("failed {}", TurnFailureReason::SnapshotUnreadable))
-            && events[1].contains("403"),
+        events.len() == 1
+            && events[0].starts_with(&format!("failed {}", TurnFailureReason::SnapshotUnreadable))
+            && events[0].contains("403"),
         "{events:?}"
     );
-    assert_eq!(host.store.2.lock().expect("index").restore_asks, 3);
+    assert_eq!(*host.store.2.lock().expect("asks"), 3);
     let asks: Vec<String> = server
         .seen()
         .iter()
@@ -2846,16 +2312,15 @@ async fn a_restore_part_whose_packs_answer_403_asks_once_for_fresh_urls_and_fail
 
 #[tokio::test(start_paused = true)]
 async fn a_restore_stops_retrying_a_pack_after_ten_attempts_and_fails_snapshot_unreadable() {
-    let (mut host, snapshot) = restoring("pack-retry-cap", settings()).await;
+    let (mut host, snapshot) = restoring("pack-retry-cap");
     let server = host.store.serve().await;
     server.fail((0..10).map(|_| Fault::Status(503)));
     host.turn("turn-2", "session-1", "two", vec![snapshot]);
     let seen = host.settle(Duration::from_secs(55)).await;
     assert!(
-        seen.len() == 2
-            && seen[0] == "claim turn-2"
-            && seen[1].starts_with(&format!("failed {}", TurnFailureReason::SnapshotUnreadable))
-            && seen[1].contains("answered 503 Service Unavailable (10 attempts)"),
+        seen.len() == 1
+            && seen[0].starts_with(&format!("failed {}", TurnFailureReason::SnapshotUnreadable))
+            && seen[0].contains("answered 503 Service Unavailable (10 attempts)"),
         "{seen:?}"
     );
     let times: Vec<_> = server.seen().iter().map(|seen| seen.at).collect();
@@ -2864,7 +2329,7 @@ async fn a_restore_stops_retrying_a_pack_after_ten_attempts_and_fails_snapshot_u
 
 #[tokio::test(start_paused = true)]
 async fn a_restore_names_the_attempts_when_a_retried_pack_is_damaged() {
-    let (mut host, snapshot) = restoring("pack-retry-damaged", settings()).await;
+    let (mut host, snapshot) = restoring("pack-retry-damaged");
     for (url, object) in host.store.0.lock().expect("store").iter_mut() {
         if url.contains("/packs/") {
             *object.last_mut().expect("a byte") ^= 1;
@@ -2875,41 +2340,16 @@ async fn a_restore_names_the_attempts_when_a_retried_pack_is_damaged() {
     host.turn("turn-2", "session-1", "two", vec![snapshot]);
     let seen = host.settle_until_starts("failed").await;
     assert!(
-        seen[1].starts_with(&format!("failed {}", TurnFailureReason::SnapshotUnreadable))
-            && seen[1].contains("(2 attempts)"),
+        seen[0].starts_with(&format!("failed {}", TurnFailureReason::SnapshotUnreadable))
+            && seen[0].contains("(2 attempts)"),
         "{seen:?}"
     );
     assert_eq!(server.seen().len(), 2);
 }
 
 #[tokio::test(start_paused = true)]
-async fn admission_keeps_the_tap_of_an_idle_box_whose_stop_is_not_confirmed() {
-    let mut host = host("pool-stop-fails", 1, Harness::Echo, Boot::FailsStop);
-    host.welcome(51);
-    host.turn("turn-1", "session-1", "one", Vec::new());
-    host.settle_until("complete 1").await;
-    host.snapshot("session-1");
-    assert_eq!(host.settle_until("snapshot done").await, ["snapshot done"]);
-
-    host.turn("turn-2", "session-2", "two", Vec::new());
-    let refused = host.settle(SETTLE).await;
-    assert!(
-        matches!(refused.as_slice(), [kept, line] if kept.starts_with("teardown failed BoxNotStopped")
-            && line.starts_with(&format!("failed {}", TurnFailureReason::PoolExhausted))),
-        "the stuck box is reported kept, not gone, and turn-2 is refused: {refused:?}"
-    );
-    assert!(!host.runner.is_finished(), "the box runner keeps serving");
-    assert_eq!(
-        host.standing().boxes.len(),
-        1,
-        "the record keeps the box whose exit is unconfirmed"
-    );
-}
-
-#[tokio::test(start_paused = true)]
 async fn the_lifecycle_reports_the_guest_protocol_of_each_box() {
     let mut host = host("guest-protocol", 1, Harness::Echo, Boot::Works);
-    host.welcome(53);
     host.turn("turn-1", "session-1", "one", Vec::new());
     host.settle_until("complete 1").await;
 
@@ -2926,7 +2366,6 @@ async fn the_lifecycle_reports_the_guest_protocol_of_each_box() {
 #[tokio::test(start_paused = true)]
 async fn a_box_whose_stop_fails_keeps_its_tap_record_and_heartbeat_while_another_session_runs() {
     let mut host = host("stuck-stop", 2, Harness::Echo, Boot::FailsStop);
-    host.welcome(53);
     host.turn("turn-1", "session-1", "one", Vec::new());
     host.settle_until("complete 1").await;
     host.snapshot("session-1");
@@ -2973,7 +2412,6 @@ async fn a_box_whose_stop_fails_keeps_its_tap_record_and_heartbeat_while_another
 #[tokio::test(start_paused = true)]
 async fn a_stuck_box_answers_box_not_stopped_once_and_for_each_later_teardown_and_stays_out_of_the_handover() {
     let mut host = host("not-stopped", 2, Harness::Echo, Boot::FailsStop);
-    host.welcome(54);
     host.turn("turn-1", "session-1", "one", Vec::new());
     host.settle_until("complete 1").await;
     host.snapshot("session-1");
@@ -3000,7 +2438,6 @@ async fn a_stuck_box_answers_box_not_stopped_once_and_for_each_later_teardown_an
 #[tokio::test(start_paused = true)]
 async fn a_teardown_whose_clean_record_and_stop_both_fail_reports_the_box_kept_once_and_never_gone() {
     let mut host = host("stuck-clean", 1, Harness::Echo, Boot::FailsStop);
-    host.welcome(54);
     host.turn("turn-1", "session-1", "one", Vec::new());
     host.settle_until("complete 1").await;
     host.accepting.store(false, Ordering::SeqCst);
@@ -3022,7 +2459,6 @@ async fn a_teardown_whose_clean_record_and_stop_both_fail_reports_the_box_kept_o
 #[tokio::test(start_paused = true)]
 async fn a_restart_after_a_crash_adopts_a_stuck_box_that_runs_and_reports_one_that_ended_gone() {
     let mut old = host("stuck-crash", 2, Harness::Echo, Boot::FailsStop);
-    old.welcome(54);
     for session in ["session-1", "session-2"] {
         old.turn(&format!("turn-{session}"), session, "one", Vec::new());
         old.settle_until("complete 1").await;
@@ -3165,7 +2601,6 @@ async fn startup_drops_a_box_record_with_an_out_of_range_tap_index() {
 #[tokio::test(start_paused = true)]
 async fn a_box_whose_disk_cannot_be_freed_keeps_its_tap_record_and_heartbeat() {
     let mut host = host("stuck-disk", 1, Harness::Echo, Boot::Works);
-    host.welcome(51);
     host.turn("turn-1", "session-1", "one", Vec::new());
     host.settle_until("complete 1").await;
     host.snapshot("session-1");
@@ -3194,9 +2629,8 @@ async fn a_box_whose_disk_cannot_be_freed_keeps_its_tap_record_and_heartbeat() {
 #[tokio::test(start_paused = true)]
 async fn a_full_pool_whose_only_box_is_busy_refuses_with_pool_exhausted() {
     let mut host = host("pool-busy", 1, Harness::Gated, Boot::Works);
-    host.welcome(52);
     host.turn("turn-1", "session-1", "one\ntwo", Vec::new());
-    assert_eq!(host.settle_until("line 1 one").await, ["claim turn-1", "line 1 one"]);
+    assert_eq!(host.settle_until("line 1 one").await, ["line 1 one"]);
     host.log();
     host.turn("turn-2", "session-2", "two", Vec::new());
     let refused = host.settle(SETTLE).await;
@@ -3216,7 +2650,7 @@ async fn a_box_handed_to_a_new_supervisor_is_charged_the_memory_it_booted_with()
     let mut old = host("handover-memory", 2, Harness::Echo, Boot::Works);
     let mut large = old.box_turn("turn-1", "session-1", "one", Vec::new(), 300);
     large.box_memory_mib = Some(8192);
-    old.send(Command::Turn(Box::new(large)));
+    old.take(large);
     old.settle_until("complete 1").await;
     let mut new = old.hand_over().await;
     new.log();
@@ -3232,7 +2666,7 @@ async fn a_box_handed_to_a_new_supervisor_is_charged_the_memory_it_booted_with()
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_turn_with_tools_is_handed_to_the_new_supervisor_without_restarting_it() {
+async fn a_turn_with_tools_is_handed_to_the_new_supervisor_without_restarting_it_and_a_later_one_stays_in_the_line() {
     let mut old = host("handover-turn", 2, Harness::SlowClone, Boot::Works);
     old.store
         .0
@@ -3248,20 +2682,18 @@ async fn a_turn_with_tools_is_handed_to_the_new_supervisor_without_restarting_it
         "sizeBytes": 11, "downloadUrl": PERSONA_FILE_URL, "downloadExpiresAt": in_seconds(300),
     }))
     .expect("tool descriptor")];
-    old.send(Command::Turn(Box::new(turn)));
-    assert_eq!(old.settle_until("claim turn-1").await, ["claim turn-1"]);
+    old.take(turn);
+    assert_eq!(old.settle(SETTLE).await, Vec::<String>::new());
     tokio::time::sleep(SLOW_CLONE / 2).await;
     assert!(old.log().iter().any(|entry| entry == "tool build aGVsbG8gd29ybGQ="));
     assert!(!staged.exists());
     let answer = old.ask_handover();
     old.turn("turn-2", "session-2", "two", Vec::new());
     let handover = answer.await.expect("the boxes are handed over");
-    let refused = format!(
-        "failed {}: this host is handing its boxes to a new supervisor binary and took no turn turn-2; the control plane offers it to another host",
-        TurnFailureReason::HostUpdating
-    );
-    assert_eq!(old.settle_until(&refused).await, [refused]);
+    assert_eq!(old.settle(SETTLE).await, Vec::<String>::new());
     let mut new = old.successor(&handover);
+    let kept = EntityId::try_from("turn-2").expect("turn id");
+    assert!(new.orders.line.waits(&kept), "the turn waits for the new supervisor");
     assert_eq!(new.settle_until("complete 1").await, ["line 1 one", "complete 1"]);
     assert_eq!(
         new.log(),
@@ -3281,10 +2713,11 @@ async fn steers_sent_during_boot_wait_for_the_repository_and_are_reported_delive
     host.turn_seconds = NonZeroU32::new(30).expect("thirty seconds");
     let guest = host.guest();
     host.turn("turn-1", "session-1", "one", Vec::new());
-    host.steer("turn-0", "steer-0");
-    host.steer("turn-1", "steer-1");
-    host.steer("turn-1", "steer-1");
-    assert_eq!(host.settle(SLOW_BOOT + SETTLE).await, ["claim turn-1"]);
+    assert_eq!(host.settle(SLOW_BOOT / 2).await, Vec::<String>::new());
+    assert!(!host.steer("turn-0", "steer-0"));
+    assert!(host.steer("turn-1", "steer-1"));
+    assert!(host.steer("turn-1", "steer-1"));
+    assert_eq!(host.settle(SLOW_BOOT + SETTLE).await, Vec::<String>::new());
     assert_eq!(guest.received(1).await, ["start turn-1"]);
 
     guest.sends(json!({ "type": "TurnRepositoryReady", "turnId": "turn-1" }));
@@ -3301,9 +2734,9 @@ async fn steers_sent_during_boot_wait_for_the_repository_and_are_reported_delive
     assert_eq!(host.settle(SETTLE).await, ["delivered steer-1", "complete 1"]);
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_claim_names_takes_steers_only_for_claude_code_in_a_box_whose_guest_is_known_to_take_them() {
-    let mut host = host("claims-steers", 2, Harness::Echo, Boot::Works);
+#[tokio::test]
+async fn only_claude_code_takes_steers_and_only_in_a_box_whose_guest_is_known_to_take_them() {
+    let host = host("takes-steers", 2, Harness::Echo, Boot::Works);
     let turn = |harness: &str, prebuild: Option<&str>| {
         let mut turn = host.box_turn("turn-1", "session-1", "one", Vec::new(), 300);
         let mut image = host.cached_image(&GuestHarnessProtocol::ClaudeStreamJson);
@@ -3321,36 +2754,13 @@ async fn a_claim_names_takes_steers_only_for_claude_code_in_a_box_whose_guest_is
     ] {
         assert_eq!(takes_steers(&turn, spoken.and_then(NonZeroU32::new)), takes);
     }
-    let mut layered = host.layered_image();
-    if let BootOrder::Layered(order) = &mut layered {
-        order.harness = "ClaudeCode".to_string();
-    }
-    let full = turn("ClaudeCode", None).image;
-    for (turn_id, session_id, image, takes, end) in [
-        ("turn-1", "session-1", full.clone(), None, "complete 1"),
-        ("turn-2", "session-1", full, Some(true), "complete 1"),
-        ("turn-3", "session-2", layered, Some(true), "failed BoxBootFailed"),
-    ] {
-        let mut turn = host.box_turn(turn_id, session_id, "one", Vec::new(), 300);
-        turn.image = image;
-        host.send(Command::Turn(Box::new(turn)));
-        let next = tokio::time::timeout(Duration::from_secs(5), host.received.recv())
-            .await
-            .expect("a message within five seconds")
-            .expect("an open channel");
-        let ChannelHostMessage::TurnClaim(claim) = next.message else {
-            panic!("{turn_id} was not claimed first");
-        };
-        assert_eq!((claim.turn_id.as_str(), claim.takes_steers), (turn_id, takes));
-        host.settle_until_starts(end).await;
-    }
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_turn_mid_frame_parks_only_after_the_frame_completes() {
     let mut old = host("handover-mid-frame", 2, Harness::SlowLine, Boot::Works);
     old.turn("turn-1", "session-1", "one\ntwo", Vec::new());
-    assert_eq!(old.settle_until("line 1 one").await, ["claim turn-1", "line 1 one"]);
+    assert_eq!(old.settle_until("line 1 one").await, ["line 1 one"]);
     tokio::time::sleep(SLOW_LINE / 2).await;
     let handover = old.ask_handover();
     assert_eq!(old.settle_until("line 2 two").await, ["line 2 two"]);
@@ -3406,7 +2816,7 @@ async fn an_order_for_an_earlier_box_during_a_handover_is_answered_at_once_and_n
     ] {
         let mut old = host(name, 1, Harness::SlowLine, Boot::Works);
         old.turn("turn-1", "session-1", "one\ntwo", Vec::new());
-        assert_eq!(old.settle_until("line 1 one").await, ["claim turn-1", "line 1 one"]);
+        assert_eq!(old.settle_until("line 1 one").await, ["line 1 one"]);
         tokio::time::sleep(SLOW_LINE / 2).await;
         let handover = old.ask_handover();
         old.send(order(TeardownOrder {
@@ -3434,7 +2844,7 @@ async fn a_supervisor_started_after_a_crash_keeps_every_box_and_fails_only_the_c
     old.turn("turn-1", "session-1", "one", Vec::new());
     old.settle_until("complete 1").await;
     old.turn("turn-2", "session-2", "two", Vec::new());
-    old.settle_until("claim turn-2").await;
+    old.settle(SETTLE).await;
     tokio::time::sleep(SLOW_CLONE / 2).await;
     let mut standing = old.standing();
     assert_eq!(standing.boxes.len(), 2, "both running boxes are on record");
@@ -3458,10 +2868,7 @@ async fn a_supervisor_started_after_a_crash_keeps_every_box_and_fails_only_the_c
         ]
     );
     new.turn("turn-3", "session-2", "three", Vec::new());
-    assert_eq!(
-        new.settle_until("complete 1").await,
-        ["claim turn-3", "line 1 three", "complete 1"]
-    );
+    assert_eq!(new.settle_until("complete 1").await, ["line 1 three", "complete 1"]);
     assert_eq!(
         new.log(),
         ["resume session-2", "reconnect session-2", "pause session-2"],
@@ -3525,7 +2932,7 @@ async fn a_box_on_record_that_cannot_be_reattached_after_a_crash_is_stopped_with
 async fn a_box_that_cannot_be_handed_over_answers_its_queued_teardown_with_box_gone() {
     let mut old = host("handover-refused", 1, Harness::SlowClone, Boot::RefusesHandover);
     old.turn("turn-1", "session-1", "one", Vec::new());
-    old.settle_until("claim turn-1").await;
+    old.settle(SETTLE).await;
     tokio::time::sleep(SLOW_CLONE / 2).await;
     old.teardown("session-1");
     let handover = old.ask_handover().await.expect("the handover answers");
@@ -3561,8 +2968,8 @@ async fn a_box_that_cannot_be_handed_over_or_stopped_stays_kept_through_successo
     let mut turn = old.box_turn("turn-1", "session-1", "one", Vec::new(), 300);
     turn.box_memory_mib = Some(2048);
     turn.box_disk_mib = Some(4096);
-    old.send(Command::Turn(Box::new(turn)));
-    old.settle_until("claim turn-1").await;
+    old.take(turn);
+    old.settle(SETTLE).await;
     tokio::time::sleep(SLOW_CLONE / 2).await;
     old.teardown("session-1");
     let handover = old.ask_handover().await.expect("the handover answers");
@@ -3604,10 +3011,7 @@ async fn a_box_that_cannot_be_handed_over_or_stopped_stays_kept_through_successo
     assert_eq!(new.log(), ["keep boxes [] and stop the rest"]);
 
     new.turn("turn-2", "session-2", "two", Vec::new());
-    assert_eq!(
-        new.settle_until("complete 1").await,
-        ["claim turn-2", "line 1 two", "complete 1"]
-    );
+    assert_eq!(new.settle_until("complete 1").await, ["line 1 two", "complete 1"]);
     assert_eq!(new.log()[0], "boot session-2 on tumpel1");
 }
 
@@ -3615,7 +3019,7 @@ async fn a_box_that_cannot_be_handed_over_or_stopped_stays_kept_through_successo
 async fn a_failed_adoption_whose_scope_cannot_be_stopped_never_reports_the_live_box_gone() {
     let mut old = host("handover-adoption-stop-fails", 2, Harness::SlowClone, Boot::Works);
     old.turn("turn-1", "session-1", "one", Vec::new());
-    old.settle_until("claim turn-1").await;
+    old.settle(SETTLE).await;
     tokio::time::sleep(SLOW_CLONE / 2).await;
     let handover = old.ask_handover().await.expect("the handover answers");
     assert_eq!(handover.boxes.len(), 1);
@@ -3641,10 +3045,7 @@ async fn a_failed_adoption_whose_scope_cannot_be_stopped_never_reports_the_live_
     assert_eq!(new.standing().boxes.len(), 1, "the failed adoption keeps its record");
     assert_eq!(new.log(), ["keep boxes [] and stop the rest"]);
     new.turn("turn-2", "session-2", "two", Vec::new());
-    assert_eq!(
-        new.settle_until("complete 1").await,
-        ["claim turn-2", "line 1 two", "complete 1"]
-    );
+    assert_eq!(new.settle_until("complete 1").await, ["line 1 two", "complete 1"]);
     assert_eq!(new.log()[0], "boot session-2 on tumpel1");
 }
 
@@ -3676,7 +3077,7 @@ async fn malformed_running_box_records_do_not_abort_startup_when_every_unclaimed
             "pause session-2"
         ]
     );
-    assert_eq!(seen, ["claim turn-2", "line 1 two", "complete 1"]);
+    assert_eq!(seen, ["line 1 two", "complete 1"]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -3758,7 +3159,7 @@ async fn a_setup_box_whose_stop_fails_keeps_its_tap_and_fails_with_the_stop_whil
 async fn a_handed_box_whose_process_ended_fails_its_turn_and_frees_its_tap() {
     let mut old = host("handover-ended", 1, Harness::SlowClone, Boot::Works);
     old.turn("turn-1", "session-1", "one", Vec::new());
-    old.settle_until("claim turn-1").await;
+    old.settle(SETTLE).await;
     tokio::time::sleep(SLOW_CLONE / 2).await;
     let handover = old.ask_handover().await.expect("the boxes are handed over");
     old.vmm.hands.lock().expect("hands").clear();
@@ -3790,21 +3191,18 @@ async fn a_welcome_with_holds_answers_box_gone_only_for_a_readable_hold_without_
     old.turn("turn-1", "session-1", "one", Vec::new());
     old.settle_until("complete 1").await;
     let handover = old.ask_handover().await.expect("the boxes are handed over");
-    let mut new = old.successor_welcomed(&handover, None);
+    let mut new = old.successor(&handover);
     let holds = serde_json::from_value(json!([
         {"sessionId": "session-1", "boxId": "box-session-1", "boxRetention": "Warm", "idleSeconds": 600, "snapshotCurrent": true},
         {"sessionId": "session-2", "boxId": "box-gone", "boxRetention": "Warm", "idleSeconds": 600, "snapshotCurrent": true},
         {"sessionId": "session-3", "boxId": "box-unread", "boxRetention": "Hibernate", "idleSeconds": 600, "snapshotCurrent": true}
     ]))
     .expect("BoxHolds");
-    new.commands.send(Input::Welcomed(47, Some(holds))).expect("send");
+    new.commands.send(Input::Welcomed(holds)).expect("send");
     assert_eq!(new.settle(SETTLE).await, ["box gone session-2 box-gone"]);
     assert_eq!(*logs.0.lock().expect("logs"), [tumpel_channel::UPDATE_REQUIRED]);
     new.turn("turn-2", "session-1", "two", Vec::new());
-    assert_eq!(
-        new.settle_until("complete 1").await,
-        ["claim turn-2", "line 1 two", "complete 1"]
-    );
+    assert_eq!(new.settle_until("complete 1").await, ["line 1 two", "complete 1"]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -3812,7 +3210,7 @@ async fn a_hold_with_a_current_snapshot_and_no_turn_adopts_a_dirty_off_box_clean
     let mut old = host("hold-current", 1, Harness::Echo, Boot::Works);
     let mut turn = old.box_turn("turn-1", "session-1", "one", Vec::new(), 300);
     turn.box_retention = BoxRetention::Off;
-    old.send(Command::Turn(Box::new(turn)));
+    old.take(turn);
     old.settle_until("complete 1").await;
     let mut standing = old.standing();
     assert!(standing.boxes[0].dirty);
@@ -3824,7 +3222,7 @@ async fn a_hold_with_a_current_snapshot_and_no_turn_adopts_a_dirty_off_box_clean
         {"sessionId": "session-1", "boxId": "box-session-1", "boxRetention": "Off", "idleSeconds": 300, "snapshotCurrent": true}
     ]))
     .expect("BoxHolds");
-    new.commands.send(Input::Welcomed(47, Some(holds))).expect("send");
+    new.commands.send(Input::Welcomed(holds)).expect("send");
     assert_eq!(new.settle(SETTLE).await, Vec::<String>::new());
     assert!(!new.standing().boxes[0].dirty);
     new.log();
@@ -3845,7 +3243,7 @@ async fn a_hold_without_a_current_snapshot_keeps_a_dirty_off_box_dirty_so_its_te
     let mut old = host("hold-not-current", 1, Harness::Echo, Boot::Works);
     let mut turn = old.box_turn("turn-1", "session-1", "one", Vec::new(), 300);
     turn.box_retention = BoxRetention::Off;
-    old.send(Command::Turn(Box::new(turn)));
+    old.take(turn);
     old.settle_until("complete 1").await;
     let mut standing = old.standing();
     old.keep_guest(&mut standing.boxes[0], 40);
@@ -3855,7 +3253,7 @@ async fn a_hold_without_a_current_snapshot_keeps_a_dirty_off_box_dirty_so_its_te
         {"sessionId": "session-1", "boxId": "box-session-1", "boxRetention": "Off", "idleSeconds": 300, "snapshotCurrent": false}
     ]))
     .expect("BoxHolds");
-    new.commands.send(Input::Welcomed(47, Some(holds))).expect("send");
+    new.commands.send(Input::Welcomed(holds)).expect("send");
     assert_eq!(new.settle(SETTLE).await, Vec::<String>::new());
     new.log();
 
@@ -3874,9 +3272,8 @@ async fn a_hold_without_a_current_snapshot_keeps_a_dirty_off_box_dirty_so_its_te
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_hold_without_a_current_snapshot_records_a_clean_auto_box_dirty_so_neither_teardown_nor_idle_stops_it() {
+async fn a_hold_without_a_current_snapshot_records_a_clean_box_dirty_so_its_teardown_keeps_the_vm() {
     let mut host = host("hold-dirties-clean", 1, Harness::Echo, Boot::Works);
-    host.idle_seconds = NonZeroU32::new(300).expect("five minutes");
     host.turn("turn-1", "session-1", "one", Vec::new());
     host.settle_until("complete 1").await;
     host.snapshot("session-1");
@@ -3887,7 +3284,7 @@ async fn a_hold_without_a_current_snapshot_records_a_clean_auto_box_dirty_so_nei
         {"sessionId": "session-1", "boxId": "box-session-1", "boxRetention": "Auto", "idleSeconds": 300, "snapshotCurrent": false}
     ]))
     .expect("BoxHolds");
-    host.commands.send(Input::Welcomed(47, Some(holds))).expect("send");
+    host.commands.send(Input::Welcomed(holds)).expect("send");
     assert_eq!(host.settle(SETTLE).await, Vec::<String>::new());
     assert!(host.standing().boxes[0].dirty);
     host.log();
@@ -3902,19 +3299,16 @@ async fn a_hold_without_a_current_snapshot_records_a_clean_auto_box_dirty_so_nei
             )),
         "{seen:?}"
     );
-    assert_eq!(host.settle(Duration::from_mins(10)).await, Vec::<String>::new());
     assert_eq!(host.log(), Vec::<String>::new());
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_reconnect_on_47_after_a_welcome_on_45_answers_a_stale_box_id_and_not_a_booting_box() {
-    let mut old = host("welcome-45-then-47", 2, Harness::Echo, Boot::Slow);
+async fn a_welcome_with_holds_answers_a_stale_box_id_and_not_a_booting_box() {
+    let mut old = host("welcome-stale-box", 2, Harness::Echo, Boot::Slow);
     old.turn("turn-1", "session-1", "one", Vec::new());
     old.settle_until("complete 1").await;
     let handover = old.ask_handover().await.expect("the boxes are handed over");
-    let mut new = old.successor_welcomed(&handover, None);
-    new.commands.send(Input::Welcomed(45, None)).expect("send");
-    assert_eq!(new.settle(SETTLE).await, Vec::<String>::new());
+    let mut new = old.successor(&handover);
     new.turn("turn-2", "session-2", "two", Vec::new());
     let holds = serde_json::from_value(json!([
         {"sessionId": "session-1", "boxId": "box-session-1", "boxRetention": "Warm", "idleSeconds": 600, "snapshotCurrent": true},
@@ -3922,15 +3316,10 @@ async fn a_reconnect_on_47_after_a_welcome_on_45_answers_a_stale_box_id_and_not_
         {"sessionId": "session-2", "boxId": "box-session-2", "boxRetention": "Warm", "idleSeconds": 600, "snapshotCurrent": true}
     ]))
     .expect("BoxHolds");
-    new.commands.send(Input::Welcomed(47, Some(holds))).expect("send");
+    new.commands.send(Input::Welcomed(holds)).expect("send");
     assert_eq!(
         new.settle_until("complete 1").await,
-        [
-            "box gone session-1 box-stale",
-            "claim turn-2",
-            "line 1 two",
-            "complete 1"
-        ]
+        ["box gone session-1 box-stale", "line 1 two", "complete 1"]
     );
 }
 
@@ -3942,10 +3331,7 @@ async fn a_warm_box_handed_over_takes_the_next_turn_without_a_boot() {
     old.log();
     let mut new = old.hand_over().await;
     new.turn("turn-2", "session-1", "two", Vec::new());
-    assert_eq!(
-        new.settle_until("complete 1").await,
-        ["claim turn-2", "line 1 two", "complete 1"]
-    );
+    assert_eq!(new.settle_until("complete 1").await, ["line 1 two", "complete 1"]);
     assert_eq!(
         new.log(),
         [
@@ -4044,7 +3430,7 @@ async fn a_queued_suspend_behind_a_parked_turn_survives_handover_and_suspends_af
     let expected = if allocated > 0 { allocated } else { metadata.len() };
 
     old.turn("turn-1", "session-1", "one\ntwo", Vec::new());
-    assert_eq!(old.settle_until("line 1 one").await, ["claim turn-1", "line 1 one"]);
+    assert_eq!(old.settle_until("line 1 one").await, ["line 1 one"]);
     old.snapshot("session-1");
     old.suspend("session-1");
     old.settle(SETTLE).await;
@@ -4083,7 +3469,7 @@ async fn a_queued_suspend_behind_a_parked_turn_survives_handover_and_suspends_af
 async fn a_queued_suspend_behind_a_running_turn_survives_a_crash_and_answers_box_dirty() {
     let mut old = host("crash-queued-suspend", 1, Harness::Gated, Boot::Works);
     old.turn("turn-1", "session-1", "one\ntwo", Vec::new());
-    assert_eq!(old.settle_until("line 1 one").await, ["claim turn-1", "line 1 one"]);
+    assert_eq!(old.settle_until("line 1 one").await, ["line 1 one"]);
     old.suspend("session-1");
     old.settle(SETTLE).await;
 
@@ -4114,7 +3500,7 @@ async fn a_queued_suspend_behind_a_running_turn_survives_a_crash_and_answers_box
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_snapshot_handed_over_in_the_queue_waits_for_the_control_plane_welcome() {
+async fn a_snapshot_handed_over_in_the_queue_runs_in_the_new_supervisor() {
     let mut old = host("handover-queued-snapshot", 1, Harness::Echo, Boot::Works);
     old.turn("turn-1", "session-1", "one", Vec::new());
     old.settle_until("complete 1").await;
@@ -4129,9 +3515,7 @@ async fn a_snapshot_handed_over_in_the_queue_waits_for_the_control_plane_welcome
             upload_expires_at: in_seconds(600),
             upload_url: "https://store.example/session-1/9".try_into().expect("url"),
         }));
-    let mut new = old.successor_welcomed(&handover, None);
-    assert_eq!(new.settle(SETTLE).await, Vec::<String>::new());
-    new.welcome(55);
+    let mut new = old.successor(&handover);
     assert_eq!(new.settle_until("snapshot done").await, ["snapshot done"]);
 }
 
@@ -4175,7 +3559,7 @@ async fn an_upload_past_its_url_expiry_fails_upload_expired_and_keeps_the_box_di
     );
     host.log();
     host.turn("turn-2", "session-1", "two", Vec::new());
-    assert_eq!(host.settle(SETTLE).await, ["claim turn-2", "line 1 two", "complete 1"]);
+    assert_eq!(host.settle(SETTLE).await, ["line 1 two", "complete 1"]);
     let log = host.log();
     assert!(!log.iter().any(|line| line.starts_with("boot")), "{log:?}");
 }
@@ -4184,12 +3568,12 @@ async fn an_upload_past_its_url_expiry_fails_upload_expired_and_keeps_the_box_di
 async fn a_turn_without_a_model_fails_naming_both_versions_and_leaves_the_warm_box_of_an_older_guest_running() {
     let mut host = host("optional-model", 1, Harness::Echo, Boot::GuestWithoutOptionalModel);
     host.turn("turn-1", "session-1", "one", Vec::new());
-    assert_eq!(host.settle(SETTLE).await, ["claim turn-1", "line 1 one", "complete 1"]);
+    assert_eq!(host.settle(SETTLE).await, ["line 1 one", "complete 1"]);
     host.log();
 
     let mut turn = host.box_turn("turn-2", "session-1", "two", Vec::new(), 300);
     turn.model = None;
-    host.send(Command::Turn(Box::new(turn)));
+    host.take(turn);
     let seen = host.settle(SETTLE).await;
     let [failed] = seen.as_slice() else {
         panic!("only a failure: {seen:?}");
@@ -4200,10 +3584,7 @@ async fn a_turn_without_a_model_fails_naming_both_versions_and_leaves_the_warm_b
     assert_eq!(host.log(), Vec::<String>::new());
 
     host.turn("turn-3", "session-1", "three", Vec::new());
-    assert_eq!(
-        host.settle(SETTLE).await,
-        ["claim turn-3", "line 1 three", "complete 1"]
-    );
+    assert_eq!(host.settle(SETTLE).await, ["line 1 three", "complete 1"]);
     assert_eq!(
         host.log(),
         ["resume session-1", "reconnect session-1", "pause session-1"]
@@ -4282,7 +3663,7 @@ async fn a_boot_that_launches_slowly_then_never_says_hello_names_the_instance_st
     host.turn("turn-1", "session-1", "one", Vec::new());
     let mut seen = until_logged(&mut host, "boot session-1 on tumpel0").await;
     seen.extend(host.settle(Duration::from_millis(198)).await);
-    assert_eq!(seen, ["claim turn-1"]);
+    assert_eq!(seen, Vec::<String>::new());
     assert_eq!(
         host.settle(Duration::from_millis(3)).await,
         [format!(
@@ -4301,7 +3682,7 @@ async fn a_boot_that_never_reaches_instance_start_still_fails_at_the_budget() {
         Boot::HangsBeforeInstanceStart,
     );
     host.turn("turn-1", "session-1", "one", Vec::new());
-    assert_eq!(host.settle(Duration::from_millis(290)).await, ["claim turn-1"]);
+    assert_eq!(host.settle(Duration::from_millis(290)).await, Vec::<String>::new());
     assert_eq!(
         host.settle(Duration::from_millis(20)).await,
         [format!(
@@ -4317,7 +3698,7 @@ async fn a_boot_that_runs_out_its_budget_fails_box_boot_failed_and_returns_the_t
     host.turn("turn-1", "session-1", "one", Vec::new());
     let mut seen = until_logged(&mut host, "boot session-1 on tumpel0").await;
     seen.extend(host.settle(Duration::from_millis(298)).await);
-    assert_eq!(seen, ["claim turn-1"]);
+    assert_eq!(seen, Vec::<String>::new());
     assert_eq!(
         host.settle(Duration::from_millis(3)).await,
         [format!(
@@ -4336,7 +3717,7 @@ async fn a_repository_not_ready_after_clone_seconds_and_the_first_line_budget_ha
     let mut host = host_with("hangs-cloning", 1, Harness::HangsCloning, Boot::Works, settings(), 1);
     host.turn_seconds = NonZeroU32::new(3).expect("three seconds");
     host.turn("turn-1", "session-1", "one", Vec::new());
-    assert_eq!(host.settle(Duration::from_millis(1500)).await, ["claim turn-1"]);
+    assert_eq!(host.settle(Duration::from_millis(1500)).await, Vec::<String>::new());
     let seen = host.settle(Duration::from_secs(3)).await;
     assert!(
         seen.last()
@@ -4351,8 +3732,8 @@ async fn a_silent_prebuild_setup_turn_runs_past_the_first_output_deadline_to_its
     host.turn_seconds = NonZeroU32::new(3).expect("three seconds");
     let mut turn = host.box_turn("turn-1", "session-1", "setup", Vec::new(), 300);
     turn.prebuild_commit_sha = Some("0123456789abcdef0123456789abcdef01234567".into());
-    host.send(Command::Turn(Box::new(turn)));
-    assert_eq!(host.settle(Duration::from_millis(1500)).await, ["claim turn-1"]);
+    host.take(turn);
+    assert_eq!(host.settle(Duration::from_millis(1500)).await, Vec::<String>::new());
     let seen = host.settle(Duration::from_secs(3)).await;
     assert!(
         seen.last()
@@ -4368,8 +3749,8 @@ async fn a_silent_prebuild_setup_turn_handed_over_while_it_clones_still_has_no_f
     let guest = old.guest();
     let mut turn = old.box_turn("turn-1", "session-1", "setup", Vec::new(), 300);
     turn.prebuild_commit_sha = Some("0123456789abcdef0123456789abcdef01234567".into());
-    old.send(Command::Turn(Box::new(turn)));
-    assert_eq!(old.settle(SETTLE).await, ["claim turn-1"]);
+    old.take(turn);
+    assert_eq!(old.settle(SETTLE).await, Vec::<String>::new());
     let mut new = old.hand_over().await;
     guest.sends(json!({ "type": "TurnRepositoryReady", "turnId": "turn-1" }));
     assert_eq!(
@@ -4382,12 +3763,12 @@ async fn a_silent_prebuild_setup_turn_handed_over_while_it_clones_still_has_no_f
 }
 
 #[tokio::test]
-async fn a_refused_clone_reaches_the_channel_with_its_cause_after_the_claim() {
+async fn a_refused_clone_reaches_the_control_plane_with_its_cause() {
     let mut host = host("refuses-clone", 1, Harness::RefusesClone, Boot::Works);
     host.turn("turn-1", "session-1", "one", Vec::new());
     assert_eq!(
         host.settle(SETTLE).await,
-        ["claim turn-1", "clone failed Refused: git reported: denied"]
+        ["clone failed Refused: git reported: denied"]
     );
 }
 
@@ -4395,10 +3776,7 @@ async fn a_refused_clone_reaches_the_channel_with_its_cause_after_the_claim() {
 async fn the_first_line_budget_starts_when_the_repository_is_ready() {
     let mut host = host("slow-clone", 1, Harness::SlowClone, Boot::Works);
     host.turn("turn-1", "session-1", "one", Vec::new());
-    assert_eq!(
-        host.settle(SLOW_CLONE + SETTLE).await,
-        ["claim turn-1", "line 1 one", "complete 1"]
-    );
+    assert_eq!(host.settle(SLOW_CLONE + SETTLE).await, ["line 1 one", "complete 1"]);
 }
 
 #[tokio::test]
@@ -4446,58 +3824,29 @@ async fn a_claude_server_error_fails_harness_reported_error_with_the_console() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_plan_refusal_reports_its_reset_on_the_channel_the_supervisor_offers_and_not_below_48() {
+async fn a_plan_refusal_reports_when_the_plan_resets() {
     let claude = include_str!("../../../tumpel-guest/src/usage/fixtures/claude-plan-refused.jsonl");
     let codex = include_str!("../../../tumpel-guest/src/usage/fixtures/codex-plan-refused.jsonl");
-    let claude_reset = Some("2026-12-06T23:58:20+00:00");
-    let codex_reset = Some("2026-12-06T22:58:20+00:00");
-    let claude_detail = "You've hit your 5-hour limit";
-    let codex_detail = "You’ve hit your usage limit";
-    for (name, version, protocol, lines, end_reason, guest_reset, detail, reason, channel_reset) in [
+    for (name, protocol, lines, end_reason, reset, detail) in [
         (
-            "claude-newest",
-            tumpel_channel::CHANNEL_VERSION,
+            "claude-refused",
             GuestHarnessProtocol::ClaudeStreamJson,
             claude,
             "Completed",
-            claude_reset,
-            claude_detail,
-            TurnFailureReason::PlanLimitReached,
-            claude_reset,
+            "2026-12-06T23:58:20+00:00",
+            "You've hit your 5-hour limit",
         ),
         (
-            "claude-47",
-            47,
-            GuestHarnessProtocol::ClaudeStreamJson,
-            claude,
-            "Completed",
-            claude_reset,
-            claude_detail,
-            TurnFailureReason::HarnessReportedError,
-            None,
-        ),
-        (
-            "codex-newest",
-            tumpel_channel::CHANNEL_VERSION,
+            "codex-refused",
             GuestHarnessProtocol::CodexExecJson,
             codex,
             "HarnessExited",
-            codex_reset,
-            codex_detail,
-            TurnFailureReason::PlanLimitReached,
-            codex_reset,
+            "2026-12-06T22:58:20+00:00",
+            "You’ve hit your usage limit",
         ),
     ] {
-        let mut host = host(
-            name,
-            1,
-            Harness::PlanRefusal {
-                end_reason,
-                resets_at: guest_reset,
-            },
-            Boot::Works,
-        );
-        host.welcome(version);
+        let resets_at = Some(reset);
+        let mut host = host(name, 1, Harness::PlanRefusal { end_reason, resets_at }, Boot::Works);
         host.turn_speaking(&protocol, "turn-1", "session-1", lines);
         let failure = tokio::time::timeout(settings().budgets.snapshot, async {
             loop {
@@ -4510,10 +3859,10 @@ async fn a_plan_refusal_reports_its_reset_on_the_channel_the_supervisor_offers_a
         })
         .await
         .expect("the channel reports the refused turn");
-        assert_eq!(failure.reason, reason, "{name}");
+        assert_eq!(failure.reason, TurnFailureReason::PlanLimitReached, "{name}");
         assert_eq!(
             failure.resets_at.map(|reset| reset.to_rfc3339()).as_deref(),
-            channel_reset,
+            resets_at,
             "{name}"
         );
         assert!(failure.detail.contains(detail), "{name}: {}", failure.detail);
@@ -4535,7 +3884,6 @@ async fn an_expired_grant_is_refused_before_any_box_boots() {
 #[tokio::test(start_paused = true)]
 async fn a_clean_box_whose_drive_is_not_frozen_is_gone_with_its_drive_when_suspended() {
     let mut host = host("suspend-thawed", 1, Harness::Echo, Boot::Works);
-    host.welcome(57);
     let overlay = host.overlay("session-1");
     std::fs::create_dir_all(overlay.parent().expect("session dir")).expect("session dir");
     std::fs::write(&overlay, vec![7u8; 4096]).expect("overlay");
@@ -4556,7 +3904,6 @@ async fn a_clean_box_whose_drive_is_not_frozen_is_gone_with_its_drive_when_suspe
 #[tokio::test(start_paused = true)]
 async fn a_box_suspend_stops_a_clean_box_keeps_its_overlay_and_answers_box_suspended() {
     let mut host = host("box-suspend-clean", 1, Harness::Echo, Boot::Works);
-    host.welcome(52);
     host.accepting.store(false, Ordering::SeqCst);
     let overlay = host.overlay("session-1");
     std::fs::create_dir_all(overlay.parent().expect("session dir")).expect("session dir");
@@ -4601,7 +3948,6 @@ async fn a_box_suspend_stops_a_clean_box_keeps_its_overlay_and_answers_box_suspe
 #[tokio::test]
 async fn a_box_suspend_keeps_a_dirty_box_and_ignores_a_mismatched_box_id() {
     let mut host = host("box-suspend-dirty", 1, Harness::Echo, Boot::Works);
-    host.welcome(52);
     let overlay = host.overlay("session-1");
     std::fs::create_dir_all(overlay.parent().expect("session dir")).expect("session dir");
     std::fs::write(&overlay, vec![9u8; 4096]).expect("overlay");
@@ -4631,25 +3977,20 @@ async fn a_box_suspend_keeps_a_dirty_box_and_ignores_a_mismatched_box_id() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_box_is_clean_once_its_snapshot_done_is_accepted_and_then_ends_on_idle() {
-    let mut host = host("idle-accepted", 1, Harness::Echo, Boot::Works);
-    host.idle_seconds = NonZeroU32::new(300).expect("five minutes");
+async fn a_box_is_clean_once_its_snapshot_done_is_accepted() {
+    let mut host = host("snapshot-accepted", 1, Harness::Echo, Boot::Works);
     host.accepting.store(false, Ordering::SeqCst);
     host.turn("turn-1", "session-1", "one", Vec::new());
     host.settle(SETTLE).await;
     let first = host.snapshot("session-1");
     assert_eq!(host.settle_until("snapshot done").await, ["snapshot done"]);
-    assert_eq!(host.settle(Duration::from_mins(2)).await, Vec::<String>::new());
+    assert_eq!(host.settle(SETTLE).await, Vec::<String>::new());
     assert!(host.standing().boxes[0].dirty);
     host.commands
         .send(Input::SnapshotAccepted(first.snapshot_id))
         .expect("send");
     host.settle(SETTLE).await;
     assert!(!host.standing().boxes[0].dirty);
-    assert_eq!(
-        host.settle(Duration::from_mins(4)).await,
-        ["box gone session-1 box-session-1"]
-    );
 }
 
 #[tokio::test]
@@ -4672,12 +4013,8 @@ async fn a_teardown_that_arrives_before_the_ack_of_its_snapshot_done_stops_the_b
 
 #[tokio::test(start_paused = true)]
 async fn a_refused_restore_chunks_part_ends_setup_at_once() {
-    let (mut host, snapshot) = restoring(WITHHOLD_RESTORE_ANSWER, settings()).await;
+    let (mut host, snapshot) = restoring(WITHHOLD_RESTORE_ANSWER);
     host.turn(WITHHOLD_RESTORE_ANSWER, "session-1", "two", vec![snapshot]);
-    assert_eq!(
-        host.settle_until("claim refused-restore-chunks").await,
-        ["claim refused-restore-chunks"]
-    );
     let Some(ChannelHostMessage::RestoreChunks(chunks)) =
         tokio::time::timeout(Duration::from_secs(10), host.received.recv())
             .await
@@ -4692,8 +4029,7 @@ async fn a_refused_restore_chunks_part_ends_setup_at_once() {
     let refused_at = tokio::time::Instant::now();
     host.answers.deliver(Answer::Refused(
         Key {
-            ask: Ask::RestoreChunks,
-            id: chunks.turn_id,
+            turn_id: chunks.turn_id,
             part: chunks.part,
         },
         "the restore index is unreadable".to_string(),
@@ -4754,6 +4090,9 @@ async fn a_teardown_after_the_snapshot_stops_a_clean_box_and_the_next_turn_boots
             "boot session-1 on tumpel0",
             "reconnect session-1",
             "pause session-1",
+            "resume session-1",
+            "capture snapshot-1",
+            "pause session-1",
             "stop session-1"
         ]
     );
@@ -4766,11 +4105,11 @@ async fn a_teardown_after_the_snapshot_stops_a_clean_box_and_the_next_turn_boots
     assert!(!host.vmm.session_dir("session-1").exists());
 
     host.turn("turn-2", "session-1", "two", vec![first]);
-    assert_eq!(host.settle(SETTLE).await, ["claim turn-2", "line 1 two", "complete 1"]);
+    assert_eq!(host.settle(SETTLE).await, ["line 1 two", "complete 1"]);
     assert_eq!(
         host.log(),
         [
-            "restore session-1 root/turn-1",
+            "restore session-1 var/lib/tumpel/work/head",
             "boot session-1 on tumpel0",
             "reconnect session-1",
             "pause session-1"
@@ -4782,7 +4121,7 @@ async fn a_teardown_after_the_snapshot_stops_a_clean_box_and_the_next_turn_boots
 async fn a_cancelled_turn_ends_in_the_guest_with_its_credential_file_and_the_plain_stop_frees_the_box() {
     let mut host = host("cancel-turn", 1, Harness::StallsAfterFirstLine, Boot::Works);
     host.turn("turn-1", "session-1", "one\ntwo", Vec::new());
-    assert_eq!(host.settle_until("line 1 one").await, ["claim turn-1", "line 1 one"]);
+    assert_eq!(host.settle_until("line 1 one").await, ["line 1 one"]);
     host.cancel("turn-1");
     let failed = format!(
         "failed {}: the host cancelled the turn The box's console printed nothing during the turn. with credential file refreshed",
@@ -4802,6 +4141,9 @@ async fn a_cancelled_turn_ends_in_the_guest_with_its_credential_file_and_the_pla
             "cancel turn-1",
             "reconnect session-1",
             "pause session-1",
+            "resume session-1",
+            "capture snapshot-1",
+            "pause session-1",
             "stop session-1"
         ]
     );
@@ -4811,7 +4153,7 @@ async fn a_cancelled_turn_ends_in_the_guest_with_its_credential_file_and_the_pla
 async fn a_cancel_an_older_guest_never_answers_ends_the_turn_by_closing_the_guest_connection() {
     let mut host = host("cancel-old-guest", 1, Harness::Silent, Boot::Works);
     host.turn("turn-1", "session-1", "one", Vec::new());
-    assert_eq!(host.settle_until("claim turn-1").await, ["claim turn-1"]);
+    assert_eq!(host.settle(SETTLE).await, Vec::<String>::new());
     host.cancel("turn-1");
     let failed = format!(
         "failed {}: the guest did not end cancelled turn turn-1 within 10 s, so the host closed its connection, which stops the harness. The box's console printed nothing during the turn.",
@@ -4833,7 +4175,7 @@ async fn a_cancel_an_older_guest_never_answers_ends_the_turn_by_closing_the_gues
 async fn a_cancel_that_crosses_a_handover_reaches_the_guest_through_the_successor() {
     let mut old = host("cancel-handover", 1, Harness::StallsAfterFirstLine, Boot::Works);
     old.turn("turn-1", "session-1", "one\ntwo", Vec::new());
-    assert_eq!(old.settle_until("line 1 one").await, ["claim turn-1", "line 1 one"]);
+    assert_eq!(old.settle_until("line 1 one").await, ["line 1 one"]);
     let handover = old.ask_handover();
     old.cancel("turn-1");
     let handover = handover.await.expect("the boxes are handed over");
@@ -4869,7 +4211,7 @@ async fn a_teardown_of_a_box_with_an_unsnapshotted_turn_fails_box_dirty_and_keep
     assert_eq!(host.log(), Vec::<String>::new());
 
     host.turn("turn-2", "session-1", "two", Vec::new());
-    assert_eq!(host.settle(SETTLE).await, ["claim turn-2", "line 1 two", "complete 1"]);
+    assert_eq!(host.settle(SETTLE).await, ["line 1 two", "complete 1"]);
     assert_eq!(
         host.log(),
         ["resume session-1", "reconnect session-1", "pause session-1"]
@@ -4921,7 +4263,7 @@ async fn a_turn_for_another_box_of_the_session_stops_the_warm_box_and_boots_fres
     host.turn_in_box("turn-2", "session-1", "box-session-1-again", "two");
     assert_eq!(
         host.settle(SETTLE).await,
-        ["claim turn-2", "line 1 two", "complete 1"],
+        ["line 1 two", "complete 1"],
         "the offered turn boots once its TAP is free"
     );
     assert_eq!(
@@ -4969,7 +4311,6 @@ async fn a_cold_turn_downloads_its_snapshot_before_a_fetch_that_outlasts_the_sna
     assert_eq!(
         second.settle(IMAGE_FETCH + SETTLE * 4).await,
         [
-            "claim turn-2".to_string(),
             format!("fetching {digest}"),
             "line 1 two".to_string(),
             "complete 1".to_string()
@@ -4978,7 +4319,7 @@ async fn a_cold_turn_downloads_its_snapshot_before_a_fetch_that_outlasts_the_sna
     assert_eq!(
         second.log(),
         [
-            "restore session-1 root/turn-1",
+            "restore session-1 var/lib/tumpel/work/head",
             "boot session-1 on tumpel0",
             "reconnect session-1",
             "pause session-1"
@@ -4994,10 +4335,9 @@ async fn a_dispatch_credential_that_expires_during_the_fetch_fails_the_turn_befo
     host.turn_fetching("turn-1", Vec::new(), 1);
     let seen = host.settle(IMAGE_FETCH + SETTLE * 4).await;
     assert!(
-        seen.len() == 3
-            && seen[0] == "claim turn-1"
-            && seen[2].starts_with(&format!("failed {}", TurnFailureReason::DispatchCredentialExpired))
-            && seen[2].contains("after its guest image was fetched"),
+        seen.len() == 2
+            && seen[1].starts_with(&format!("failed {}", TurnFailureReason::DispatchCredentialExpired))
+            && seen[1].contains("after its guest image was fetched"),
         "{seen:?}"
     );
     assert_eq!(host.log(), Vec::<String>::new());
@@ -5019,15 +4359,11 @@ fn the_restore_budget_grows_from_the_boot_budget_by_started_32_mib_and_started_2
     );
 }
 
-async fn restoring(name: &str, settings: Settings) -> (Host, ChannelSnapshotDownload) {
-    let mut first = host(&format!("{name}-first"), 1, Harness::Echo, Boot::Works);
-    first.turn("turn-1", "session-1", "one", Vec::new());
-    first.settle(SETTLE).await;
-    let snapshot = first.snapshot("session-1");
-    assert_eq!(first.settle_until("snapshot done").await, ["snapshot done"]);
-    let mut second = host_on(name, first.store.clone(), 1, Harness::Echo, Boot::Works, settings, 120);
-    second.seq = first.seq;
-    (second, snapshot)
+fn restoring(name: &str) -> (Host, ChannelSnapshotDownload) {
+    let host = host(name, 1, Harness::Echo, Boot::Works);
+    let stream = tar_stream(&[("root/turn-1", b"one")]);
+    let snapshot = publish_stream(&host.store, "snapshot-1", &stream, 1);
+    (host, snapshot)
 }
 
 #[test]
@@ -5051,8 +4387,8 @@ fn a_snapshot_larger_than_the_box_disk_names_both_sizes_and_the_persona_setting(
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_claim_whose_host_disk_read_fails_fails_with_the_read_error_not_pool_exhausted() {
-    let mut host = host("claim-unread", 3, Harness::Echo, Boot::Works);
+async fn a_turn_whose_host_disk_read_fails_fails_with_the_read_error_not_pool_exhausted() {
+    let mut host = host("disk-unread", 3, Harness::Echo, Boot::Works);
     *host.vmm.free_disk.lock().expect("free disk") =
         Err("statvfs on the data directory failed: Input/output error".to_string());
     host.turn("turn-1", "session-1", "one", Vec::new());
@@ -5066,7 +4402,7 @@ async fn a_claim_whose_host_disk_read_fails_fails_with_the_read_error_not_pool_e
     assert!(host.log().is_empty(), "a box without a disk reading never boots");
     *host.vmm.free_disk.lock().expect("free disk") = Ok(1 << 30);
     host.turn("turn-2", "session-1", "two", Vec::new());
-    assert_eq!(host.settle(SETTLE).await, ["claim turn-2", "line 1 two", "complete 1"]);
+    assert_eq!(host.settle(SETTLE).await, ["line 1 two", "complete 1"]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -5108,7 +4444,7 @@ async fn a_box_whose_disk_does_not_fit_the_host_is_refused_until_a_teardown_free
     host.settle(SETTLE).await;
     host.log();
     host.turn("turn-4", "session-3", "four", Vec::new());
-    assert_eq!(host.settle(SETTLE).await, ["claim turn-4", "line 1 four", "complete 1"]);
+    assert_eq!(host.settle(SETTLE).await, ["line 1 four", "complete 1"]);
     assert_eq!(
         host.log(),
         ["boot session-3 on tumpel0", "reconnect session-3", "pause session-3"]
@@ -5147,19 +4483,14 @@ fn release(archive: &Path) {
 
 #[tokio::test]
 async fn a_restore_without_host_disk_for_its_staging_fails_box_disk_full_and_releases_its_charge() {
-    let mut first = host("restore-disk-first", 1, Harness::Echo, Boot::Works);
-    first.turn("turn-1", "session-1", "one", Vec::new());
-    first.settle(SETTLE).await;
-    let snapshot = first.snapshot("session-1");
-    assert_eq!(first.settle_until("snapshot done").await, ["snapshot done"]);
+    let mut store = MemoryStore::default();
+    let snapshot = publish_stream(&store, "snapshot-1", &tar_stream(&[("root/turn-1", b"one")]), 1);
     let hold = Arc::new((Notify::new(), Notify::new()));
-    let mut store = first.store.clone();
     store.5 = Some((snapshot.download_url.to_string(), Arc::clone(&hold)));
     let mut host = host_on("restore-disk", store, 1, Harness::Echo, Boot::Works, settings(), 120);
-    host.seq = first.seq;
     let mut turn = host.box_turn("turn-2", "session-1", "two", vec![snapshot.clone()], 300);
     turn.box_disk_mib = Some(1);
-    host.send(Command::Turn(Box::new(turn)));
+    host.take(turn);
     tokio::time::timeout(Duration::from_secs(5), hold.0.notified())
         .await
         .expect("the restore downloads its root");
@@ -5174,7 +4505,7 @@ async fn a_restore_without_host_disk_for_its_staging_fails_box_disk_full_and_rel
     *host.vmm.free_disk.lock().expect("free disk") = Ok(1 << 30);
     let mut again = host.box_turn("turn-3", "session-1", "three", vec![snapshot], 300);
     again.box_disk_mib = Some(1);
-    host.send(Command::Turn(Box::new(again)));
+    host.take(again);
     tokio::time::timeout(Duration::from_secs(5), hold.0.notified())
         .await
         .expect("the restore downloads its root");
@@ -5215,7 +4546,7 @@ async fn a_prebuild_layer_reclaims_an_unused_layer_for_the_last_mib_but_never_on
         .lock()
         .expect("store")
         .insert(url.to_string(), layer.clone());
-    let offered = |host: &Host, turn_id: &str| {
+    let offer = |host: &Host, turn_id: &str| {
         let mut turn = host.box_turn(turn_id, "session-1", "one", Vec::new(), 300);
         turn.box_disk_mib = Some(1);
         turn.prebuild_layers = vec![serde_json::from_value(json!({
@@ -5227,10 +4558,10 @@ async fn a_prebuild_layer_reclaims_an_unused_layer_for_the_last_mib_but_never_on
             "digest": digest
         }))
         .expect("a prebuild layer")];
-        Command::Turn(Box::new(turn))
+        host.take(turn);
     };
 
-    host.send(offered(&host, "turn-1"));
+    offer(&host, "turn-1");
     let refused = host.settle(Duration::from_secs(1)).await;
     assert!(
         refused.iter().any(
@@ -5242,7 +4573,7 @@ async fn a_prebuild_layer_reclaims_an_unused_layer_for_the_last_mib_but_never_on
     assert!(older.exists(), "a layer a box links stays");
 
     std::fs::remove_file(&linked).expect("the box goes");
-    host.send(offered(&host, "turn-2"));
+    offer(&host, "turn-2");
     let ran = host.settle_until("complete 1").await;
     assert!(!ran.iter().any(|line| line.starts_with("failed")), "{ran:?}");
     assert!(!older.exists(), "the unused layer makes room");
@@ -5252,23 +4583,12 @@ async fn a_prebuild_layer_reclaims_an_unused_layer_for_the_last_mib_but_never_on
 
 #[tokio::test]
 async fn a_restore_whose_host_disk_read_fails_fails_with_the_read_error_not_box_disk_full() {
-    let mut first = host("restore-unread-first", 1, Harness::Echo, Boot::Works);
-    first.turn("turn-1", "session-1", "one", Vec::new());
-    first.settle(SETTLE).await;
-    let snapshot = first.snapshot("session-1");
-    assert_eq!(first.settle_until("snapshot done").await, ["snapshot done"]);
+    let mut store = MemoryStore::default();
+    let snapshot = publish_stream(&store, "snapshot-1", &tar_stream(&[("root/turn-1", b"one")]), 1);
     let hold = Arc::new((Notify::new(), Notify::new()));
-    let mut store = first.store.clone();
     store.5 = Some((snapshot.download_url.to_string(), Arc::clone(&hold)));
     let mut host = host_on("restore-unread", store, 1, Harness::Echo, Boot::Works, settings(), 120);
-    host.seq = first.seq;
-    host.send(Command::Turn(Box::new(host.box_turn(
-        "turn-2",
-        "session-1",
-        "two",
-        vec![snapshot],
-        300,
-    ))));
+    host.turn("turn-2", "session-1", "two", vec![snapshot]);
     tokio::time::timeout(Duration::from_secs(5), hold.0.notified())
         .await
         .expect("the restore downloads its root");
@@ -5285,13 +4605,13 @@ async fn a_restore_whose_host_disk_read_fails_fails_with_the_read_error_not_box_
 
 #[tokio::test]
 async fn a_stuck_reassembly_outlasts_the_boot_budget_then_fails_with_its_size() {
-    let (mut host, snapshot) = restoring("stuck-reassembly", settings()).await;
+    let (mut host, snapshot) = restoring("stuck-reassembly");
     let archive = stuck_archive("stuck-reassembly");
     host.turn("turn-2", "session-1", "two", vec![snapshot]);
     let early = host.settle(settings().budgets.boot * 2).await;
     let seen = host.settle(Duration::from_secs(3)).await;
     release(&archive);
-    assert_eq!(early, ["claim turn-2"]);
+    assert_eq!(early, Vec::<String>::new());
     assert!(
         seen.len() == 1
             && seen[0].starts_with(&format!("failed {}", TurnFailureReason::SnapshotUnreadable))
@@ -5304,15 +4624,15 @@ async fn a_stuck_reassembly_outlasts_the_boot_budget_then_fails_with_its_size() 
 
 #[tokio::test]
 async fn a_restore_that_outlasts_the_dispatch_credential_fails_dispatch_credential_expired() {
-    let (mut host, snapshot) = restoring("stuck-credential", settings()).await;
+    let (mut host, snapshot) = restoring("stuck-credential");
     let archive = stuck_archive("stuck-credential");
     host.turn_expiring("turn-2", "session-1", "two", vec![snapshot], 1);
     let seen = host.settle(Duration::from_millis(1500)).await;
     release(&archive);
     assert!(
-        seen.len() == 2
-            && seen[1].starts_with(&format!("failed {}", TurnFailureReason::DispatchCredentialExpired))
-            && seen[1].contains("while its snapshot was restored"),
+        seen.len() == 1
+            && seen[0].starts_with(&format!("failed {}", TurnFailureReason::DispatchCredentialExpired))
+            && seen[0].contains("while its snapshot was restored"),
         "{seen:?}"
     );
 }
@@ -5359,7 +4679,6 @@ fn a_crash_before_a_suspend_is_saved_keeps_the_disk_and_reports_the_suspension_o
             let old_overlay = old.overlay("session-1");
             std::fs::create_dir_all(old_overlay.parent().expect("session dir")).expect("session dir");
             std::fs::write(&old_overlay, vec![5u8; 4096]).expect("overlay");
-            old.welcome(52);
             old.turn("turn-1", "session-1", "one", Vec::new());
             old.settle_until("complete 1").await;
             old.snapshot("session-1");
@@ -5435,7 +4754,7 @@ fn a_crash_before_a_suspend_is_saved_keeps_the_disk_and_reports_the_suspension_o
             ]))
             .expect("box holds");
             commands
-                .send(Input::Welcomed(52, Some(holds)))
+                .send(Input::Welcomed(holds))
                 .expect("the reconnect carries the box holds");
             let reported = tokio::time::timeout(SETTLE, received.recv())
                 .await
@@ -5486,7 +4805,7 @@ async fn a_parked_turn_whose_box_exits_fails_harness_exited_then_answers_box_gon
     server.fail((0..20).map(|_| Fault::Status(500)));
     old.snapshot("session-2");
     old.turn("turn-1", "session-1", "one", Vec::new());
-    old.settle_until("claim turn-1").await;
+    old.settle(SETTLE).await;
     let handover = old.ask_handover();
     tokio::time::sleep(SETTLE).await;
     old.vmm.end("session-1");
@@ -5517,7 +4836,7 @@ async fn a_parked_turn_whose_box_exits_fails_harness_exited_then_answers_box_gon
 async fn a_box_that_dies_mid_turn_fails_the_turn_then_answers_box_gone() {
     let mut host = host("exit-mid-turn", 1, Harness::Silent, Boot::Works);
     host.turn("turn-1", "session-1", "one", Vec::new());
-    host.settle_until("claim turn-1").await;
+    host.settle(SETTLE).await;
     host.vmm.end("session-1");
     let seen = host.settle_until("box gone session-1 box-session-1").await;
     assert!(
@@ -5535,7 +4854,7 @@ async fn a_box_that_dies_mid_turn_fails_the_turn_then_answers_box_gone() {
     );
     host.log();
     host.turn("turn-2", "session-2", "two", Vec::new());
-    host.settle_until("claim turn-2").await;
+    host.settle(SETTLE).await;
     assert_eq!(host.log()[0], "boot session-2 on tumpel0");
 }
 
@@ -5545,12 +4864,7 @@ async fn a_box_that_dies_at_its_pause_after_a_turn_answers_box_gone() {
     host.turn("turn-1", "session-1", "one", Vec::new());
     assert_eq!(
         host.settle_until("box gone session-1 box-session-1").await,
-        [
-            "claim turn-1",
-            "line 1 one",
-            "complete 1",
-            "box gone session-1 box-session-1"
-        ]
+        ["line 1 one", "complete 1", "box gone session-1 box-session-1"]
     );
     host.log();
     host.turn("turn-2", "session-2", "two", Vec::new());
@@ -5566,8 +4880,8 @@ async fn a_warm_box_that_dies_at_its_resume_fails_box_boot_failed_then_answers_b
     host.turn("turn-2", "session-1", "two", Vec::new());
     let seen = host.settle_until("box gone session-1 box-session-1").await;
     assert!(
-        seen.len() == 3
-            && seen[1].starts_with(&format!(
+        seen.len() == 2
+            && seen[0].starts_with(&format!(
                 "failed {}: the Firecracker process of the paused box of session session-1 ended while it resumed",
                 TurnFailureReason::BoxBootFailed
             )),
@@ -5605,7 +4919,7 @@ async fn an_adopted_idle_box_whose_process_exits_answers_box_gone_and_frees_its_
 async fn an_exit_while_a_turn_holds_the_box_answers_box_gone_once() {
     let mut host = host("exit-in-turn", 1, Harness::SlowClone, Boot::Works);
     host.turn("turn-1", "session-1", "one", Vec::new());
-    host.settle_until("claim turn-1").await;
+    host.settle(SETTLE).await;
     host.vmm.end("session-1");
     let seen = host.settle(SLOW_CLONE * 2).await;
     assert_eq!(
@@ -5617,7 +4931,7 @@ async fn an_exit_while_a_turn_holds_the_box_answers_box_gone_once() {
     );
     host.log();
     host.turn("turn-2", "session-2", "two", Vec::new());
-    host.settle_until("claim turn-2").await;
+    host.settle(SETTLE).await;
     assert_eq!(host.log()[0], "boot session-2 on tumpel0");
 }
 
@@ -5637,35 +4951,13 @@ fn the_slice_sentence_names_the_kills_since_the_baseline_and_nothing_when_none_r
 }
 
 fn host_in_slice(name: &str, boot: Boot, slice: &Path) -> Host {
-    let staging = staging(name);
-    std::fs::create_dir_all(&staging).expect("the staging directory is created");
-    let vmm = MemoryVmm {
-        link: Arc::default(),
-        harness: Harness::Echo,
-        boot,
-        staging,
-        drives: Arc::default(),
-        log: Arc::default(),
-        hands: Arc::default(),
-        ended: Arc::new(tokio::sync::watch::Sender::new(BTreeSet::new())),
-        free_disk: Arc::new(Mutex::new(Ok(1 << 30))),
-        kvm_refused: tokio::sync::watch::Sender::new(None),
-        bounded_disk_mib: Arc::default(),
-        ext4: Arc::default(),
-        upper_gate: Arc::default(),
-        line_gate: Arc::new(tokio::sync::Semaphore::new(0)),
-        sizes: Arc::default(),
-        fails_reattach: Arc::default(),
-        thawed: Arc::default(),
-    };
     start_host(
-        vmm,
+        memory_vmm(staging(name), Harness::Echo, boot),
         MemoryStore::default(),
         1,
         settings(),
         120,
         None,
-        Some(55),
         Some(slice.to_path_buf()),
         false,
     )
@@ -5810,7 +5102,7 @@ async fn a_bind_failure_before_the_box_exits_keeps_its_detail() {
 fn layered_restore(name: &str, boot: Boot, mib: usize) -> (Host, BootOrder, ChannelSnapshotDownload, usize) {
     let host = host(name, 1, Harness::Echo, boot);
     let stream = inode_dense_stream(&vec![1024 * 1024; mib]);
-    let download = publish_stream(&host, name, &stream);
+    let download = publish_stream(&host.store, name, &stream, 1);
     let image = host.layered_image();
     (host, image, download, stream.len())
 }
@@ -5821,12 +5113,11 @@ async fn a_layered_restore_that_extracts_for_four_boot_budgets_boots_and_runs_it
     let mut turn = host.box_turn("turn-2", "session-1", "two", vec![download], 300);
     turn.image = image;
 
-    host.send(Command::Turn(Box::new(turn)));
+    host.take(turn);
 
     assert_eq!(
         host.settle_until("complete 1").await,
         [
-            "claim turn-2",
             "fetching 9537997a13eec480a6c378d57bcf92fc54300b29ab2cae9b4ae196bce9270d16",
             "line 1 two",
             "complete 1"
@@ -5850,16 +5141,13 @@ async fn a_layered_restore_that_stops_extracting_fails_box_boot_failed_one_boot_
     let mut turn = host.box_turn("turn-2", "session-1", "two", vec![download], 300);
     turn.image = image;
 
-    host.send(Command::Turn(Box::new(turn)));
+    host.take(turn);
 
     let mut seen = until_logged(&mut host, "record 200").await;
     seen.extend(host.settle(Duration::from_millis(298)).await);
     assert_eq!(
         seen,
-        [
-            "claim turn-2",
-            "fetching 9537997a13eec480a6c378d57bcf92fc54300b29ab2cae9b4ae196bce9270d16"
-        ]
+        ["fetching 9537997a13eec480a6c378d57bcf92fc54300b29ab2cae9b4ae196bce9270d16"]
     );
     assert_eq!(
         host.settle(Duration::from_millis(3)).await,
@@ -5880,16 +5168,13 @@ async fn a_record_received_before_the_deadline_moves_it_when_both_are_ready_at_o
     let mut turn = host.box_turn("turn-2", "session-1", "two", vec![download], 300);
     turn.image = image;
 
-    host.send(Command::Turn(Box::new(turn)));
+    host.take(turn);
 
     let mut seen = until_logged(&mut host, "record 100").await;
     seen.extend(host.settle(Duration::from_millis(249)).await);
     assert_eq!(
         seen,
-        [
-            "claim turn-2",
-            "fetching 9537997a13eec480a6c378d57bcf92fc54300b29ab2cae9b4ae196bce9270d16"
-        ]
+        ["fetching 9537997a13eec480a6c378d57bcf92fc54300b29ab2cae9b4ae196bce9270d16"]
     );
     assert_eq!(
         host.settle(Duration::from_millis(2)).await,
@@ -6008,78 +5293,7 @@ async fn readings_deteriorate_the_host_after_ten_tripped_seconds_and_recover_aft
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_deteriorated_host_refuses_a_queued_a_warm_and_a_cold_turn_and_a_handover_still_refuses_as_updating() {
-    let mut host = host("deteriorated-turns", 2, Harness::StallsAfterFirstLine, Boot::Works);
-    host.turn("turn-1", "session-1", "one\ntwo", Vec::new());
-    assert_eq!(host.settle_until("line 1 one").await, ["claim turn-1", "line 1 one"]);
-    host.turn("turn-2", "session-1", "queued", Vec::new());
-    let start = tokio::time::Instant::now();
-    for second in 0..=10 {
-        host.commands
-            .send(Input::Reading(Reading {
-                at: start + Duration::from_secs(second),
-                memory_available_mib: 5000,
-                memory_total_mib: 10_000,
-                swap_in_pages_per_second: 0,
-                memory_full_avg10: 12.0,
-                disk: Disk {
-                    total_mib: 100_000,
-                    free_mib: 50_000,
-                    written_mib: 0,
-                    suspended_mib: 0,
-                },
-            }))
-            .expect("the lifecycle reads");
-    }
-    tokio::time::timeout(SETTLE, host.deteriorated.changed())
-        .await
-        .expect("ten tripped seconds deteriorate the host")
-        .expect("the lifecycle runs");
-
-    host.cancel("turn-1");
-    let cancelled = format!(
-        "failed {}: the host cancelled the turn The box's console printed nothing during the turn. with credential file refreshed",
-        TurnFailureReason::Cancelled
-    );
-    let queued = format!(
-        "failed {}: this host is under memory or disk pressure and took no turn turn-2; the control plane offers it again once this host is healthy",
-        TurnFailureReason::HostDegraded
-    );
-    assert_eq!(host.settle_until(&queued).await, [cancelled, queued]);
-
-    host.turn("turn-3", "session-1", "warm", Vec::new());
-    host.turn("turn-4", "session-2", "cold", Vec::new());
-    let warm = format!(
-        "failed {}: this host is under memory or disk pressure and took no turn turn-3; the control plane offers it again once this host is healthy",
-        TurnFailureReason::HostDegraded
-    );
-    let cold = format!(
-        "failed {}: this host is under memory or disk pressure and took no turn turn-4; the control plane offers it again once this host is healthy",
-        TurnFailureReason::HostDegraded
-    );
-    assert_eq!(host.settle_until(&cold).await, [warm, cold]);
-    assert_eq!(
-        host.log(),
-        [
-            "boot session-1 on tumpel0",
-            "cancel turn-1",
-            "reconnect session-1",
-            "pause session-1"
-        ],
-        "no refused turn resumes or boots a box"
-    );
-
-    let _handover = host.ask_handover();
-    host.turn("turn-5", "session-2", "handing", Vec::new());
-    let updating = format!(
-        "failed {}: this host is handing its boxes to a new supervisor binary and took no turn turn-5; the control plane offers it to another host",
-        TurnFailureReason::HostUpdating
-    );
-    assert_eq!(host.settle_until(&updating).await, [updating]);
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_host_refused_kvm_while_it_runs_refuses_the_next_turn_and_names_it() {
+async fn a_host_refused_kvm_while_it_runs_leaves_the_next_turn_in_the_line() {
     let mut host = host("kvm-refused", 2, Harness::Echo, Boot::Works);
     host.turn("turn-1", "session-1", "one", Vec::new());
     host.settle_until("complete 1").await;
@@ -6088,11 +5302,9 @@ async fn a_host_refused_kvm_while_it_runs_refuses_the_next_turn_and_names_it() {
         .send_replace(Some("cannot open /dev/kvm".to_string()));
 
     host.turn("turn-2", "session-2", "two", Vec::new());
-    let refused = format!(
-        "failed {}: this host cannot open /dev/kvm and took no turn turn-2; the control plane offers it again once this host is healthy",
-        TurnFailureReason::HostDegraded
-    );
-    assert_eq!(host.settle_until(&refused).await, [refused]);
+    assert_eq!(host.settle(SETTLE).await, Vec::<String>::new());
+    let kept = EntityId::try_from("turn-2").expect("turn id");
+    assert!(host.orders.line.waits(&kept));
 }
 
 #[tokio::test(start_paused = true)]
@@ -6146,41 +5358,8 @@ async fn a_deteriorated_host_refuses_a_setup_box_and_names_the_pressure() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_deteriorated_host_leaves_out_a_low_disk_that_the_fresh_read_finds_free() {
-    let mut host = host("evict-stale-disk", 1, Harness::StallsAfterFirstLine, Boot::Works);
-    host.welcome(57);
-    host.turn("turn-1", "session-1", "one\ntwo", Vec::new());
-    host.settle_until("line 1 one").await;
-    let start = tokio::time::Instant::now();
-    for second in 0..=10 {
-        host.commands
-            .send(Input::Reading(Reading {
-                at: start + Duration::from_secs(second),
-                memory_available_mib: 5000,
-                memory_total_mib: 10_000,
-                swap_in_pages_per_second: 0,
-                memory_full_avg10: 12.0,
-                disk: Disk {
-                    total_mib: 100_000,
-                    free_mib: 5000,
-                    written_mib: 0,
-                    suspended_mib: 0,
-                },
-            }))
-            .expect("the lifecycle reads");
-    }
-
-    let seen = host.settle_until("box gone session-1 box-session-1").await;
-    assert!(
-        seen[0].contains("this host deteriorated (memory PSI full avg10 at 12), so"),
-        "{seen:?}"
-    );
-}
-
-#[tokio::test(start_paused = true)]
 async fn suspended_disks_move_into_suspended_holdings_stay_through_failed_wakes_and_leave_on_wake_or_teardown() {
     let mut host = host("suspended-holdings", 1, Harness::Echo, Boot::Works);
-    host.welcome(52);
     let overlay = host.overlay("session-1");
     std::fs::create_dir_all(overlay.parent().expect("session dir")).expect("session dir");
     std::fs::write(&overlay, vec![1u8; 4096]).expect("overlay");
@@ -6240,7 +5419,6 @@ async fn suspended_disks_move_into_suspended_holdings_stay_through_failed_wakes_
 #[tokio::test(start_paused = true)]
 async fn restart_keeps_surviving_suspended_disks_and_reports_lost_ones_as_box_gone() {
     let mut old = host("suspended-restart", 2, Harness::Echo, Boot::Works);
-    old.welcome(52);
     for session in ["session-1", "session-2"] {
         let overlay = old.overlay(session);
         std::fs::create_dir_all(overlay.parent().expect("session dir")).expect("session dir");
@@ -6327,7 +5505,6 @@ async fn restart_keeps_surviving_suspended_disks_and_reports_lost_ones_as_box_go
 #[tokio::test(start_paused = true)]
 async fn a_handover_preserves_surviving_suspended_disks_and_reports_a_missing_one() {
     let mut old = host("suspended-handover", 2, Harness::Echo, Boot::Works);
-    old.welcome(52);
     for session in ["session-1", "session-2"] {
         let overlay = old.overlay(session);
         std::fs::create_dir_all(overlay.parent().expect("session dir")).expect("session dir");
@@ -6357,7 +5534,6 @@ async fn a_handover_preserves_surviving_suspended_disks_and_reports_a_missing_on
 #[tokio::test(start_paused = true)]
 async fn a_woken_box_that_fails_to_pause_deletes_its_dirty_overlay_and_forgets_its_suspended_record() {
     let mut host = host("wake-pause-failed", 1, Harness::Echo, Boot::DiesAtPause);
-    host.welcome(52);
     let overlay = host.overlay("session-1");
     std::fs::create_dir_all(overlay.parent().expect("session dir")).expect("session dir");
     std::fs::write(&overlay, vec![5u8; 4096]).expect("overlay");
@@ -6373,12 +5549,7 @@ async fn a_woken_box_that_fails_to_pause_deletes_its_dirty_overlay_and_forgets_i
     host.turn_in_box("turn-2", "session-1", "box-session-1-woken", "two");
     assert_eq!(
         host.settle_until("box gone session-1 box-session-1-woken").await,
-        [
-            "claim turn-2",
-            "line 1 two",
-            "complete 1",
-            "box gone session-1 box-session-1-woken"
-        ]
+        ["line 1 two", "complete 1", "box gone session-1 box-session-1-woken"]
     );
     assert_eq!(host.settle(SETTLE).await, Vec::<String>::new());
     assert!(
@@ -6393,7 +5564,6 @@ async fn a_woken_box_that_fails_to_pause_deletes_its_dirty_overlay_and_forgets_i
 #[tokio::test(start_paused = true)]
 async fn a_mid_turn_crash_after_wake_drops_the_stale_suspended_record_and_emits_only_the_woken_box_gone() {
     let mut old = host("wake-mid-turn-crash", 1, Harness::Gated, Boot::Works);
-    old.welcome(52);
     let overlay = old.overlay("session-1");
     std::fs::create_dir_all(overlay.parent().expect("session dir")).expect("session dir");
     std::fs::write(&overlay, vec![6u8; 4096]).expect("overlay");
@@ -6406,7 +5576,7 @@ async fn a_mid_turn_crash_after_wake_drops_the_stale_suspended_record_and_emits_
     );
 
     old.turn_in_box("turn-2", "session-1", "box-session-1-woken", "one\ntwo");
-    assert_eq!(old.settle_until("line 1 one").await, ["claim turn-2", "line 1 one"]);
+    assert_eq!(old.settle_until("line 1 one").await, ["line 1 one"]);
     let standing = old.standing();
     assert_eq!(standing.boxes.len(), 1);
     assert_eq!(standing.boxes[0].box_id.as_str(), "box-session-1-woken");
@@ -6430,7 +5600,6 @@ async fn a_mid_turn_crash_after_wake_drops_the_stale_suspended_record_and_emits_
 #[tokio::test(start_paused = true)]
 async fn welcome_holds_and_mismatched_box_commands_leave_a_suspended_disk_intact() {
     let mut host = host("suspended-holds-and-mismatch", 1, Harness::Echo, Boot::Works);
-    host.welcome(52);
     let overlay = host.overlay("session-1");
     std::fs::create_dir_all(overlay.parent().expect("session dir")).expect("session dir");
     std::fs::write(&overlay, vec![7u8; 4096]).expect("overlay");
@@ -6454,9 +5623,7 @@ async fn welcome_holds_and_mismatched_box_commands_leave_a_suspended_disk_intact
         "snapshotCurrent": true
     }))
     .expect("box hold");
-    host.commands
-        .send(Input::Welcomed(52, Some(vec![hold])))
-        .expect("welcome");
+    host.commands.send(Input::Welcomed(vec![hold])).expect("welcome");
     let seen = host.settle(SETTLE).await;
     assert!(
         matches!(seen.as_slice(), [frame] if frame.starts_with("box suspended session-1 box-session-1 ")),
@@ -6483,7 +5650,6 @@ async fn welcome_holds_and_mismatched_box_commands_leave_a_suspended_disk_intact
 #[tokio::test(start_paused = true)]
 async fn fresh_start_without_boxes_json_still_reconciles_suspended_json() {
     let mut old = host("suspended-no-boxes-json", 2, Harness::Echo, Boot::Works);
-    old.welcome(52);
     for session in ["session-1", "session-2"] {
         let overlay = old.overlay(session);
         std::fs::create_dir_all(overlay.parent().expect("session dir")).expect("session dir");
@@ -6503,34 +5669,9 @@ async fn fresh_start_without_boxes_json_still_reconciles_suspended_json() {
     };
     let store = old.store.clone();
     old.runner.abort();
-    let mut fresh = start_host(vmm, store, 2, settings(), 120, None, Some(52), None, false);
+    let mut fresh = start_host(vmm, store, 2, settings(), 120, None, None, false);
     assert_eq!(fresh.settle(SETTLE).await, ["box gone session-2 box-session-2"]);
     assert_eq!(fresh.holdings.borrow().suspended_drives, vec!["session-1".to_string()]);
-}
-
-fn write_synced(path: &Path, mib: usize, byte: u8) {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).expect("parent dir");
-    }
-    let mut file = std::fs::File::create(path).expect("file");
-    std::io::Write::write_all(&mut file, &vec![byte; mib * 1024 * 1024]).expect("writing bytes");
-    file.sync_all().expect("syncing bytes");
-}
-
-fn disk_reading(at: tokio::time::Instant, total_mib: u64, free_mib: u64) -> Input {
-    Input::Reading(Reading {
-        at,
-        memory_available_mib: 5000,
-        memory_total_mib: 10_000,
-        swap_in_pages_per_second: 0,
-        memory_full_avg10: 0.0,
-        disk: Disk {
-            total_mib,
-            free_mib,
-            written_mib: 0,
-            suspended_mib: 0,
-        },
-    })
 }
 
 fn dir_blocks(dir: &Path) -> u64 {
@@ -6554,732 +5695,4 @@ fn dir_blocks(dir: &Path) -> u64 {
         }
     }
     total
-}
-
-fn proc_fixture(name: &str) -> PathBuf {
-    let dir = staging(name);
-    std::fs::create_dir_all(dir.join("pressure")).expect("proc dir");
-    std::fs::write(
-        dir.join("meminfo"),
-        "MemTotal:       10240000 kB\nMemAvailable:    5120000 kB\n",
-    )
-    .expect("meminfo");
-    std::fs::write(dir.join("vmstat"), "pswpin 0\n").expect("vmstat");
-    std::fs::write(
-        dir.join("pressure/memory"),
-        "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
-    )
-    .expect("pressure");
-    dir
-}
-
-async fn tick_reading(host: &Host, proc_dir: &Path) {
-    tokio::time::advance(Duration::from_secs(1)).await;
-    let mut reading = Reading::read(proc_dir, &host.vmm.staging, tokio::time::Instant::now(), 0).expect("reading");
-    assert!(reading.disk.total_mib > 0);
-    reading.disk = host.vmm.disk(&[]).expect("bounded disk");
-    host.commands
-        .send(Input::Reading(reading))
-        .expect("the lifecycle reads");
-}
-
-#[tokio::test(start_paused = true)]
-async fn disk_low_evicts_suspended_disks_in_lru_order_one_per_reading_until_it_clears_with_no_cap() {
-    let mut host = host("disk-low-evict-lru", 1, Harness::Echo, Boot::Works);
-    host.welcome(57);
-    let proc_dir = proc_fixture("disk-low-evict-lru-proc");
-    let data_dir = host.vmm.staging.clone();
-
-    let sessions: Vec<String> = (1u32..=12).map(|index| format!("session-{index:02}")).collect();
-    let mut expected = BTreeMap::new();
-    for (index, session) in sessions.iter().enumerate() {
-        let overlay = host.overlay(session);
-        write_synced(&overlay, 2, u8::try_from(index + 1).expect("byte"));
-        let bytes = super::disk_bytes(&overlay)
-            .expect("reading overlay bytes")
-            .expect("nonempty overlay");
-        expected.insert(session.clone(), bytes);
-        host.turn(&format!("turn-{session}"), session, "one", Vec::new());
-        host.settle_until("complete 1").await;
-        host.snapshot(session);
-        assert_eq!(host.settle_until("snapshot done").await, ["snapshot done"]);
-        host.suspend(session);
-        assert_eq!(
-            host.settle(SETTLE).await,
-            [format!("box suspended {session} box-{session} {bytes}")]
-        );
-    }
-
-    *host.vmm.bounded_disk_mib.lock().expect("bounded") = Some(100);
-    tokio::time::advance(Duration::from_hours(24)).await;
-    for _ in 0..3 {
-        tick_reading(&host, &proc_dir).await;
-    }
-    assert_eq!(host.settle(SETTLE).await, Vec::<String>::new());
-    assert_eq!(host.holdings.borrow().suspended_drives.len(), 12);
-
-    *host.vmm.bounded_disk_mib.lock().expect("unbounded for wake") = None;
-    host.turn("turn-wake-02", "session-02", "two", Vec::new());
-    host.settle_until("complete 1").await;
-    host.snapshot("session-02");
-    assert_eq!(host.settle_until("snapshot done").await, ["snapshot done"]);
-    host.suspend("session-02");
-    assert_eq!(
-        host.settle(SETTLE).await,
-        [format!(
-            "box suspended session-02 box-session-02 {}",
-            expected["session-02"]
-        )]
-    );
-
-    *host.vmm.bounded_disk_mib.lock().expect("bounded") = Some(100);
-    let filler = data_dir.join("filler.bin");
-    write_synced(&filler, 69, 7);
-    assert_eq!(host.vmm.disk(&[]).expect("filled disk").free_mib, 7);
-    for evicted in ["session-01", "session-03"] {
-        tick_reading(&host, &proc_dir).await;
-        let want = format!("suspended disk evicted {evicted} box-{evicted} {}", expected[evicted]);
-        assert_eq!(host.settle(SETTLE).await, [want]);
-        assert!(!host.overlay(evicted).exists());
-    }
-    assert_eq!(host.vmm.disk(&[]).expect("cleared disk").free_mib, 11);
-    tick_reading(&host, &proc_dir).await;
-    assert_eq!(host.settle(SETTLE).await, Vec::<String>::new());
-    assert_eq!(host.holdings.borrow().suspended_drives.len(), 10);
-
-    write_synced(&filler, 91, 9);
-    assert_eq!(host.vmm.disk(&[]).expect("full disk").free_mib, 0);
-    let rest: Vec<String> = (4u32..=12)
-        .map(|index| format!("session-{index:02}"))
-        .chain(["session-02".to_string()])
-        .collect();
-    for evicted in rest {
-        tick_reading(&host, &proc_dir).await;
-        let want = format!("suspended disk evicted {evicted} box-{evicted} {}", expected[&evicted]);
-        assert_eq!(host.settle(SETTLE).await, [want]);
-        assert!(!host.overlay(&evicted).exists());
-    }
-    assert_eq!(host.vmm.disk(&[]).expect("reclaimed disk").free_mib, 9);
-    assert_eq!(host.holdings.borrow().suspended_drives, Vec::<String>::new());
-    tick_reading(&host, &proc_dir).await;
-    assert_eq!(host.settle(SETTLE).await, Vec::<String>::new());
-    std::fs::remove_dir_all(&data_dir).expect("cleaning up pressure test data");
-    std::fs::remove_dir_all(&proc_dir).expect("cleaning up proc fixture");
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_burst_of_queued_disk_low_readings_stops_evicting_once_the_first_reclaim_clears_pressure() {
-    let mut host = host("disk-low-burst", 1, Harness::Echo, Boot::Works);
-    host.welcome(52);
-    *host.vmm.bounded_disk_mib.lock().expect("bounded") = Some(50);
-    let mut expected = BTreeMap::new();
-    for (index, session) in ["session-1", "session-2", "session-3"].iter().enumerate() {
-        let overlay = host.overlay(session);
-        write_synced(&overlay, 2, u8::try_from(index + 1).expect("byte"));
-        let bytes = super::disk_bytes(&overlay)
-            .expect("reading overlay bytes")
-            .expect("nonempty overlay");
-        expected.insert((*session).to_string(), bytes);
-        host.suspend(session);
-        assert_eq!(
-            host.settle(SETTLE).await,
-            [format!("box suspended {session} box-{session} {bytes}")]
-        );
-    }
-
-    let data_dir = host.vmm.staging.clone();
-    let filler = data_dir.join("filler.bin");
-    write_synced(&filler, 40, 7);
-    let start = tokio::time::Instant::now();
-    for second in 1..=3 {
-        host.commands
-            .send(disk_reading(start + Duration::from_secs(second), 50, 4))
-            .expect("queued disk low");
-    }
-    assert_eq!(
-        host.settle(SETTLE).await,
-        [format!(
-            "suspended disk evicted session-1 box-session-1 {}",
-            expected["session-1"]
-        )]
-    );
-    assert!(!host.overlay("session-1").exists());
-    assert!(host.overlay("session-2").exists());
-    assert!(host.overlay("session-3").exists());
-
-    write_synced(&filler, 45, 9);
-    let before_stop = tokio::time::Instant::now();
-    tokio::time::advance(Duration::from_secs(5)).await;
-    host.commands
-        .send(disk_reading(before_stop + Duration::from_secs(3), 50, 1))
-        .expect("queued stale reading 1");
-    host.commands
-        .send(disk_reading(before_stop + Duration::from_secs(4), 50, 1))
-        .expect("queued stale reading 2");
-    assert_eq!(
-        host.settle(SETTLE).await,
-        [format!(
-            "suspended disk evicted session-2 box-session-2 {}",
-            expected["session-2"]
-        )]
-    );
-    assert!(!host.overlay("session-2").exists());
-    assert!(host.overlay("session-3").exists());
-
-    tokio::time::advance(Duration::from_secs(1)).await;
-    host.commands
-        .send(disk_reading(tokio::time::Instant::now(), 50, 3))
-        .expect("fresh reading after eviction");
-    assert_eq!(
-        host.settle(SETTLE).await,
-        [format!(
-            "suspended disk evicted session-3 box-session-3 {}",
-            expected["session-3"]
-        )]
-    );
-    assert!(!host.overlay("session-3").exists());
-    std::fs::remove_dir_all(&data_dir).expect("cleaning up burst test data");
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_stale_disk_low_backlog_spanning_the_hold_window_never_stops_a_live_box_after_reclaim() {
-    let mut host = host("disk-low-backlog-live", 1, Harness::StallsAfterFirstLine, Boot::Works);
-    host.welcome(52);
-    let mut expected = BTreeMap::new();
-    for (index, session) in ["session-1", "session-2"].iter().enumerate() {
-        let overlay = host.overlay(session);
-        write_synced(&overlay, 2, u8::try_from(index + 1).expect("byte"));
-        let bytes = super::disk_bytes(&overlay)
-            .expect("reading overlay bytes")
-            .expect("nonempty overlay");
-        expected.insert((*session).to_string(), bytes);
-        host.suspend(session);
-        assert_eq!(
-            host.settle(SETTLE).await,
-            [format!("box suspended {session} box-{session} {bytes}")]
-        );
-    }
-
-    host.turn("turn-live", "session-live", "one\ntwo", Vec::new());
-    assert_eq!(host.settle_until("line 1 one").await, ["claim turn-live", "line 1 one"]);
-
-    let data_dir = host.vmm.staging.clone();
-    write_synced(&data_dir.join("filler.bin"), 42, 7);
-    *host.vmm.bounded_disk_mib.lock().expect("bounded") = Some(50);
-
-    let start = tokio::time::Instant::now();
-    for second in 0..=12 {
-        host.commands
-            .send(disk_reading(start + Duration::from_secs(second), 50, 4))
-            .expect("queued backlog disk low");
-    }
-    assert_eq!(
-        host.settle(SETTLE).await,
-        [format!(
-            "suspended disk evicted session-1 box-session-1 {}",
-            expected["session-1"]
-        )]
-    );
-    assert!(!host.overlay("session-1").exists());
-    assert!(host.overlay("session-2").exists());
-    assert!(!*host.deteriorated.borrow_and_update());
-    assert_eq!(host.holdings.borrow().drives, vec!["session-live".to_string()]);
-    std::fs::remove_dir_all(&data_dir).expect("cleaning up backlog test data");
-}
-
-#[tokio::test(start_paused = true)]
-async fn restart_finishes_pending_eviction_and_replays_suspended_disk_evicted_until_channel_stores_it() {
-    let mut old = host("disk-low-evict-restart", 2, Harness::Echo, Boot::Works);
-    old.welcome(52);
-    let mut expected = BTreeMap::new();
-    for (index, session) in ["session-1", "session-2"].iter().enumerate() {
-        let overlay = old.overlay(session);
-        std::fs::create_dir_all(overlay.parent().expect("session dir")).expect("session dir");
-        std::fs::write(&overlay, vec![u8::try_from(index + 1).expect("byte"); 4096]).expect("overlay");
-        let bytes = super::disk_bytes(&overlay)
-            .expect("reading overlay bytes")
-            .expect("nonempty overlay");
-        expected.insert((*session).to_string(), bytes);
-        old.suspend(session);
-        assert_eq!(
-            old.settle(SETTLE).await,
-            [format!("box suspended {session} box-{session} {bytes}")]
-        );
-    }
-
-    let reserve = old.vmm.staging.join(super::EVICT_RESERVE_FILE);
-    assert!(
-        std::fs::metadata(&reserve)
-            .expect("evict reserve")
-            .blocks()
-            .saturating_mul(512)
-            >= super::EVICT_RESERVE_DISK_BYTES
-    );
-    *old.vmm.free_disk.lock().expect("free disk") = Ok(0);
-    old.commands
-        .send(disk_reading(tokio::time::Instant::now(), 100_000, 0))
-        .expect("disk low at zero free space");
-    let frame = format!(
-        "suspended disk evicted session-1 box-session-1 {}",
-        expected["session-1"]
-    );
-    assert_eq!(old.settle(SETTLE).await, [frame.as_str()]);
-    assert!(!old.overlay("session-1").exists());
-    assert!(
-        reserve.exists(),
-        "the eviction reserve is replenished after freeing the overlay"
-    );
-
-    let standing = old.standing();
-    old.runner.abort();
-    let mut restarted = old.crashed(standing.clone(), false);
-    assert_eq!(restarted.settle(SETTLE).await, [frame.as_str()]);
-    assert_eq!(
-        restarted.holdings.borrow().suspended_drives,
-        vec!["session-2".to_string()]
-    );
-
-    let overlay = restarted.overlay("session-1");
-    std::fs::create_dir_all(overlay.parent().expect("session dir")).expect("session dir");
-    std::fs::write(&overlay, vec![1u8; 4096]).expect("unfinished overlay before crash");
-    restarted.runner.abort();
-    let mut finished = restarted.crashed(standing.clone(), false);
-    assert_eq!(finished.settle(SETTLE).await, [frame]);
-    assert!(
-        !finished.overlay("session-1").exists(),
-        "restart finishes deleting the overlay for a persisted eviction intent"
-    );
-
-    finished
-        .commands
-        .send(Input::RetiredStored(
-            "session-1".try_into().expect("session id"),
-            "box-session-1".try_into().expect("box id"),
-        ))
-        .expect("confirming durable channel store");
-    assert_eq!(finished.settle(SETTLE).await, Vec::<String>::new());
-
-    finished.runner.abort();
-    let mut after_stored = finished.crashed(standing, false);
-    assert_eq!(after_stored.settle(SETTLE).await, Vec::<String>::new());
-    assert_eq!(
-        after_stored.holdings.borrow().suspended_drives,
-        vec!["session-2".to_string()]
-    );
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_handed_over_warm_box_keeps_its_last_turn_time_when_it_suspends_after_a_newer_box() {
-    let mut old = host("disk-low-handover-warm-lru", 2, Harness::Echo, Boot::Works);
-    old.welcome(52);
-    for (session, idle_seconds) in [("session-warm", 600u32), ("session-newer", 60u32)] {
-        let overlay = old.overlay(session);
-        std::fs::create_dir_all(overlay.parent().expect("session dir")).expect("session dir");
-        std::fs::write(&overlay, vec![6u8; 4096]).expect("overlay");
-        let mut turn = old.box_turn(&format!("turn-{session}"), session, "one", Vec::new(), 300);
-        turn.idle_seconds = NonZeroU32::new(idle_seconds);
-        old.send(Command::Turn(Box::new(turn)));
-        old.settle_until("complete 1").await;
-        old.snapshot(session);
-        assert_eq!(old.settle_until("snapshot done").await, ["snapshot done"]);
-    }
-    let warm_bytes = super::disk_bytes(&old.overlay("session-warm"))
-        .expect("reading warm bytes")
-        .expect("nonempty warm overlay");
-    old.suspend("session-newer");
-    let newer = old.settle(SETTLE).await;
-    assert!(
-        matches!(newer.as_slice(), [frame] if frame.starts_with("box suspended session-newer box-session-newer ")),
-        "{newer:?}"
-    );
-
-    let handover = old.ask_handover().await.expect("handover");
-    let mut successor = old.successor(&handover);
-    successor.welcome(52);
-    successor.suspend("session-warm");
-    assert_eq!(
-        successor.settle(SETTLE).await,
-        [format!("box suspended session-warm box-session-warm {warm_bytes}")]
-    );
-
-    *successor.vmm.free_disk.lock().expect("free disk") = Ok(9_000);
-    successor
-        .commands
-        .send(disk_reading(tokio::time::Instant::now(), 100_000, 9_000))
-        .expect("disk low");
-    assert_eq!(
-        successor.settle(SETTLE).await,
-        [format!(
-            "suspended disk evicted session-warm box-session-warm {warm_bytes}"
-        )]
-    );
-    assert!(!successor.overlay("session-warm").exists());
-    assert!(successor.overlay("session-newer").exists());
-}
-
-#[tokio::test(start_paused = true)]
-async fn disk_low_orders_eviction_by_last_turn_even_when_a_shorter_idle_suspends_first() {
-    let mut host = host("disk-low-idle-order", 2, Harness::Echo, Boot::Works);
-    host.welcome(52);
-    for (session, idle_seconds) in [("session-older", 600u32), ("session-newer", 60u32)] {
-        let overlay = host.overlay(session);
-        std::fs::create_dir_all(overlay.parent().expect("session dir")).expect("session dir");
-        std::fs::write(&overlay, vec![3u8; 4096]).expect("overlay");
-        let mut turn = host.box_turn(&format!("turn-{session}"), session, "one", Vec::new(), 300);
-        turn.idle_seconds = NonZeroU32::new(idle_seconds);
-        host.send(Command::Turn(Box::new(turn)));
-        host.settle_until("complete 1").await;
-        host.snapshot(session);
-        assert_eq!(host.settle_until("snapshot done").await, ["snapshot done"]);
-    }
-
-    let newer = host.settle(Duration::from_secs(61)).await;
-    assert!(
-        matches!(newer.as_slice(), [frame] if frame.starts_with("box suspended session-newer box-session-newer ")),
-        "{newer:?}"
-    );
-    let older = host.settle(Duration::from_mins(9)).await;
-    assert!(
-        matches!(older.as_slice(), [frame] if frame.starts_with("box suspended session-older box-session-older ")),
-        "{older:?}"
-    );
-    let older_bytes = super::disk_bytes(&host.overlay("session-older"))
-        .expect("reading older bytes")
-        .expect("nonempty older overlay");
-
-    *host.vmm.free_disk.lock().expect("free disk") = Ok(9_000);
-    host.commands
-        .send(disk_reading(tokio::time::Instant::now(), 100_000, 9_000))
-        .expect("the lifecycle reads");
-    assert_eq!(
-        host.settle(SETTLE).await,
-        [format!(
-            "suspended disk evicted session-older box-session-older {older_bytes}"
-        )]
-    );
-    assert!(!host.overlay("session-older").exists());
-    assert!(host.overlay("session-newer").exists());
-}
-
-#[tokio::test(start_paused = true)]
-async fn memory_pressure_waking_boxes_and_handover_do_not_evict_suspended_disks() {
-    let mut host = host("disk-low-guards", 2, Harness::StallsAfterFirstLine, Boot::Works);
-    host.welcome(52);
-    for session in ["session-1", "session-2", "session-3"] {
-        let overlay = host.overlay(session);
-        std::fs::create_dir_all(overlay.parent().expect("session dir")).expect("session dir");
-        std::fs::write(&overlay, vec![4u8; 4096]).expect("overlay");
-        host.suspend(session);
-        let seen = host.settle(SETTLE).await;
-        assert!(
-            matches!(seen.as_slice(), [frame] if frame.starts_with(&format!("box suspended {session} box-{session} "))),
-            "{seen:?}"
-        );
-    }
-    let bytes_2 = super::disk_bytes(&host.overlay("session-2"))
-        .expect("reading session-2 bytes")
-        .expect("nonempty overlay");
-    let start = tokio::time::Instant::now();
-    for second in 0..=10 {
-        host.commands
-            .send(Input::Reading(Reading {
-                at: start + Duration::from_secs(second),
-                memory_available_mib: 500,
-                memory_total_mib: 10_000,
-                swap_in_pages_per_second: 2000,
-                memory_full_avg10: 12.0,
-                disk: Disk {
-                    total_mib: 100_000,
-                    free_mib: 50_000,
-                    written_mib: 0,
-                    suspended_mib: 0,
-                },
-            }))
-            .expect("the lifecycle reads");
-    }
-    tokio::time::timeout(SETTLE, host.deteriorated.changed())
-        .await
-        .expect("memory pressure deteriorates the host")
-        .expect("the lifecycle runs");
-    assert_eq!(host.settle(SETTLE).await, Vec::<String>::new());
-    for second in 11..=71 {
-        host.commands
-            .send(disk_reading(start + Duration::from_secs(second), 100_000, 50_000))
-            .expect("the lifecycle reads");
-    }
-    tokio::time::timeout(SETTLE, host.deteriorated.changed())
-        .await
-        .expect("calm readings recover")
-        .expect("the lifecycle runs");
-
-    host.turn("turn-wake-1", "session-1", "one\ntwo", Vec::new());
-    assert_eq!(
-        host.settle_until("line 1 one").await,
-        ["claim turn-wake-1", "line 1 one"]
-    );
-    *host.vmm.free_disk.lock().expect("free disk") = Ok(9_000);
-    host.commands
-        .send(disk_reading(start + Duration::from_secs(72), 100_000, 9_000))
-        .expect("the lifecycle reads");
-    assert_eq!(
-        host.settle(SETTLE).await,
-        [format!("suspended disk evicted session-2 box-session-2 {bytes_2}")]
-    );
-    assert!(host.overlay("session-1").exists());
-    assert!(!host.overlay("session-2").exists());
-    assert!(host.overlay("session-3").exists());
-
-    let handover = host.ask_handover().await.expect("handover");
-    assert_eq!(handover.boxes.len(), 1);
-    host.commands
-        .send(disk_reading(start + Duration::from_secs(73), 100_000, 9_000))
-        .expect("the lifecycle reads");
-    assert_eq!(host.settle(SETTLE).await, Vec::<String>::new());
-    assert!(host.overlay("session-3").exists());
-}
-
-#[tokio::test(start_paused = true)]
-async fn disk_low_clears_missing_records_as_box_gone_and_prefers_suspended_disks_over_live_boxes() {
-    let mut host = host("disk-low-live-and-missing", 1, Harness::Echo, Boot::Works);
-    host.welcome(52);
-    let mut expected = BTreeMap::new();
-    for session in ["session-00", "session-01", "session-02"] {
-        let overlay = host.overlay(session);
-        std::fs::create_dir_all(overlay.parent().expect("session dir")).expect("session dir");
-        std::fs::write(&overlay, vec![5u8; 4096]).expect("overlay");
-        let bytes = super::disk_bytes(&overlay)
-            .expect("reading overlay bytes")
-            .expect("nonempty overlay");
-        expected.insert(session.to_string(), bytes);
-        host.suspend(session);
-        assert_eq!(
-            host.settle(SETTLE).await,
-            [format!("box suspended {session} box-{session} {bytes}")]
-        );
-    }
-    std::fs::remove_file(host.overlay("session-00")).expect("missing overlay");
-
-    host.turn("turn-live", "session-live", "one", Vec::new());
-    host.settle_until("complete 1").await;
-    host.snapshot("session-live");
-    assert_eq!(host.settle_until("snapshot done").await, ["snapshot done"]);
-
-    *host.vmm.free_disk.lock().expect("free disk") = Ok(9_000);
-    let start = tokio::time::Instant::now();
-    host.commands
-        .send(disk_reading(start, 100_000, 9_000))
-        .expect("disk low at t=0");
-    assert_eq!(
-        host.settle(SETTLE).await,
-        [
-            "box gone session-00 box-session-00".to_string(),
-            format!(
-                "suspended disk evicted session-01 box-session-01 {}",
-                expected["session-01"]
-            )
-        ]
-    );
-    host.commands
-        .send(disk_reading(start + Duration::from_secs(10), 100_000, 9_000))
-        .expect("disk low at hold boundary");
-    assert_eq!(
-        host.settle(SETTLE).await,
-        [format!(
-            "suspended disk evicted session-02 box-session-02 {}",
-            expected["session-02"]
-        )]
-    );
-    assert!(*host.deteriorated.borrow_and_update());
-    assert_eq!(host.holdings.borrow().drives, vec!["session-live".to_string()]);
-    assert_eq!(host.holdings.borrow().suspended_drives, Vec::<String>::new());
-
-    host.commands
-        .send(disk_reading(start + Duration::from_secs(11), 100_000, 9_000))
-        .expect("disk low after suspended disks are exhausted");
-    assert_eq!(
-        host.settle_until("box gone session-live box-session-live").await,
-        ["box gone session-live box-session-live"]
-    );
-}
-
-#[tokio::test(start_paused = true)]
-async fn on_channel_58_a_paused_box_marked_clean_stays_past_any_idle_time() {
-    let mut host = host("idle-58", 1, Harness::Echo, Boot::Works);
-    host.idle_seconds = NonZeroU32::new(60).expect("one minute");
-    let overlay = host.overlay("session-1");
-    std::fs::create_dir_all(overlay.parent().expect("session dir")).expect("session dir");
-    std::fs::write(&overlay, vec![5u8; 4096]).expect("overlay");
-    host.turn("turn-1", "session-1", "one", Vec::new());
-    host.settle(SETTLE).await;
-    host.log();
-
-    let hold = serde_json::from_value(json!({
-        "sessionId": "session-1",
-        "boxId": "box-session-1",
-        "snapshotCurrent": true
-    }))
-    .expect("box hold");
-    host.commands
-        .send(Input::Welcomed(58, Some(vec![hold])))
-        .expect("welcome");
-    host.settle(SETTLE).await;
-    assert!(!host.standing().boxes[0].dirty);
-
-    assert_eq!(host.settle(Duration::from_mins(10)).await, Vec::<String>::new());
-    assert_eq!(host.log(), Vec::<String>::new());
-    assert_eq!(host.standing().boxes.len(), 1);
-}
-
-#[tokio::test(start_paused = true)]
-async fn on_channel_58_pressure_stops_no_box_and_the_deteriorated_host_still_refuses_a_turn() {
-    let mut host = host("pressure-58", 2, Harness::StallsAfterFirstLine, Boot::Works);
-    host.welcome(58);
-    host.turn("turn-1", "session-1", "one\ntwo", Vec::new());
-    assert_eq!(host.settle_until("line 1 one").await, ["claim turn-1", "line 1 one"]);
-    host.log();
-    let start = tokio::time::Instant::now();
-    for second in 0..=20 {
-        host.commands
-            .send(Input::Reading(Reading {
-                at: start + Duration::from_secs(second),
-                memory_available_mib: 5000,
-                memory_total_mib: 10_000,
-                swap_in_pages_per_second: 0,
-                memory_full_avg10: 12.0,
-                disk: Disk {
-                    total_mib: 100_000,
-                    free_mib: 50_000,
-                    written_mib: 0,
-                    suspended_mib: 0,
-                },
-            }))
-            .expect("the lifecycle reads");
-    }
-    tokio::time::timeout(SETTLE, host.deteriorated.changed())
-        .await
-        .expect("ten tripped seconds deteriorate the host")
-        .expect("the lifecycle runs");
-    assert!(*host.deteriorated.borrow_and_update());
-    assert_eq!(host.settle(SETTLE).await, Vec::<String>::new());
-    assert_eq!(host.log(), Vec::<String>::new(), "no box stops");
-
-    host.turn("turn-2", "session-2", "cold", Vec::new());
-    let cold = format!(
-        "failed {}: this host is under memory or disk pressure and took no turn turn-2; the control plane offers it again once this host is healthy",
-        TurnFailureReason::HostDegraded
-    );
-    assert_eq!(host.settle_until(&cold).await, [cold]);
-}
-
-#[tokio::test(start_paused = true)]
-async fn on_channel_58_a_full_pool_refuses_with_pool_exhausted_and_keeps_its_idle_box() {
-    let mut host = host("full-pool-58", 1, Harness::Echo, Boot::Works);
-    let overlay = host.overlay("session-1");
-    std::fs::create_dir_all(overlay.parent().expect("session dir")).expect("session dir");
-    std::fs::write(&overlay, vec![1u8; 4096]).expect("overlay");
-    host.turn("turn-1", "session-1", "one", Vec::new());
-    host.settle_until("complete 1").await;
-    let hold = serde_json::from_value(json!({
-        "sessionId": "session-1",
-        "boxId": "box-session-1",
-        "snapshotCurrent": true
-    }))
-    .expect("box hold");
-    host.commands
-        .send(Input::Welcomed(58, Some(vec![hold])))
-        .expect("welcome");
-    host.settle(SETTLE).await;
-    host.log();
-
-    host.turn("turn-2", "session-2", "two", Vec::new());
-    let refused = host.settle(SETTLE).await;
-    assert!(
-        matches!(
-            refused.as_slice(),
-            [line] if line.starts_with(&format!("failed {}", TurnFailureReason::PoolExhausted))
-                && line.contains("this host's 1 boxes hold 4096 MiB of the 4096 MiB it gives boxes, so a box of 4096 MiB does not fit")
-        ),
-        "{refused:?}"
-    );
-    assert_eq!(host.log(), Vec::<String>::new(), "the idle box keeps running");
-    assert!(overlay.exists());
-}
-
-#[tokio::test(start_paused = true)]
-async fn on_channel_58_disk_low_keeps_every_suspended_disk() {
-    let mut host = host("disk-low-58", 1, Harness::Echo, Boot::Works);
-    host.welcome(58);
-    *host.vmm.bounded_disk_mib.lock().expect("bounded") = Some(50);
-    for (index, session) in ["session-1", "session-2", "session-3"].iter().enumerate() {
-        let overlay = host.overlay(session);
-        write_synced(&overlay, 2, u8::try_from(index + 1).expect("byte"));
-        let bytes = super::disk_bytes(&overlay)
-            .expect("reading overlay bytes")
-            .expect("nonempty overlay");
-        host.suspend(session);
-        assert_eq!(
-            host.settle(SETTLE).await,
-            [format!("box suspended {session} box-{session} {bytes}")]
-        );
-    }
-
-    let data_dir = host.vmm.staging.clone();
-    write_synced(&data_dir.join("filler.bin"), 40, 7);
-    host.commands
-        .send(disk_reading(
-            tokio::time::Instant::now() + Duration::from_secs(1),
-            50,
-            4,
-        ))
-        .expect("disk low");
-    assert_eq!(host.settle(SETTLE).await, Vec::<String>::new());
-    assert_eq!(
-        host.holdings.borrow().suspended_drives,
-        ["session-1", "session-2", "session-3"]
-    );
-    std::fs::remove_dir_all(&data_dir).expect("cleaning up disk test data");
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_host_restarting_under_disk_pressure_keeps_its_suspended_disk_through_a_late_channel_58_welcome() {
-    let mut old = host("disk-low-restart-58", 1, Harness::Echo, Boot::Works);
-    old.welcome(58);
-    *old.vmm.bounded_disk_mib.lock().expect("bounded") = Some(50);
-    let overlay = old.overlay("session-1");
-    write_synced(&overlay, 2, 1);
-    let bytes = super::disk_bytes(&overlay)
-        .expect("reading overlay bytes")
-        .expect("nonempty overlay");
-    old.suspend("session-1");
-    assert_eq!(
-        old.settle(SETTLE).await,
-        [format!("box suspended session-1 box-session-1 {bytes}")]
-    );
-    let handover = old.ask_handover().await.expect("the boxes are handed over");
-    let mut new = old.successor_welcomed(&handover, None);
-
-    let data_dir = new.vmm.staging.clone();
-    write_synced(&data_dir.join("filler.bin"), 44, 7);
-    new.commands
-        .send(disk_reading(
-            tokio::time::Instant::now() + Duration::from_secs(1),
-            50,
-            4,
-        ))
-        .expect("disk low before the welcome");
-    assert_eq!(new.settle(SETTLE).await, Vec::<String>::new());
-    assert!(overlay.exists(), "no welcome yet, so the disk stays");
-
-    new.welcome(58);
-    new.commands
-        .send(disk_reading(
-            tokio::time::Instant::now() + Duration::from_secs(2),
-            50,
-            4,
-        ))
-        .expect("disk low after the welcome");
-    assert_eq!(new.settle(SETTLE).await, Vec::<String>::new());
-    assert!(overlay.exists(), "channel 58 leaves the disk to the control plane");
-    assert_eq!(new.holdings.borrow().suspended_drives, ["session-1"]);
-    std::fs::remove_dir_all(&data_dir).expect("cleaning up disk test data");
 }
