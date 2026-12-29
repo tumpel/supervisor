@@ -1377,15 +1377,14 @@ async fn dial(request: impl IntoClientRequest + Unpin) -> Result<WebSocketStream
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lifecycle::tests::{Boot, Harness};
     use serde_json::json;
-    use tracing_subscriber::layer::SubscriberExt;
-    use tumpel_protocol::types::ChannelProtocol;
 
-    mod scenarios;
     mod signed;
 
     struct Wired {
         release_lookup: std::net::TcpListener,
+        key: Vec<u8>,
         channel: Channel,
         usage: Usage,
         config: SupervisorConfig,
@@ -1394,26 +1393,40 @@ mod tests {
         dir: PathBuf,
     }
 
+    impl Wired {
+        fn pair(&self) -> Ed25519KeyPair {
+            Ed25519KeyPair::from_pkcs8(&self.key).expect("the host key parses")
+        }
+
+        fn restart(&mut self) {
+            self.channel = open_channel(tumpel_channel::empty_state(), self.pair(), &self.dir, Vec::new())
+                .expect("the messages read back");
+        }
+
+        fn waiting(&self) -> Vec<&str> {
+            self.channel
+                .waiting()
+                .map(|message| message["type"].as_str().expect("a typed message"))
+                .collect()
+        }
+    }
+
     fn host(name: &str) -> Wired {
         let release_lookup = std::net::TcpListener::bind("127.0.0.1:0").expect("a release lookup that never answers");
         let port = release_lookup.local_addr().expect("address").port();
         let dir = std::env::temp_dir().join(format!("tumpel-run-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("the state directory is created");
         let pkcs8 = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).expect("a host key");
-        let key = HostKey(Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).expect("the host key parses"));
+        let pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).expect("the host key parses");
         let config: SupervisorConfig = serde_json::from_value(serde_json::json!({
             "endpoint": format!("http://127.0.0.1:{port}"),
             "hostId": "host-1",
             "tenantId": "tenant-1"
         }))
         .expect("the config parses");
-        let channel = HostChannel::new(
-            tumpel_channel::empty_state(),
-            ChannelFile(dir.join(CHANNEL_FILE)),
-            key,
-            config.host_id.clone(),
-            "0.1.0".to_string(),
-        );
+        let channel =
+            open_channel(tumpel_channel::empty_state(), pair, &dir, Vec::new()).expect("an empty line of messages");
         let usage = Usage {
             box_capacity: NonZeroU32::MIN,
             warm: watch::channel(0).1,
@@ -1444,6 +1457,7 @@ mod tests {
         assert!(updater.first_online());
         Wired {
             release_lookup,
+            key: pkcs8.as_ref().to_vec(),
             channel,
             usage,
             config,
@@ -1457,634 +1471,19 @@ mod tests {
         }
     }
 
-    async fn greeted(listener: &tokio::net::TcpListener) -> tokio_tungstenite::WebSocketStream<tokio::net::TcpStream> {
-        let (stream, _) = listener.accept().await.expect("connection");
-        let mut socket = tokio_tungstenite::accept_async(stream).await.expect("websocket");
-        let challenge = serde_json::json!({"type": "Challenge", "nonce": "n".repeat(43)});
-        socket
-            .send(Message::text(challenge.to_string()))
-            .await
-            .expect("challenge");
-        socket.next().await.expect("hello").expect("hello");
-        socket
-    }
-
-    fn frame(seq: i64, message: &serde_json::Value) -> Message {
-        Message::text(serde_json::json!({"type": "Frame", "seq": seq, "ack": 0, "message": message}).to_string())
-    }
-
-    fn quota_offer(image_digest: &str) -> serde_json::Value {
-        let expires_at = (chrono::Utc::now() + chrono::Duration::minutes(5)).to_rfc3339();
-        json!({
-            "type": "TurnOffer", "turnId": "turn-1", "sessionId": "session-1", "boxId": "box-1",
-            "harness": "ClaudeCode", "harnessVersion": "1", "model": "claude-test", "prompt": "hello",
-            "repository": "https://git.example.test/repo.git",
-            "credential": {
-                "credentialHandoverId": "handover-a", "secretSetId": "set-a",
-                "expiresAt": expires_at, "variables": [], "connectors": []
-            },
-            "image": {
-                "kind": "Full", "imageDigest": image_digest, "kernelDigest": "b".repeat(64),
-                "manifestDigest": "d".repeat(64), "imageUrl": "https://r2.example.test/image",
-                "kernelUrl": "https://r2.example.test/kernel", "manifestUrl": "https://r2.example.test/manifest",
-                "downloadExpiresAt": expires_at, "fetchSeconds": 5
-            },
-            "gitAuthorName": "Tumpel Agent", "gitAuthorEmail": "agent@tumpel.invalid",
-            "boxRetention": "Auto", "lastLineSeq": 0, "turnSeconds": 30, "idleSeconds": 900,
-            "snapshots": [], "personaFiles": [], "tools": [],
-            "personaId": "persona-1", "personaName": "Builder"
-        })
-    }
-
-    #[tokio::test]
-    async fn a_replayed_offer_cannot_change_the_secret_set_on_the_running_turns_guest_metrics() {
-        let mut host = host("quota-offer");
-        let telemetry = host.usage.telemetry.clone();
-        let _guard = tracing::subscriber::set_default(
-            tracing_subscriber::registry().with(crate::telemetry::TelemetryLayer(telemetry.clone())),
-        );
-        let image_digest = "a".repeat(64);
-        let (out, mut from_box) = unbounded_channel();
-        let lifecycle = crate::lifecycle::tests::quota_lifecycle(&host.dir, &image_digest, out);
-        let (commands, from_channel) = unbounded_channel();
-        let (inputs, from_commands) = unbounded_channel();
-        let router = tokio::spawn(boxes(
-            host.dir.join("persona-files"),
-            lifecycle.answers(),
-            lifecycle.cancels(),
-            from_channel,
-            inputs,
-        ));
-        let boxes = tokio::spawn(lifecycle.run(from_commands));
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("listener");
-        let url = format!("ws://{}", listener.local_addr().expect("address"));
-        let control_plane = async {
-            let mut socket = greeted(&listener).await;
-            socket
-                .send(Message::text(
-                    json!({
-                        "type": "Welcome", "hostId": "host-1", "protocolVersion": 55
-                    })
-                    .to_string(),
-                ))
-                .await
-                .expect("welcome");
-            let mut offer = quota_offer(&image_digest);
-            socket.send(frame(1, &offer)).await.expect("the first offer");
-            offer["credential"]["credentialHandoverId"] = json!("handover-b");
-            offer["credential"]["secretSetId"] = json!("set-b");
-            socket.send(frame(1, &offer)).await.expect("the replayed offer");
-            let mut claimed = false;
-            loop {
-                let message = socket.next().await.expect("the host stays connected").expect("a frame");
-                let wire: serde_json::Value =
-                    serde_json::from_str(message.to_text().expect("a text frame")).expect("a JSON frame");
-                match wire["message"]["type"].as_str() {
-                    Some("TurnClaim") => {
-                        assert!(!claimed);
-                        assert_eq!(wire["message"]["turnId"], "turn-1");
-                        socket
-                            .send(frame(2, &json!({"type": "TurnClaimed", "turnId": "turn-1"})))
-                            .await
-                            .expect("the claim is accepted");
-                        claimed = true;
-                    }
-                    Some("TurnComplete") => {
-                        assert_eq!(wire["message"]["turnId"], "turn-1");
-                        break;
-                    }
-                    Some("TurnFailed") => panic!("the offered turn failed"),
-                    _ => {}
-                }
-            }
-            assert!(claimed);
-            socket.close(None).await.expect("close");
-        };
-        let mut limit = RateLimit::default();
-        let serving = Box::pin(session(
-            &mut host.channel,
-            &url,
-            Duration::from_secs(30),
-            &host.usage,
-            &commands,
-            &mut from_box,
-            &host.updates,
-            &mut limit,
-        ));
-        let (connection, ()) =
-            tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(serving, control_plane) })
-                .await
-                .expect("the turn completes");
-        assert!(matches!(connection, Ok(Ended::Dropped { progressed: true, .. })));
-        drop(commands);
-        router.await.expect("the router stops");
-        boxes.await.expect("the lifecycle stops").expect("the lifecycle runs");
-
-        let batch = telemetry.heartbeat_batch();
-        assert_guest_metrics_carry_the_offered_model(&batch);
-    }
-
-    fn assert_guest_metrics_carry_the_offered_model(batch: &tumpel_protocol::types::MetricBatch) {
-        for point in &batch.turns {
-            assert_eq!(point.dimensions["model"].as_str(), "claude-test");
-        }
-        for metric in ["claude.quota.used", "turn.tokens", "turn.cost"] {
-            let point = batch.turns.iter().find(|p| p.metric.as_str() == metric).expect(metric);
-            assert_eq!(point.turn_id.as_str(), "turn-1");
-            assert_eq!(point.dimensions["secretSetId"].as_str(), "set-a");
-        }
-        let end = batch
-            .turns
-            .iter()
-            .find(|p| p.metric.as_str() == "turn.end")
-            .expect("turn.end");
-        assert!(!end.dimensions.contains_key("secretSetId"));
-    }
-
-    #[test]
-    fn a_heartbeat_reports_the_guest_protocol_of_an_older_guest_beside_a_protocol_20_guest() {
-        let mut host = host("guest-protocol");
-        let guest = |session: &str, protocol: u32| BoxGuest {
-            session_id: session.try_into().expect("a session id"),
-            box_id: format!("box-{session}").as_str().try_into().expect("a box id"),
-            protocol: NonZeroU32::new(protocol).expect("a protocol"),
-        };
-        host.usage.guests = watch::channel(vec![guest("session-1", 19), guest("session-2", 20)]).1;
-        let (commands, _boxes) = unbounded_channel();
-        let mut outbox = Outbox(Vec::new());
-
-        beat(
-            &mut host.channel,
-            &host.usage,
-            &mut unbounded_channel().1,
-            HostReportedHealth::Healthy,
-            &mut outbox,
-            &commands,
-        )
-        .expect("the heartbeat is sent");
-
-        let [sent] = outbox.0.as_slice() else {
-            panic!("one heartbeat: {:?}", outbox.0);
-        };
-        let heartbeat: serde_json::Value = serde_json::from_str(sent).expect("a JSON heartbeat");
-        assert_eq!(heartbeat["type"], "Heartbeat");
-        let mut protocols: Vec<_> = heartbeat["telemetry"]["samples"]
-            .as_array()
-            .expect("samples")
-            .iter()
-            .filter(|point| point["metric"] == "box.guest.protocol")
-            .map(|point| {
-                (
-                    point["dimensions"]["sessionId"].clone(),
-                    point["dimensions"]["boxId"].clone(),
-                    point["value"].clone(),
-                )
-            })
-            .collect();
-        protocols.sort_by_key(|(session, _, _)| session.to_string());
-        assert_eq!(
-            protocols,
-            [
-                (json!("session-1"), json!("box-session-1"), json!(19.0)),
-                (json!("session-2"), json!("box-session-2"), json!(20.0)),
-            ]
-        );
-    }
-
-    #[tokio::test]
-    async fn a_refused_index_ask_returns_to_its_snapshot_and_fails_nothing() {
-        let mut host = host("index-refused");
-        let (out, mut from_box) = unbounded_channel();
-        let (commands, mut boxes) = unbounded_channel();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("listener");
-        let url = format!("ws://{}", listener.local_addr().expect("address"));
-        let control_plane = async {
-            let mut socket = greeted(&listener).await;
-            socket
-                .send(Message::text(
-                    json!({"type": "Welcome", "hostId": "host-1", "protocolVersion": 55}).to_string(),
-                ))
-                .await
-                .expect("welcome");
-            out.send(Outgoing::from(
-                serde_json::from_value::<ChannelHostMessage>(json!({
-                    "type": "SnapshotIndexAsk", "snapshotId": "snapshot-1", "sizeBytes": 60, "digest": "a".repeat(64)
-                }))
-                .expect("an index ask"),
-            ))
-            .expect("the channel reads the box's messages");
-            let seq = loop {
-                let message = socket.next().await.expect("the host stays connected").expect("a frame");
-                let wire: serde_json::Value =
-                    serde_json::from_str(message.to_text().expect("a text frame")).expect("a JSON frame");
-                if wire["message"]["type"] == "SnapshotIndexAsk" {
-                    break wire["seq"].clone();
-                }
-            };
-            socket
-                .send(Message::text(
-                    json!({"type": "FrameRefused", "seq": seq, "reason": "message.type: Invalid option"}).to_string(),
-                ))
-                .await
-                .expect("the refusal");
-            let refused = loop {
-                match boxes.recv().await.expect("the refusal reaches the box") {
-                    BoxCommand::Answer(Answer::Refused(key, _)) => break key,
-                    BoxCommand::Welcomed(..) => {}
-                    _ => panic!("only the refusal reaches the box"),
-                }
-            };
-            socket.close(None).await.expect("close");
-            while let Some(Ok(message)) = socket.next().await {
-                assert!(
-                    !message.to_text().is_ok_and(|text| text.contains("Failed")),
-                    "{message}"
-                );
-            }
-            refused
-        };
-        let mut limit = RateLimit::default();
-        let serving = Box::pin(session(
-            &mut host.channel,
-            &url,
-            Duration::from_secs(30),
-            &host.usage,
-            &commands,
-            &mut from_box,
-            &host.updates,
-            &mut limit,
-        ));
-        let (_, refused) =
-            tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(serving, control_plane) })
-                .await
-                .expect("the refusal is answered");
-        assert_eq!(
-            refused,
-            tumpel_channel::Key::index(&"snapshot-1".try_into().expect("snapshot id"))
-        );
-        let saved = std::fs::read_to_string(host.dir.join(CHANNEL_FILE)).expect("channel.json");
-        assert!(!saved.contains("SnapshotIndexAsk"), "{saved}");
-        assert!(!saved.contains("Failed"), "{saved}");
-        assert!(boxes.try_recv().is_err());
-    }
-
-    #[tokio::test]
-    async fn a_settling_handover_keeps_answering_and_beating_until_the_boxes_are_handed_over() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("listener");
-        let address = listener.local_addr().expect("address");
-        let mut host = host("live-settle");
-        let url = format!("ws://{address}");
-        let (commands, mut boxes) = unbounded_channel();
-        let (_out, mut from_box) = unbounded_channel();
-        let (settling, settle_started) = oneshot::channel();
-        let (beat, beaten) = oneshot::channel();
-        let (welcomed, welcome) = oneshot::channel();
-        let control_plane = async {
-            let mut socket = greeted(&listener).await;
-            let welcome = serde_json::json!({"type": "Welcome", "hostId": "host-1", "protocolVersion": 55});
-            socket.send(Message::text(welcome.to_string())).await.expect("welcome");
-            settle_started.await.expect("the settle starts");
-            let packs = serde_json::json!({"type": "SnapshotPackUploads", "snapshotId": "snapshot-1", "part": 1, "uploadExpiresAt": "2026-12-04T12:00:00Z", "uploads": []});
-            socket.send(frame(1, &packs)).await.expect("pack uploads");
-            let downloads = serde_json::json!({"type": "RestoreDownloads", "turnId": "turn-1", "part": 1, "downloadExpiresAt": "2026-12-04T12:00:00Z", "packs": []});
-            socket.send(frame(2, &downloads)).await.expect("restore downloads");
-            loop {
-                let message = socket.next().await.expect("the host stays connected").expect("a frame");
-                if message
-                    .to_text()
-                    .is_ok_and(|text| text.contains(r#""type":"Heartbeat""#))
-                {
-                    break;
-                }
-            }
-            beat.send(()).expect("the box runner waits for the heartbeat");
-            socket
-        };
-        let box_runner = async {
-            let Some(BoxCommand::Welcomed(..)) = boxes.recv().await else {
-                panic!("the welcome comes first");
-            };
-            welcomed.send(()).expect("the settle waits for the welcome");
-            let Some(BoxCommand::HandOver(reply)) = boxes.recv().await else {
-                panic!("the handover comes next");
-            };
-            settling.send(()).expect("the control plane waits for the settle");
-            let mut answered = Vec::new();
-            while answered.len() < 2 {
-                match boxes.recv().await.expect("an answer") {
-                    BoxCommand::Answer(Answer::PackUploads(uploads)) => answered.push(uploads.snapshot_id.to_string()),
-                    BoxCommand::Answer(Answer::Downloads(downloads)) => answered.push(downloads.turn_id.to_string()),
-                    _ => panic!("only answers arrive during the settle"),
-                }
-            }
-            beaten.await.expect("a heartbeat goes out during the settle");
-            reply.send(()).expect("the settle waits for the handover");
-            answered
-        };
-        let Wired {
-            release_lookup: _,
-            channel,
-            usage,
-            config,
-            updates,
-            layout,
-            dir,
-        } = &mut host;
-        let mut serving = Box::pin(
-            serve(
-                channel,
-                &url,
-                Duration::from_secs(1),
-                usage,
-                &commands,
-                &mut from_box,
-                config,
-                dir,
-                updates,
-                None,
-            )
-            .fuse(),
-        );
-        let settle = async {
-            tokio::select! {
-                _ = &mut serving => panic!("serving ended before the settle"),
-                _ = welcome => {}
-            }
-            hand_over(&commands, updates, serving.as_mut(), Ok(Stopped::Updated)).await
-        };
-        let (settled, answered, _socket) = tokio::time::timeout(Duration::from_secs(30), async {
-            tokio::join!(settle, box_runner, control_plane)
-        })
-        .await
-        .expect("the settle ends");
-        let (settled, ready) = settled;
-        assert!(matches!(settled, Ok(Stopped::Updated)));
-        assert_eq!(answered, ["snapshot-1", "turn-1"]);
-        assert!(ready);
-        assert!(
-            !layout.handover().exists(),
-            "the run writes the handover only after it saves the queue"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_host_started_without_kvm_access_reports_itself_deteriorated() {
-        let mut lifecycle = crate::lifecycle::tests::host_without_kvm("run-without-kvm");
-        let mut host = host("without-kvm");
-        host.usage.kvm_refused = lifecycle.kvm_refused.clone();
-        let (commands, _boxes) = unbounded_channel();
-        let (listener, url) = listening().await;
-        let store = lifecycle.store.clone();
-        let control_plane = async {
-            let mut peer = Peer::welcome(&listener, store, None).await;
-            loop {
-                let message = peer
-                    .socket
-                    .next()
-                    .await
-                    .expect("the host stays connected")
-                    .expect("a frame");
-                let wire: serde_json::Value =
-                    serde_json::from_str(message.to_text().expect("a text frame")).expect("a JSON frame");
-                if wire["type"] == "Heartbeat" {
-                    return wire;
-                }
-            }
-        };
-        let mut limit = RateLimit::default();
-        let serving = session(
-            &mut host.channel,
-            &url,
-            Duration::from_millis(10),
-            &host.usage,
-            &commands,
-            &mut lifecycle.received,
-            &host.updates,
-            &mut limit,
-        );
-        let heartbeat = tokio::select! {
-            _ = serving => panic!("the session ended before its heartbeat"),
-            heartbeat = control_plane => heartbeat,
-        };
-        assert_eq!(heartbeat["health"], "Deteriorated");
-        assert_eq!(heartbeat["healthDetail"], "cannot open /dev/kvm");
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_send_the_control_plane_never_reads_drops_the_connection_and_keeps_every_line() {
-        const BATCHES: usize = 32;
-        let mut host = host("send-timeout");
-        let (commands, _boxes) = unbounded_channel();
-        let (out, mut from_box) = unbounded_channel();
-        let line = "x".repeat(200_000);
-        for batch in 0..BATCHES {
-            let lines = json!({"type": "TurnLines", "turnId": "turn-1", "firstLineSeq": batch + 1, "lines": [line]});
-            let message = ChannelHostMessage::TurnLines(serde_json::from_value(lines).expect("turn lines"));
-            assert!(out.send(Outgoing { message, saved: None }).is_ok());
-        }
-        let socket = tokio::net::TcpSocket::new_v4().expect("a socket");
-        socket.set_recv_buffer_size(4096).expect("a small receive buffer");
-        socket
-            .bind("127.0.0.1:0".parse().expect("a loopback address"))
-            .expect("the socket binds");
-        let listener = socket.listen(1).expect("listener");
-        let url = format!("ws://{}", listener.local_addr().expect("address"));
-        let control_plane = async {
-            let mut socket = greeted(&listener).await;
-            let welcome = json!({"type": "Welcome", "hostId": "host-1", "protocolVersion": 55});
-            socket.send(Message::text(welcome.to_string())).await.expect("welcome");
-            std::future::pending::<()>().await;
-            drop(socket);
-        };
-        let mut limit = RateLimit::default();
-        let serving = Box::pin(session(
-            &mut host.channel,
-            &url,
-            Duration::from_secs(30),
-            &host.usage,
-            &commands,
-            &mut from_box,
-            &host.updates,
-            &mut limit,
-        ));
-        let ended = tokio::select! {
-            ended = serving => ended,
-            () = control_plane => panic!("the control plane never ends"),
-        };
-        let Ok(Ended::Dropped { reason, .. }) = ended else {
-            panic!("the connection drops");
-        };
-        assert_eq!(reason, "sending timed out after 30s");
-        assert_eq!(host.channel.state().unacked.len(), BATCHES);
-    }
-
-    #[tokio::test]
-    async fn the_first_heartbeat_after_a_welcome_with_holds_names_the_turn_handed_over_mid_flight() {
-        use crate::lifecycle::tests::{Boot, Harness};
-        let mut old = crate::lifecycle::tests::host("run-welcome-holds", 1, Harness::Gated, Boot::Works);
-        old.turn_seconds = NonZeroU32::new(30).expect("thirty seconds");
-        old.turn("turn-1", "session-1", "one\ntwo", Vec::new());
-        old.settle_until("line 1 one").await;
-        let handover = old.ask_handover().await.expect("the boxes are handed over");
-        let mut new = old.successor_welcomed(&handover, None);
-        let line_gate = new.line_gate();
-        let mut host = host("welcome-holds");
-        host.usage.turns = new.turns.clone();
-        host.usage.sessions = new.sessions.clone();
+    fn routed(lifecycle: &crate::lifecycle::tests::Host) -> UnboundedSender<BoxCommand> {
         let (commands, from_run) = unbounded_channel();
         tokio::spawn(boxes(
-            host.dir.clone(),
-            new.answers.clone(),
-            new.cancels.clone(),
+            std::env::temp_dir(),
+            lifecycle.answers.clone(),
             from_run,
-            new.commands.clone(),
+            lifecycle.commands.clone(),
         ));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("listener");
-        let url = format!("ws://{}", listener.local_addr().expect("address"));
-        let control_plane = async {
-            let mut socket = greeted(&listener).await;
-            let welcome = json!({
-                "type": "Welcome", "hostId": "host-1", "protocolVersion": 47,
-                "holds": [
-                    {"sessionId": "session-1", "boxId": "box-session-1", "boxRetention": "Warm", "idleSeconds": 600,
-                     "snapshotCurrent": true, "turn": {"turnId": "turn-1", "deadline": "2026-12-06T05:00:00Z", "cancelPending": false}},
-                    {"sessionId": "session-2", "boxId": "box-absent", "boxRetention": "Warm", "idleSeconds": 600, "snapshotCurrent": true}
-                ]
-            });
-            socket.send(Message::text(welcome.to_string())).await.expect("welcome");
-            let mut heartbeat = None;
-            let mut sent = Vec::new();
-            loop {
-                let message = socket.next().await.expect("the host stays connected").expect("a frame");
-                let wire: serde_json::Value =
-                    serde_json::from_str(message.to_text().expect("a text frame")).expect("a JSON frame");
-                if wire["type"] == "Heartbeat" && heartbeat.is_none() {
-                    heartbeat = Some(wire);
-                    line_gate.add_permits(1);
-                    continue;
-                }
-                let message = &wire["message"];
-                match message["type"].as_str() {
-                    Some("BoxGone") => sent.push(format!("box gone {} {}", message["sessionId"], message["boxId"])),
-                    Some("TurnLines") => {
-                        sent.push(format!("lines from {}: {}", message["firstLineSeq"], message["lines"]));
-                    }
-                    Some("TurnComplete") => return (heartbeat, sent),
-                    _ => {}
-                }
-            }
-        };
-        let Wired {
-            channel,
-            usage,
-            config,
-            updates,
-            dir,
-            ..
-        } = &mut host;
-        let serving = serve(
-            channel,
-            &url,
-            Duration::from_millis(10),
-            usage,
-            &commands,
-            &mut new.received,
-            config,
-            dir,
-            updates,
-            None,
-        );
-        let (heartbeat, sent) = tokio::select! {
-            _ = serving => panic!("serving ended before the turn completed"),
-            seen = control_plane => seen,
-        };
-        let heartbeat = heartbeat.expect("a heartbeat before the turn completed");
-        assert_eq!(heartbeat["heldTurnIds"], json!(["turn-1"]));
-        assert_eq!(heartbeat["heldSessionIds"], json!(["session-1"]));
-        assert_eq!(
-            sent,
-            [r#"box gone "session-2" "box-absent""#, r#"lines from 2: ["two"]"#]
-        );
-    }
-
-    #[tokio::test]
-    async fn a_steer_lost_in_a_handover_reaches_the_guest_when_the_control_plane_sends_it_again_after_welcome() {
-        use crate::lifecycle::tests::{Boot, Harness};
-        let mut old = crate::lifecycle::tests::host("run-steer-again", 1, Harness::HangsCloning, Boot::Works);
-        old.turn_seconds = NonZeroU32::new(30).expect("thirty seconds");
-        let guest = old.guest();
-        old.turn("turn-1", "session-1", "one", Vec::new());
-        assert_eq!(guest.received(1).await, ["start turn-1"]);
-        old.steer("turn-1", "steer-1");
-        let handover = old.ask_handover().await.expect("the boxes are handed over");
-        let mut new = old.successor_welcomed(&handover, None);
-        let mut host = host("steer-again");
-        let (commands, from_run) = unbounded_channel();
-        tokio::spawn(boxes(
-            host.dir.clone(),
-            new.answers.clone(),
-            new.cancels.clone(),
-            from_run,
-            new.commands.clone(),
-        ));
-        let (listener, url) = listening().await;
-        let control_plane = async {
-            let mut socket = greeted(&listener).await;
-            let welcome = json!({"type": "Welcome", "hostId": "host-1", "protocolVersion": 63});
-            socket.send(Message::text(welcome.to_string())).await.expect("welcome");
-            guest.sends(json!({"type": "TurnRepositoryReady", "turnId": "turn-1"}));
-            guest.sends(json!({"type": "TurnLine", "turnId": "turn-1", "lineSeq": 1, "text": "working"}));
-            let mut sent = Vec::new();
-            loop {
-                let message = socket.next().await.expect("the host stays connected").expect("a frame");
-                let wire: serde_json::Value =
-                    serde_json::from_str(message.to_text().expect("a text frame")).expect("a JSON frame");
-                let Some(kind) = wire["message"]["type"].as_str().filter(|kind| kind.starts_with("Turn")) else {
-                    continue;
-                };
-                sent.push(kind.to_string());
-                if matches!(kind, "TurnComplete" | "TurnFailed") {
-                    return sent;
-                }
-                if kind == "TurnLines" {
-                    assert_eq!(guest.received(1).await, ["start turn-1"]);
-                    let steer =
-                        json!({"type": "TurnSteer", "turnId": "turn-1", "steerId": "steer-1", "prompt": "use pnpm"});
-                    socket.send(Message::text(steer.to_string())).await.expect("steer");
-                    assert_eq!(guest.received(2).await, ["start turn-1", "steer steer-1"]);
-                    guest.sends(json!({"type": "TurnSteerDelivered", "turnId": "turn-1", "steerId": "steer-1"}));
-                    guest.sends(
-                        json!({"type": "TurnEnd", "turnId": "turn-1", "reason": "Completed", "lastLineSeq": 1, "detail": ""}),
-                    );
-                }
-            }
-        };
-        let serving = serve(
-            &mut host.channel,
-            &url,
-            Duration::from_secs(1),
-            &host.usage,
-            &commands,
-            &mut new.received,
-            &host.config,
-            &host.dir,
-            &host.updates,
-            None,
-        );
-        let sent = tokio::select! {
-            _ = serving => panic!("serving ended before the turn completed"),
-            sent = control_plane => sent,
-        };
-        assert_eq!(
-            sent,
-            ["TurnRepositoryReady", "TurnLines", "TurnSteerDelivered", "TurnComplete"]
-        );
+        commands
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_handover_after_serving_ended_settles_a_box_whose_snapshot_answer_is_lost() {
-        use crate::lifecycle::tests::{Boot, Harness};
         let mut lifecycle = crate::lifecycle::tests::host("run-answers-lost", 1, Harness::Echo, Boot::Works);
         lifecycle.accepting.store(false, std::sync::atomic::Ordering::SeqCst);
         lifecycle.turn("turn-1", "session-1", "one", Vec::new());
@@ -2092,15 +1491,9 @@ mod tests {
         lifecycle.snapshot("session-1");
         lifecycle.settle_until("snapshot done").await;
         let host = host("answers-lost");
-        let (commands, from_run) = unbounded_channel();
-        tokio::spawn(boxes(
-            host.dir.clone(),
-            lifecycle.answers.clone(),
-            lifecycle.cancels.clone(),
-            from_run,
-            lifecycle.commands.clone(),
-        ));
-        let mut serving = Box::pin(async { Err(fail(SupervisorFailure::ProtocolError, "the socket closed")) }.fuse());
+        let commands = routed(&lifecycle);
+        let mut serving =
+            Box::pin(async { Err(fail(SupervisorFailure::ProtocolError, "the box task stopped")) }.fuse());
         let exit = (&mut serving).await;
         let (settled, ready) = hand_over(&commands, &host.updates, serving.as_mut(), exit).await;
         assert!(matches!(
@@ -2119,7 +1512,6 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_pressure_file_that_goes_missing_ends_the_run_unreadable_and_hands_the_boxes_over() {
-        use crate::lifecycle::tests::{Boot, Harness};
         let mut lifecycle = crate::lifecycle::tests::host("run-unreadable", 1, Harness::Echo, Boot::Works);
         lifecycle.turn("turn-1", "session-1", "one", Vec::new());
         lifecycle.settle_until("complete 1").await;
@@ -2137,14 +1529,7 @@ mod tests {
             "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
         )
         .expect("pressure");
-        let (commands, from_run) = unbounded_channel();
-        tokio::spawn(boxes(
-            host.dir.clone(),
-            lifecycle.answers.clone(),
-            lifecycle.cancels.clone(),
-            from_run,
-            lifecycle.commands.clone(),
-        ));
+        let commands = routed(&lifecycle);
         let removed = async {
             tokio::time::sleep(Duration::from_millis(2500)).await;
             std::fs::remove_file(proc_dir.join("pressure/memory")).expect("the pressure file is removed");
@@ -2172,121 +1557,6 @@ mod tests {
             .await
             .unwrap_or_else(|failure| panic!("{}", failure.detail));
         assert_eq!(handover.boxes.len(), 1);
-    }
-
-    #[tokio::test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "the live serve and lifecycle share one handover across every refused protocol"
-    )]
-    async fn a_protocol_refusal_during_a_settle_fails_the_pending_snapshot_and_hands_over() {
-        use crate::lifecycle::tests::{Boot, Harness};
-        use tumpel_protocol::types::ChannelProtocol;
-        let mut lifecycle = crate::lifecycle::tests::host("run-refused-settle", 1, Harness::Echo, Boot::Works);
-        lifecycle.accepting.store(false, std::sync::atomic::Ordering::SeqCst);
-        lifecycle.turn("turn-1", "session-1", "one", Vec::new());
-        lifecycle.settle_until("complete 1").await;
-        lifecycle.snapshot("session-1");
-        lifecycle.settle_until("snapshot done").await;
-        let (listener, url) = listening().await;
-        let mut host = host("refused-settle");
-        let (commands, mut accepted) = unbounded_channel();
-        let (route, from_run) = unbounded_channel();
-        tokio::spawn(boxes(
-            host.dir.clone(),
-            lifecycle.answers.clone(),
-            lifecycle.cancels.clone(),
-            from_run,
-            lifecycle.commands.clone(),
-        ));
-        let (settling, settle_started) = oneshot::channel();
-        let (welcomed, welcome) = oneshot::channel();
-        let refusal = || {
-            Message::Close(Some(CloseFrame {
-                code: CloseCode::from(ChannelCloseCode::UNSUPPORTED_VERSION),
-                reason: "update the supervisor".into(),
-            }))
-        };
-        let control_plane = async {
-            let mut socket = greeted(&listener).await;
-            let welcome = json!({"type": "Welcome", "hostId": "host-1", "protocolVersion": 55});
-            socket.send(Message::text(welcome.to_string())).await.expect("welcome");
-            settle_started.await.expect("the settle starts");
-            socket.send(refusal()).await.expect("refusal");
-            while let Some(Ok(_)) = socket.next().await {}
-            for _ in ChannelProtocol::OLDEST..tumpel_channel::FRAMES_VERSION {
-                let mut socket = greeted(&listener).await;
-                socket.send(refusal()).await.expect("refusal");
-                while let Some(Ok(_)) = socket.next().await {}
-            }
-        };
-        let relay = async {
-            let mut welcomed = Some(welcomed);
-            let mut settling = Some(settling);
-            let mut lost = false;
-            while let Some(command) = accepted.recv().await {
-                match &command {
-                    BoxCommand::Welcomed(..) => {
-                        if let Some(welcomed) = welcomed.take() {
-                            welcomed.send(()).expect("the settle waits for the welcome");
-                        }
-                    }
-                    BoxCommand::HandOver(_) => {
-                        if let Some(settling) = settling.take() {
-                            settling.send(()).expect("the control plane waits for the settle");
-                        }
-                    }
-                    BoxCommand::AnswersLost => lost = true,
-                    _ => {}
-                }
-                assert!(route.send(command).is_ok());
-                if lost {
-                    return;
-                }
-            }
-            panic!("serve stopped sending commands before it said the answers are lost");
-        };
-        let mut serving = Box::pin(
-            serve(
-                &mut host.channel,
-                &url,
-                Duration::from_secs(1),
-                &host.usage,
-                &commands,
-                &mut lifecycle.received,
-                &host.config,
-                &host.dir,
-                &host.updates,
-                None,
-            )
-            .fuse(),
-        );
-        let settle = async {
-            tokio::select! {
-                _ = &mut serving => panic!("serving ended before the settle"),
-                _ = welcome => {}
-            }
-            hand_over(&commands, &host.updates, serving.as_mut(), Ok(Stopped::Updated)).await
-        };
-        let ((settled, ready), (), ()) = tokio::time::timeout(Duration::from_secs(30), async {
-            tokio::join!(settle, relay, control_plane)
-        })
-        .await
-        .expect("the settle ends");
-        drop(serving);
-        assert!(matches!(
-            settled,
-            Err(Failure {
-                kind: SupervisorFailure::ProtocolError,
-                ..
-            })
-        ));
-        assert!(ready);
-        let handover = settle_boxes(&route)
-            .await
-            .unwrap_or_else(|failure| panic!("{}", failure.detail));
-        assert!(handover.boxes[0].dirty, "no accepted snapshot holds the turn");
-        assert!(!host.layout.handover().exists());
     }
 
     fn serve_the_running_release(
@@ -2332,265 +1602,60 @@ mod tests {
         Ok(lookups)
     }
 
-    #[tokio::test]
-    async fn a_refused_protocol_on_the_current_release_looks_the_release_up_again_on_the_next_refusal(
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        use std::sync::atomic::Ordering;
-        use tumpel_protocol::types::ChannelProtocol;
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let url = format!("ws://{}", listener.local_addr()?);
-        let mut host = host("refused-on-current");
-        let lookups = serve_the_running_release(&host.release_lookup)?;
-        let (commands, _boxes) = unbounded_channel();
-        let (_out, mut from_box) = unbounded_channel();
-        let cycle = || (ChannelProtocol::OLDEST..=tumpel_channel::FRAMES_VERSION).rev();
-        let expected: Vec<(serde_json::Value, usize)> = cycle()
-            .map(|version| (json!(version), 0))
-            .chain(cycle().map(|version| (json!(version), 1)))
-            .chain([(json!(tumpel_channel::FRAMES_VERSION), 2)])
-            .collect();
-        let control_plane = async {
-            let mut offered = Vec::new();
-            for _ in 0..expected.len() {
-                let (stream, _) = listener.accept().await?;
-                let mut socket = tokio_tungstenite::accept_async(stream).await?;
-                let challenge = json!({"type": "Challenge", "nonce": "n".repeat(43)});
-                socket.send(Message::text(challenge.to_string())).await?;
-                let Some(Ok(hello)) = socket.next().await else {
-                    return Err("the supervisor sends a Hello".into());
-                };
-                let hello: serde_json::Value = serde_json::from_str(hello.to_text()?)?;
-                offered.push((hello["protocolVersion"].clone(), lookups.load(Ordering::SeqCst)));
-                socket
-                    .send(Message::Close(Some(CloseFrame {
-                        code: CloseCode::from(ChannelCloseCode::UNSUPPORTED_VERSION),
-                        reason: "update the supervisor".into(),
-                    })))
-                    .await?;
-                while let Some(Ok(_)) = socket.next().await {}
-            }
-            Ok::<_, Box<dyn std::error::Error>>(offered)
-        };
-        let Wired {
-            channel,
-            usage,
-            config,
-            updates,
-            dir,
-            ..
-        } = &mut host;
-        let serving = Box::pin(serve(
-            channel,
-            &url,
-            Duration::from_secs(1),
-            usage,
-            &commands,
-            &mut from_box,
-            config,
-            dir,
-            updates,
-            None,
-        ));
-        let offered = tokio::time::timeout(Duration::from_secs(30), async {
-            tokio::select! {
-                _ = serving => Err("serving ended after the refusal instead of reconnecting".into()),
-                offered = control_plane => offered,
-            }
+    fn setup_offer(id: &str) -> serde_json::Value {
+        let expires_at = (chrono::Utc::now() + chrono::Duration::minutes(15)).to_rfc3339();
+        json!({
+            "type": "ClaudeSetupBoxOffer", "claudeSetupId": id, "tenantId": "tenant-1",
+            "boxId": format!("box-{id}"), "harnessVersion": "0.169.0",
+            "image": {
+                "kind": "Full", "imageDigest": "a".repeat(64), "kernelDigest": "b".repeat(64),
+                "manifestDigest": "c".repeat(64), "imageUrl": "https://r2.example.test/image",
+                "kernelUrl": "https://r2.example.test/kernel", "manifestUrl": "https://r2.example.test/manifest",
+                "downloadExpiresAt": expires_at, "fetchSeconds": 300
+            },
+            "tokenUrl": format!("https://api.example.test/v1/claude-setups/{id}/token"),
+            "tokenCredential": "t".repeat(43), "urlSeconds": 300, "codeSeconds": 600,
+            "expiresAt": expires_at
         })
-        .await??;
-        assert_eq!(offered, expected);
-        Ok(())
     }
 
     #[test]
-    fn a_frame_is_acked_only_once_channel_json_holds_it_and_never_when_the_save_fails() {
-        let dir = std::env::temp_dir().join(format!("tumpel-saved-ack-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("a state directory");
-        let host_channel = |path: PathBuf| {
-            let pkcs8 = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).expect("a host key");
-            HostChannel::new(
-                tumpel_channel::empty_state(),
-                ChannelFile(path),
-                HostKey(Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).expect("the host key parses")),
-                "host-1".try_into().expect("host id"),
-                "0.1.0".to_string(),
-            )
+    fn a_setup_box_boots_the_harness_its_offer_names_and_claude_code_without_one() {
+        let mut frame = setup_offer("setup-1");
+        let booted = |frame: &serde_json::Value| {
+            let offer: ChannelClaudeSetupBoxOffer = serde_json::from_value(frame.clone()).expect("the offer parses");
+            let Ok(SetupCommand::Start(order)) = setup_order(offer) else {
+                panic!("a setup offer starts a setup box");
+            };
+            let (harness, version) = order.image.harness();
+            format!("{harness} {version}")
         };
-        let gone = || -> ChannelHostMessage {
-            serde_json::from_value(json!({"type": "BoxGone", "sessionId": "session-1", "boxId": "box-1"}))
-                .expect("a BoxGone frame")
-        };
-        let (lifecycle, _inputs) = unbounded_channel();
-        let (out, mut from_box) = unbounded_channel();
-
-        let mut channel = host_channel(dir.join(CHANNEL_FILE));
-        let (saved, mut acked) = tokio::sync::oneshot::channel();
-        out.send(Outgoing {
-            message: gone(),
-            saved: Some(saved),
-        })
-        .expect("the frame is queued");
-        assert!(acked.try_recv().is_err(), "no ack before the save");
-        assert!(
-            store_unsent(&mut channel, &mut from_box, &lifecycle).is_ok(),
-            "the frame is saved"
-        );
-        let saved_text = std::fs::read_to_string(dir.join(CHANNEL_FILE)).expect("channel.json");
-        assert!(saved_text.contains("box-1"), "{saved_text}");
-        assert_eq!(
-            acked.try_recv(),
-            Ok(()),
-            "the ack fires once channel.json holds the frame"
-        );
-
-        let blocked = dir.join("a-file");
-        std::fs::write(&blocked, "").expect("a file where the state directory goes");
-        let mut unsaved = host_channel(blocked.join(CHANNEL_FILE));
-        let (saved, mut acked) = tokio::sync::oneshot::channel();
-        out.send(Outgoing {
-            message: gone(),
-            saved: Some(saved),
-        })
-        .expect("the frame is queued");
-        assert!(store_unsent(&mut unsaved, &mut from_box, &lifecycle).is_err());
-        assert_eq!(
-            acked.try_recv(),
-            Err(tokio::sync::oneshot::error::TryRecvError::Closed),
-            "a frame that was not saved is never acked"
-        );
-        std::fs::remove_dir_all(&dir).expect("removing the state directory");
-    }
-
-    fn setup_offer(id: &str) -> serde_json::Value {
-        json!({
-            "type": "ClaudeSetupBoxOffer", "claudeSetupId": id, "tenantId": "tenant-1",
-            "boxId": format!("box-{id}"), "harnessVersion": "1", "image": quota_offer(&"a".repeat(64))["image"],
-            "tokenUrl": format!("https://api.example.test/v1/claude-setups/{id}/token"),
-            "tokenCredential": "t".repeat(43), "urlSeconds": 300, "codeSeconds": 600,
-            "expiresAt": (chrono::Utc::now() + chrono::Duration::minutes(15)).to_rfc3339()
-        })
+        assert_eq!(booted(&frame), "ClaudeCode 0.169.0");
+        frame["harness"] = serde_json::json!("Codex");
+        assert_eq!(booted(&frame), "Codex 0.169.0");
     }
 
     #[tokio::test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "the live serve and lifecycle share one handover across a disk failure"
-    )]
-    async fn live_settle_saves_a_refusal_after_a_write_failure_and_hands_over_a_late_teardown() {
-        use crate::lifecycle::tests::{claim_answer, host_on_socket, Boot, Harness};
-        let mut lifecycle = host_on_socket("run-publish-handover", 1, Harness::Echo, Boot::Works);
+    async fn an_order_after_the_boxes_are_ready_goes_into_the_handover_or_is_refused_in_a_stored_message() {
+        let mut lifecycle =
+            crate::lifecycle::tests::host_on_socket("run-publish-handover", 1, Harness::Echo, Boot::Works);
         lifecycle.turn("turn-1", "session-1", "one", Vec::new());
-        lifecycle.settle_until("claim turn-1").await;
-        lifecycle
-            .answers
-            .deliver(claim_answer("turn-1".try_into().expect("turn id")));
         lifecycle.settle_until("complete 1").await;
-        let overlay = lifecycle.overlay("session-1");
-        std::fs::create_dir_all(overlay.parent().expect("session directory")).expect("session directory");
-        std::fs::write(&overlay, "live overlay").expect("the running box has an overlay");
-
         let mut host = host("publish-handover");
-        let (listener, url) = listening().await;
-        let (commands, mut accepted) = unbounded_channel();
-        let (route, from_run) = unbounded_channel();
-        let router = tokio::spawn(boxes(
-            host.dir.clone(),
-            lifecycle.answers.clone(),
-            lifecycle.cancels.clone(),
-            from_run,
-            lifecycle.commands.clone(),
-        ));
-        let (captured, capture) = oneshot::channel();
-        let (welcomed, welcome) = oneshot::channel();
-        let channel_file = host.dir.join(CHANNEL_FILE);
-        let blocked = channel_file.with_extension("tmp");
-        let peer = async {
-            let mut socket = greeted(&listener).await;
-            let welcome = json!({"type": "Welcome", "hostId": "host-1", "protocolVersion": 55});
-            socket.send(Message::text(welcome.to_string())).await.expect("welcome");
-            capture.await.expect("the lifecycle captured the handover");
-            let teardown = json!({"type": "BoxTeardown", "sessionId": "session-1", "boxId": "box-session-1"});
-            socket.send(frame(1, &teardown)).await.expect("late teardown");
-            socket
-                .send(frame(2, &setup_offer("setup-1")))
-                .await
-                .expect("late setup offer");
-            socket
-                .send(frame(3, &setup_offer("setup-2")))
-                .await
-                .expect("second late setup offer");
-            while socket.next().await.is_some() {}
-        };
-        let relay = async {
-            let welcome = accepted.recv().await.expect("serve sends a welcome");
-            assert!(matches!(welcome, BoxCommand::Welcomed(..)));
-            assert!(route.send(welcome).is_ok());
-            welcomed.send(()).expect("settle waits for welcome");
-            let Some(BoxCommand::HandOver(reply)) = accepted.recv().await else {
-                panic!("handover follows the welcome");
-            };
-            let (handover, ready) = oneshot::channel();
-            assert!(route.send(BoxCommand::HandOver(handover)).is_ok());
-            ready.await.expect("the lifecycle captures the box");
-            captured.send(()).expect("the peer waits for capture");
-            let teardown = accepted.recv().await.expect("serve accepts the teardown");
-            assert!(matches!(teardown, BoxCommand::Teardown(_)));
-            let setup = accepted.recv().await.expect("serve accepts the setup offer");
-            assert!(matches!(setup, BoxCommand::Setup(_)));
-            let queued = accepted.recv().await.expect("serve accepts the second setup offer");
-            assert!(matches!(queued, BoxCommand::Setup(_)));
-            std::fs::create_dir(&blocked).expect("block the refusal write in serve");
-            assert!(route.send(teardown).is_ok());
-            assert!(route.send(setup).is_ok());
-            assert!(matches!(accepted.recv().await, Some(BoxCommand::AnswersLost)));
-            let saved = std::fs::read_to_string(&channel_file).expect("the last successful channel save");
-            let saved: SupervisorChannelState = serde_json::from_str(&saved).expect("saved channel state");
-            assert_eq!(saved.received.0, 3);
-            assert!(saved.unacked.is_empty(), "unexpected saved frames: {:?}", saved.unacked);
-            assert!(!host.layout.handover().exists());
-            std::fs::remove_dir(&blocked).expect("restore the channel store");
-            assert!(route.send(queued).is_ok());
-            reply.send(()).expect("the handover is ready");
-        };
-        let mut serving = Box::pin(
-            serve(
-                &mut host.channel,
-                &url,
-                Duration::from_secs(30),
-                &host.usage,
-                &commands,
-                &mut lifecycle.received,
-                &host.config,
-                &host.dir,
-                &host.updates,
-                None,
-            )
-            .fuse(),
-        );
-        let settle = async {
-            tokio::select! {
-                _ = &mut serving => panic!("serve ended before welcome"),
-                ready = welcome => ready.expect("serve welcomes the lifecycle"),
-            }
-            hand_over(&commands, &host.updates, serving.as_mut(), Ok(Stopped::Updated)).await
-        };
-        let ((exit, ready), (), ()) =
-            tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(settle, relay, peer) })
-                .await
-                .expect("the live settle ends");
-        assert!(matches!(
-            exit,
-            Err(Failure {
-                kind: SupervisorFailure::ChannelStateLost,
-                ..
-            })
-        ));
-        assert!(ready);
-        drop(serving);
+        let commands = routed(&lifecycle);
+        let (reply, ready) = oneshot::channel();
+        assert!(commands.send(BoxCommand::HandOver(reply)).is_ok());
+        ready.await.expect("the boxes are ready");
+        let teardown = json!({"type": "BoxTeardown", "sessionId": "session-1", "boxId": "box-session-1"});
+        let teardown = serde_json::from_value(teardown).expect("a teardown");
+        assert!(commands.send(BoxCommand::Teardown(teardown)).is_ok());
+        let offer = serde_json::from_value(setup_offer("setup-1")).expect("a setup offer");
+        let setup = setup_order(offer).expect("a setup offer starts a setup box");
+        assert!(commands.send(BoxCommand::Setup(setup)).is_ok());
 
         let (out, _from_box) = unbounded_channel();
         publish_handover(
-            &route,
+            &commands,
             &mut host.channel,
             &mut lifecycle.received,
             &lifecycle.commands,
@@ -2598,18 +1663,9 @@ mod tests {
             &out,
         )
         .await
-        .unwrap_or_else(|failure| panic!("{}", failure.detail));
-        let saved: SupervisorChannelState = dir::read_json(&channel_file, "SupervisorChannelState")
-            .expect("read channel state")
-            .expect("channel state exists");
-        assert_eq!(saved.received.0, 3);
-        let [failed, queued] = saved.unacked.as_slice() else {
-            panic!("expected two setup refusals, saw {:?}", saved.unacked);
-        };
-        assert_eq!(failed.message["type"], "ClaudeSetupBoxFailed");
-        assert_eq!(failed.message["claudeSetupId"], "setup-1");
-        assert_eq!(queued.message["type"], "ClaudeSetupBoxFailed");
-        assert_eq!(queued.message["claudeSetupId"], "setup-2");
+        .expect("the handover is published");
+        host.restart();
+        assert_eq!(host.waiting(), ["ClaudeSetupBoxFailed"]);
         let written: SupervisorHandover = dir::read_json(&host.layout.handover(), "SupervisorHandover")
             .expect("read handover")
             .expect("handover exists");
@@ -2617,31 +1673,17 @@ mod tests {
             written.boxes[0].queued.as_slice(),
             [tumpel_protocol::types::SupervisorHandoverCommand::Teardown(_)]
         ));
-        assert_eq!(
-            std::fs::read_to_string(overlay).expect("the live overlay survives"),
-            "live overlay"
-        );
-        drop(route);
-        router.await.expect("the router exits");
     }
 
     #[tokio::test]
     async fn a_lifecycle_exit_before_settlement_prevents_publication() {
-        use crate::lifecycle::tests::{Boot, Harness};
         let mut lifecycle = crate::lifecycle::tests::host("run-lost-settlement", 1, Harness::Echo, Boot::Works);
         let mut host = host("lost-settlement");
         let dir = lifecycle.overlay("session-9");
         let dir = dir.parent().expect("session directory");
         std::fs::create_dir_all(dir.parent().expect("lifecycle directory")).expect("lifecycle directory");
         std::fs::write(dir, "a file where the session directory goes").expect("block directory removal");
-        let (commands, from_run) = unbounded_channel();
-        let router = tokio::spawn(boxes(
-            host.dir.clone(),
-            lifecycle.answers.clone(),
-            lifecycle.cancels.clone(),
-            from_run,
-            lifecycle.commands.clone(),
-        ));
+        let commands = routed(&lifecycle);
         let (reply, ready) = oneshot::channel();
         assert!(commands.send(BoxCommand::HandOver(reply)).is_ok());
         ready.await.expect("the boxes are ready");
@@ -2668,13 +1710,10 @@ mod tests {
             .expect("the lifecycle exits")
             .expect_err("teardown fails")
             .contains("DiskNotFreed"));
-        drop(commands);
-        router.await.expect("the router exits");
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_torn_down_box_keeps_its_record_until_channel_json_holds_its_box_gone() {
-        use crate::lifecycle::tests::{Boot, Harness};
+    async fn a_torn_down_box_keeps_its_record_until_its_box_gone_is_stored() {
         let mut lifecycle = crate::lifecycle::tests::host("run-save-gone", 1, Harness::Echo, Boot::Works);
         lifecycle.turn("turn-1", "session-1", "one", Vec::new());
         lifecycle.settle_until("complete 1").await;
@@ -2687,12 +1726,12 @@ mod tests {
 
         let mut host = host("save-gone");
         assert!(store_unsent(&mut host.channel, &mut lifecycle.received, &lifecycle.commands).is_ok());
-        let saved = std::fs::read_to_string(host.dir.join(CHANNEL_FILE)).expect("channel.json");
-        assert!(saved.contains("\"BoxGone\""), "{saved}");
+        host.restart();
+        assert_eq!(host.waiting(), ["BoxGone"]);
         assert_eq!(
             lifecycle.standing().boxes.len(),
             1,
-            "the end frame is on disk before the record goes"
+            "the end is on disk before the record goes"
         );
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert!(lifecycle.standing().boxes.is_empty(), "the saved end drops the record");
@@ -2700,7 +1739,6 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_box_that_dies_at_its_resume_has_turn_failed_then_box_gone_on_disk_before_its_record_goes() {
-        use crate::lifecycle::tests::{Boot, Harness};
         let mut lifecycle = crate::lifecycle::tests::host("run-save-resume", 1, Harness::Echo, Boot::DiesAtResume);
         lifecycle.turn("turn-1", "session-1", "one", Vec::new());
         lifecycle.settle_until("complete 1").await;
@@ -2711,143 +1749,20 @@ mod tests {
 
         let mut host = host("save-resume");
         assert!(store_unsent(&mut host.channel, &mut lifecycle.received, &lifecycle.commands).is_ok());
-        let saved = std::fs::read_to_string(host.dir.join(CHANNEL_FILE)).expect("channel.json");
-        let failed = saved.find("\"TurnFailed\"").expect("TurnFailed is saved");
-        let gone = saved.find("\"BoxGone\"").expect("BoxGone is saved");
-        assert!(failed < gone, "TurnFailed is saved before BoxGone: {saved}");
+        host.restart();
+        assert_eq!(host.waiting(), ["TurnFailed", "BoxGone"]);
         assert_eq!(
             lifecycle.standing().boxes.len(),
             1,
-            "both frames are on disk before the record goes"
+            "both messages are on disk before the record goes"
         );
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert!(lifecycle.standing().boxes.is_empty(), "the saved end drops the record");
     }
 
     #[tokio::test(start_paused = true)]
-    async fn an_offer_that_needs_a_tap_awaiting_its_saved_end_is_refused_before_a_restart_and_can_be_offered_again() {
-        use crate::lifecycle::tests::{Boot, Harness};
-        let mut lifecycle = crate::lifecycle::tests::host("run-save-admission", 1, Harness::Echo, Boot::Works);
-        lifecycle
-            .commands
-            .send(Input::Welcomed(51, None))
-            .expect("the lifecycle welcomes protocol 51");
-        lifecycle.turn("turn-1", "session-1", "one", Vec::new());
-        lifecycle.settle_until("complete 1").await;
-        lifecycle.snapshot("session-1");
-        lifecycle.settle_until("snapshot done").await;
-        lifecycle.hold_saves();
-        lifecycle.turn("turn-2", "session-2", "two", Vec::new());
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        assert_eq!(lifecycle.standing().boxes.len(), 1, "the record waits for the save");
-
-        let mut host = host("save-admission");
-        assert!(store_unsent(&mut host.channel, &mut lifecycle.received, &lifecycle.commands).is_ok());
-        let saved = std::fs::read_to_string(host.dir.join(CHANNEL_FILE)).expect("channel.json");
-        let gone = saved.find("\"BoxGone\"").expect("BoxGone is saved");
-        let failed = saved.find("\"TurnFailed\"").expect("TurnFailed is saved");
-        assert!(gone < failed, "BoxGone and the capacity refusal are durable: {saved}");
-        assert!(saved.contains("\"PoolExhausted\""), "{saved}");
-        assert_eq!(
-            lifecycle.standing().boxes.len(),
-            1,
-            "the end frame is on disk before the record goes"
-        );
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        assert!(lifecycle.standing().boxes.is_empty(), "the saved end drops the record");
-
-        lifecycle.turn("turn-2", "session-2", "two", Vec::new());
-        assert_eq!(
-            lifecycle.settle_until("complete 1").await,
-            ["claim turn-2", "line 1 two", "complete 1"]
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_host_stopped_before_its_end_frames_are_saved_reports_the_box_once_after_a_crash_and_never_adopts_it() {
-        use crate::lifecycle::tests::{host_on_socket, Boot, Harness};
-        tokio::time::timeout(Duration::from_hours(24), async {
-            let mut old = host_on_socket("run-crash-window", 1, Harness::Echo, Boot::DiesAtResume);
-            let mut host = host("crash-window");
-            old.turn("turn-1", "session-1", "one", Vec::new());
-            let store = old.store.clone();
-            let (listener, url) = listening().await;
-            served(&mut host, &mut old, &url, async {
-                let mut peer = Peer::welcome(&listener, store, None).await;
-                let complete = peer.until("TurnComplete").await;
-                peer.ack(&complete.last().expect("TurnComplete")["seq"]).await;
-                (peer, ())
-            })
-            .await;
-
-            let channel_file = host.dir.join(CHANNEL_FILE);
-            let before = std::fs::read_to_string(&channel_file).expect("channel.json before the end");
-            old.turn("turn-2", "session-1", "two", Vec::new());
-            let claim = old.received.recv().await.expect("the queued claim");
-            assert!(
-                matches!(claim.message, ChannelHostMessage::TurnClaim(claim) if claim.turn_id.as_str() == "turn-2")
-            );
-            let failed = old.received.recv().await.expect("the queued turn failure");
-            assert!(
-                matches!(failed.message, ChannelHostMessage::TurnFailed(failed) if failed.turn_id.as_str() == "turn-2")
-            );
-            let gone = old.received.recv().await.expect("the queued box end");
-            assert!(
-                matches!(&gone.message, ChannelHostMessage::BoxGone(gone) if gone.box_id.as_str() == "box-session-1")
-            );
-            assert!(gone.saved.is_some(), "the box end waits for its save");
-            assert_eq!(std::fs::read_to_string(&channel_file).expect("channel.json"), before);
-
-            old.runner.abort();
-            assert!((&mut old.runner).await.expect_err("the old host stops").is_cancelled());
-            let standing = old.standing();
-            assert_eq!(standing.boxes.len(), 1, "the unsaved end keeps the record");
-            let mut new = old.crashed(standing, true);
-            drop(old);
-            drop(gone);
-            restarted(&mut host);
-
-            let store = new.store.clone();
-            let (listener, url) = listening().await;
-            let read = served(&mut host, &mut new, &url, async {
-                let mut peer = Peer::welcome(&listener, store, None).await;
-                let read = peer.until("BoxGone").await;
-                (peer, read)
-            })
-            .await;
-            assert_eq!(kinds(&read), ["TurnFailed", "BoxGone"]);
-
-            let saved = std::fs::read_to_string(&channel_file).expect("channel.json after recovery");
-            let state: SupervisorChannelState = serde_json::from_str(&saved).expect("channel.json reads back");
-            let frames: Vec<_> = state.unacked.iter().map(|frame| &frame.message).collect();
-            let [failed, gone] = frames.as_slice() else {
-                panic!("the recovered outbox holds two frames: {frames:?}");
-            };
-            assert_eq!(
-                (&failed["type"], &failed["turnId"]),
-                (&json!("TurnFailed"), &json!("turn-2"))
-            );
-            assert_eq!(
-                (&gone["type"], &gone["boxId"]),
-                (&json!("BoxGone"), &json!("box-session-1"))
-            );
-            assert!(
-                !new.log().iter().any(|line| line.starts_with("reattach session-1")),
-                "the new host never adopts the ended box"
-            );
-            assert!(
-                new.standing().boxes.is_empty(),
-                "boxes.json drops the box once its end is saved"
-            );
-        })
-        .await
-        .expect("the crash recovery finishes");
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_box_lost_at_startup_keeps_its_record_until_channel_json_holds_its_box_gone_and_a_duplicate_tap_is_dropped_at_once(
+    async fn a_box_lost_at_startup_keeps_its_record_until_its_box_gone_is_stored_and_a_duplicate_tap_is_dropped_at_once(
     ) {
-        use crate::lifecycle::tests::{Boot, Harness};
         let mut old = crate::lifecycle::tests::host("run-lost-at-start", 2, Harness::Echo, Boot::Works);
         old.turn("turn-1", "session-1", "one", Vec::new());
         old.settle_until("complete 1").await;
@@ -2896,13 +1811,14 @@ mod tests {
 
         let mut host = host("lost-at-start");
         assert!(store_unsent(&mut host.channel, &mut new.received, &new.commands).is_ok());
-        let saved = std::fs::read_to_string(host.dir.join(CHANNEL_FILE)).expect("channel.json");
-        assert!(saved.contains("box-session-2"), "{saved}");
-        let state: SupervisorChannelState = serde_json::from_str(&saved).expect("channel.json reads back");
-        let duplicate_frames: Vec<_> = state
-            .unacked
-            .iter()
-            .map(|frame| &frame.message)
+        host.restart();
+        assert!(host
+            .channel
+            .waiting()
+            .any(|message| message["boxId"] == "box-session-2"));
+        let duplicate_frames: Vec<_> = host
+            .channel
+            .waiting()
             .filter(|frame| frame["turnId"] == "turn-3" || frame["boxId"] == "box-session-3")
             .map(|frame| frame["type"].as_str())
             .collect();
@@ -2923,604 +1839,6 @@ mod tests {
             kept,
             ["session-1", "session-4"],
             "the saved end drops the lost box's record"
-        );
-    }
-
-    fn restarted(host: &mut Wired) {
-        let text = std::fs::read_to_string(host.dir.join(CHANNEL_FILE)).expect("channel.json");
-        let saved: SupervisorChannelState = serde_json::from_str(&text).expect("channel.json reads back");
-        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).expect("a host key");
-        host.channel = HostChannel::new(
-            saved,
-            ChannelFile(host.dir.join(CHANNEL_FILE)),
-            HostKey(Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).expect("the host key parses")),
-            host.config.host_id.clone(),
-            "0.1.0".to_string(),
-        );
-    }
-
-    struct Peer {
-        socket: tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
-        store: crate::lifecycle::tests::MemoryStore,
-        hello: serde_json::Value,
-        next: i64,
-    }
-
-    impl Peer {
-        async fn welcome(
-            listener: &tokio::net::TcpListener,
-            store: crate::lifecycle::tests::MemoryStore,
-            holds: Option<serde_json::Value>,
-        ) -> Self {
-            Self::welcome_on(55, listener, store, holds).await
-        }
-
-        async fn welcome_on(
-            protocol: u16,
-            listener: &tokio::net::TcpListener,
-            store: crate::lifecycle::tests::MemoryStore,
-            holds: Option<serde_json::Value>,
-        ) -> Self {
-            let (stream, _) = listener.accept().await.expect("connection");
-            stream.set_nodelay(true).expect("frames leave at once");
-            let mut socket = tokio_tungstenite::accept_async(stream).await.expect("websocket");
-            let challenge = json!({"type": "Challenge", "nonce": "n".repeat(43)});
-            socket
-                .send(Message::text(challenge.to_string()))
-                .await
-                .expect("challenge");
-            let hello = socket.next().await.expect("hello").expect("hello");
-            let hello: serde_json::Value =
-                serde_json::from_str(hello.to_text().expect("a text hello")).expect("a JSON hello");
-            let mut welcome = json!({"type": "Welcome", "hostId": "host-1", "protocolVersion": protocol});
-            if let Some(holds) = holds {
-                welcome["holds"] = holds;
-            }
-            socket.send(Message::text(welcome.to_string())).await.expect("welcome");
-            let next = hello["received"].as_i64().expect("the Hello names received") + 1;
-            Self {
-                socket,
-                store,
-                hello,
-                next,
-            }
-        }
-
-        async fn send(&mut self, message: &serde_json::Value) {
-            self.socket
-                .send(frame(self.next, message))
-                .await
-                .expect("a control frame");
-            self.next += 1;
-        }
-
-        async fn order(&mut self, order: &serde_json::Value) -> serde_json::Value {
-            let order = json!({"type": "Order", "orderId": "order-1", "order": order});
-            self.socket
-                .send(Message::text(order.to_string()))
-                .await
-                .expect("an order");
-            let answer = self.socket.next().await.expect("the host stays connected");
-            serde_json::from_str(answer.expect("an answer").to_text().expect("a text answer")).expect("a JSON answer")
-        }
-
-        async fn ack(&mut self, seq: &serde_json::Value) {
-            let ack = json!({"type": "Ack", "seq": seq});
-            self.socket.send(Message::text(ack.to_string())).await.expect("the ack");
-        }
-
-        fn answer(&self, message: &serde_json::Value) -> Option<serde_json::Value> {
-            use crate::exchange::current_id;
-            use crate::lifecycle::tests::{check_answer, claim_answer, index_answer, packs_answer, restore_answer};
-            let mut index = self.store.2.lock().expect("index");
-            let answer = if message["type"] == "RestoreChunks" {
-                let chunks = serde_json::from_value(message.clone()).expect("a RestoreChunks ask");
-                restore_answer(&self.store, &mut index, chunks)
-            } else {
-                match serde_json::from_value(message.clone()).expect("a host message") {
-                    v56::ChannelHostMessage::SnapshotChunkCheck(check) => check_answer(&index, &check),
-                    v56::ChannelHostMessage::SnapshotIndexAsk(ask) => index_answer(&self.store, &index, &ask),
-                    v56::ChannelHostMessage::SnapshotPacks(packs) => packs_answer(&self.store, &mut index, &packs),
-                    v56::ChannelHostMessage::TurnClaim(claim) => claim_answer(current_id(&claim.turn_id)),
-                    _ => return None,
-                }
-            };
-            Some(
-                match answer {
-                    Answer::ChunkCheckHeld(held) => serde_json::to_value(held),
-                    Answer::IndexUpload(upload) => serde_json::to_value(upload),
-                    Answer::PackUploads(uploads) => serde_json::to_value(uploads),
-                    Answer::Downloads(downloads) => serde_json::to_value(downloads),
-                    Answer::Claimed(claimed) => serde_json::to_value(claimed),
-                    _ => panic!("the peer answers each ask it reads"),
-                }
-                .expect("a control message"),
-            )
-        }
-
-        async fn until(&mut self, kind: &str) -> Vec<serde_json::Value> {
-            let mut read = Vec::new();
-            loop {
-                let message = self
-                    .socket
-                    .next()
-                    .await
-                    .expect("the host stays connected")
-                    .expect("a frame");
-                self.socket
-                    .get_ref()
-                    .set_quickack(true)
-                    .expect("the host's next frame waits for no acknowledgement");
-                let wire: serde_json::Value =
-                    serde_json::from_str(message.to_text().expect("a text frame")).expect("a JSON frame");
-                if wire["type"] != "Frame" {
-                    continue;
-                }
-                let found = wire["message"]["type"] == kind;
-                let answer = self.answer(&wire["message"]);
-                read.push(wire);
-                if let Some(answer) = answer {
-                    self.send(&answer).await;
-                }
-                if found {
-                    return read;
-                }
-            }
-        }
-
-        async fn hang_up(&mut self) {
-            self.socket.close(None).await.expect("close");
-        }
-    }
-
-    fn kinds(frames: &[serde_json::Value]) -> Vec<&str> {
-        frames
-            .iter()
-            .map(|wire| wire["message"]["type"].as_str().expect("a typed message"))
-            .collect()
-    }
-
-    async fn served<T>(
-        host: &mut Wired,
-        lifecycle: &mut crate::lifecycle::tests::Host,
-        url: &str,
-        peer: impl std::future::Future<Output = (Peer, T)>,
-    ) -> T {
-        assert!(
-            store_unsent(&mut host.channel, &mut lifecycle.received, &lifecycle.commands).is_ok(),
-            "storing unsent frames"
-        );
-        let (commands, from_run) = unbounded_channel();
-        tokio::spawn(boxes(
-            host.dir.clone(),
-            lifecycle.answers.clone(),
-            lifecycle.cancels.clone(),
-            from_run,
-            lifecycle.commands.clone(),
-        ));
-        let mut limit = RateLimit::default();
-        let serving = Box::pin(session(
-            &mut host.channel,
-            url,
-            Duration::from_secs(30),
-            &host.usage,
-            &commands,
-            &mut lifecycle.received,
-            &host.updates,
-            &mut limit,
-        ));
-        let began = tokio::time::Instant::now();
-        let (_, (_peer, answer)) = tokio::join!(serving, async {
-            let (mut peer, answer) = peer.await;
-            peer.hang_up().await;
-            (peer, answer)
-        });
-        let took = began.elapsed();
-        assert!(
-            took < Duration::from_mins(1),
-            "the connection took {took:?} of the test's clock"
-        );
-        answer
-    }
-
-    async fn listening() -> (tokio::net::TcpListener, String) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("listener");
-        let url = format!("ws://{}", listener.local_addr().expect("address"));
-        (listener, url)
-    }
-
-    fn after_crash(old: &crate::lifecycle::tests::Host) -> crate::lifecycle::tests::Host {
-        let mut standing = old.standing();
-        old.keep_guest(&mut standing.boxes[0], 40);
-        old.runner.abort();
-        old.crashed(standing, true)
-    }
-
-    fn off_turn(
-        lifecycle: &crate::lifecycle::tests::Host,
-        turn_id: &str,
-        session_id: &str,
-    ) -> crate::lifecycle::Command {
-        let mut turn = lifecycle.box_turn(turn_id, session_id, "one", Vec::new(), 300);
-        turn.box_retention = tumpel_protocol::types::BoxRetention::Off;
-        turn.turn_seconds = NonZeroU32::new(3600).expect("an hour");
-        crate::lifecycle::Command::Turn(Box::new(turn))
-    }
-
-    async fn snapshotted_off_box(
-        host: &mut Wired,
-        old: &mut crate::lifecycle::tests::Host,
-        request: &serde_json::Value,
-        answer: &str,
-    ) -> serde_json::Value {
-        old.send(off_turn(old, "turn-1", "session-1"));
-        let store = old.store.clone();
-        let (listener, url) = listening().await;
-        served(host, old, &url, async {
-            let mut peer = Peer::welcome(&listener, store, None).await;
-            peer.until("TurnComplete").await;
-            peer.send(request).await;
-            let read = peer.until(answer).await;
-            let last = read.last().expect("the answer").clone();
-            let before = last["seq"].as_i64().expect("a seq") - 1;
-            peer.ack(&json!(before)).await;
-            (peer, last)
-        })
-        .await
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_snapshot_done_unacked_across_a_restart_marks_the_off_box_clean_on_the_ack_of_its_resend() {
-        use crate::lifecycle::tests::{host_on_socket, Boot, Harness};
-        tokio::time::timeout(Duration::from_hours(24), async {
-            let mut old = host_on_socket("run-done-unacked", 1, Harness::Echo, Boot::Works);
-            let mut host = host("done-unacked");
-            let request = old.snapshot_request(1, "session-1", 60);
-            let done = snapshotted_off_box(&mut host, &mut old, &request, "SnapshotDone").await;
-            let received = std::fs::read_to_string(host.dir.join(CHANNEL_FILE)).expect("channel.json");
-            let received =
-                serde_json::from_str::<serde_json::Value>(&received).expect("channel.json")["received"].clone();
-
-            let mut new = after_crash(&old);
-            restarted(&mut host);
-            let store = new.store.clone();
-            let (listener, url) = listening().await;
-            let other = json!({"type": "BoxTeardown", "sessionId": "session-1", "boxId": "box-other"});
-            let (hello, read) = served(&mut host, &mut new, &url, async {
-                let mut peer = Peer::welcome(&listener, store, None).await;
-                peer.send(&request).await;
-                let mut read = peer.until("SnapshotDone").await;
-                peer.ack(&done["seq"]).await;
-                peer.send(&other).await;
-                read.extend(peer.until("BoxGone").await);
-                peer.ack(&read.last().expect("the decoy's BoxGone")["seq"]).await;
-                let hello = peer.hello.clone();
-                (peer, (hello, read))
-            })
-            .await;
-            assert_eq!(hello["received"], received);
-            assert_eq!(kinds(&read), ["SnapshotDone", "BoxGone"]);
-            assert_eq!(
-                read[0]["seq"], done["seq"],
-                "the SnapshotDone is the old one, sent again"
-            );
-            assert_eq!(read[1]["message"]["boxId"], "box-other");
-            let standing = new.standing();
-            let [kept] = standing.boxes.as_slice() else {
-                panic!("one box is on record: {:?}", standing.boxes.len());
-            };
-            assert_eq!(kept.box_id.as_str(), "box-session-1");
-            assert!(!kept.dirty, "the Ack marked the box clean");
-
-            let store = new.store.clone();
-            let (listener, url) = listening().await;
-            let teardown = json!({"type": "BoxTeardown", "sessionId": "session-1", "boxId": "box-session-1"});
-            let gone = served(&mut host, &mut new, &url, async {
-                let mut peer = Peer::welcome(&listener, store, None).await;
-                peer.send(&teardown).await;
-                let gone = peer.until("BoxGone").await;
-                (peer, gone)
-            })
-            .await;
-            assert_eq!(kinds(&gone), ["BoxGone"]);
-            assert_eq!(gone[0]["message"]["boxId"], "box-session-1");
-            assert!(new.log().contains(&"stop session-1".to_string()));
-
-            new.send(off_turn(&new, "turn-2", "session-2"));
-            let store = new.store.clone();
-            let (listener, url) = listening().await;
-            served(&mut host, &mut new, &url, async {
-                let mut peer = Peer::welcome(&listener, store, None).await;
-                peer.until("TurnComplete").await;
-                (peer, ())
-            })
-            .await;
-            assert_eq!(new.log()[0], "boot session-2 on tumpel0");
-        })
-        .await
-        .expect("the restart ends within its bound");
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_request_repeated_after_a_restart_for_another_box_associates_nothing() {
-        use crate::lifecycle::tests::{host_on_socket, Boot, Harness};
-        tokio::time::timeout(Duration::from_hours(24), async {
-            let mut old = host_on_socket("run-other-box", 1, Harness::Echo, Boot::Works);
-            let mut host = host("other-box");
-            let request = old.snapshot_request(1, "session-1", 60);
-            let done = snapshotted_off_box(&mut host, &mut old, &request, "SnapshotDone").await;
-
-            let mut new = after_crash(&old);
-            restarted(&mut host);
-            let store = new.store.clone();
-            let (listener, url) = listening().await;
-            let mut other = request.clone();
-            other["boxId"] = json!("box-other");
-            let teardown = json!({"type": "BoxTeardown", "sessionId": "session-1", "boxId": "box-session-1"});
-            let read = served(&mut host, &mut new, &url, async {
-                let mut peer = Peer::welcome(&listener, store, None).await;
-                peer.send(&other).await;
-                let mut read = peer.until("SnapshotDone").await;
-                peer.ack(&done["seq"]).await;
-                peer.send(&teardown).await;
-                read.extend(peer.until("BoxTeardownFailed").await);
-                (peer, read)
-            })
-            .await;
-            assert_eq!(kinds(&read), ["SnapshotDone", "BoxTeardownFailed"]);
-            assert_eq!(read[0]["seq"], done["seq"]);
-            assert_eq!(read[1]["message"]["reason"], "BoxDirty");
-            assert!(!new.log().contains(&"stop session-1".to_string()));
-        })
-        .await
-        .expect("the restart ends within its bound");
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_snapshot_failed_unacked_across_a_restart_is_retired_by_its_ack_and_leaves_the_box_dirty() {
-        use crate::lifecycle::tests::{host_on_socket, Boot, Harness};
-        tokio::time::timeout(Duration::from_hours(24), async {
-            let mut old = host_on_socket("run-failed-unacked", 1, Harness::Echo, Boot::Works);
-            let mut host = host("failed-unacked");
-            let request = old.snapshot_request(1, "session-1", -60);
-            let failed = snapshotted_off_box(&mut host, &mut old, &request, "SnapshotFailed").await;
-            assert_eq!(failed["message"]["reason"], "UploadExpired");
-
-            let mut new = after_crash(&old);
-            restarted(&mut host);
-            let store = new.store.clone();
-            let (listener, url) = listening().await;
-            let teardown = json!({"type": "BoxTeardown", "sessionId": "session-1", "boxId": "box-session-1"});
-            let read = served(&mut host, &mut new, &url, async {
-                let mut peer = Peer::welcome(&listener, store, None).await;
-                peer.send(&request).await;
-                let mut read = peer.until("SnapshotFailed").await;
-                peer.ack(&failed["seq"]).await;
-                peer.send(&teardown).await;
-                read.extend(peer.until("BoxTeardownFailed").await);
-                (peer, read)
-            })
-            .await;
-            assert_eq!(kinds(&read), ["SnapshotFailed", "BoxTeardownFailed"]);
-            assert_eq!(
-                read[0]["seq"], failed["seq"],
-                "the SnapshotFailed is the old one, sent again"
-            );
-            assert_eq!(read[1]["message"]["reason"], "BoxDirty");
-            let saved = std::fs::read_to_string(host.dir.join(CHANNEL_FILE)).expect("channel.json");
-            let saved: serde_json::Value = serde_json::from_str(&saved).expect("channel.json reads back");
-            assert!(
-                saved["unacked"]
-                    .as_array()
-                    .expect("unacked frames")
-                    .iter()
-                    .all(|wire| wire["message"]["type"] != "SnapshotFailed"),
-                "{saved}"
-            );
-
-            let asked = tokio::time::Instant::now();
-            let handover = new.ask_handover().await.expect("the boxes are handed over");
-            assert_eq!(tokio::time::Instant::now(), asked, "nothing holds the handover open");
-            assert!(handover.boxes[0].dirty);
-        })
-        .await
-        .expect("the restart ends within its bound");
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_request_received_before_a_crash_and_sent_again_runs_and_is_answered() {
-        use crate::lifecycle::tests::{host_on_socket, Boot, Harness};
-        tokio::time::timeout(Duration::from_hours(24), async {
-            let mut old = host_on_socket("run-request-lost", 1, Harness::Echo, Boot::Works);
-            old.send(off_turn(&old, "turn-1", "session-1"));
-            let request = old.snapshot_request(1, "session-1", 60);
-            let mut host = host("request-lost");
-            let store = old.store.clone();
-            let (listener, url) = listening().await;
-            let turned = served(&mut host, &mut old, &url, async {
-                let mut peer = Peer::welcome(&listener, store, None).await;
-                let read = peer.until("TurnComplete").await;
-                peer.ack(&read.last().expect("the turn's end")["seq"]).await;
-                (peer, ())
-            });
-            turned.await;
-            let (commands, _lost_with_the_process) = unbounded_channel();
-            let (_out, mut from_box) = unbounded_channel();
-            let mut limit = RateLimit::default();
-            let store = old.store.clone();
-            let (listener, url) = listening().await;
-            let serving = Box::pin(session(
-                &mut host.channel,
-                &url,
-                Duration::from_secs(30),
-                &host.usage,
-                &commands,
-                &mut from_box,
-                &host.updates,
-                &mut limit,
-            ));
-            let peer = async {
-                let mut peer = Peer::welcome(&listener, store, None).await;
-                peer.send(&request).await;
-                let received = peer.next - 1;
-                peer.hang_up().await;
-                (peer, received)
-            };
-            let (ended, (_peer, received)) = tokio::join!(serving, peer);
-            assert!(matches!(ended, Ok(Ended::Dropped { .. })));
-            let saved = std::fs::read_to_string(host.dir.join(CHANNEL_FILE)).expect("channel.json");
-            let saved: serde_json::Value = serde_json::from_str(&saved).expect("channel.json reads back");
-            assert_eq!(
-                (saved["received"].clone(), saved["unacked"].clone()),
-                (json!(received), json!([]))
-            );
-
-            let mut new = after_crash(&old);
-            restarted(&mut host);
-            let store = new.store.clone();
-            let (listener, url) = listening().await;
-            let (hello, read) = served(&mut host, &mut new, &url, async {
-                let mut peer = Peer::welcome(&listener, store, None).await;
-                peer.send(&request).await;
-                let read = peer.until("SnapshotDone").await;
-                let hello = peer.hello.clone();
-                (peer, (hello, read))
-            })
-            .await;
-            assert_eq!(hello["received"], json!(received));
-            assert_eq!(read.last().expect("the answer")["message"]["snapshotId"], "snapshot-1");
-        })
-        .await
-        .expect("the restart ends within its bound");
-    }
-
-    #[test]
-    fn a_setup_box_boots_the_harness_its_offer_names_and_claude_code_without_one() {
-        let mut frame = serde_json::json!({
-            "type": "ClaudeSetupBoxOffer",
-            "claudeSetupId": "setup-1",
-            "tenantId": "tenant-1",
-            "boxId": "box-1",
-            "harnessVersion": "0.169.0",
-            "image": {
-                "kind": "Full",
-                "imageDigest": "a".repeat(64),
-                "kernelDigest": "b".repeat(64),
-                "manifestDigest": "c".repeat(64),
-                "imageUrl": "https://r2.example.test/image",
-                "kernelUrl": "https://r2.example.test/kernel",
-                "manifestUrl": "https://r2.example.test/manifest",
-                "downloadExpiresAt": "2026-11-19T00:00:00Z",
-                "fetchSeconds": 300
-            },
-            "tokenUrl": "https://api.example.test/v1/claude-setups/setup-1/token",
-            "tokenCredential": "t".repeat(43),
-            "urlSeconds": 300,
-            "codeSeconds": 600,
-            "expiresAt": "2026-11-19T00:15:00Z"
-        });
-        let booted = |frame: &serde_json::Value| {
-            let offer: ChannelClaudeSetupBoxOffer = serde_json::from_value(frame.clone()).expect("the offer parses");
-            let Ok(SetupCommand::Start(order)) = setup_order(offer) else {
-                panic!("a setup offer starts a setup box");
-            };
-            let (harness, version) = order.image.harness();
-            format!("{harness} {version}")
-        };
-        assert_eq!(booted(&frame), "ClaudeCode 0.169.0");
-        frame["harness"] = serde_json::json!("Codex");
-        assert_eq!(booted(&frame), "Codex 0.169.0");
-    }
-
-    struct Unsaved;
-
-    impl Store for Unsaved {
-        fn save(&mut self, _: &tumpel_protocol::types::SupervisorChannelState) -> Result<(), ChannelError> {
-            Ok(())
-        }
-    }
-
-    struct Unsigned;
-
-    impl Signer for Unsigned {
-        fn sign(&self, _: &[u8]) -> String {
-            "c2lnbmF0dXJl".to_string()
-        }
-    }
-
-    fn hello_version(channel: &mut HostChannel<Unsaved, Unsigned>) -> serde_json::Value {
-        channel.connect();
-        let challenge = serde_json::json!({"type": "Challenge", "nonce": "n".repeat(43)}).to_string();
-        let Ok(Event::Challenged(nonce)) = channel.receive(&challenge) else {
-            panic!("the challenge asks for a Hello");
-        };
-        let usage = tumpel_channel::Usage {
-            host: serde_json::from_value(serde_json::json!({"loadAverage": 0.0, "memoryAvailableMib": 1024, "diskBudgetMib": 0, "diskHeldMib": 0, "memoryBudgetMib": 0, "memoryHeldMib": 0}))
-                .expect("usage"),
-            disk: serde_json::from_value(serde_json::json!({"diskAvailableMib": 0, "diskFloorMib": 16_384})).expect("disk room"),
-        };
-        let mut outbox = Outbox::default();
-        channel
-            .hello(&nonce, std::num::NonZeroU32::MIN, usage, Vec::new(), &mut outbox)
-            .expect("hello");
-        channel.disconnect();
-        let [hello] = outbox.0.try_into().expect("one hello");
-        let hello: serde_json::Value = serde_json::from_str(&hello).expect("json");
-        hello["protocolVersion"].clone()
-    }
-
-    #[test]
-    fn a_refused_protocol_steps_down_one_version_at_a_time_and_a_dropped_connection_goes_back_to_the_newest() {
-        let mut channel = HostChannel::new(
-            tumpel_channel::empty_state(),
-            Unsaved,
-            Unsigned,
-            "host-1".try_into().expect("host id"),
-            "0.1.0".to_string(),
-        );
-        let mut backoff = Backoff::default();
-        let url = "wss://control.example.test/v1/channel";
-        assert_eq!(
-            hello_version(&mut channel),
-            serde_json::json!(tumpel_channel::FRAMES_VERSION)
-        );
-
-        let refusal = CloseFrame {
-            code: CloseCode::from(4426),
-            reason: "this control plane speaks 34 to 34, update the supervisor".into(),
-        };
-        for version in (ChannelProtocol::OLDEST..tumpel_channel::FRAMES_VERSION).rev() {
-            let Ok(ended) = closed_by_peer(Some(&refusal), false) else {
-                panic!("a refusal ends the session");
-            };
-            let Next::Reconnect(wait) = next(&mut channel, &mut backoff, url, ended, 0) else {
-                panic!("a refusal above the oldest protocol reconnects one version lower");
-            };
-            assert_eq!(wait, Duration::ZERO);
-            assert_eq!(hello_version(&mut channel), serde_json::json!(version));
-        }
-
-        let Ok(ended) = closed_by_peer(Some(&refusal), false) else {
-            panic!("a refusal ends the session");
-        };
-        assert!(matches!(
-            next(&mut channel, &mut backoff, url, ended, 0),
-            Next::Update(_)
-        ));
-
-        let Next::Reconnect(wait) = next(
-            &mut channel,
-            &mut backoff,
-            url,
-            dropped(false, "the connection ended"),
-            u16::MAX,
-        ) else {
-            panic!("a dropped connection reconnects");
-        };
-        assert_eq!(wait, Duration::from_secs(1));
-        assert_eq!(
-            hello_version(&mut channel),
-            serde_json::json!(tumpel_channel::FRAMES_VERSION)
         );
     }
 
@@ -3568,291 +1886,5 @@ mod tests {
         assert!(
             matches!(load(&dir), Err(RunFailure::Supervisor(failure)) if failure.kind == SupervisorFailure::HostRevoked)
         );
-    }
-
-    #[tokio::test]
-    async fn box_suspend_over_the_channel_stops_the_box_keeps_its_overlay_and_answers_box_suspended() {
-        use crate::lifecycle::tests::{host_on_socket, Boot, Harness};
-        tokio::time::timeout(Duration::from_secs(30), async {
-            let mut lifecycle = host_on_socket("run-box-suspend", 1, Harness::Echo, Boot::Works);
-            let mut host = host("box-suspend");
-            let overlay = lifecycle.overlay("session-1");
-            std::fs::create_dir_all(overlay.parent().expect("session dir")).expect("session dir");
-            std::fs::write(&overlay, vec![1u8; 4096]).expect("overlay");
-            let mut turn = lifecycle.box_turn("turn-1", "session-1", "one", Vec::new(), 300);
-            turn.turn_seconds = NonZeroU32::new(3600).expect("an hour");
-            lifecycle.send(crate::lifecycle::Command::Turn(Box::new(turn)));
-
-            let request = lifecycle.snapshot_request(1, "session-1", 60);
-            let suspend = json!({"type": "BoxSuspend", "sessionId": "session-1", "boxId": "box-session-1"});
-            let store = lifecycle.store.clone();
-            let (listener, url) = listening().await;
-            let read = served(&mut host, &mut lifecycle, &url, async {
-                let mut peer = Peer::welcome(&listener, store, None).await;
-                peer.until("TurnComplete").await;
-                peer.send(&request).await;
-                let done = peer.until("SnapshotDone").await;
-                peer.ack(&done.last().expect("SnapshotDone")["seq"]).await;
-                peer.send(&suspend).await;
-                let suspended = peer.until("BoxSuspended").await;
-                (peer, suspended)
-            })
-            .await;
-
-            assert_eq!(kinds(&read), ["BoxSuspended"]);
-            assert_eq!(read[0]["message"]["sessionId"], "session-1");
-            assert_eq!(read[0]["message"]["boxId"], "box-session-1");
-            assert!(
-                read[0]["message"]["diskBytes"].as_i64().is_some_and(|bytes| bytes > 0),
-                "{read:?}"
-            );
-            assert!(lifecycle.log().contains(&"stop session-1".to_string()));
-            assert!(overlay.exists(), "BoxSuspend keeps overlay.ext4 on disk");
-        })
-        .await
-        .expect("the channel suspend ends within its bound");
-    }
-
-    #[tokio::test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "the scenario walks three restarts of one host in order, as one story"
-    )]
-    async fn restart_reports_lost_suspended_disks_answers_a_held_suspended_box_and_counts_it_in_hello() {
-        use crate::lifecycle::tests::{host_on_socket, Boot, Harness};
-        tokio::time::timeout(Duration::from_secs(30), async {
-            let mut old = host_on_socket("run-suspended-restart", 3, Harness::Echo, Boot::Works);
-            let mut host = host("suspended-restart");
-            let sessions = [
-                ("turn-1", "session-1"),
-                ("turn-2", "session-2"),
-                ("turn-3", "session-3"),
-            ];
-            for (turn_id, session_id) in sessions {
-                let overlay = old.overlay(session_id);
-                std::fs::create_dir_all(overlay.parent().expect("session dir")).expect("session dir");
-                std::fs::write(&overlay, vec![1u8; 4096]).expect("overlay");
-                let mut turn = old.box_turn(turn_id, session_id, "one", Vec::new(), 300);
-                turn.turn_seconds = NonZeroU32::new(3600).expect("an hour");
-                old.send(crate::lifecycle::Command::Turn(Box::new(turn)));
-            }
-
-            let steps: Vec<_> = sessions
-                .iter()
-                .zip(1..)
-                .map(|((_, session_id), seq)| {
-                    (
-                        old.snapshot_request(seq, session_id, 60),
-                        json!({"type": "BoxSuspend", "sessionId": session_id, "boxId": format!("box-{session_id}")}),
-                    )
-                })
-                .collect();
-            let store = old.store.clone();
-            let (listener, url) = listening().await;
-            served(&mut host, &mut old, &url, async {
-                let mut peer = Peer::welcome(&listener, store, None).await;
-                for _ in sessions {
-                    peer.until("TurnComplete").await;
-                }
-                for (snap, suspend) in &steps {
-                    peer.send(snap).await;
-                    let done = peer.until("SnapshotDone").await;
-                    peer.ack(&done.last().expect("SnapshotDone")["seq"]).await;
-                    peer.send(suspend).await;
-                    let suspended = peer.until("BoxSuspended").await;
-                    peer.ack(&suspended.last().expect("BoxSuspended")["seq"]).await;
-                }
-                (peer, ())
-            })
-            .await;
-
-            std::fs::remove_file(old.overlay("session-2")).expect("losing session-2 overlay before restart");
-            for (session_id, mib) in [("session-1", 3), ("session-3", 2)] {
-                let held_overlay = host.dir.join(format!("sessions/{session_id}/overlay.ext4"));
-                std::fs::create_dir_all(held_overlay.parent().expect("sessions dir")).expect("sessions dir");
-                std::fs::write(&held_overlay, vec![1u8; mib * 1024 * 1024]).expect("suspended drive");
-            }
-
-            let standing = old.standing();
-            old.runner.abort();
-            let crashed_before_outbox = old.crashed(standing.clone(), true);
-            crashed_before_outbox.runner.abort();
-
-            let mut new = old.crashed(standing, true);
-            restarted(&mut host);
-            host.usage.holdings = new.holdings.clone();
-            new.holdings
-                .wait_for(|held| held.suspended_drives == ["session-1", "session-3"])
-                .await
-                .expect("the restarted host loads its suspended disks");
-            std::fs::remove_file(new.overlay("session-3")).expect("losing session-3 overlay before the Welcome");
-
-            let store = new.store.clone();
-            let (listener, url) = listening().await;
-            let holds = json!([
-                {"sessionId": "session-3", "boxId": "box-session-3", "boxRetention": "Auto",
-                 "idleSeconds": 60, "snapshotCurrent": true},
-                {"sessionId": "session-1", "boxId": "box-session-1", "boxRetention": "Auto",
-                 "idleSeconds": 60, "snapshotCurrent": true}
-            ]);
-            let (hello, read) = served(&mut host, &mut new, &url, async {
-                let mut peer = Peer::welcome(&listener, store, Some(holds)).await;
-                let read = peer.until("BoxSuspended").await;
-                peer.ack(&read[0]["seq"]).await;
-                let hello = peer.hello.clone();
-                (peer, (hello, read))
-            })
-            .await;
-
-            assert_eq!(
-                (&hello["usage"]["diskHeldMib"], &hello["usage"]["suspendedDiskMib"]),
-                (&json!(0), &json!(5))
-            );
-            assert_eq!(kinds(&read), ["BoxGone", "BoxGone", "BoxSuspended"]);
-            assert_eq!(
-                [
-                    &read[0]["message"]["boxId"],
-                    &read[1]["message"]["boxId"],
-                    &read[2]["message"]["boxId"]
-                ],
-                ["box-session-2", "box-session-3", "box-session-1"]
-            );
-            let gone_seq = read[1]["seq"].clone();
-
-            let record = new
-                .overlay("session-3")
-                .ancestors()
-                .nth(3)
-                .expect("the staging directory")
-                .join("suspended.json");
-            while std::fs::read_to_string(&record)
-                .expect("suspended.json")
-                .contains("session-3")
-            {
-                tokio::task::yield_now().await;
-            }
-
-            let standing = new.standing();
-            new.runner.abort();
-            let mut again = new.crashed(standing, true);
-            restarted(&mut host);
-            host.usage.holdings = again.holdings.clone();
-            again
-                .holdings
-                .wait_for(|held| held.suspended_drives == ["session-1"])
-                .await
-                .expect("the host restarted again loads its suspended disks");
-
-            let store = again.store.clone();
-            let (listener, url) = listening().await;
-            let (hello, read) = served(&mut host, &mut again, &url, async {
-                let mut peer = Peer::welcome(&listener, store, None).await;
-                let read = peer.until("BoxSuspended").await;
-                let hello = peer.hello.clone();
-                (peer, (hello, read))
-            })
-            .await;
-
-            assert_eq!(&hello["usage"]["suspendedDiskMib"], &json!(3));
-            assert_eq!(kinds(&read), ["BoxGone", "BoxSuspended"]);
-            assert_eq!(read[0]["message"]["boxId"], "box-session-3");
-            assert_eq!(
-                read[0]["seq"], gone_seq,
-                "the original outbox frame, not a fresh BoxGone"
-            );
-            let text = std::fs::read_to_string(host.dir.join(CHANNEL_FILE)).expect("channel.json");
-            let saved: serde_json::Value = serde_json::from_str(&text).expect("channel.json reads back");
-            let gone: Vec<_> = saved["unacked"]
-                .as_array()
-                .expect("unacked frames")
-                .iter()
-                .filter(|frame| frame["message"]["type"] == "BoxGone")
-                .collect();
-            assert_eq!(gone.len(), 1, "{gone:?}");
-            assert_eq!(gone[0]["seq"], gone_seq);
-        })
-        .await
-        .expect("the channel restart ends within its bound");
-    }
-
-    #[tokio::test]
-    async fn disk_low_reports_suspended_disk_evicted_over_the_channel_in_lru_order_until_it_clears() {
-        use crate::lifecycle::tests::{host_on_socket, Boot, Harness};
-        tokio::time::timeout(Duration::from_secs(30), async {
-            let mut lifecycle = host_on_socket("run-disk-low-evict", 1, Harness::Echo, Boot::Works);
-            let mut host = host("disk-low-evict");
-            let sessions = ["session-1", "session-2", "session-3"];
-            let mut steps = Vec::new();
-            for (index, session_id) in sessions.iter().enumerate() {
-                let overlay = lifecycle.overlay(session_id);
-                std::fs::create_dir_all(overlay.parent().expect("session dir")).expect("session dir");
-                std::fs::write(&overlay, vec![u8::try_from(index + 1).expect("byte"); 4096]).expect("overlay");
-                let mut turn = lifecycle.box_turn(&format!("turn-{}", index + 1), session_id, "one", Vec::new(), 300);
-                turn.turn_seconds = NonZeroU32::new(3600).expect("an hour");
-                let snap = lifecycle.snapshot_request(i64::try_from(index + 1).expect("seq"), session_id, 60);
-                let suspend =
-                    json!({"type": "BoxSuspend", "sessionId": session_id, "boxId": format!("box-{session_id}")});
-                steps.push((turn, snap, suspend));
-            }
-            let commands = lifecycle.commands.clone();
-            let store = lifecycle.store.clone();
-            let free_disk = lifecycle.free_disk_handle();
-            let (listener, url) = listening().await;
-            let (first, second) = served(&mut host, &mut lifecycle, &url, async {
-                let mut peer = Peer::welcome(&listener, store, None).await;
-                for (turn, snap, suspend) in steps {
-                    commands
-                        .send(Input::Command(crate::lifecycle::Command::Turn(Box::new(turn))))
-                        .expect("turn");
-                    peer.until("TurnComplete").await;
-                    peer.send(&snap).await;
-                    let done = peer.until("SnapshotDone").await;
-                    peer.ack(&done.last().expect("SnapshotDone")["seq"]).await;
-                    peer.send(&suspend).await;
-                    let suspended = peer.until("BoxSuspended").await;
-                    peer.ack(&suspended.last().expect("BoxSuspended")["seq"]).await;
-                }
-                let reading = |second: u64, free_mib: u64| {
-                    *free_disk.lock().expect("free disk") = Ok(free_mib);
-                    Input::Reading(Reading {
-                        at: tokio::time::Instant::now() + Duration::from_secs(second + 1),
-                        memory_available_mib: 5000,
-                        memory_total_mib: 10_000,
-                        swap_in_pages_per_second: 0,
-                        memory_full_avg10: 0.0,
-                        disk: crate::pool::Disk {
-                            total_mib: 100_000,
-                            free_mib,
-                            written_mib: 0,
-                            suspended_mib: 0,
-                        },
-                    })
-                };
-                commands.send(reading(0, 9_000)).expect("disk low 1");
-                let first = peer.until("SuspendedDiskEvicted").await;
-                peer.ack(&first.last().expect("evicted 1")["seq"]).await;
-                commands.send(reading(1, 9_000)).expect("disk low 2");
-                let second = peer.until("SuspendedDiskEvicted").await;
-                peer.ack(&second.last().expect("evicted 2")["seq"]).await;
-                commands.send(reading(2, 10_000)).expect("disk cleared");
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                (peer, (first, second))
-            })
-            .await;
-
-            assert_eq!(kinds(&first), ["SuspendedDiskEvicted"]);
-            assert_eq!(first[0]["message"]["sessionId"], "session-1");
-            assert_eq!(first[0]["message"]["boxId"], "box-session-1");
-            assert!(first[0]["message"]["diskBytes"].as_i64().is_some_and(|b| b > 0));
-            assert_eq!(kinds(&second), ["SuspendedDiskEvicted"]);
-            assert_eq!(second[0]["message"]["sessionId"], "session-2");
-            assert_eq!(second[0]["message"]["boxId"], "box-session-2");
-            assert!(second[0]["message"]["diskBytes"].as_i64().is_some_and(|b| b > 0));
-            assert!(!lifecycle.overlay("session-1").exists());
-            assert!(!lifecycle.overlay("session-2").exists());
-            assert!(lifecycle.overlay("session-3").exists());
-        })
-        .await
-        .expect("the channel eviction ends within its bound");
     }
 }

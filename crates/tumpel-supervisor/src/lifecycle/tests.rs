@@ -1277,30 +1277,6 @@ fn image(image_digest: &str, clone_seconds: u32, protocol: &GuestHarnessProtocol
     })
 }
 
-pub(crate) fn quota_lifecycle(
-    dir: &Path,
-    image_digest: &str,
-    out: crate::lifecycle::Out,
-) -> Lifecycle<impl Vmm<Machine: Machine<Guest: Sync> + Sync>, HttpStore> {
-    let vmm = memory_vmm(dir.to_path_buf(), Harness::Quota, Boot::Works);
-    let cache = vmm.image_cache();
-    std::fs::create_dir_all(&cache).expect("the image cache is created");
-    let mut manifest = image(image_digest, 120, &GuestHarnessProtocol::ClaudeStreamJson);
-    manifest["harness"]["harness"] = json!("ClaudeCode");
-    std::fs::write(cache.join(format!("{image_digest}.json")), manifest.to_string()).expect("the manifest is cached");
-    let mut lifecycle = Lifecycle::new(
-        vmm,
-        HttpStore::new().expect("the object store client"),
-        settings(),
-        TapPool::new(4096, BOX),
-        out,
-        dir.join("boxes.json"),
-        Line::new(dir.join(crate::line::FILE)),
-    );
-    lifecycle.start(None).expect("the lifecycle starts");
-    lifecycle
-}
-
 fn in_seconds(seconds: i64) -> chrono::DateTime<chrono::FixedOffset> {
     (chrono::Utc::now() + chrono::Duration::seconds(seconds)).fixed_offset()
 }
@@ -1662,10 +1638,6 @@ impl Host {
         self.vmm.session_dir(session_id).join(OVERLAY_DRIVE)
     }
 
-    pub(crate) fn free_disk_handle(&self) -> Arc<Mutex<Result<u64, String>>> {
-        Arc::clone(&self.vmm.free_disk)
-    }
-
     pub(crate) fn snapshot_request(&self, seq: i64, session_id: &str, expires_in: i64) -> serde_json::Value {
         let url = format!("https://store.example/{session_id}/{seq}");
         json!({
@@ -1759,11 +1731,11 @@ impl Host {
         std::mem::take(&mut *self.log.lock().expect("log"))
     }
 
-    pub(crate) fn guest(&self) -> Arc<GuestLink> {
+    fn guest(&self) -> Arc<GuestLink> {
         Arc::clone(&self.vmm.link)
     }
 
-    pub(crate) fn line_gate(&self) -> Arc<tokio::sync::Semaphore> {
+    fn line_gate(&self) -> Arc<tokio::sync::Semaphore> {
         Arc::clone(&self.vmm.line_gate)
     }
 }
