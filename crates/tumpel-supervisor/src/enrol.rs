@@ -78,10 +78,18 @@ pub async fn enrol_with_token(endpoint: &str, token: String, name: Option<String
             .map_err(|error| anyhow!("the supervisor version does not fit the contract: {error}"))?,
     };
     let url = format!("{endpoint}/v1/hosts/enrol");
-    let request = reqwest::Client::new().post(&url).timeout(HEARTBEAT_DEADLINE).json(&body);
-    let response = request.send().await.with_context(|| format!("enrolling with {url}"))?;
+    let response = reqwest::Client::new()
+        .post(&url)
+        .timeout(HEARTBEAT_DEADLINE)
+        .json(&body)
+        .send()
+        .await
+        .with_context(|| format!("enrolling with {url}"))?;
     let status = response.status();
-    let answer = response.bytes().await.with_context(|| format!("enrolling with {url}"))?;
+    let answer = response
+        .bytes()
+        .await
+        .with_context(|| format!("enrolling with {url}"))?;
     if !status.is_success() {
         let problem: Problem = serde_json::from_slice(&answer).with_context(|| format!("{url} answered {status}"))?;
         bail!("{}: {}. {}", problem.title, problem.detail, problem.fix);
