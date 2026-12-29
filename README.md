@@ -29,8 +29,10 @@ The [releases page](https://github.com/tumpel/supervisor/releases) lists every v
 Mint an enrolment token on your own machine and pipe it to the installer on the host. Run the installer as the user that will own the boxes, never as root:
 
 ```sh
-tumpel host mint-token --expires-in 600 | ssh <host> ./tumpel-supervisor install --endpoint <control plane url> --token-file -
+tumpel host mint-token --expires-in 600 | ssh <host> ./tumpel-supervisor install --endpoint <supervisor API url> --token-file -
 ```
+
+`tumpel host mint-token` also prints the install command with that address filled in.
 
 An enrolled host updates itself to the supervisor its control plane stage pins, stable or release candidate, so a development host follows the release candidate its stage pins.
 
@@ -44,7 +46,7 @@ Each box runs in its own systemd user scope, `tumpel-box<k>.scope`, outside the 
 
 ```sh
 export TUMPEL_SUPERVISOR_DIR=<a new directory>
-tumpel-supervisor enrol --endpoint <control plane url> --token-file <file>
+tumpel-supervisor enrol --endpoint <supervisor API url> --token-file <file>
 tumpel-supervisor run --echo
 ```
 
