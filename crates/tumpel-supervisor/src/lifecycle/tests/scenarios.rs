@@ -64,18 +64,9 @@ async fn the_metrics_of_a_turns_guest_carry_its_model_and_secret_set() {
     );
     let mut host = host("guest-metrics", 1, Harness::Quota, Boot::Works);
     let mut turn = host.box_turn("turn-1", "session-1", "one", Vec::new(), 300);
-    let image = host.cached_image(&GuestHarnessProtocol::ShellLines);
-    let manifest = host.images.join(format!("{}.json", *image.download.image_digest));
-    let text = std::fs::read_to_string(&manifest).expect("the cached manifest");
-    std::fs::write(&manifest, text.replace("\"Shell\"", "\"ClaudeCode\"")).expect("a manifest of Claude Code");
-    turn.image = BootOrder::Full(ImageOrder {
-        harness: "ClaudeCode".to_string(),
-        ..image
-    });
     turn.credential.secret_set_id = Some("set-1".try_into().expect("a secret set id"));
     host.take(turn);
     host.settle_until("complete 0").await;
-    host.settle(SETTLE).await;
 
     let batch = telemetry.heartbeat_batch();
     for metric in ["claude.quota.used", "turn.tokens", "turn.cost"] {

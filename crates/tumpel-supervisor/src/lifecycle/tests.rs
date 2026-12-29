@@ -100,6 +100,15 @@ type Hands = Arc<Mutex<HashMap<i32, (MemoryGuest, NonZeroU32)>>>;
 type Sizes = Arc<Mutex<HashMap<String, Size>>>;
 type Ended = Arc<tokio::sync::watch::Sender<BTreeSet<String>>>;
 
+impl Harness {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Quota => "ClaudeCode",
+            _ => "Shell",
+        }
+    }
+}
+
 async fn ended(mut ended: tokio::sync::watch::Receiver<BTreeSet<String>>, session: String) {
     if ended.wait_for(|ended| ended.contains(&session)).await.is_err() {
         std::future::pending::<()>().await;
@@ -494,7 +503,7 @@ impl Machine for MemoryMachine {
         }
         self.drives.lock().expect("drives").insert(self.drive.clone(), files);
         let hello = serde_json::from_value(json!({
-            "type": "GuestHello", "protocolVersion": self.boot.guest_protocol(), "harness": if self.harness == Harness::Quota { "ClaudeCode" } else { "Shell" }, "harnessVersion": "1", "lastLineSeq": 0
+            "type": "GuestHello", "protocolVersion": self.boot.guest_protocol(), "harness": self.harness.name(), "harnessVersion": "1", "lastLineSeq": 0
         }))
         .expect("hello");
         Ok((self.guest(), hello))
@@ -1253,7 +1262,7 @@ fn start_host(
     }
 }
 
-fn image(image_digest: &str, clone_seconds: u32, protocol: &GuestHarnessProtocol) -> serde_json::Value {
+fn image(image_digest: &str, harness: &str, clone_seconds: u32, protocol: &GuestHarnessProtocol) -> serde_json::Value {
     json!({
         "imageDigest": image_digest,
         "kernelUrl": "https://example.com/vmlinux",
@@ -1261,7 +1270,7 @@ fn image(image_digest: &str, clone_seconds: u32, protocol: &GuestHarnessProtocol
         "baseRootfsUrl": "https://example.com/rootfs.squashfs",
         "baseRootfsDigest": "c".repeat(64),
         "harness": {
-            "harness": "Shell", "harnessVersion": "1", "protocol": protocol,
+            "harness": harness, "harnessVersion": "1", "protocol": protocol,
             "command": ["/bin/sh", "-s"], "workingDirectory": "/root",
             "environment": { "PATH": "/usr/bin:/bin", "HOME": "/root", "LANG": "C.UTF-8" }, "fixedVariables": [], "cloneSeconds": clone_seconds
         },
@@ -1425,7 +1434,7 @@ impl Host {
         std::fs::create_dir_all(&self.images).expect("the image cache is created");
         std::fs::write(
             self.images.join(format!("{image_digest}.json")),
-            image(&image_digest, self.clone_seconds, protocol).to_string(),
+            image(&image_digest, self.vmm.harness.name(), self.clone_seconds, protocol).to_string(),
         )
         .expect("the manifest is cached");
         ImageOrder {
@@ -1441,7 +1450,7 @@ impl Host {
                 "fetchSeconds": 5
             }))
             .expect("download"),
-            harness: "Shell".to_string(),
+            harness: self.vmm.harness.name().to_string(),
             harness_version: "1".to_string(),
         }
     }
@@ -1451,7 +1460,12 @@ impl Host {
         let rootfs = b"fetched rootfs".to_vec();
         let kernel = b"fetched kernel".to_vec();
         let image_digest = sha256(&rootfs);
-        let mut manifest = image(&image_digest, self.clone_seconds, &GuestHarnessProtocol::ShellLines);
+        let mut manifest = image(
+            &image_digest,
+            "Shell",
+            self.clone_seconds,
+            &GuestHarnessProtocol::ShellLines,
+        );
         manifest["kernelDigest"] = json!(sha256(&kernel));
         let manifest = manifest.to_string().into_bytes();
         let order = ImageOrder {
@@ -1482,7 +1496,12 @@ impl Host {
         let url = |name: &str| format!("https://r2.example.test/layered/{name}");
         let (rootfs, kernel, layer) = (b"layered rootfs".to_vec(), b"layered kernel".to_vec(), vec![7u8; 1024]);
         let base_digest = sha256(&rootfs);
-        let mut base_manifest = image(&base_digest, self.clone_seconds, &GuestHarnessProtocol::ShellLines);
+        let mut base_manifest = image(
+            &base_digest,
+            "Shell",
+            self.clone_seconds,
+            &GuestHarnessProtocol::ShellLines,
+        );
         base_manifest["kernelDigest"] = json!(sha256(&kernel));
         base_manifest["baseLayoutVersion"] = json!(1);
         let harness = base_manifest
