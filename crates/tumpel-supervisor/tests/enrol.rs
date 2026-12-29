@@ -179,6 +179,35 @@ async fn enrol_writes_runtime_defaults_with_131072_mib_overlay() {
 }
 
 #[tokio::test]
+async fn a_refused_enrolment_tells_the_fix_and_leaves_the_machine_unenrolled() {
+    let dir = TestDir::new("refused").expect("test directory");
+    let state = dir.root.join("state");
+    let token_file = dir.root.join("enrolment.token");
+    fs::write(&token_file, "spent-token\n").expect("writing token file");
+    let supervisor_api = TcpListener::bind("127.0.0.1:0").await.expect("binding the listener");
+    let address = supervisor_api.local_addr().expect("listener address");
+    let enrol = enrol_command(&dir.root, &state, address, &token_file)
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("enrol starts");
+
+    let (mut stream, _) = supervisor_api.accept().await.expect("enrolment connection");
+    read_request(&mut stream).await.expect("enrolment request");
+    let problem = r#"{"code":"EnrolmentTokenSpent","title":"Token refused","detail":"It was used before","fix":"Mint a new one"}"#;
+    let head = format!("HTTP/1.1 401 Unauthorized\r\ncontent-length: {}\r\n\r\n", problem.len());
+    stream.write_all((head + problem).as_bytes()).await.expect("refusal");
+
+    let refused = enrol.wait_with_output().await.expect("enrol exits");
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("Token refused: It was used before. Mint a new one"),
+        "{stderr}"
+    );
+    assert!(!state.join("supervisor.json").exists(), "{stderr}");
+}
+
+#[tokio::test]
 async fn a_host_enrolled_on_a_clean_machine_runs_and_reports() {
     let dir = TestDir::new("enrol-then-run").expect("test directory");
     let state = dir.root.join("state");

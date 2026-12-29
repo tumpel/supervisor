@@ -7,8 +7,8 @@
     "node": ">=22"
   },
   "dependencies": {
-    "@tumpel/openapi": "https://github.com/tumpel/protocol/releases/download/v2.0.0-rc.106/tumpel-openapi-2.0.0-rc.106.tgz",
-    "@tumpel/schemas": "https://github.com/tumpel/protocol/releases/download/v2.0.0-rc.106/tumpel-schemas-2.0.0-rc.106.tgz"
+    "@tumpel/openapi": "https://github.com/tumpel/protocol/releases/download/v2.0.0-rc.113/tumpel-openapi-2.0.0-rc.113.tgz",
+    "@tumpel/schemas": "https://github.com/tumpel/protocol/releases/download/v2.0.0-rc.113/tumpel-schemas-2.0.0-rc.113.tgz"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.8"

@@ -1307,8 +1307,6 @@ fn box_command(message: ChannelControlMessage, channel: &mut Channel) -> Result<
     Ok(Some(match message {
         ChannelControlMessage::Unrecognised(_)
         | ChannelControlMessage::TurnOffer(_)
-        | ChannelControlMessage::TurnWithdrawn(_)
-        | ChannelControlMessage::TurnClaimed(_)
         | ChannelControlMessage::TurnCancel(_) => {
             tumpel_channel::update_required();
             return Ok(None);
