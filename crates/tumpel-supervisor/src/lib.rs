@@ -42,7 +42,7 @@ pub use line::Line;
 pub use pool::{Disk, PoolExhausted, Size, Tap, TapPool};
 pub use report::report;
 pub use run::{run, Failure, RunFailure, Stopped};
-pub use snapshot::{frozen, Entry, Ext4Upper, Kind, Manifest, Scan, Upper};
+pub use snapshot::frozen;
 pub use store::{HttpStore, Store, TransferError};
 pub use telemetry::{install as install_telemetry, Telemetry};
 

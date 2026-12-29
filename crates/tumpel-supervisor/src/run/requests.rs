@@ -21,8 +21,8 @@ use tumpel_protocol::types::{
 };
 
 use super::{
-    accepted, box_command, carry_out, dial, drain, dropped, fail, held, message_dropped, send, socket_url,
-    store_lost, store_message, BoxCommand, Channel, Ended, Failure, Updates, Usage, TICK,
+    accepted, box_command, carry_out, dial, drain, dropped, fail, held, message_dropped, send, socket_url, store_lost,
+    store_message, BoxCommand, Channel, Ended, Failure, Updates, Usage, TICK,
 };
 use crate::lifecycle::Outgoing;
 use crate::store::jitter;

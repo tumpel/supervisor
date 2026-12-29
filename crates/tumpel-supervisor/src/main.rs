@@ -3,8 +3,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use tumpel_protocol::types::SupervisorFailure;
 use tumpel_supervisor::{
-    enrol, install, install_telemetry, received_descriptors, report, run, take_notify_socket, Enrolment,
-    RunFailure, Stopped,
+    enrol, install, install_telemetry, received_descriptors, report, run, take_notify_socket, Enrolment, RunFailure,
+    Stopped,
 };
 
 #[derive(Parser)]

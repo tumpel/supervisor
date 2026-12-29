@@ -19,7 +19,6 @@ use crate::bounded::bounded;
 use crate::firecracker::{remove_leftovers, session_dir, OVERLAY_DRIVE};
 use crate::lifecycle::{Guest, Machine, RestoreRecord, ScannedBoxes, Unstopped, Vmm};
 use crate::pool::{Disk, Size, Tap, TapPool};
-use crate::snapshot::Ext4Upper;
 use crate::usage::HostStats;
 
 const MEMORY_MIB: u32 = 65_536;
@@ -61,7 +60,6 @@ impl Echo {
 
 impl Vmm for Echo {
     type Machine = EchoMachine;
-    type Upper = Ext4Upper;
 
     fn imageless(&self, order: &BootOrder) -> Result<Option<Boot>, String> {
         let (harness, harness_version) = order.harness();
@@ -132,10 +130,6 @@ impl Vmm for Echo {
 
     fn remove_leftovers(&self, boxes: &[u8], sessions: &[EntityId]) -> Result<(), String> {
         remove_leftovers(&self.data, boxes, sessions)
-    }
-
-    fn open_upper(&self, drive: &Path) -> Result<Ext4Upper, String> {
-        Ext4Upper::load(drive)
     }
 
     fn copy_snapshot(&self, _: &Path, _: &EntityId, to: &Path, _: u64) -> Result<u64, String> {

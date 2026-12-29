@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fs::File;
 use std::os::unix::fs::FileExt;
@@ -8,7 +8,6 @@ use crc::{Crc, CRC_32_ISCSI};
 use ext4_view::Ext4Read;
 
 const EXT4_MAGIC: u16 = 0xEF53;
-const ROOT_INODE: u32 = 2;
 const COMPAT_HAS_JOURNAL: u32 = 0x4;
 const INCOMPAT_RECOVER: u32 = 0x4;
 const INCOMPAT_META_BG: u32 = 0x10;
@@ -16,10 +15,6 @@ const INCOMPAT_64BIT: u32 = 0x80;
 const EXTENTS_FL: u32 = 0x8_0000;
 const INLINE_DATA_FL: u32 = 0x1000_0000;
 const EXTENT_MAGIC: u16 = 0xF30A;
-const XATTR_MAGIC: u32 = 0xEA02_0000;
-const XATTR_TRUSTED: u8 = 4;
-const OPAQUE_NAME: &[u8] = b"overlay.opaque";
-const FILE_TYPE_DIR: u8 = 2;
 const JOURNAL_MAGIC: u32 = 0xC03B_3998;
 const JOURNAL_DESCRIPTOR: u32 = 1;
 const JOURNAL_COMMIT: u32 = 2;
@@ -122,7 +117,7 @@ impl Drive {
         let incompat = le32(&superblock, 0x60);
         if incompat & INCOMPAT_META_BG != 0 {
             return Err(format!(
-                "{} uses meta_bg, which the opaque directory reader does not read",
+                "{} uses meta_bg, which the journal replay does not read",
                 path.display()
             ));
         }
@@ -222,7 +217,7 @@ impl Drive {
         let flags = le32(inode, 0x20);
         if flags & INLINE_DATA_FL != 0 || flags & EXTENTS_FL == 0 {
             return Err(format!(
-                "inode {number} keeps its data inline or in a block map, which the opaque directory reader does not read"
+                "inode {number} keeps its data inline or in a block map, which the journal replay does not read"
             ));
         }
         let mut extents = Vec::new();
@@ -336,106 +331,6 @@ impl Drive {
         }
         Ok(replayed)
     }
-
-    fn children(&self, number: u32) -> Result<Vec<(Vec<u8>, u32)>, String> {
-        let inode = self.inode(number)?;
-        let map = self.block_map(number, &inode)?;
-        let size = (u64::from(le32(&inode, 0x6C)) << 32) | u64::from(le32(&inode, 0x4));
-        let mut children = Vec::new();
-        for logical in 0..size.div_ceil(self.block_size) {
-            let Some(physical) = map.get(&logical) else {
-                continue;
-            };
-            let block = self.block(*physical)?;
-            let mut at = 0;
-            while at + 8 <= block.len() {
-                let child = le32(&block, at);
-                let record = usize::from(le16(&block, at + 4));
-                let name_len = usize::from(block[at + 6]);
-                if record < 8 {
-                    return Err(format!("directory inode {number} has a damaged entry"));
-                }
-                let name = slice(
-                    &block,
-                    at + 8,
-                    name_len,
-                    &format!("an entry of directory inode {number}"),
-                )?;
-                if child != 0 && block[at + 7] == FILE_TYPE_DIR && name != b"." && name != b".." {
-                    children.push((name, child));
-                }
-                at += record;
-            }
-        }
-        Ok(children)
-    }
-
-    fn is_opaque(&self, number: u32) -> Result<bool, String> {
-        let inode = self.inode(number)?;
-        if inode.len() > 0x82 {
-            let start = 128 + usize::from(le16(&inode, 0x80));
-            if inode.len() >= start + 4
-                && le32(&inode, start) == XATTR_MAGIC
-                && opaque_in(&inode, start + 4, start + 4, &format!("inode {number}"))?
-            {
-                return Ok(true);
-            }
-        }
-        let block = (u64::from(le16(&inode, 0x76)) << 32) | u64::from(le32(&inode, 0x68));
-        if block == 0 {
-            return Ok(false);
-        }
-        let place = format!("the extended attribute block {block} of inode {number}");
-        let attributes = self.block(block)?;
-        if le32(&attributes, 0) != XATTR_MAGIC {
-            return Err(format!("{place} has no extended attribute header"));
-        }
-        opaque_in(&attributes, 32, 0, &place)
-    }
-
-    fn walk(&self, number: u32, path: &[u8], out: &mut BTreeSet<Vec<u8>>) -> Result<(), String> {
-        for (name, child) in self.children(number)? {
-            let path = if path.is_empty() {
-                name
-            } else {
-                [path, b"/", &name].concat()
-            };
-            if self.is_opaque(child)? {
-                out.insert(path.clone());
-            }
-            self.walk(child, &path, out)?;
-        }
-        Ok(())
-    }
-}
-
-fn opaque_in(bytes: &[u8], first: usize, values: usize, place: &str) -> Result<bool, String> {
-    let mut at = first;
-    loop {
-        if at + 4 > bytes.len() {
-            return Err(format!("{place} has an extended attribute list with no end"));
-        }
-        if le32(bytes, at) == 0 {
-            return Ok(false);
-        }
-        let truncated = || format!("{place} has an extended attribute entry at byte {at} cut short");
-        if at + 16 > bytes.len() {
-            return Err(truncated());
-        }
-        let name_len = usize::from(bytes[at]);
-        let name = bytes.get(at + 16..at + 16 + name_len).ok_or_else(truncated)?;
-        if bytes[at + 1] == XATTR_TRUSTED && name == OPAQUE_NAME {
-            let value_at = values + usize::from(le16(bytes, at + 2));
-            let value_len = usize::try_from(le32(bytes, at + 8)).map_err(|error| error.to_string())?;
-            let value = bytes
-                .get(value_at..value_at.saturating_add(value_len))
-                .ok_or_else(|| format!("{place} has an overlay.opaque value outside its bounds"))?;
-            if value == b"y" {
-                return Ok(true);
-            }
-        }
-        at += (16 + name_len + 3) & !3;
-    }
 }
 
 pub struct Replayed {
@@ -445,16 +340,14 @@ pub struct Replayed {
     log: HashSet<u64>,
 }
 
-pub fn open_drive(path: &Path, root: &[u8]) -> Result<(Replayed, BTreeSet<Vec<u8>>), String> {
+pub fn open_drive(path: &Path) -> Result<Replayed, String> {
     let drive = Drive::open(path)?;
-    let opaque = drive.opaque_dirs(path, root)?;
-    let replayed = Replayed {
+    Ok(Replayed {
         file: drive.file,
         block_size: drive.block_size,
         journal: drive.journal,
         log: drive.log,
-    };
-    Ok((replayed, opaque))
+    })
 }
 
 impl Ext4Read for Replayed {
@@ -476,25 +369,6 @@ impl Ext4Read for Replayed {
             at += u64::try_from(len)?;
         }
         Ok(())
-    }
-}
-
-impl Drive {
-    fn opaque_dirs(&self, path: &Path, root: &[u8]) -> Result<BTreeSet<Vec<u8>>, String> {
-        let shown = path.display();
-        let mut top = ROOT_INODE;
-        for name in root.split(|byte| *byte == b'/').filter(|name| !name.is_empty()) {
-            top = self
-                .children(top)?
-                .into_iter()
-                .find(|(child, _)| child == name)
-                .map(|(_, inode)| inode)
-                .ok_or_else(|| format!("{shown} has no directory {}", String::from_utf8_lossy(root)))?;
-        }
-        let mut out = BTreeSet::new();
-        self.walk(top, b"", &mut out)
-            .map_err(|error| format!("reading the opaque directories of {shown}: {error}"))?;
-        Ok(out)
     }
 }
 

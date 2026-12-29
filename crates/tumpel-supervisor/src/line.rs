@@ -178,7 +178,9 @@ impl Line {
         Ok("waiting turns decoded")
     }
 
-    fn add(&self, start: ChannelTurnStart) -> anyhow::Result<()> {
+    /// # Errors
+    /// Fails when the turn cannot be written to the file of the line.
+    pub fn add(&self, start: ChannelTurnStart) -> anyhow::Result<()> {
         let mut places = self.places();
         if places.values().any(|waiting| waiting.turn_id == start.turn_id) {
             return Ok(());

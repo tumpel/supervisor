@@ -4,9 +4,7 @@ use std::hash::{BuildHasher, RandomState};
 use std::path::Path;
 use std::time::Duration;
 
-use base64::engine::general_purpose::STANDARD;
-use base64::Engine;
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_LENGTH, RANGE};
+use reqwest::header::{HeaderMap, HeaderValue, CONTENT_LENGTH, RANGE};
 use reqwest::StatusCode;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 use tokio::time::Instant;
@@ -109,12 +107,6 @@ pub fn jitter() -> u16 {
 
 pub trait Store: Send + Sync + 'static {
     fn upload(&self, url: &str, file: &Path) -> impl Future<Output = Result<(), TransferError>> + Send;
-    fn upload_checked(
-        &self,
-        url: &str,
-        file: &Path,
-        sha256: &str,
-    ) -> impl Future<Output = Result<(), TransferError>> + Send;
     fn download(&self, url: &str, file: &Path) -> impl Future<Output = Result<(), TransferError>> + Send {
         self.download_bounded(url, file, None)
     }
@@ -152,7 +144,7 @@ impl HttpStore {
         })
     }
 
-    async fn put(&self, url: &str, file: &Path, headers: HeaderMap) -> Result<(), TransferError> {
+    async fn put(&self, url: &str, file: &Path) -> Result<(), TransferError> {
         let opened = tokio::fs::File::open(file)
             .await
             .map_err(|error| TransferError::Unreadable(format!("opening {}: {error}", file.display())))?;
@@ -175,7 +167,6 @@ impl HttpStore {
             .uploads
             .put(url)
             .header(CONTENT_LENGTH, size)
-            .headers(headers)
             .body(reqwest::Body::wrap_stream(chunks));
         let sending = execute("PUT", url, request);
         tokio::pin!(sending);
@@ -267,37 +258,9 @@ fn without_query(url: &str) -> &str {
     url.split('?').next().unwrap_or(url)
 }
 
-pub fn checksum(sha256: &str) -> Result<String, String> {
-    let bytes = (0..sha256.len())
-        .step_by(2)
-        .map(|at| {
-            sha256
-                .get(at..at + 2)
-                .and_then(|pair| u8::from_str_radix(pair, 16).ok())
-                .ok_or_else(|| format!("{sha256} is no hex SHA-256 digest"))
-        })
-        .collect::<Result<Vec<u8>, String>>()?;
-    if bytes.len() != 32 {
-        return Err(format!("{sha256} is no hex SHA-256 digest"));
-    }
-    Ok(STANDARD.encode(bytes))
-}
-
 impl Store for HttpStore {
     async fn upload(&self, url: &str, file: &Path) -> Result<(), TransferError> {
-        self.put(url, file, HeaderMap::new()).await
-    }
-
-    async fn upload_checked(&self, url: &str, file: &Path, sha256: &str) -> Result<(), TransferError> {
-        let value = checksum(sha256)
-            .and_then(|value| HeaderValue::from_str(&value).map_err(|error| error.to_string()))
-            .map_err(TransferError::Unreadable)?;
-        self.put(
-            url,
-            file,
-            HeaderMap::from_iter([(HeaderName::from_static("x-amz-checksum-sha256"), value)]),
-        )
-        .await
+        self.put(url, file).await
     }
 
     async fn download_bounded(&self, url: &str, file: &Path, max_bytes: Option<u64>) -> Result<(), TransferError> {

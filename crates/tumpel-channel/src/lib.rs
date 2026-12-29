@@ -7,9 +7,10 @@ use chrono::Utc;
 use serde::Deserialize;
 use serde_json::Value;
 use tumpel_protocol::types::{
-    ChannelControlMessage, ChannelHostMessage, ChannelRestoreChunks, ChannelSnapshotDone, ChannelSnapshotDoneType, ChannelSnapshotFailed,
-    ChannelSnapshotFailedType, ChannelTurnFailed, ChannelTurnFailedType, ChannelTurnGo, ChannelTurnLines, Detail,
-    EntityId, HostDiskRoom, HostReportedHealth, HostUsage, Sequence, SupervisorChannelState, TurnFailureReason,
+    ChannelControlMessage, ChannelHostMessage, ChannelRestoreChunks, ChannelSnapshotDone, ChannelSnapshotDoneType,
+    ChannelSnapshotFailed, ChannelSnapshotFailedType, ChannelTurnFailed, ChannelTurnFailedType, ChannelTurnGo,
+    ChannelTurnLines, Detail, EntityId, HostDiskRoom, HostReportedHealth, HostUsage, Sequence, SupervisorChannelState,
+    TurnFailureReason,
 };
 
 mod requests;

@@ -19,23 +19,20 @@ use tokio::task::{JoinError, JoinHandle};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
-use tumpel_channel::{
-    Backoff, ChannelError, Health, HeldIds, HostChannel, Key, Messages, Signer, HEARTBEAT_DEADLINE,
-};
+use tumpel_channel::{Backoff, ChannelError, Health, HeldIds, HostChannel, Key, Messages, Signer, HEARTBEAT_DEADLINE};
 use tumpel_protocol::types::{
     BoxDiskLimit, BoxMemoryLimit, BoxRetention, ChannelBoxDiscard, ChannelBoxHold, ChannelBoxSuspend,
-    ChannelBoxTeardown, ChannelClaudeSetupBoxOffer, ChannelControlMessage, ChannelHostMessage,
-    ChannelOrder, ChannelSupervisorUpdateStepReleaseVersion, ChannelTurnGo, ChannelTurnOffer,
-    ClaudeSetupHarness, EntityId, HostReportedHealth, Sha256Digest, SupervisorChannelState, SupervisorConfig,
-    SupervisorFailure, SupervisorHandover, SupervisorHandoverBoxState, SupervisorHostKey, SupervisorRuntime,
-    TurnFailureReason,
+    ChannelBoxTeardown, ChannelClaudeSetupBoxOffer, ChannelControlMessage, ChannelHostMessage, ChannelOrder,
+    ChannelSupervisorUpdateStepReleaseVersion, ChannelTurnGo, ChannelTurnOffer, ClaudeSetupHarness, EntityId,
+    HostReportedHealth, Sha256Digest, SupervisorChannelState, SupervisorConfig, SupervisorFailure, SupervisorHandover,
+    SupervisorHandoverBoxState, SupervisorHostKey, SupervisorRuntime, TurnFailureReason,
 };
 
 use crate::boot::BootOrder;
 use crate::bounded;
 use crate::dir::{self, CHANNEL_FILE, CONFIG_FILE, KEY_FILE, RUNTIME_FILE};
 use crate::echo::{self, Echo};
-use crate::exchange::{Answer, Answers, Cancels};
+use crate::exchange::{Answer, Answers};
 use crate::fd_store;
 use crate::firecracker::{Firecracker, BOX_SLICE};
 use crate::guest_drive;
@@ -263,10 +260,7 @@ fn retired_disk(message: &ChannelHostMessage) -> Option<(EntityId, EntityId)> {
     }
 }
 
-fn save(
-    channel: &mut Channel,
-    Outgoing { message, saved }: Outgoing,
-) -> Result<Option<(EntityId, EntityId)>, Failure> {
+fn save(channel: &mut Channel, Outgoing { message, saved }: Outgoing) -> Result<Option<(EntityId, EntityId)>, Failure> {
     let retired = retired_disk(&message);
     channel.send(&message).map_err(|error| store_lost(&error))?;
     if let Some(saved) = saved {
@@ -419,8 +413,6 @@ fn box_turn(
         box_memory_mib: offer.box_memory_mib,
         box_disk_mib: offer.box_disk_mib,
         turn_seconds: offer.turn_seconds,
-        idle_seconds: offer.idle_seconds,
-        max_idle_seconds: offer.max_idle_seconds,
         box_retention: offer.box_retention.unwrap_or(BoxRetention::Warm),
         persona_id: offer.persona_id,
         persona_name: offer.persona_name,
