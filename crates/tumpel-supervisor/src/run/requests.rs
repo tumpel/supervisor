@@ -35,7 +35,6 @@ const SIGNATURE: &str = "tumpel-signature";
 enum Refused {
     NoRoute(String),
     Revoked(String),
-    BadSignature(String),
     Invalid(String),
     Failed(String),
 }
@@ -47,22 +46,19 @@ fn refused(what: &str, status: StatusCode, body: &[u8]) -> Refused {
     let Ok(problem) = serde_json::from_slice::<Problem>(body) else {
         return Refused::Failed(format!("{what} answered {status}"));
     };
-    let reason = format!("{what} answered {status}: {}. {}", *problem.detail, *problem.fix);
-    match (status, problem.code.to_string().as_str()) {
+    let code = problem.code.to_string();
+    let reason = format!("{what} answered {status} {code}: {}. {}", *problem.detail, *problem.fix);
+    match (status, code.as_str()) {
         (StatusCode::FORBIDDEN, "HostRevoked") => Refused::Revoked(reason),
-        (StatusCode::UNAUTHORIZED, "BadSignature") => Refused::BadSignature(reason),
         (StatusCode::UNPROCESSABLE_ENTITY, _) => Refused::Invalid(reason),
         _ => Refused::Failed(reason),
     }
 }
 
-fn ended(refused: Refused, progressed: bool) -> Result<Ended, Failure> {
+fn ended(refused: Refused, progressed: bool) -> Ended {
     match refused {
-        Refused::Revoked(reason) => Ok(Ended::Revoked(reason)),
-        Refused::BadSignature(reason) => Err(fail(SupervisorFailure::ProtocolError, reason)),
-        Refused::NoRoute(reason) | Refused::Invalid(reason) | Refused::Failed(reason) => {
-            Ok(dropped(progressed, reason))
-        }
+        Refused::Revoked(reason) => Ended::Revoked(reason),
+        Refused::NoRoute(reason) | Refused::Invalid(reason) | Refused::Failed(reason) => dropped(progressed, reason),
     }
 }
 
@@ -343,7 +339,7 @@ impl Requests {
             Err(Refused::Failed(reason) | Refused::NoRoute(reason)) => Ok(channel
                 .try_failed(number, Instant::now(), jitter())
                 .then(|| dropped(true, format!("a message was not stored after its last try: {reason}")))),
-            Err(refused) => ended(refused, true).map(Some),
+            Err(refused) => Ok(Some(ended(refused, true))),
         }
     }
 
@@ -372,7 +368,10 @@ impl Requests {
                 channel.send_frames().map_err(|error| store_lost(&error))?;
                 return Ok(None);
             }
-            Err(refused) => return ended(refused, false).map(Some),
+            Err(refused) => {
+                updates.announced();
+                return Ok(Some(ended(refused, false)));
+            }
         };
         if !channel.signed() {
             Messages::load(&dir.join(line::FILE))
@@ -384,7 +383,10 @@ impl Requests {
             .map_err(|error| fail(SupervisorFailure::ProtocolError, error))?;
         let stream = match dial(request).await {
             Ok(stream) => stream,
-            Err(reason) => return Ok(Some(dropped(false, reason))),
+            Err(reason) => {
+                updates.announced();
+                return Ok(Some(dropped(false, reason)));
+            }
         };
         let (mut sink, mut source) = stream.split();
         eprintln!("connected to {}", self.orders_url);
@@ -449,7 +451,7 @@ impl Requests {
                             self.stand(channel, commands, standing, made)?;
                             None
                         }
-                        Err(refused) => Some(ended(refused, progressed)?),
+                        Err(refused) => Some(ended(refused, progressed)),
                     }
                 }
                 _ = tick.tick() => {

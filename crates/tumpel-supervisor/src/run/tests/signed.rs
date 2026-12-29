@@ -337,17 +337,23 @@ async fn an_address_without_signed_requests_gets_the_waiting_messages_as_frames(
 }
 
 #[tokio::test]
-async fn only_a_refusal_that_names_the_revoked_host_deletes_its_key() {
+async fn a_host_keeps_trying_and_looks_for_a_release_until_a_refusal_names_it_revoked() {
     let mut lifecycle = host_on_socket("run-signed-revoked", 1, Harness::Echo, Boot::Works);
     let mut host = host("signed-revoked");
+    let lookups = serve_the_running_release(&host.release_lookup).expect("a release lookup");
     let key = host.dir.join(KEY_FILE);
     std::fs::write(&key, "a key").expect("the key file");
     let mut control_plane = ControlPlane::start(&mut host).await;
 
     let scenario = async {
+        control_plane.asked().await.answer(
+            401,
+            json!({ "code": "BadSignature", "title": "Bad signature", "detail": "The signature does not fit", "fix": "Update the supervisor" }),
+        );
         control_plane.asked().await.answer(403, json!({}));
         let again = control_plane.asked().await;
         assert!(key.exists());
+        assert!(lookups.load(std::sync::atomic::Ordering::SeqCst) > 0);
         again.answer(
             403,
             json!({ "code": "HostRevoked", "title": "Host revoked", "detail": "This host was revoked", "fix": "Enrol it again" }),
