@@ -34,19 +34,6 @@ impl Health {
     }
 
     #[must_use]
-    pub fn due(self, now: Instant) -> bool {
-        matches!(self, Self::Tripped(since) if now.duration_since(since) >= HOLD)
-    }
-
-    #[must_use]
-    pub fn acted(self, now: Instant) -> Self {
-        match self {
-            Self::Tripped(_) => Self::Tripped(now),
-            health => health,
-        }
-    }
-
-    #[must_use]
     pub fn deteriorated(self) -> bool {
         matches!(self, Self::Tripped(_) | Self::Calm(_))
     }
@@ -173,18 +160,16 @@ mod tests {
 
         assert_eq!(health, Health::Holding(start));
         assert!(!health.deteriorated());
-        assert!(!health.due(start + Duration::from_secs(9)));
     }
 
     #[test]
-    fn ten_seconds_of_trips_deteriorate_and_a_stop_is_due() {
+    fn ten_seconds_of_trips_deteriorate() {
         let start = Instant::now();
 
         let health = observed(Health::Healthy, start, 0..=10, true);
 
         assert_eq!(health, Health::Tripped(start));
         assert!(health.deteriorated());
-        assert!(health.due(start + Duration::from_secs(10)));
     }
 
     #[test]
@@ -205,7 +190,6 @@ mod tests {
 
         assert_eq!(health, Health::Calm(start + Duration::from_secs(11)));
         assert!(health.deteriorated());
-        assert!(!health.due(start + Duration::from_secs(70)));
     }
 
     #[test]
@@ -220,7 +204,7 @@ mod tests {
     }
 
     #[test]
-    fn a_trip_while_calm_deteriorates_again_without_a_stop_due() {
+    fn a_trip_while_calm_deteriorates_again() {
         let start = Instant::now();
         let tripped = observed(Health::Healthy, start, 0..=10, true);
         let calm = observed(tripped, start, 11..=20, false);
@@ -228,20 +212,6 @@ mod tests {
         let health = calm.observe(start + Duration::from_secs(21), true);
 
         assert_eq!(health, Health::Tripped(start + Duration::from_secs(21)));
-        assert!(!health.due(start + Duration::from_secs(30)));
-        assert!(health.due(start + Duration::from_secs(31)));
-    }
-
-    #[test]
-    fn after_a_stop_the_next_is_due_ten_seconds_later() {
-        let start = Instant::now();
-        let tripped = observed(Health::Healthy, start, 0..=10, true);
-
-        let acted = tripped.acted(start + Duration::from_secs(10));
-        let health = observed(acted, start, 11..=19, true);
-
-        assert!(!health.due(start + Duration::from_secs(19)));
-        assert!(observed(health, start, 20..=20, true).due(start + Duration::from_secs(20)));
     }
 
     #[test]

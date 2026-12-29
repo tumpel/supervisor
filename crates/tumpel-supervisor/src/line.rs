@@ -156,19 +156,14 @@ impl Line {
         Unread::Rows(unread)
     }
 
-    pub(crate) fn forget(&self, unread: &Unread) -> Result<(), String> {
-        match unread {
-            Unread::Rows(numbers) => self.delete(numbers),
-            Unread::File(cause) => {
-                let aside = self.path.with_extension("db.damaged");
-                eprintln!(
-                    "tumpel-supervisor: LineLost: {cause}; this supervisor moves its line of waiting turns to {} and starts with an empty one",
-                    aside.display()
-                );
-                std::fs::rename(&self.path, &aside)
-                    .map_err(|error| format!("moving {} to {}: {error}", self.path.display(), aside.display()))
-            }
-        }
+    pub(crate) fn set_aside(&self, cause: &str) -> Result<(), String> {
+        let aside = self.path.with_extension("db.damaged");
+        eprintln!(
+            "tumpel-supervisor: LineLost: {cause}; this supervisor moves its line of waiting turns to {} and starts with an empty one",
+            aside.display()
+        );
+        std::fs::rename(&self.path, &aside)
+            .map_err(|error| format!("moving {} to {}: {error}", self.path.display(), aside.display()))
     }
 
     pub(crate) fn check(&self) -> Result<&'static str, String> {
@@ -183,7 +178,9 @@ impl Line {
         Ok("waiting turns decoded")
     }
 
-    fn add(&self, start: ChannelTurnStart) -> anyhow::Result<()> {
+    /// # Errors
+    /// Fails when the turn cannot be written to the file of the line.
+    pub fn add(&self, start: ChannelTurnStart) -> anyhow::Result<()> {
         let mut places = self.places();
         if places.values().any(|waiting| waiting.turn_id == start.turn_id) {
             return Ok(());
@@ -209,7 +206,7 @@ impl Line {
         Ok(())
     }
 
-    fn delete(&self, numbers: &[i64]) -> Result<(), String> {
+    pub(crate) fn delete(&self, numbers: &[i64]) -> Result<(), String> {
         if numbers.is_empty() {
             return Ok(());
         }

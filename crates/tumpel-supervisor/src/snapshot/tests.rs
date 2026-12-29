@@ -1,15 +1,14 @@
 use std::collections::BTreeMap;
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::AtomicBool;
 
 use tar::Archive;
 
 use super::cache::sha256;
 use super::{
-    assemble, cut_stream, decode_layout, decode_root, fetches, lacking, pack_parts, stage_stream, unpack, write_stream,
-    Base, ChunkCache, Entry, Ext4Upper, Kind, Layout, Places, Scan, Span, Staged, Upper,
+    assemble, fetches, unpack, write_restore, write_stream, ChunkCache, Entry, Fetch, Kind, Manifest, Place, Span,
+    Stored,
 };
 
 pub(crate) fn sbin(tool: &str) -> PathBuf {
@@ -30,132 +29,21 @@ pub(crate) fn scratch(name: &str) -> PathBuf {
     root
 }
 
-pub(super) fn image(name: &str, dirs: &[&str], debugfs: &[&str]) -> PathBuf {
-    let root = scratch(name);
-    let tree = root.join("tree");
-    for dir in dirs {
-        std::fs::create_dir_all(tree.join(dir)).expect("fixture tree");
-    }
-    let drive = root.join("drive.ext4");
-    let made = Command::new(sbin("mkfs.ext4"))
-        .args(["-q", "-F", "-I", "256", "-d"])
-        .arg(&tree)
-        .arg(&drive)
-        .arg("16M")
-        .output()
-        .expect("mkfs.ext4 runs");
-    assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
-    for request in debugfs {
-        let done = Command::new(sbin("debugfs"))
-            .args(["-w", "-R", request])
-            .arg(&drive)
-            .output()
-            .expect("debugfs runs");
-        assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
-    }
-    drive
-}
-
-struct Host {
-    cache: ChunkCache,
-    packs: PathBuf,
-}
-
-fn host(name: &str) -> Host {
-    let root = scratch(name);
-    let cache = ChunkCache::new(root.join("chunks"));
+fn cache(name: &str) -> ChunkCache {
+    let cache = ChunkCache::new(scratch(name).join("chunks"));
     cache.create().expect("cache dir");
-    let packs = root.join("packs");
-    std::fs::create_dir_all(&packs).expect("pack dir");
-    Host { cache, packs }
+    cache
 }
 
-fn noise(length: usize, seed: u64) -> Vec<u8> {
-    let mut state = seed;
-    (0..length)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state.to_le_bytes()[0]
-        })
-        .collect()
-}
-
-#[derive(Default)]
-struct Tree {
-    files: BTreeMap<Vec<u8>, (Entry, Vec<u8>)>,
-}
-
-impl Tree {
-    fn file(mut self, path: &str, bytes: &[u8], mtime: u64) -> Self {
-        let found = Entry {
-            kind: Kind::File {
-                size: bytes.len() as u64,
-            },
-            mode: 0o644,
-            uid: 1000,
-            gid: 1000,
-            mtime,
-            mtime_nanos: 7,
-        };
-        self.files.insert(path.as_bytes().to_vec(), (found, bytes.to_vec()));
-        self
+fn placed(cache: &ChunkCache, chunk: &[u8]) -> Place {
+    let digest = sha256(chunk);
+    cache.adopt(&digest, chunk).expect("cached");
+    Place {
+        pack: digest.clone(),
+        digest,
+        offset: 0,
+        length: u32::try_from(chunk.len()).expect("a length"),
     }
-
-    fn other(mut self, path: &[u8], kind: Kind) -> Self {
-        let found = Entry {
-            kind,
-            mode: 0o755,
-            uid: 0,
-            gid: 0,
-            mtime: 1,
-            mtime_nanos: 0,
-        };
-        self.files.insert(path.to_vec(), (found, Vec::new()));
-        self
-    }
-}
-
-impl Upper for Tree {
-    fn scan(&self) -> Result<Scan, String> {
-        Ok(self
-            .files
-            .iter()
-            .map(|(path, (found, _))| (path.clone(), found.clone()))
-            .collect())
-    }
-
-    fn open(&self, path: &[u8]) -> Result<Box<dyn Read + '_>, String> {
-        let (_, bytes) = self.files.get(path).ok_or("no such file")?;
-        Ok(Box::new(Cursor::new(bytes.clone())))
-    }
-}
-
-fn workspace() -> Tree {
-    Tree::default()
-        .other(b"root", Kind::Dir)
-        .file("root/notes.md", b"one", 10)
-        .file("root/big.bin", &noise(6_000_000, 1), 10)
-        .file("root/empty", b"", 10)
-        .other(
-            b"root/link",
-            Kind::Symlink {
-                target: b"notes.md".to_vec(),
-            },
-        )
-        .other(b"etc", Kind::Dir)
-        .other(b"etc/motd", Kind::Whiteout)
-        .other(b"etc/conf", Kind::OpaqueDir)
-}
-
-fn snapshot(tree: &Tree, base: &Base, host: &Host) -> Staged {
-    let digests: Vec<String> = cut_stream(tree, &host.cache, &|_| true)
-        .expect("cut")
-        .into_iter()
-        .map(|(digest, _)| digest)
-        .collect();
-    stage_stream(&digests, base.places(), Places::new(), &host.cache, &host.packs).expect("stage")
 }
 
 fn listing(archive: Vec<u8>) -> BTreeMap<String, String> {
@@ -192,13 +80,41 @@ fn listing(archive: Vec<u8>) -> BTreeMap<String, String> {
 }
 
 #[test]
-fn a_restore_reassembles_each_file_from_its_chunks() {
-    let host = host("reassemble");
-    let tree = workspace();
-    let staged = snapshot(&tree, &Base::default(), &host);
+fn a_manifest_restores_every_kind_of_entry_and_each_file_from_its_chunks() {
+    let cache = cache("manifest");
+    let notes = [b"one ".as_slice(), b"two"];
+    let link = Kind::Symlink {
+        target: b"notes.md".to_vec(),
+    };
+    let entries = [
+        ("etc", Kind::Dir, Vec::new()),
+        ("etc/conf", Kind::OpaqueDir, Vec::new()),
+        ("etc/motd", Kind::Whiteout, Vec::new()),
+        ("root/empty", Kind::File { size: 0 }, Vec::new()),
+        ("root/link", link, Vec::new()),
+        (
+            "root/notes.md",
+            Kind::File { size: 7 },
+            notes.map(|chunk| placed(&cache, chunk)).to_vec(),
+        ),
+    ];
+    let manifest: Manifest = entries
+        .into_iter()
+        .map(|(path, kind, chunks)| {
+            let entry = Entry {
+                kind,
+                mode: 0o755,
+                uid: 0,
+                gid: 0,
+                mtime: 1,
+                mtime_nanos: 7,
+            };
+            (path.as_bytes().to_vec(), Stored { entry, chunks })
+        })
+        .collect();
     let mut archive = Vec::new();
 
-    write_stream(&staged.base.chunks, &host.cache, &mut archive, &AtomicBool::new(false)).expect("restore");
+    write_restore(&manifest, &cache, &mut archive, &AtomicBool::new(false)).expect("restore");
 
     let file = |bytes: &[u8]| format!("file {} {}", bytes.len(), sha256(bytes));
     assert_eq!(
@@ -207,176 +123,85 @@ fn a_restore_reassembles_each_file_from_its_chunks() {
             ("etc".to_string(), "dir".to_string()),
             ("etc/conf".to_string(), "opaque dir".to_string()),
             ("etc/motd".to_string(), "whiteout 0:0".to_string()),
-            ("root".to_string(), "dir".to_string()),
-            (
-                "root/big.bin".to_string(),
-                file(&tree.files[b"root/big.bin".as_slice()].1)
-            ),
             ("root/empty".to_string(), file(b"")),
             ("root/link".to_string(), "link notes.md".to_string()),
-            ("root/notes.md".to_string(), file(b"one")),
+            ("root/notes.md".to_string(), file(b"one two")),
         ])
     );
 }
 
 #[test]
-fn packed_chunks_read_back_by_offset_whole_or_by_range() {
-    let first = host("pack-first");
-    let tree = workspace();
-    let staged = snapshot(&tree, &Base::default(), &first);
-    let pack_bytes: BTreeMap<String, Vec<u8>> = staged
-        .packs
+fn a_few_chunks_of_a_large_pack_are_read_by_range_and_most_of_a_pack_whole() {
+    let large: Vec<u8> = (0..250_000u32).flat_map(u32::to_le_bytes).collect();
+    let packs = BTreeMap::from([("large".to_string(), large), ("small".to_string(), b"onetwo".to_vec())]);
+    let sizes = packs
         .iter()
-        .map(|pack| {
-            let bytes = std::fs::read(&pack.path).expect("pack");
-            assert_eq!(sha256(&bytes), pack.digest);
-            assert_eq!(bytes.len() as u64, pack.size);
-            (pack.digest.clone(), bytes)
-        })
+        .map(|(pack, bytes)| (pack.clone(), bytes.len() as u64))
         .collect();
-    let sizes: BTreeMap<String, u64> = staged
-        .packs
-        .iter()
-        .map(|pack| (pack.digest.clone(), pack.size))
-        .collect();
-    let root = decode_root(&std::fs::read(&staged.root).expect("root")).expect("root json");
-
-    let second = host("pack-second");
-    let big = &staged.base.chunks;
-    for place in &big[1..] {
-        let bytes = &pack_bytes[&place.pack];
-        let from = usize::try_from(place.offset).expect("offset");
-        second
-            .cache
-            .adopt(&place.digest, &bytes[from..from + place.length as usize])
-            .expect("seed");
-    }
-    let wanted = lacking(staged.base.chunks.iter().chain(root.iter()), &second.cache).expect("lacking");
-    let planned = fetches(&wanted, &sizes).expect("fetches");
-    assert!(planned
-        .iter()
-        .any(|fetch| matches!(fetch.span, Span::Range { .. }) && fetch.chunks == big[..1]));
-    for fetch in &planned {
-        let bytes = &pack_bytes[&fetch.pack];
-        let read = match fetch.span {
-            Span::Whole => bytes.as_slice(),
-            Span::Range { first, last } => {
-                &bytes[usize::try_from(first).expect("first")..=usize::try_from(last).expect("last")]
-            }
-        };
-        unpack(fetch, read, &second.cache).expect("unpack");
-    }
-
-    let Layout::Stream(listed) = decode_layout(&assemble(&root, &second.cache).expect("assemble")).expect("layout")
-    else {
-        panic!("the manifest is not a chunk list");
+    let place = |pack: &str, from: usize, length: usize| Place {
+        digest: sha256(&packs[pack][from..from + length]),
+        pack: pack.to_string(),
+        offset: from as u64,
+        length: u32::try_from(length).expect("a length"),
     };
-    assert_eq!(listed, staged.base.chunks);
-    let mut from_first = Vec::new();
-    let mut from_second = Vec::new();
-    write_stream(&listed, &first.cache, &mut from_first, &AtomicBool::new(false)).expect("first restore");
-    write_stream(&listed, &second.cache, &mut from_second, &AtomicBool::new(false)).expect("second restore");
-    assert_eq!(listing(from_second), listing(from_first));
-}
+    let near = [place("large", 0, 1000), place("large", 1000, 1000)];
+    let far = place("large", 900_000, 1000);
+    let small = place("small", 3, 3);
+    let wanted = [near.to_vec(), vec![far.clone(), small.clone()]].concat();
 
-#[test]
-fn an_opaque_directory_on_the_drive_reaches_the_manifest_as_opaque() {
-    let drive = image(
-        "opaque-dir",
-        &["upper/etc/conf", "upper/etc/plain"],
-        &["ea_set /upper/etc/conf trusted.overlay.opaque y"],
-    );
+    let planned = fetches(&wanted, &sizes).expect("fetches");
 
-    let upper = Ext4Upper::load(&drive).expect("load");
-    let kinds: BTreeMap<String, Kind> = upper
-        .scan()
-        .expect("scan")
-        .into_iter()
-        .map(|(path, entry)| (String::from_utf8_lossy(&path).into_owned(), entry.kind))
-        .collect();
+    let fetch = |pack: &str, span, chunks| Fetch {
+        pack: pack.to_string(),
+        span,
+        chunks,
+    };
+    let first = Span::Range { first: 0, last: 1999 };
+    let second = Span::Range {
+        first: 900_000,
+        last: 900_999,
+    };
     assert_eq!(
-        kinds,
-        BTreeMap::from([
-            ("etc".to_string(), Kind::Dir),
-            ("etc/conf".to_string(), Kind::OpaqueDir),
-            ("etc/plain".to_string(), Kind::Dir),
-        ])
+        planned,
+        [
+            fetch("large", first, near.to_vec()),
+            fetch("large", second, vec![far]),
+            fetch("small", Span::Whole, vec![small]),
+        ]
+    );
+    let cache = cache("ranges");
+    let large = &packs["large"];
+    unpack(&planned[0], &large[..2000], &cache).expect("the near chunks");
+    unpack(&planned[1], &large[900_000..901_000], &cache).expect("the far chunk");
+    unpack(&planned[2], &packs["small"], &cache).expect("the small pack");
+    assert_eq!(
+        assemble(&wanted, &cache).expect("every chunk"),
+        [&large[..2000], &large[900_000..901_000], b"two"].concat()
     );
 }
 
 #[test]
 fn a_cancelled_restore_stops_before_it_archives_an_entry() {
-    let host = host("cancelled-restore");
-    let tree = workspace();
-    let staged = snapshot(&tree, &Base::default(), &host);
+    let cache = cache("cancelled-restore");
     let mut archive = Vec::new();
 
-    let restored = write_stream(&staged.base.chunks, &host.cache, &mut archive, &AtomicBool::new(true));
+    let restored = write_stream(
+        &[placed(&cache, &[0; 1024])],
+        &cache,
+        &mut archive,
+        &AtomicBool::new(true),
+    );
 
     assert_eq!(
         restored,
         Err(format!("reading the restore stream: {}", super::CANCELLED))
     );
-    assert_eq!(listing(archive), BTreeMap::new());
-}
-
-#[test]
-fn pack_parts_send_each_reused_pack_in_exactly_one_part_and_always_send_part_one() {
-    let placed: Vec<u32> = (0..5).collect();
-    let reused: Vec<String> = (0..7).map(|pack| format!("pack-{pack}")).collect();
-    let parts = pack_parts(&placed, &reused, 3);
-    assert_eq!(
-        parts
-            .iter()
-            .map(|(placed, reused)| (placed.len(), reused.len()))
-            .collect::<Vec<_>>(),
-        [(3, 3), (2, 3), (0, 1)]
-    );
-    let sent: Vec<&String> = parts.iter().flat_map(|(_, reused)| reused.iter()).collect();
-    assert_eq!(sent, reused.iter().collect::<Vec<_>>());
-    assert_eq!(
-        parts
-            .iter()
-            .flat_map(|(placed, _)| placed.iter())
-            .copied()
-            .collect::<Vec<_>>(),
-        placed
-    );
-
-    let none: [u32; 0] = [];
-    let unused: [String; 0] = [];
-    assert_eq!(pack_parts(&none, &unused, 500).len(), 1);
-}
-
-pub(crate) fn small_files_drive(name: &str) -> (PathBuf, BTreeMap<String, String>) {
-    let root = scratch(name);
-    let upper = root.join("tree/upper");
-    let mut expected = BTreeMap::new();
-    for dir in 0..100 {
-        std::fs::create_dir_all(upper.join(format!("d{dir:02}"))).expect("fixture dir");
-        expected.insert(format!("d{dir:02}"), "dir".to_string());
-    }
-    for file in 0..10_000u64 {
-        let bytes = noise(2_000 + usize::try_from(file % 7_000).expect("size"), file + 1);
-        let name = format!("d{:02}/f{file:05}", file % 100);
-        std::fs::write(upper.join(&name), &bytes).expect("fixture file");
-        expected.insert(name, format!("file {} {}", bytes.len(), sha256(&bytes)));
-    }
-    let drive = root.join("drive.ext4");
-    let made = Command::new(sbin("mkfs.ext4"))
-        .args(["-q", "-F", "-I", "256", "-N", "20000", "-d"])
-        .arg(root.join("tree"))
-        .arg(&drive)
-        .arg("256M")
-        .output()
-        .expect("mkfs.ext4 runs");
-    assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
-    (drive, expected)
+    assert_eq!(archive, Vec::<u8>::new());
 }
 
 #[test]
 fn a_restore_stream_is_written_byte_for_byte_and_counts_an_entry_with_a_pax_record_once() {
-    let host = host("stream-tee");
+    let cache = cache("stream-tee");
     let mut tar = tar::Builder::new(Vec::new());
     tar.append_pax_extensions([("mtime", b"1.5".as_slice())])
         .expect("a pax record");
@@ -395,82 +220,12 @@ fn a_restore_stream_is_written_byte_for_byte_and_counts_an_entry_with_a_pax_reco
     let stream = tar.into_inner().expect("the stream");
     assert_eq!(stream.len(), 3584);
     assert!(stream[2560..].iter().all(|byte| *byte == 0));
-    let places: Vec<super::Place> = [&stream[..1537], &stream[1537..2560], &stream[2560..]]
-        .into_iter()
-        .map(|chunk| {
-            let digest = host.cache.put(chunk).expect("cached");
-            super::Place {
-                pack: digest.clone(),
-                digest,
-                offset: 0,
-                length: u32::try_from(chunk.len()).expect("a length"),
-            }
-        })
-        .collect();
+    let places = [&stream[..1537], &stream[1537..2560], &stream[2560..]].map(|chunk| placed(&cache, chunk));
     let mut written = Vec::new();
 
     assert_eq!(
-        write_stream(&places, &host.cache, &mut written, &AtomicBool::new(false)),
+        write_stream(&places, &cache, &mut written, &AtomicBool::new(false)),
         Ok((3, 2))
     );
     assert_eq!(written, stream);
-}
-
-#[test]
-fn a_staged_streams_idx_holds_its_chunks_sorted_by_digest_and_resolves_them_to_their_placements() {
-    let host = host("stream-index");
-    let mut digests: Vec<String> = (0..40u64)
-        .map(|seed| host.cache.put(&noise(1_000, seed + 1)).expect("cached"))
-        .collect();
-    digests.push(digests[3].clone());
-    let held: Places = digests[..15]
-        .iter()
-        .enumerate()
-        .map(|(at, digest)| {
-            let place = super::Place {
-                digest: digest.clone(),
-                pack: "b".repeat(64),
-                offset: at as u64 * 1_000,
-                length: 1_000,
-            };
-            (digest.clone(), place)
-        })
-        .collect();
-
-    let staged = stage_stream(&digests, Places::new(), held, &host.cache, &host.packs).expect("stage");
-
-    let index = std::fs::read(&staged.index.path).expect("the index");
-    assert_eq!(staged.index.digest, sha256(&index));
-    assert_eq!(staged.index.size, index.len() as u64);
-    let word = |at: usize| u32::from_le_bytes(index[at..at + 4].try_into().expect("a u32")) as usize;
-    assert_eq!(&index[..4], b"TPIX");
-    assert_eq!(word(4), 1);
-    let (packs, entries) = (word(8), word(12));
-    assert_eq!((packs, entries), (2, 41));
-    assert_eq!(index.len(), 16 + 32 * packs + 44 * entries);
-    let pack_table: Vec<String> = index[16..16 + 32 * packs].chunks(32).map(super::hex).collect();
-    assert!(pack_table.windows(2).all(|pair| pair[0] < pair[1]));
-    let records = &index[16 + 32 * packs..];
-    let keys: Vec<&[u8]> = records.chunks(44).map(|record| &record[..32]).collect();
-    assert!(keys.windows(2).all(|pair| pair[0] <= pair[1]));
-    for digest in [0, 3, 7, 14, 15, 21, 28, 33, 38, 39].map(|at| &digests[at]) {
-        let at = keys
-            .binary_search(&super::unhex(digest).expect("hex").as_slice())
-            .expect("the index names the chunk");
-        let record = &records[at * 44..at * 44 + 44];
-        let field = |from: usize| u32::from_le_bytes(record[from..from + 4].try_into().expect("a u32"));
-        let found = super::Place {
-            digest: digest.clone(),
-            pack: pack_table[field(32) as usize].clone(),
-            offset: u64::from(field(36)),
-            length: field(40),
-        };
-        let placed = staged
-            .base
-            .chunks
-            .iter()
-            .find(|place| &place.digest == digest)
-            .expect("a placement");
-        assert_eq!(&found, placed);
-    }
 }

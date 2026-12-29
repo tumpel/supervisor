@@ -69,18 +69,6 @@ impl ChunkCache {
         self.place(digest, &staged)
     }
 
-    pub fn put(&self, bytes: &[u8]) -> Result<String, String> {
-        let digest = sha256(bytes);
-        let present = self
-            .path(&digest)
-            .try_exists()
-            .map_err(|error| format!("looking up chunk {digest} in {}: {error}", self.dir.display()))?;
-        if !present {
-            self.write(&digest, bytes)?;
-        }
-        Ok(digest)
-    }
-
     pub fn adopt(&self, digest: &str, bytes: &[u8]) -> Result<(), String> {
         super::verified(digest, bytes)?;
         self.write(digest, bytes)

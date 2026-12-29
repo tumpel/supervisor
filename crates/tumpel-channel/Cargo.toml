@@ -16,9 +16,5 @@ tumpel-protocol.workspace = true
 ring.workspace = true
 rusqlite.workspace = true
 
-[dev-dependencies]
-tokio = { workspace = true, features = ["test-util"] }
-tracing-subscriber.workspace = true
-
 [lints]
 workspace = true

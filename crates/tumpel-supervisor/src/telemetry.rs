@@ -120,7 +120,6 @@ pub struct BoxGuest {
 
 #[derive(Clone, Copy, Debug)]
 pub enum Phase {
-    Claim,
     ImageFetch,
     Restore,
     Boot,
@@ -131,7 +130,6 @@ pub enum Phase {
 impl Phase {
     fn named(self) -> &'static str {
         match self {
-            Self::Claim => "Claim",
             Self::ImageFetch => "ImageFetch",
             Self::Restore => "Restore",
             Self::Boot => "Boot",
@@ -230,10 +228,6 @@ pub fn ended(message: &ChannelHostMessage) {
         _ => return,
     };
     tracing::info!(target: TARGET, outcome);
-}
-
-pub fn withdrawn() {
-    tracing::info!(target: TARGET, outcome = "Withdrawn");
 }
 
 #[derive(Clone, Debug, PartialEq)]

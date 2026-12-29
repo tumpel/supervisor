@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc::unbounded_channel;
 use tumpel_protocol::types::{ChannelOrder, EntityId};
 
-use super::{Harnesses, Line, Orders, FILE};
+use super::{Harnesses, Line, Orders, Unread, FILE};
 use crate::exchange::Cancels;
 
 pub(crate) fn orders(state: &Path) -> Orders {
@@ -95,7 +95,11 @@ fn a_turn_that_cannot_be_read_fails_at_every_start_until_the_line_forgets_it() {
         assert!(failed > 0, "{name}");
         let (unread, again) = load();
         assert_eq!(again, failed, "{name}");
-        line.forget(&unread).expect("the line forgets them");
+        let forgotten = match &unread {
+            Unread::Rows(numbers) => line.delete(numbers),
+            Unread::File(cause) => line.set_aside(cause),
+        };
+        forgotten.expect("the line forgets them");
         assert_eq!(load().1, 0, "{name}");
     }
 }
@@ -120,8 +124,10 @@ fn a_file_that_is_no_working_line_passes_the_check_and_a_start_sets_it_aside() {
         let started = orders(&state);
 
         assert!(started.line.check().is_ok(), "{name}");
-        let unread = started.line.load(&unbounded_channel().0);
-        started.line.forget(&unread).expect("the file moves");
+        let Unread::File(cause) = started.line.load(&unbounded_channel().0) else {
+            panic!("{name}: the whole line is damaged");
+        };
+        started.line.set_aside(&cause).expect("the file moves");
 
         assert!(state.join("line.db.damaged").exists(), "{name}");
         let taken = answer(&started, &start("turn-2", "session-1", "two"));

@@ -2,8 +2,6 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use base64::engine::general_purpose::STANDARD;
-use base64::Engine;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::Instant;
@@ -13,7 +11,6 @@ pub const BUCKET: &str = "https://store.example";
 pub enum Fault {
     Pass,
     Status(u16),
-    StatusThenStall(u16),
     Stall,
     Trickle(Duration),
 }
@@ -22,7 +19,6 @@ pub enum Fault {
 pub struct Seen {
     pub at: Instant,
     pub target: String,
-    pub checksum: Option<String>,
 }
 
 #[derive(Clone)]
@@ -94,7 +90,6 @@ impl ObjectServer {
         self.seen.lock().expect("seen").push(Seen {
             at: Instant::now(),
             target: target.clone(),
-            checksum: headers.get("x-amz-checksum-sha256").cloned(),
         });
         let path = target.split('?').next().expect("a path");
         let fault = (path.starts_with("/packs/") || method == "PUT")
@@ -106,12 +101,6 @@ impl ObjectServer {
                 return;
             }
             Some(Fault::Status(status)) => (*status, Vec::new()),
-            Some(Fault::StatusThenStall(status)) => {
-                let head = format!("HTTP/1.1 {status} X\r\ncontent-length: 100\r\nconnection: close\r\n\r\n");
-                stream.write_all(head.as_bytes()).await.expect("a response head");
-                std::future::pending::<()>().await;
-                return;
-            }
             Some(Fault::Pass | Fault::Trickle(_)) | None => self.object(&method, path, &headers, body),
         };
         let head = format!(
@@ -133,10 +122,6 @@ impl ObjectServer {
         let key = format!("{BUCKET}{path}");
         let mut objects = self.objects.lock().expect("objects");
         if method == "PUT" {
-            let digest = STANDARD.encode(ring::digest::digest(&ring::digest::SHA256, &body));
-            if headers.get("x-amz-checksum-sha256").is_some_and(|sent| *sent != digest) {
-                return (400, b"BadDigest".to_vec());
-            }
             objects.insert(key, body);
             return (200, Vec::new());
         }

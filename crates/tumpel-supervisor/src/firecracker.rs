@@ -35,7 +35,6 @@ use crate::lifecycle::{
     remove_dir, Guest, Machine, RestoreRecord, Scanned, ScannedBoxes, Unstopped, Vmm, RESTORE_RECORD_BYTES,
 };
 use crate::pool::{Disk, Size, Tap};
-use crate::snapshot::Ext4Upper;
 
 const BOOT_ARGS: &str = "console=ttyS0 reboot=k panic=1 pci=off init=/usr/local/sbin/tumpel-init";
 const CONSOLE_TAIL: usize = 4096;
@@ -1059,7 +1058,6 @@ fn held(pid: libc::pid_t, sessions: &Path, layers: &LayerCache) -> Result<Held, 
 
 impl Vmm for Firecracker {
     type Machine = FirecrackerBox;
-    type Upper = Ext4Upper;
 
     fn machine(&self, session_id: &EntityId, tap: &Tap) -> Result<FirecrackerBox, String> {
         Ok(FirecrackerBox {
@@ -1182,10 +1180,6 @@ impl Vmm for Firecracker {
 
     fn remove_leftovers(&self, boxes: &[u8], sessions: &[EntityId]) -> Result<(), String> {
         remove_leftovers(&self.data, boxes, sessions)
-    }
-
-    fn open_upper(&self, drive: &Path) -> Result<Ext4Upper, String> {
-        Ext4Upper::load(drive)
     }
 
     fn copy_snapshot(&self, drive: &Path, snapshot_id: &EntityId, to: &Path, size: u64) -> Result<u64, String> {

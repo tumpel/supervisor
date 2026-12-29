@@ -19,7 +19,6 @@ chrono.workspace = true
 clap.workspace = true
 crc.workspace = true
 ext4-view.workspace = true
-fastcdc.workspace = true
 futures-util.workspace = true
 hostname.workspace = true
 libc.workspace = true
