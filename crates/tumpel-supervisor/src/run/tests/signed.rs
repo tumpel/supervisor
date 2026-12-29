@@ -1,5 +1,6 @@
 use super::*;
 use crate::lifecycle::tests::{host_on_socket, host_without_kvm};
+use futures_util::StreamExt;
 use ring::signature::{KeyPair, UnparsedPublicKey, ED25519};
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};

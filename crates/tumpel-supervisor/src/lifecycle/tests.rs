@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use serde_json::json;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
-use tokio::sync::{oneshot, Notify};
+use tokio::sync::Notify;
 use tumpel_channel::Key;
 use tumpel_protocol::types::{
     BoxRetention, ChannelBoxTeardownFailureReason, ChannelHostMessage, ChannelPackUrl, ChannelRestoreChunks,
