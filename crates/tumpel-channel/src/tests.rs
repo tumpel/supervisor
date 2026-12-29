@@ -64,7 +64,7 @@ impl Signer for Recorder {
 
 const NONCE: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
-fn usage() -> Usage {
+pub(crate) fn usage() -> Usage {
     Usage {
         host: HostUsage {
             load_average: 0.5,
@@ -82,7 +82,7 @@ fn usage() -> Usage {
     }
 }
 
-fn no_points() -> MetricBatch {
+pub(crate) fn no_points() -> MetricBatch {
     MetricBatch {
         instruments: Vec::new(),
         samples: Vec::new(),
@@ -318,7 +318,7 @@ fn hello_signs_the_documented_bytes() {
     assert_eq!(
         wire.sent(),
         [
-            json!({"type": "Hello", "hostId": "host-1", "protocolVersion": crate::CHANNEL_VERSION, "channelProtocolOldest": ChannelProtocol::OLDEST, "supervisorVersion": "0.1.0", "signature": "c2lnbmF0dXJl", "boxCapacity": 8, "diskAvailableMib": 52_000, "diskFloorMib": 16_384, "usage": {"loadAverage": 0.5, "memoryAvailableMib": 4096, "diskBudgetMib": 70_000, "diskHeldMib": 2000, "memoryBudgetMib": 30_000, "memoryHeldMib": 6144}, "heldTurnIds": [], "received": 0, "resendFrom": 1, "guestProtocol": {"guestProtocolOldest": tumpel_protocol::types::GuestProtocol::OLDEST, "guestProtocolVersion": crate::GUEST_PROTOCOL_VERSION}})
+            json!({"type": "Hello", "hostId": "host-1", "protocolVersion": crate::FRAMES_VERSION, "channelProtocolOldest": ChannelProtocol::OLDEST, "supervisorVersion": "0.1.0", "signature": "c2lnbmF0dXJl", "boxCapacity": 8, "diskAvailableMib": 52_000, "diskFloorMib": 16_384, "usage": {"loadAverage": 0.5, "memoryAvailableMib": 4096, "diskBudgetMib": 70_000, "diskHeldMib": 2000, "memoryBudgetMib": 30_000, "memoryHeldMib": 6144}, "heldTurnIds": [], "received": 0, "resendFrom": 1, "guestProtocol": {"guestProtocolOldest": tumpel_protocol::types::GuestProtocol::OLDEST, "guestProtocolVersion": crate::GUEST_PROTOCOL_VERSION}})
         ]
     );
     assert_eq!(channel.phase(), Phase::AwaitingWelcome);
@@ -947,7 +947,7 @@ fn a_channel_that_negotiates_down_to_43_sends_its_hello_and_heartbeat_without_th
     );
 
     let challenge = json!({"type": "Challenge", "nonce": NONCE}).to_string();
-    for version in (44..crate::CHANNEL_VERSION).rev() {
+    for version in (44..crate::FRAMES_VERSION).rev() {
         channel.disconnect();
         assert_eq!(channel.step_down(), Some(version));
         channel.connect();
@@ -1297,7 +1297,7 @@ fn a_backlog_saved_before_a_restart_is_held_at_the_welcome_and_goes_out_paced() 
         "0.1.0".to_string(),
     );
     let mut wire = Wire::default();
-    let quiet = json!({"type": "Welcome", "hostId": "host-1", "protocolVersion": crate::CHANNEL_VERSION});
+    let quiet = json!({"type": "Welcome", "hostId": "host-1", "protocolVersion": crate::FRAMES_VERSION});
     let Ok(Event::Welcomed(_)) = welcome(&mut channel, &mut wire, &quiet) else {
         panic!("the welcome opens the channel");
     };
@@ -1981,7 +1981,7 @@ async fn unfamiliar_envelopes_leave_the_handshake_and_known_notifications_workin
     ));
     assert!(matches!(
         channel.receive(
-            &json!({"type":"Welcome","hostId":"host-1","protocolVersion":crate::CHANNEL_VERSION,"extra":true})
+            &json!({"type":"Welcome","hostId":"host-1","protocolVersion":crate::FRAMES_VERSION,"extra":true})
                 .to_string()
         ),
         Ok(Event::Welcomed(_))

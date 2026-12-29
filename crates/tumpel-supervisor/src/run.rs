@@ -11,16 +11,19 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::net::TcpStream;
 use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::sync::{oneshot, watch};
 use tokio::task::{JoinError, JoinHandle};
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use tumpel_channel::{
-    Backoff, ChannelError, Event, Health, HeldIds, HostChannel, Key, Phase, Port, RateBackoff, RateLimit, Signer,
-    Store, HEARTBEAT_DEADLINE, UNANSWERED_QUESTIONS,
+    Backoff, ChannelError, Event, Health, HeldIds, HostChannel, Key, Messages, Phase, Port, RateBackoff, RateLimit,
+    Signer, Store, HEARTBEAT_DEADLINE, UNANSWERED_QUESTIONS,
 };
 use tumpel_protocol::types::{
     BoxDiskLimit, BoxMemoryLimit, BoxRetention, ChannelBoxDiscard, ChannelBoxHold, ChannelBoxSuspend,
@@ -43,13 +46,17 @@ use crate::lifecycle::{
     turn_failed, Abandoned, BoxTurn, Budgets, Command, Input, Lifecycle, Machine, Out, Outgoing, Settings,
     SetupCommand, SetupOrder, SnapshotOrder, Startup, Taken, TeardownOrder, Vmm,
 };
-use crate::line::{self, Line, Orders};
+use crate::line::{self, Line, Orders, Unread};
 use crate::pool::{memory_budget_mib, memory_cap_mib, mib, Held, Size, Tally, TapPool};
 use crate::pressure::{swapped_in_pages, Reading, SAMPLE};
 use crate::store::{jitter, HttpStore};
 use crate::telemetry::{BoxGuest, Telemetry};
 use crate::update::{self, HttpSource, Layout, Limits, Outcome, Updater};
 use crate::usage::{self, PROC};
+
+mod requests;
+
+use requests::Requests;
 
 const TICK: Duration = Duration::from_millis(500);
 const UNIT_RELOAD: Duration = Duration::from_secs(30);
@@ -325,14 +332,7 @@ fn drain(
     Ok(())
 }
 
-fn beat(
-    channel: &mut Channel,
-    usage: &Usage,
-    from_box: &mut UnboundedReceiver<Outgoing>,
-    limited: HostReportedHealth,
-    outbox: &mut Outbox,
-    commands: &UnboundedSender<BoxCommand>,
-) -> Result<(), Failure> {
+fn held(channel: &Channel, usage: &Usage, limited: HostReportedHealth) -> (HeldIds, Health) {
     let held = HeldIds {
         session_ids: usage.sessions.borrow().clone(),
         claude_setup_ids: usage.claude_setups.borrow().clone(),
@@ -344,13 +344,25 @@ fn beat(
     let detail = refused
         .filter(|_| reported == HostReportedHealth::Deteriorated)
         .map(|refused| bounded::reported("the missing KVM access", &refused));
+    (held, Health { reported, detail })
+}
+
+fn beat(
+    channel: &mut Channel,
+    usage: &Usage,
+    from_box: &mut UnboundedReceiver<Outgoing>,
+    limited: HostReportedHealth,
+    outbox: &mut Outbox,
+    commands: &UnboundedSender<BoxCommand>,
+) -> Result<(), Failure> {
+    let (held, health) = held(channel, usage, limited);
     drain(channel, from_box, outbox, commands)?;
     channel
         .heartbeat(
             chrono::Utc::now().fixed_offset(),
             usage.sample()?,
             held,
-            Health { reported, detail },
+            health,
             || usage.telemetry.heartbeat_batch(),
             outbox,
         )
@@ -385,6 +397,7 @@ enum BoxCommand {
     Go(Box<(ChannelTurnOffer, BootOrder)>, Vec<EntityId>),
     NotWanted(Vec<EntityId>),
     LineChanged,
+    Oversubscribed(i32),
     Snapshot(SnapshotOrder),
     Teardown(ChannelBoxTeardown),
     Discard(ChannelBoxDiscard),
@@ -481,6 +494,7 @@ async fn boxes(
             BoxCommand::Go(turn, joined) => Input::Go(box_turn(&files_dir, *turn, joined)),
             BoxCommand::NotWanted(turn_ids) => Input::NotWanted(turn_ids),
             BoxCommand::LineChanged => Input::LineChanged,
+            BoxCommand::Oversubscribed(percent) => Input::Oversubscribed(percent),
             BoxCommand::Snapshot(order) => Input::Command(Command::Snapshot(order)),
             BoxCommand::Teardown(teardown) => Input::Command(Command::Teardown(TeardownOrder {
                 session_id: teardown.session_id,
@@ -805,6 +819,16 @@ fn handed_turns(handover: &SupervisorHandover) -> Vec<EntityId> {
         .collect()
 }
 
+fn running_turns(startup: &Startup) -> Vec<(EntityId, EntityId)> {
+    let boxes = startup.handover.boxes.iter();
+    boxes
+        .filter_map(|handed| match &handed.state {
+            SupervisorHandoverBoxState::Turn(turn) => Some((turn.turn_id.clone(), handed.session_id.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
 fn named_turns(text: &str) -> Vec<EntityId> {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
         return Vec::new();
@@ -876,7 +900,7 @@ fn store_lost(error: &ChannelError) -> Failure {
     fail(SupervisorFailure::ChannelStateLost, error.to_string())
 }
 
-pub(crate) fn channel_url(endpoint: &str, host_id: &str) -> Result<String, Failure> {
+fn socket_url(endpoint: &str, host_id: &str, socket: &str) -> Result<String, Failure> {
     let base = if let Some(rest) = endpoint.strip_prefix("https://") {
         format!("wss://{rest}")
     } else if let Some(rest) = endpoint.strip_prefix("http://") {
@@ -887,7 +911,7 @@ pub(crate) fn channel_url(endpoint: &str, host_id: &str) -> Result<String, Failu
             format!("the endpoint {endpoint} is neither http nor https; enrol again with a valid --endpoint"),
         ));
     };
-    Ok(format!("{base}/v1/hosts/{host_id}/channel"))
+    Ok(format!("{base}/v1/hosts/{host_id}/{socket}"))
 }
 
 pub(crate) fn load_runtime(dir: &Path) -> Result<SupervisorRuntime, Failure> {
@@ -1012,7 +1036,7 @@ pub(crate) fn start() -> Result<Started, RunFailure> {
     let layout = Layout::new(binary, dir.clone(), dir::supervisor_unit_path());
     let (config, pair, state) = load(&dir)?;
     let runtime = load_runtime(&dir)?;
-    let url = channel_url(&config.endpoint, &config.host_id)?;
+    let url = socket_url(&config.endpoint, &config.host_id, "channel")?;
     let source = HttpSource::new(&config.endpoint).map_err(unusable)?;
     let box_size = Size {
         memory_mib: mib(runtime.memory_mib.into()).ok_or_else(|| {
@@ -1121,6 +1145,34 @@ async fn prepare(echo: bool) -> Result<(Started, TapPool), RunFailure> {
     Ok((started, pool))
 }
 
+fn open_channel(
+    state: SupervisorChannelState,
+    pair: Ed25519KeyPair,
+    config: &SupervisorConfig,
+    dir: &Path,
+    running: Vec<(EntityId, EntityId)>,
+    unread: &Unread,
+) -> Result<Channel, Failure> {
+    let mut channel = HostChannel::new(
+        state,
+        ChannelFile(dir.join(CHANNEL_FILE)),
+        HostKey(pair),
+        config.host_id.clone(),
+        env!("TUMPEL_RELEASE_VERSION").to_string(),
+    );
+    for (turn_id, session_id) in running {
+        channel.belongs(&turn_id, &session_id);
+    }
+    if matches!(unread, Unread::File(_)) {
+        return Ok(channel);
+    }
+    let waiting = Messages::load(&dir.join(line::FILE)).map_err(|error| store_lost(&error))?;
+    if !waiting.is_empty() {
+        channel.sign_requests(waiting).map_err(|error| store_lost(&error))?;
+    }
+    Ok(channel)
+}
+
 pub async fn run(
     telemetry: Telemetry,
     handed: bool,
@@ -1138,6 +1190,7 @@ pub async fn run(
     let line = Line::new(started.layout.boxes().with_file_name(line::FILE));
     let unread = line.load(&out);
     let taken = taken(&started.layout, &out, handed || echo, received)?;
+    let running = taken.as_ref().map_or_else(Vec::new, running_turns);
     let dir = dir::supervisor_dir();
     let (commands, received) = unbounded_channel();
     let boxes = Boxes {
@@ -1154,13 +1207,8 @@ pub async fn run(
     let (usage, mut runner, lifecycle) = launch(&started.runtime, boxes).await?;
     let (url, config) = (started.url, started.config);
     let heartbeat = Duration::from_secs(u64::from(started.runtime.heartbeat_interval_seconds.get()));
-    let mut channel = HostChannel::new(
-        started.state,
-        ChannelFile(dir.join(CHANNEL_FILE)),
-        HostKey(started.pair),
-        config.host_id.clone(),
-        env!("TUMPEL_RELEASE_VERSION").to_string(),
-    );
+    let mut channel = open_channel(started.state, started.pair, &config, &dir, running, &unread)?;
+    let mut requests = Requests::new(&config)?;
     store_unsent(&mut channel, &mut from_box, &lifecycle)?;
     if let Err(error) = line.forget(&unread) {
         eprintln!("tumpel-supervisor: {error}; the next start reports the unreadable turns again");
@@ -1193,6 +1241,7 @@ pub async fn run(
             &config,
             &dir,
             &updates,
+            Some(&mut requests),
         )
         .fuse(),
     );
@@ -1273,11 +1322,23 @@ async fn serve(
     config: &SupervisorConfig,
     dir: &Path,
     updates: &Updates,
+    mut requests: Option<&mut Requests>,
 ) -> Result<Stopped, Failure> {
     let mut backoff = Backoff::default();
     let mut limit = RateLimit::default();
     loop {
-        let ended = session(channel, url, heartbeat, usage, commands, from_box, updates, &mut limit).await?;
+        let signed = match requests.as_deref_mut() {
+            Some(requests) => {
+                requests
+                    .session(channel, heartbeat, usage, commands, from_box, updates, dir)
+                    .await?
+            }
+            None => None,
+        };
+        let ended = match signed {
+            Some(ended) => ended,
+            None => session(channel, url, heartbeat, usage, commands, from_box, updates, &mut limit).await?,
+        };
         let wait = match next(channel, &mut backoff, url, ended, jitter()) {
             Next::Revoked(reason) => {
                 let key = dir.join(KEY_FILE);
@@ -1369,7 +1430,7 @@ fn dropped(progressed: bool, reason: impl Into<String>) -> Ended {
 }
 
 fn frame_dropped(commands: &UnboundedSender<BoxCommand>, reason: String, key: Option<Key>) -> Result<(), Failure> {
-    eprintln!("tumpel-supervisor: {reason}; dropped it from channel.json");
+    eprintln!("tumpel-supervisor: {reason}; dropped it");
     if key.is_some_and(|key| commands.send(BoxCommand::Answer(Answer::Refused(key, reason))).is_err()) {
         return Err(fail(
             SupervisorFailure::ProtocolError,
@@ -1409,18 +1470,25 @@ fn closed_by_peer(frame: Option<&CloseFrame>, progressed: bool) -> Result<Ended,
     }
 }
 
-fn box_command(message: ChannelControlMessage, channel: &Channel) -> Result<Option<BoxCommand>, String> {
+fn box_command(message: ChannelControlMessage, channel: &mut Channel) -> Result<Option<BoxCommand>, String> {
     Ok(Some(match message {
         ChannelControlMessage::Unrecognised(_) => {
             tumpel_channel::update_required();
             return Ok(None);
         }
-        ChannelControlMessage::TurnOffer(offer) => BoxCommand::Turn(turn(offer)?),
+        ChannelControlMessage::TurnOffer(offer) => {
+            channel.belongs(&offer.turn_id, &offer.session_id);
+            BoxCommand::Turn(turn(offer)?)
+        }
         ChannelControlMessage::TurnGo(ChannelTurnGo {
             offer, joined_turn_ids, ..
-        }) => BoxCommand::Go(turn(offer)?, joined_turn_ids),
+        }) => {
+            channel.belongs(&offer.turn_id, &offer.session_id);
+            BoxCommand::Go(turn(offer)?, joined_turn_ids)
+        }
         ChannelControlMessage::TurnNotWanted(not_wanted) => BoxCommand::NotWanted(not_wanted.turn_ids),
         ChannelControlMessage::SnapshotRequest(request) => {
+            channel.belongs(&request.snapshot_id, &request.session_id);
             let answered = channel.answered(&request.snapshot_id);
             BoxCommand::Snapshot(SnapshotOrder::new(request, answered))
         }
@@ -1502,6 +1570,14 @@ async fn send(
     }
 }
 
+async fn dial(request: impl IntoClientRequest + Unpin) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>, String> {
+    match tokio::time::timeout(CONNECT_DEADLINE, tokio_tungstenite::connect_async(request)).await {
+        Ok(Ok((stream, _))) => Ok(stream),
+        Ok(Err(error)) => Err(format!("dialing failed: {error}")),
+        Err(_) => Err(format!("connect timed out after {}s", CONNECT_DEADLINE.as_secs())),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn session(
     channel: &mut Channel,
@@ -1513,15 +1589,9 @@ async fn session(
     updates: &Updates,
     limit: &mut RateLimit,
 ) -> Result<Ended, Failure> {
-    let stream = match tokio::time::timeout(CONNECT_DEADLINE, tokio_tungstenite::connect_async(url)).await {
-        Ok(Ok((stream, _))) => stream,
-        Ok(Err(error)) => return Ok(dropped(false, format!("dialing failed: {error}"))),
-        Err(_) => {
-            return Ok(dropped(
-                false,
-                format!("connect timed out after {}s", CONNECT_DEADLINE.as_secs()),
-            ))
-        }
+    let stream = match dial(url).await {
+        Ok(stream) => stream,
+        Err(reason) => return Ok(dropped(false, reason)),
     };
     let (mut sink, mut source) = stream.split();
     channel.connect();
@@ -1621,6 +1691,7 @@ mod tests {
     use tumpel_protocol::types::ChannelProtocol;
 
     mod scenarios;
+    mod signed;
 
     struct Wired {
         release_lookup: std::net::TcpListener,
@@ -2040,6 +2111,7 @@ mod tests {
                 config,
                 dir,
                 updates,
+                None,
             )
             .fuse(),
         );
@@ -2230,6 +2302,7 @@ mod tests {
             config,
             dir,
             updates,
+            None,
         );
         let (heartbeat, sent) = tokio::select! {
             _ = serving => panic!("serving ended before the turn completed"),
@@ -2306,6 +2379,7 @@ mod tests {
             &host.config,
             &host.dir,
             &host.updates,
+            None,
         );
         let sent = tokio::select! {
             _ = serving => panic!("serving ended before the turn completed"),
@@ -2449,7 +2523,7 @@ mod tests {
             settle_started.await.expect("the settle starts");
             socket.send(refusal()).await.expect("refusal");
             while let Some(Ok(_)) = socket.next().await {}
-            for _ in ChannelProtocol::OLDEST..tumpel_channel::CHANNEL_VERSION {
+            for _ in ChannelProtocol::OLDEST..tumpel_channel::FRAMES_VERSION {
                 let mut socket = greeted(&listener).await;
                 socket.send(refusal()).await.expect("refusal");
                 while let Some(Ok(_)) = socket.next().await {}
@@ -2492,6 +2566,7 @@ mod tests {
                 &host.config,
                 &host.dir,
                 &host.updates,
+                None,
             )
             .fuse(),
         );
@@ -2577,11 +2652,11 @@ mod tests {
         let lookups = serve_the_running_release(&host.release_lookup)?;
         let (commands, _boxes) = unbounded_channel();
         let (_out, mut from_box) = unbounded_channel();
-        let cycle = || (ChannelProtocol::OLDEST..=tumpel_channel::CHANNEL_VERSION).rev();
+        let cycle = || (ChannelProtocol::OLDEST..=tumpel_channel::FRAMES_VERSION).rev();
         let expected: Vec<(serde_json::Value, usize)> = cycle()
             .map(|version| (json!(version), 0))
             .chain(cycle().map(|version| (json!(version), 1)))
-            .chain([(json!(tumpel_channel::CHANNEL_VERSION), 2)])
+            .chain([(json!(tumpel_channel::FRAMES_VERSION), 2)])
             .collect();
         let control_plane = async {
             let mut offered = Vec::new();
@@ -2623,6 +2698,7 @@ mod tests {
             config,
             dir,
             updates,
+            None,
         ));
         let offered = tokio::time::timeout(Duration::from_secs(30), async {
             tokio::select! {
@@ -2796,6 +2872,7 @@ mod tests {
                 &host.config,
                 &host.dir,
                 &host.updates,
+                None,
             )
             .fuse(),
         );
@@ -3714,14 +3791,14 @@ mod tests {
         let url = "wss://control.example.test/v1/channel";
         assert_eq!(
             hello_version(&mut channel),
-            serde_json::json!(tumpel_channel::CHANNEL_VERSION)
+            serde_json::json!(tumpel_channel::FRAMES_VERSION)
         );
 
         let refusal = CloseFrame {
             code: CloseCode::from(4426),
             reason: "this control plane speaks 34 to 34, update the supervisor".into(),
         };
-        for version in (ChannelProtocol::OLDEST..tumpel_channel::CHANNEL_VERSION).rev() {
+        for version in (ChannelProtocol::OLDEST..tumpel_channel::FRAMES_VERSION).rev() {
             let Ok(ended) = closed_by_peer(Some(&refusal), false) else {
                 panic!("a refusal ends the session");
             };
@@ -3752,7 +3829,7 @@ mod tests {
         assert_eq!(wait, Duration::from_secs(1));
         assert_eq!(
             hello_version(&mut channel),
-            serde_json::json!(tumpel_channel::CHANNEL_VERSION)
+            serde_json::json!(tumpel_channel::FRAMES_VERSION)
         );
     }
 

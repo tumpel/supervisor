@@ -2,7 +2,7 @@ use super::*;
 use crate::lifecycle::tests::{host_on_socket, Boot, Harness};
 use tumpel_protocol::types::{ChannelGuestImageDownload, GuestHarnessProtocol};
 
-fn offer(
+pub(super) fn offer(
     image: &ChannelGuestImageDownload,
     turn_id: &str,
     session_id: &str,
@@ -343,6 +343,7 @@ async fn ten_questions_without_an_answer_lead_to_a_new_connection_and_a_new_ques
         &host.config,
         &host.dir,
         &host.updates,
+        None,
     ));
 
     let (asked, ready) = tokio::time::timeout(Duration::from_mins(15), async {
