@@ -951,7 +951,6 @@ fn describe(message: ChannelHostMessage) -> Option<String> {
         }
         ChannelHostMessage::TurnRepositoryReady(ready) => format!("ready {}", *ready.prebuild_input_digest?),
         ChannelHostMessage::RestoreChunks(_)
-        | ChannelHostMessage::TurnClaim(_)
         | ChannelHostMessage::Unrecognised(_)
         | ChannelHostMessage::SupervisorUpdateStep(_)
         | ChannelHostMessage::SupervisorUpdateFailed(_) => return None,

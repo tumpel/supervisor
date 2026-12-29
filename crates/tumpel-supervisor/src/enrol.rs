@@ -4,8 +4,8 @@ use base64::Engine;
 use ring::rand::SystemRandom;
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use std::path::Path;
-use tumpel_protocol::types::{EnrolledHost, HostEnrol, SupervisorConfig, SupervisorHostKey};
-use tumpel_protocol::{Client, Error};
+use tumpel_channel::HEARTBEAT_DEADLINE;
+use tumpel_protocol::types::{EnrolledHost, HostEnrol, Problem, SupervisorConfig, SupervisorHostKey};
 
 use crate::bounded::bounded;
 use crate::dir::{self, CHANNEL_FILE, CONFIG_FILE, KEY_FILE, RUNTIME_FILE};
@@ -77,14 +77,17 @@ pub async fn enrol_with_token(endpoint: &str, token: String, name: Option<String
             .try_into()
             .map_err(|error| anyhow!("the supervisor version does not fit the contract: {error}"))?,
     };
-    let client = Client::new(endpoint).context("building the HTTP client")?;
-    let host = match client.hosts_enrol(&body).await {
-        Ok(host) => host.into_inner(),
-        Err(Error::ErrorResponse(problem)) => {
-            bail!("{}: {}. {}", problem.title, problem.detail, problem.fix)
-        }
-        Err(error) => return Err(error).with_context(|| format!("enrolling with {endpoint}/v1/hosts/enrol")),
-    };
+    let url = format!("{endpoint}/v1/hosts/enrol");
+    let request = reqwest::Client::new().post(&url).timeout(HEARTBEAT_DEADLINE).json(&body);
+    let response = request.send().await.with_context(|| format!("enrolling with {url}"))?;
+    let status = response.status();
+    let answer = response.bytes().await.with_context(|| format!("enrolling with {url}"))?;
+    if !status.is_success() {
+        let problem: Problem = serde_json::from_slice(&answer).with_context(|| format!("{url} answered {status}"))?;
+        bail!("{}: {}. {}", problem.title, problem.detail, problem.fix);
+    }
+    let host: EnrolledHost =
+        serde_json::from_slice(&answer).with_context(|| format!("reading the enrolled host from {url}"))?;
     dir::ensure_dir(&dir)?;
     dir::write_json(
         &dir.join(KEY_FILE),
